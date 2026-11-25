@@ -48,12 +48,12 @@
 #define AUDIO_OUT_SIZE_MAX 2048U
 #endif
 
-/* Ring buffer size, must be a power of 2 (15.7KHz Uzebox samples). Keep it
+/* Ring buffer size, must be a power of 2 (up to 47.2KHz source samples). Keep it
 ** comfortably larger than the largest callback size to allow safe presets. */
 #ifndef __EMSCRIPTEN__
-#define AUDIO_BUF_SIZE 8192U
+#define AUDIO_BUF_SIZE 16384U
 #else
-#define AUDIO_BUF_SIZE 8192U
+#define AUDIO_BUF_SIZE 16384U
 #endif
 
 #define AUDIO_MONITOR_DELAY_CAP 256U
@@ -65,6 +65,7 @@ static auint audio_buf_r;
 static auint audio_buf_w;
 
 /* Audio device */
+static auint audio_source_multiplier = 1U;
 static auint audio_dev = 0U;
 static boole audio_headless = FALSE;
 static uint64_t audio_offline_remainder = 0ULL;
@@ -189,8 +190,10 @@ static auint audio_calc_fill_target(auint out_samples)
 #else
 	auint fill = ((out_samples / 3U) * 8U);
 #endif
-	if (fill >= AUDIO_BUF_SIZE){
-		fill = AUDIO_BUF_SIZE - 1U;
+	fill *= audio_source_multiplier;
+	if (fill > AUDIO_BUF_SIZE - 1152U){
+		/* Leave room for the next maximal guest frame, including safe latency. */
+		fill = AUDIO_BUF_SIZE - 1152U;
 	}
 	if (fill == 0U){
 		fill = 1U;
@@ -213,7 +216,7 @@ static auint audio_clamp_u8(asint v)
 static sint16 audio_u8_to_s16(asint v)
 {
 	v = (asint)audio_clamp_u8(v);
-	return (sint16)((v - 128) << 8);
+	return (sint16)((v - 128) * 256);
 }
 
 static sint32 audio_clip_s32(sint32 v, sint32 lo, sint32 hi)
@@ -383,7 +386,9 @@ static sint32 audio_filter_sample(sint32 sample)
 
 	if (audio_dcblock_isena){
 		const sint32 r_q15 = 32604; /* ~0.995 */
-		sint32 y_q15 = ((sample - audio_hp_prev_in) << 15) + (sint32)(((int64_t)audio_hp_prev_out_q15 * (int64_t)r_q15) >> 15);
+		int64_t hp = ((int64_t)sample - audio_hp_prev_in) * 32768 +
+		             (((int64_t)audio_hp_prev_out_q15 * r_q15) >> 15);
+		sint32 y_q15 = hp < INT32_MIN ? INT32_MIN : hp > INT32_MAX ? INT32_MAX : (sint32)hp;
 		audio_hp_prev_in = sample;
 		audio_hp_prev_out_q15 = y_q15;
 		y = y_q15 >> 15;
@@ -398,12 +403,12 @@ static sint32 audio_filter_sample(sint32 sample)
 			y = (sint32)((out >= 0.0) ? (out + 0.5) : (out - 0.5));
 		}else{
 			auint a_q15 = audio_lowpass_coeff_q15();
-			sint32 target_q15 = y << 15;
-			audio_lp_state_q15 += (sint32)(((int64_t)(target_q15 - audio_lp_state_q15) * (int64_t)a_q15) >> 15);
+			sint32 target_q15 = y * 32768;
+			audio_lp_state_q15 += (sint32)((((int64_t)target_q15 - audio_lp_state_q15) * (int64_t)a_q15) >> 15);
 			y = audio_lp_state_q15 >> 15;
 		}
 	}else{
-		audio_lp_state_q15 = y << 15;
+		audio_lp_state_q15 = y * 32768;
 	}
 
 	return audio_clip_s32(y, -32768, 32767);
@@ -504,8 +509,8 @@ static void audio_scope_capture_stream(Uint8 const* stream, int len)
 		}else{
 			auint lu = stream[base];
 			auint ru = (channels >= 2U) ? stream[base + 1U] : lu;
-			left = (sint16)(((asint)lu - 128) << 8);
-			right = (sint16)(((asint)ru - 128) << 8);
+			left = (sint16)(((asint)lu - 128) * 256);
+			right = (sint16)(((asint)ru - 128) * 256);
 			rail_l = ((lu == 0U) || (lu == 255U));
 			rail_r = ((ru == 0U) || (ru == 255U));
 		}
@@ -767,7 +772,7 @@ static boole audio_open_requested(boole want_s16)
 		audio_out_samples = AUDIO_OUT_SIZE_MAX;
 	}
 	audio_fill_target = audio_calc_fill_target(audio_out_samples);
-	audio_inc_p = (((auint)(AUDIO_LFREQ) << AUDIO_INC_W) / audio_out_freq);
+	audio_inc_p = (auint)(((uint64_t)AUDIO_LFREQ * audio_source_multiplier << AUDIO_INC_W) / audio_out_freq);
 	audio_biquad_recalc();
 	audio_monitor_reset();
 	audio_reverb_reset();
@@ -788,7 +793,7 @@ boole audio_init(void)
 		audio_out_format = audio_out_s16_req ? AUDIO_S16SYS : AUDIO_U8;
 		audio_out_channels = audio_request_channels();
 		audio_out_samples = audio_request_samples();
-		audio_inc_p = ((AUDIO_LFREQ << AUDIO_INC_W) / audio_out_freq);
+		audio_inc_p = (auint)(((uint64_t)AUDIO_LFREQ * audio_source_multiplier << AUDIO_INC_W) / audio_out_freq);
 		audio_inc = audio_inc_p;
 		audio_biquad_recalc();
 		audio_filter_reset();
@@ -1038,6 +1043,8 @@ void  audio_sendframe(uint8 const* samples, auint len)
 	auint i;
 	auint brem = (audio_buf_r - audio_buf_w) & (AUDIO_BUF_SIZE - 1U);
 
+	/* Callers express silence in legacy scanlines, even at higher DAC rates. */
+	if (samples == NULL) len *= audio_source_multiplier;
 	/* Pausing must retain the last guest audio for API inspection. */
 	if (audio_headless && samples == NULL){ return; }
 	if (!audio_headless && (brem != 0U) && (brem < len)){
@@ -1059,9 +1066,9 @@ void  audio_sendframe(uint8 const* samples, auint len)
 		if (audio_scope_output_capture){
 			uint32 stream[256]; /* aligned space for 256 stereo S16 frames */
 			uint64_t n = audio_offline_remainder + (uint64_t)len * audio_out_freq;
-			auint frames = (auint)(n / AUDIO_LFREQ);
+			auint frames = (auint)(n / (AUDIO_LFREQ * audio_source_multiplier));
 			auint stride = audio_out_channels * ((audio_out_format == AUDIO_S16SYS) ? 2U : 1U);
-			audio_offline_remainder = n % AUDIO_LFREQ;
+			audio_offline_remainder = n % (AUDIO_LFREQ * audio_source_multiplier);
 			while (frames){
 				auint chunk = (frames > 256U) ? 256U : frames;
 				audio_callback_scope(NULL, (Uint8*)stream, (int)(chunk * stride));
@@ -1075,6 +1082,31 @@ void  audio_sendframe(uint8 const* samples, auint len)
 	}
 }
 
+
+void audio_source_multiplier_set(auint multiplier)
+{
+ if (multiplier < 1U || multiplier > 3U || multiplier == audio_source_multiplier) return;
+#ifdef USE_SDL1
+ if (audio_dev != 0U) SDL_LockAudio();
+#else
+ if (audio_dev != 0U) SDL_LockAudioDevice(audio_dev);
+#endif
+ audio_source_multiplier = multiplier;
+ audio_fill_target = audio_calc_fill_target(audio_out_samples);
+ audio_inc_p = (auint)(((uint64_t)AUDIO_LFREQ * multiplier << AUDIO_INC_W) / audio_out_freq);
+ audio_inc = audio_inc_p;
+ audio_buf_r = audio_buf_w = audio_frac = 0U;
+ audio_offline_remainder = 0ULL;
+ audio_frun = !audio_headless;
+ memset(audio_buf, 0x80, sizeof(audio_buf));
+ audio_filter_reset();
+#ifdef USE_SDL1
+ if (audio_dev != 0U) SDL_UnlockAudio();
+#else
+ if (audio_dev != 0U) SDL_UnlockAudioDevice(audio_dev);
+#endif
+}
+
 void audio_set_headless(boole enable)
 {
 	audio_headless = enable ? TRUE : FALSE;
@@ -1085,7 +1117,7 @@ void audio_set_headless(boole enable)
 */
 auint audio_getfreq(void)
 {
-	if (audio_headless){ return AUDIO_LFREQ; }
+	if (audio_headless){ return AUDIO_LFREQ * audio_source_multiplier; }
 	auint inc = audio_inc;
 	if (inc == 0U){
 		inc = audio_inc_p;

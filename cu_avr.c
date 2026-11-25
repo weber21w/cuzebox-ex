@@ -316,6 +316,52 @@ auint           audio_samples[4U];
 auint           audio_rp;
 auint           audio_wp;
 
+/* Opt-in DAC capture: no extra per-cycle hardware event or instruction check.
+** A fixed rational clock samples the held DAC between writes, including lines
+** without writes. Timing is independent of video sync and wraps with the CPU. */
+#define AUDIO_NATIVE_CAP 1152U
+static uint8 audio_native[AUDIO_NATIVE_CAP];
+static auint audio_native_count, audio_native_rate = 1U;
+static auint audio_native_cycle, audio_native_phase, audio_native_value = 0x80U;
+
+/* Keep the opt-in loop out of the interpreter: inlining spills registers even
+** on the inactive OCR2A branch. */
+static __attribute__((noinline)) void audio_native_advance(void)
+{
+ auint elapsed = WRAP32(cpu_state.cycle - audio_native_cycle);
+ audio_native_cycle = cpu_state.cycle;
+ /* Events service this at least once per row. A restore must reset the clock. */
+ uint64_t phase = audio_native_phase + (uint64_t)elapsed * audio_native_rate;
+ while (phase >= 1820U){
+  if (audio_native_count < AUDIO_NATIVE_CAP) audio_native[audio_native_count++] = audio_native_value;
+  phase -= 1820U;
+ }
+ audio_native_phase = (auint)phase;
+}
+static void audio_native_set(auint rate)
+{
+ if (rate < 1U || rate > 3U || rate == audio_native_rate) return;
+ audio_native_rate = rate;
+ audio_native_cycle = cpu_state.cycle;
+ audio_native_phase = 910U; /* sample in the middle of each DAC interval */
+ audio_native_value = cpu_state.iors[CU_IO_TCCR2B] ? cpu_state.iors[CU_IO_OCR2A] : 0x80U;
+ audio_native_count = 0U; /* never label old-rate samples with the new rate */
+ for (auint i=0U;i<4U;i++) audio_samples[i]=0x80U;
+ audio_rp = audio_wp = 0U;
+}
+auint cu_avr_audio_multiplier(void) { return audio_native_rate; }
+void cu_avr_audio_begin(void) { audio_native_count = 0U; }
+auint cu_avr_audio_end(uint8* dst, auint capacity)
+{
+ if (audio_native_rate == 1U) return 0U;
+ audio_native_advance();
+ auint count = audio_native_count < capacity ? audio_native_count : capacity;
+ memcpy(dst, audio_native, count);
+ audio_native_count = 0U;
+ return count;
+}
+
+
 /* Next hardware event's cycle. It can be safely set to
 ** WRAP32(cpu_state.cycle + 1U) to force full processing next time. */
 auint           cycle_next_event;
@@ -1305,6 +1351,10 @@ static void  cu_avr_write_io(auint port, auint val)
   case CU_IO_OCR2A:   /* PWM audio output */
 
    if (cpu_state.iors[CU_IO_TCCR2B] != 0U){
+    if (audio_native_rate != 1U){
+     audio_native_advance();
+     audio_native_value = cval;
+    }
     audio_samples[audio_wp] = cval;
 #if defined(ENABLE_DEBUGGER) && defined(ENABLE_AUDIO_TRACE)
     if (audio_debug_active){ cu_avr_audio_debug_event(cval); }
@@ -1865,8 +1915,10 @@ static void cu_avr_speed_marker(void)
      p[4] <= 1U && p[5] == 0U && p[6] == (255U - p[4]) && p[7] == 255U){
   speed_requested = (p[4] != 0U);
  }else if (p[0] == 0x55U && p[1] == 0x43U && p[2] == 0x48U && p[3] == 0x48U &&
-           p[6] == (255U - p[4]) && p[7] == (255U - p[5]) && p[4] != 0xFFU && hex_hint_hook){
-  hex_hint_hook(p[4], p[5]);
+           p[6] == (255U - p[4]) && p[7] == (255U - p[5]) && p[4] != 0xFFU){
+  /* Dynamic audio hints work in both UZE and HEX, independent of host hooks. */
+  if (p[4] == 0x86U) audio_native_set(p[5]);
+  else if (hex_hint_hook) hex_hint_hook(p[4], p[5]);
  }
 }
 
@@ -2923,6 +2975,10 @@ void  cu_avr_io_update(void)
  crom_changed   = FALSE;
  flash_activity = FALSE;
  speed_requested = FALSE;
+ audio_native_rate = 1U;
+ audio_native_count = audio_native_phase = 0U;
+ audio_native_cycle = cpu_state.cycle;
+ audio_native_value = 0x80U;
 
  t0    = (cpu_state.iors[CU_IO_TCNT1H] << 8) |
          (cpu_state.iors[CU_IO_TCNT1L]     );

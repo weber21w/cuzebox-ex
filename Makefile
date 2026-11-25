@@ -663,3 +663,7 @@ $(OBD)/uzenet_%.o: third_party/uzenet/src/%.c $(UZENET_HEADERS) $(DEPS)
 # Guest speed hints and host pacing policy, using the production core.
 $(OBD)/speed_hint_regression: tests/speed_hint_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))
 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
+
+# Dynamic DAC-rate hints: production CPU decoders and host audio DSP.
+$(OBD)/audio_rate_regression: tests/audio_rate_regression.c main.c cu_avr.c audio.c $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS))
+	$(CC) -o $@ $< $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS)) $(CFSPD) $(LINK)

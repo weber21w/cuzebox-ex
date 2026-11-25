@@ -7286,7 +7286,6 @@ static void main_loop(void)
  auint favg;
  auint ccur;
  auint cdif;
- auint rows;
  auint fdtmp = main_fdrop;
  auint afreq;
  boole fdrop = FALSE;
@@ -7560,7 +7559,7 @@ static void main_loop(void)
   api_server_frame_begin();
   if (!main_netplay_cheats_blocked()){ cheats_apply(); }
 #ifdef ENABLE_VCAP
-  rows = frame_run(fdrop && (!main_isvcap), main_fmerge && !mainui_get_input_capture_active());
+  (void)frame_run(fdrop && (!main_isvcap), main_fmerge && !mainui_get_input_capture_active());
   DIAG_CALL(diagnostics_service());
 #ifdef ENABLE_ICAP
   if (main_input_capture_active && !capture_frame_end()){
@@ -7578,11 +7577,14 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
-  if (!main_acceleration_active){ audio_sendframe(frame_getaudio(), rows); }
+  if (!main_acceleration_active){
+   audio_source_multiplier_set(cu_avr_audio_multiplier());
+   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+  }
   guicore_update(fdrop);
   main_cfg_apply_runtime_pending();
   if (main_isvcap){
-   avconv_push(frame_getaudio(), rows);
+   avconv_push(frame_getaudio(), frame_getaudio_count());
   }
   if (main_np_session_active){
    main_netplay_restore_physical_inputs();
@@ -7591,7 +7593,7 @@ static void main_loop(void)
   main_frame_counter++;
   api_server_frame_end();
 #else
-  rows = frame_run(fdrop, main_fmerge && !mainui_get_input_capture_active());
+  (void)frame_run(fdrop, main_fmerge && !mainui_get_input_capture_active());
   DIAG_CALL(diagnostics_service());
 #ifdef ENABLE_ICAP
   if (main_input_capture_active && !capture_frame_end()){
@@ -7609,7 +7611,10 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
-  if (!main_acceleration_active){ audio_sendframe(frame_getaudio(), rows); }
+  if (!main_acceleration_active){
+   audio_source_multiplier_set(cu_avr_audio_multiplier());
+   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+  }
   guicore_update(fdrop);
   main_cfg_apply_runtime_pending();
   if (main_np_session_active){

@@ -12,6 +12,7 @@
 #define EMU_HINT_SD_TIMING 0x83U
 #define EMU_HINT_UZELINK 0x84U
 #define EMU_HINT_ESP8266_AP 0x85U
+#define EMU_HINT_AUDIO_RATE 0x86U
 #define EMULATOR_HINT_WORD(command, value) \
  ((command) == EMU_HINT_SPEED ? (value) : ((command) | ((value) << 8)))
 #if defined(__AVR__)
@@ -25,10 +26,11 @@
 #define EMULATOR_HINT_MARKER(command, value) ((void)0)
 #endif
 /* Constant arguments: SPI RAM takes 64 KiB banks, SD timing takes 0..3,
- * and all other options take 0/1. Set peripherals before initializing them. */
+ * audio cadence takes 1..3, and other options take 0/1. Set peripherals before initializing them. */
 #define EmulatorHint(option, value) do { \
  (void)sizeof(char[((option) == EMU_HINT_SPI_RAM ? \
    ((value) >= 0 && (value) <= 128 && (((value) & ((value)-1)) == 0)) : \
+   (option) == EMU_HINT_AUDIO_RATE ? ((value) >= 1 && (value) <= 3) : \
    (option) == EMU_HINT_SD_TIMING ? ((value) >= 0 && (value) <= 3) : \
    (((option) == EMU_HINT_INTERLACE || (option) == EMU_HINT_WEAVE || \
      (option) == EMU_HINT_AREA_WEIGHTED || (option) == EMU_HINT_ESP8266 || \

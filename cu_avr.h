@@ -74,6 +74,12 @@ void cu_avr_set_hex_hint_hook(void (*hook)(auint command, auint value));
 */
 auint cu_avr_run(void);
 
+/* Dynamic DAC hint: 1/2/3 samples per 1820 CPU clocks. Default is legacy 1.
+** Bracket a host frame; end returns only samples at the final selected rate. */
+auint cu_avr_audio_multiplier(void);
+void cu_avr_audio_begin(void);
+auint cu_avr_audio_end(uint8* dst, auint capacity);
+
 
 /*
 ** Returns emulator's cycle counter. It may be used to time emulation when it

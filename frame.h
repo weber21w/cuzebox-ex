@@ -42,8 +42,8 @@
 ** to get about a frame worth of lines. If drop is TRUE, the render of the
 ** frame is dropped which can be used to help slow targets. If merge is TRUE,
 ** frames following each other are averaged (weak motion blur, cancels out
-** flickers). Returns the number of rows generated, which is also the number
-** of samples within the audio buffer (normally 262).
+** flickers). Returns the number of rows generated, normally 262. Use
+** frame_getaudio_count() for the audio length.
 */
 auint frame_run(boole drop, boole merge);
 /* Discard shifted previous-frame samples after a display timing change. */
@@ -73,6 +73,8 @@ boole frame_breakpoint_hit(boole clear, auint* out_word_addr);
 ** Returns the received unsigned audio samples of the frame (normally 262).
 */
 uint8 const* frame_getaudio(void);
+/* Number of source samples, which can differ from the video row count. */
+auint frame_getaudio_count(void);
 
 
 #endif

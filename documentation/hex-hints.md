@@ -2,7 +2,7 @@
 
 HEX programs can request display flags, SPI RAM capacity, SD timing, and UART
 peripherals without a UZE header. UZE programs use their header; the emulator ignores configuration
-markers when a UZE is loaded. Speed hints work in both HEX and UZE. No ROM scanning or high-resolution autodetection is used.
+markers when a UZE is loaded. Speed and audio-rate hints work in both HEX and UZE. No ROM scanning or high-resolution autodetection is used.
 
 The Uzebox kernel defines these helpers in `uzebox.h`, beside the debug
 whisper port declarations.
@@ -18,7 +18,7 @@ EmulatorHint(EMU_HINT_ESP8266, 1); /* connect emulated ESP before UART initializ
 ```
 
 `EmulatorHint(option, value)` changes one option. SPI RAM accepts bank counts,
-SD timing accepts 0..3, and all other options accept 0 (off) or 1 (on).
+SD timing accepts 0..3, audio rate accepts 1..3, and all other options accept 0 (off) or 1 (on).
 Arguments must be compile-time constants; unknown options
 and invalid values are rejected at compile time. Each call occupies ten bytes.
 
@@ -69,7 +69,11 @@ paths too. Speed hints retain the existing `C004 4355 4558 0001 FFFE` and
 than a configuration command. See [loading-speed hints](emulator-speed-hints.md)
 for pause/netplay gates and reset/restore behavior.
 
-Explicit GUI/config overrides win. `.UZE HINT` selections also follow HEX
+`EmulatorHint(EMU_HINT_AUDIO_RATE, 1/2/3)` selects one, two or three DAC
+samples per scanline (15.7/31.4/47.2 kHz). It describes source timing and
+preserves the user's output/DSP settings. See [audio-rate hints](emulator-audio-rate-hints.md).
+
+Explicit GUI/config overrides win for configuration hints. `.UZE HINT` selections also follow HEX
 hints when running HEX. Hints do not change saved preferences. CPU/watchdog
 reset clears them; HEX starts with nearest sampling, no interlace, and the
 ordinary 128 KiB SPI default, NORMAL SD timing, disconnected UART and no SoftAP
@@ -78,8 +82,8 @@ unless overridden. Issue hints again at startup.
 Each helper emits ten bytes: an RJMP over four data words. Hardware executes
 the ordinary two-cycle jump without writing registers, flags or peripherals.
 This is not zero-cost on hardware, but makes no electrical changes. Host-side
-builds emit no marker. UZE-only builds should omit configuration hints to save flash; speed hints
-remain useful while loading.
+builds emit no marker. UZE-only builds should omit configuration hints to save flash; speed and audio-rate hints
+remain useful.
 
 Wire format (16-bit little-endian words):
 
@@ -97,6 +101,7 @@ The last word is truncated to 16 bits. Configuration command assignments:
 | 0x83 | SD timing | 0=default, 1=slow, 2=normal, 3=fast |
 | 0x84 | UzeLink UART | 0/1 |
 | 0x85 | ESP8266 SoftAP and UART | 0/1 |
+| 0x86 | Dynamic audio cadence (HEX and UZE) | 1/2/3 samples per line |
 
 API option 0x82 remains reserved for the separate speed-marker format above.
 The public helper maps display values 0/1 to their

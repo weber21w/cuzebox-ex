@@ -393,9 +393,6 @@ void avconv_push(uint8 const* samples, auint len)
 		avconv_isinit = TRUE;
 	}
 
-	if ((samples == NULL) || (len == 0U)){
-		return;
-	}
 	if (!avconv_ok){
 		return;
 	}
@@ -410,9 +407,11 @@ void avconv_push(uint8 const* samples, auint len)
 	frac = 0U;
 	j = 0U;
 	for (i = 0U; i < areq; i++){
-		samp48k[i] = samples[j];
+		/* A cadence transition may have no samples yet; retain its video
+		 * frame and record neutral PWM silence for that interval. */
+		samp48k[i] = (samples != NULL && len != 0U) ? samples[j] : 0x80U;
 		frac += len;
-		if (frac >= areq){
+		while (frac >= areq){
 			frac -= areq;
 			j++;
 		}

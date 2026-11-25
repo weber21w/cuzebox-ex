@@ -15,6 +15,9 @@ if args.kernel:
 
 # Literal wire bytes independently verify the public helper's encoding.
 cases = [
+    ('EMU_HINT_AUDIO_RATE', 1, '04c055434848860179fe'),
+    ('EMU_HINT_AUDIO_RATE', 2, '04c055434848860279fd'),
+    ('EMU_HINT_AUDIO_RATE', 3, '04c055434848860379fc'),
     ('EMU_HINT_AREA_WEIGHTED', 1, '04c0554348480404fbfb'),
     ('EMU_HINT_AREA_WEIGHTED', 0, '04c0554348480400fbff'),
     ('EMU_HINT_INTERLACE', 1, '04c0554348480101fefe'),
@@ -40,7 +43,8 @@ invalid += [('EMU_HINT_SD_TIMING', v) for v in (-1, 4, 256)]
 invalid += [(o, v) for o in ('EMU_HINT_AREA_WEIGHTED', 'EMU_HINT_INTERLACE',
                              'EMU_HINT_WEAVE', 'EMU_HINT_ESP8266', 'EMU_HINT_SPEED',
                              'EMU_HINT_UZELINK', 'EMU_HINT_ESP8266_AP') for v in (-1, 2)]
-invalid += [('3', 1), ('0x82', 2), ('0x86', 0), ('255', 0)]
+invalid += [('EMU_HINT_AUDIO_RATE', v) for v in (-1, 0, 4, 256)]
+invalid += [('3', 1), ('0x82', 2), ('0x87', 0), ('255', 0)]
 
 with tempfile.TemporaryDirectory() as tmp:
     p = Path(tmp)
