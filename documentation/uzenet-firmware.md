@@ -4,9 +4,16 @@ UNTool can also install a supported image through the simulated
 [ESP8266 ROM loader](esp-rom-loader.md), with persistent flash and PKI storage.
 
 The optional **UZENET UART V4** ESP firmware profile uses the portable core of
-the custom ESP8266 firmware snapshot dated 2026-10-20. The existing legacy and
+the custom ESP8266 firmware snapshot dated 2026-11-22, matching the portable
+sources in hardware build `7a9af5b9`. The existing legacy and
 ESP-AT profiles remain selectable. This models the firmware's GPIO, UART and
 network behavior; it does not execute an ESP8266 firmware binary.
+
+This snapshot includes direct-route health proofs from fresh authenticated
+pacing replies. A challenge sent through the relay, including any retry, cannot
+prove the direct route. Restarting pacing preserves the nonce sequence so a late
+reply cannot acknowledge a new challenge. The 300 ms route expiry remains in
+effect when round-trip communication fails.
 
 Select the ESP module serial route, an enabled ESP emulation model, and the
 Uzenet firmware profile in the serial settings. The web serial settings offer
@@ -100,13 +107,56 @@ fixture still uses the identity-service test hook.
 
 ```sh
 python3 tools/test_uzenet.py
+python3 tools/test_uzenet.py --sanitize
 python3 tools/test_uzenet_avr.py ./cuzebox
 python3 tools/test_uzenet_room.py ./cuzebox /path/to/uzenet-source
+python3 tools/test_uzenet_room.py ./cuzebox /path/to/uzenet-source --stream
 ```
 
 These tests need a native C compiler, SDL2 development files, OpenSSL development
 files, Python 3, and (for the cartridge test) avr-gcc/avr-objcopy. See
 `third_party/uzenet/README.md` for source provenance.
+
+The 2026-11-21 snapshot refresh passed both adapter builds, the AVR entry/EXIT
+test and the two-cartridge Room test on Linux. The upstream pacing regression
+also passed against these vendored sources, including mixed relay/direct
+retries, freshness boundaries, endpoint changes and nonce restart protection.
+The corresponding ESP build completed an 18,000-frame hardware game with exact
+inputs and no in-game direct-route expiry. That hardware result does not
+establish emulator timing accuracy: ESP RTOS preemption, Wi-Fi scheduling and
+advancing timestamps between worker phases still require separate calibration.
+The accompanying Timer1 `SBI`/`CBI` correction and replay behavior guard
+are included in this emulator update.
+
+The 2026-11-22 refresh brings the hardware-qualified input recovery policy
+into the portable core. The host adapter also accepts asynchronous input,
+snapshot and timed uploads while a reply is held by PA7. One later control
+request can wait behind that reply; it blocks further parsing until it can
+dispatch, preserving packet order and bounded storage. Input recovery keeps
+running while output is paused, uses the configured game tick for lookahead,
+and retains the existing minimum 40-ms retry spacing. Non-streaming recovery
+retains its previous behavior. Out-of-band CANCEL now waits for the complete
+Room CLOSE fence, including when that fence arrives across separate reads.
+
+The checked-in portable regressions also cover direct-route authentication,
+pacing under drift/loss and timer wrap, endpoint recovery, and the inactive
+BL6 framing helpers. The host-adapter regressions pass with and without OpenSSL and under
+ASan/UBSan. Each of the three new regressions fails against the previous
+adapter even with the updated portable core. The existing AVR GPIO/UART test
+and two-cartridge 32-exchange test still pass. The optional `--stream` Room
+test runs two actual AVR cartridges for 600 exact streaming frames each,
+verifies both final-consumption cursors, and completes CANCEL and EXIT. It
+uses a synthetic cartridge without video or HSYNC UART scheduling; the
+separate hardware trials supply the video-active evidence.
+
+These changes model protocol and scheduling decisions, not ESP execution
+time. The emulator worker runs atomically on its emulated-cycle clock; it does
+not reproduce RTOS preemption, Wi-Fi airtime or the hardware's occasional long
+stalls. The hardware qualification covered 19,800 input frames on one physical
+console and a software opponent. It is separate evidence from the emulator
+regressions. The host adapter still lacks the hardware BL6 transfer service
+and score-service integration; portable source parity alone does not imply
+complete firmware feature parity.
 
 ## Player identities and automatic matchmaking
 

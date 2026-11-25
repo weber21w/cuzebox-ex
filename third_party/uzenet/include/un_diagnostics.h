@@ -13,6 +13,15 @@ typedef struct {
     uint32_t pause_at,pause_max,pause_total,service_at,service_gap,service_work,services;
     uint8_t paused,service_valid;
 } UnDiagnostics;
+/* Diagnostic pages 5/6. Page 4 remains reserved for private fault injection.
+ * Elapsed maxima include preemption; they are not exclusive CPU timings. */
+typedef struct {
+    uint32_t uart,boot,receive,schedule,endpoint,lock_wait;
+    uint32_t recv_call,send_call,mac,flush,min_heap8,samples;
+} UnServiceProfile;
+static inline void un_diag_elapsed(uint32_t *maximum,uint32_t start,uint32_t now){
+    uint32_t elapsed=now-start;if(elapsed>*maximum)*maximum=elapsed;
+}
 static inline void un_diag_pause(UnDiagnostics *d,uint32_t now,uint8_t paused){
     if(d->paused){uint32_t elapsed=now-d->pause_at;
         if(elapsed>d->pause_max)d->pause_max=elapsed;

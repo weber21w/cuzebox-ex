@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Build the portable firmware and exercise the emulator's UART/GPIO adapter."""
+import argparse
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -11,6 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sanitize', action='store_true',
+                        help='Run adapter and portable tests under ASan/UBSan')
+    args = parser.parse_args()
     vendor = ROOT / "third_party/uzenet"
     snapshot = json.loads((vendor / "snapshot.json").read_text())
     included = {p.relative_to(vendor).as_posix()
@@ -30,6 +36,13 @@ def main():
         sources = sorted((vendor / "src").glob("*.c"))
         common = [cc, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-DENABLE_UZENET=1",
                   "-DENABLE_ESP=1", "-I"+str(ROOT), "-I"+str(vendor/"include")]
+        if args.sanitize:
+            common += ['-g', '-O1', '-fsanitize=address,undefined',
+                       '-fno-omit-frame-pointer', '-fno-pie', '-no-pie']
+        env = dict(os.environ)
+        if args.sanitize:
+            env.update(ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
+                       UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
         sdl = subprocess.check_output(["pkg-config", "--cflags", "sdl2"], text=True).split()
         for tls in (False, True):
             exe = work / ("adapter-tls" if tls else "adapter")
@@ -37,8 +50,24 @@ def main():
                            [str(ROOT/"tests/uzenet/adapter_regression.c")] +
                            [str(p) for p in sources] + (["-lcrypto", "-lssl"] if tls else []) +
                            ["-o", str(exe)], check=True)
-            subprocess.run([str(exe)], cwd=work, check=True)
-    print("PASS: pinned firmware hashes and adapter with/without TLS")
+            subprocess.run([str(exe)], cwd=work, env=env, check=True)
+        fixtures = ROOT/'tests/uzenet/portable'
+        relay = ['un_relay', 'un_client', 'un_direct', 'un_pace', 'un_oob']
+        gameplay = relay + ['un_wire', 'un_game']
+        cases = [('boot_pace', ['un_boot_pace'], False),
+                 ('boot_stream', ['un_boot_stream'], False),
+                 ('direct', relay, True), ('pace', gameplay, True),
+                 ('endpoint', gameplay + ['un_endpoint', 'un_services'], True)]
+        for name, modules, crypto in cases:
+            exe = work/('portable-'+name)
+            command = common + [str(fixtures/('test_'+name+'.c'))]
+            command += [str(vendor/'src'/(module+'.c')) for module in modules]
+            if crypto:
+                command += [str(fixtures/'relay_crypto.c'), '-lcrypto']
+            subprocess.run(command + ['-o', str(exe)], check=True)
+            subprocess.run([str(exe)], cwd=work, env=env, check=True)
+    print("PASS: pinned firmware hashes, adapter with/without TLS, portable route/pacing/endpoint/boot regressions" +
+          (" under ASan/UBSan" if args.sanitize else ""))
 
 
 if __name__ == "__main__":

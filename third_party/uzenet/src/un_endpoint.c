@@ -172,6 +172,21 @@ void ue_input_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_
         e->input_dirty=1;
     }
 }
+/* Network service owns stream recovery even while the UART reply is held.
+ * Estimate the useful prefix from the game's configured tick, not observed
+ * progress: stalls must not lengthen this horizon and postpone recovery.
+ * Unknown Room RTT and the current missing frame always remain eligible. */
+static void input_duplex_recover(UnEndpoint *e,UrClient *c){
+    if(!e->input_duplex)return;
+    for(unsigned count=0;count<UR_WINDOW && e->frame+count<c->next;count++){
+        uint32_t frame=e->frame+count;UrFrame *v=ur_frame(&c->history,frame,0);
+        if(!v || v->mask!=c->history.all){
+            if(!count || !c->relay.samples || count*e->policy[3]<=c->relay.rtt+2UL*c->relay.jitter+5)
+                (void)uc_fetch(c,frame);
+            break;
+        }
+    }
+}
 static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
     if(!e->input_duplex)return 0;
     uint8_t p[24]={UE_OK};unsigned n=10,count=0;
@@ -183,8 +198,9 @@ static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
     }
     unsigned stride=__builtin_popcount(c->history.all&~c->history.local)*c->history.width;
     if(!stride)return 0;
-    while(count<8 && n+stride<=sizeof p){
-        UrFrame *v=uc_fetch(c,e->frame+count);if(!v || v->mask!=c->history.all)break;
+    while(count<8 && n+stride<=sizeof p && e->frame+count<c->next){
+        uint32_t frame=e->frame+count;UrFrame *v=ur_frame(&c->history,frame,0);
+        if(!v || v->mask!=c->history.all)break; /* recovery runs independently in ue_tick */
         for(unsigned seat=0;seat<4;seat++)if((c->history.all&~c->history.local)&(1u<<seat)){
             memcpy(p+n,v->pads+UR_STRIDE(c->history.width)*seat,c->history.width);n+=c->history.width;
         }
@@ -406,7 +422,7 @@ void ue_tick(UnEndpoint *e,UrClient *c,uint32_t now){
            (c->protocol!=UR_PROFILE_DROPIN || (!c->lobby.phase && (c->lobby.active&c->history.local))))
             up_begin(c,c->released,now);
     }
-    us_tick(c,now);
+    us_tick(c,now);input_duplex_recover(e,c);
     if(c->protocol==UR_PROFILE_LOBBY)snapshot_tick(c,now);
 }
 static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){

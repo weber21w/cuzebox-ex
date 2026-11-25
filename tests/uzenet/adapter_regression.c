@@ -1,6 +1,7 @@
 /* Exercise the production adapter with a deterministic host/UART boundary. */
 #include "../../cu_esp_uzenet.c"
 #include <assert.h>
+#include <errno.h>
 
 static cu_state_esp_t es;
 static cu_state_cpu_t cpu;
@@ -36,10 +37,10 @@ static unsigned decode(UnRx *rx)
  for(unsigned i=0;i<output_n;i++){unsigned n=un_receive(rx,output[i]);if(n)got=n;}
  output_n=0;return got;
 }
-static void request(uint8_t type,const uint8_t *p,unsigned n)
+static void queue_request(uint8_t type,const uint8_t *p,unsigned n)
 {
  uint8_t bytes[UN_BODY_MAX],crc=0;bytes[0]=type;
- memcpy(bytes+1,p,n);
+ if(n)memcpy(bytes+1,p,n);
  for(unsigned i=0;i<=n;i++)crc=un_crc8(crc,bytes[i]);
  bytes[n+1]=crc;
  assert(cu_uzenet_uart_write(UN_DELIM,cpu.cycle));
@@ -50,6 +51,10 @@ static void request(uint8_t type,const uint8_t *p,unsigned n)
   }else assert(cu_uzenet_uart_write(bytes[i],cpu.cycle));
  }
  assert(cu_uzenet_uart_write(UN_DELIM,cpu.cycle));
+}
+static void request(uint8_t type,const uint8_t *p,unsigned n)
+{
+ queue_request(type,p,n);
  pump(100);
 }
 static void entry(void)
@@ -120,8 +125,133 @@ static void network(void)
  es.user_input_mode=ESP_USER_MODE_AT;es.link_state[0]=0;
  step(1);
 }
-int main(void)
+static void stream_fixture(void)
 {
+ cu_uzenet_reset();memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
+ output_n=control_n=0;
+ es.serial_route=CU_ESP_SERIAL_ESP_MODULE;es.emulation_model=1;
+ es.baud_rate=223722;es.at_firmware_profile=CU_ESP_AT_FW_UZENET;es.reset_pin=1;
+ entry();
+ es.user_input_mode=ESP_USER_MODE_UNVARNISHED;es.link_state[0]=CU_ESP_LS_OPEN;
+ un_transparent=true; /* fixture starts after a completed TCP/Room handshake */
+ un_client.state=UC_READY;un_client.protocol=UR_PROFILE;un_client.lease_ms=3600000;
+ un_client.born=un_client.last_rx=un_client.last_tx=un_ms;
+ assert(ur_history_init(&un_client.history,3,1,2));
+ memset(un_client.key,0x5a,sizeof un_client.key);un_client.match[0]=7;
+ un_client.services.active=un_client.services.ready=1;un_client.services.born=un_ms;
+ un_client.relay.samples=1;un_client.relay.rtt=4;up_begin(&un_client,0,un_ms);
+ un_endpoint.configured=un_endpoint.running=1;un_game.active=1;
+ uint8_t cmd[]={1,UE_INPUT_STREAM,1};
+ ue_command(&un_endpoint,&un_game,&un_client,cmd,sizeof cmd,un_ms);
+ assert(un_endpoint.input_duplex);un_tx_used=un_tx_pos=0;
+ un_peer_query_at=un_direct_at=un_ms;
+ for(unsigned f=0;f<2;f++){
+  uint8_t local[8]={1,2},remote[8]={0,0,3,4};
+  assert(uc_submit(&un_client,f,local));ur_frame(&un_client.history,f,0)->pending=0;
+  assert(ur_merge(&un_client.history,f,2,remote));
+ }
+ un_endpoint.input_sent=2; /* the AVR already received this prefix */
+ cpu.iors[CU_IO_DDRA]=0; /* PAUSE with a complete reply retained */
+ uint8_t held[]={0x7e,0x7d};assert(un_send(UN_ECHO_REPLY,held,sizeof held));
+}
+static void duplex_uart(void)
+{
+ stream_fixture();
+ uint8_t held[UN_ENCODED_MAX];unsigned held_n=un_tx_used;
+ memcpy(held,un_tx,held_n);
+ uint8_t body[11]={0};ur_put32(body,2);ur_put32(body+4,2);body[8]=1;body[9]=0x7e;body[10]=0x7d;
+ queue_request(UN_INPUT_WRITE,body,sizeof body);step(2);
+ assert(un_endpoint.frame==2 && un_client.next==3 && !un_endpoint.input_error);
+ assert(!un_tx_pos && un_tx_used==held_n && !memcmp(un_tx,held,held_n) && !output_n);
+ const UrFrame *v=ur_frame(&un_client.history,2,0);assert(v && v->pads[0]==0x7e && v->pads[1]==0x7d);
+ /* A later tagged request gets one pending slot; it cannot overwrite the
+  * held response or let subsequent uploads overtake the request. */
+ queue_request(UN_CAPS,NULL,0);
+ ur_put32(body+4,3);queue_request(UN_INPUT_WRITE,body,sizeof body);step(5);
+ assert(un_client.next==3 && un_rx_count && !output_n);
+ assert(un_tx_used==held_n && !memcmp(un_tx,held,held_n));
+ step(300);assert(un_client.next==3 && !un_io_failed);
+ cpu.iors[CU_IO_DDRA]=0x80;pump(100);
+ assert(un_client.next==4 && !un_rx_count && !un_io_failed && !un_endpoint.input_error);
+ UnRx rx={0};unsigned replies=0;
+ for(unsigned i=0;i<output_n;i++)if(un_receive(&rx,output[i])){
+  if(!replies){assert(rx.data[0]==UN_ECHO_REPLY && rx.data[1]==0x7e && rx.data[2]==0x7d);}
+  else if(replies==1)assert(rx.data[0]==0x81);
+  replies++;
+ }
+ assert(replies>=2);cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: escaped streaming uploads continue during PAUSE; held replies and one pending command retain order");
+}
+#ifdef ENABLE_OPENSSL
+static unsigned count_fetches(int relay,unsigned duration,unsigned frame,uint32_t *last)
+{
+ unsigned count=0;uint8_t packet[UR_PACKET_MAX];
+ for(unsigned i=0;i<duration;i++){
+  step(1);assert(un_client.state==UC_READY && !un_io_failed && !un_tx_pos && !output_n);
+  ssize_t n;
+  while((n=recv(relay,packet,sizeof packet,MSG_DONTWAIT))>0){
+   if(packet[4]!=UR_FETCH)continue;
+   assert(n==48 && ur_get32(packet+18)==frame);
+   if(*last)assert(un_ms-*last>=40);
+   *last=un_ms;count++;
+  }
+  assert(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK));
+ }
+ return count;
+}
+static void stream_recovery(void)
+{
+ stream_fixture();uint8_t local[8]={1,2};assert(uc_submit(&un_client,2,local));
+ ur_frame(&un_client.history,2,0)->pending=0;
+ int relay=socket(AF_INET,SOCK_DGRAM,0);assert(relay>=0);
+ struct sockaddr_in addr={0};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ assert(!bind(relay,(struct sockaddr*)&addr,sizeof addr));socklen_t size=sizeof addr;
+ assert(!getsockname(relay,(struct sockaddr*)&addr,&size));
+ memcpy(un_client.endpoint,&addr.sin_addr.s_addr,4);unsigned port=ntohs(addr.sin_port);
+ un_client.endpoint[4]=port;un_client.endpoint[5]=port>>8;
+ uint32_t last=0;assert(!count_fetches(relay,40,2,&last));
+ uint8_t consumed[9]={0};ur_put32(consumed,2);ur_put32(consumed+4,3);
+ queue_request(UN_INPUT_WRITE,consumed,sizeof consumed);
+ assert(count_fetches(relay,90,2,&last)==3 && un_endpoint.frame==2);
+ uint8_t remote[8]={0,0,3,4};assert(ur_merge(&un_client.history,2,2,remote));
+ assert(!count_fetches(relay,40,3,&last)); /* never fetch an unsampled frame */
+ assert(uc_submit(&un_client,3,local));ur_frame(&un_client.history,3,0)->pending=0;
+ last=0;assert(!count_fetches(relay,20,3,&last));
+ un_client.pace.period=100*256;un_client.relay.rtt=60;
+ assert(count_fetches(relay,6,3,&last)==1);
+ un_endpoint.input_duplex=0;un_client.relay.rtt=4;un_client.wanted=0;last=0;
+ assert(count_fetches(relay,6,3,&last)==1);
+ close(relay);cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: actual adapter owns held-UART recovery, nominal-tick horizon and40ms retries; legacy recovery retained");
+}
+#endif
+static void cancel_fence(void)
+{
+ stream_fixture();un_tx_used=un_tx_pos=0;cpu.iors[CU_IO_DDRA]=0x80;
+ un_capture=un_ticket_pending=true;
+ request(UN_CANCEL,NULL,0);
+ UnRx rx;assert(decode(&rx)==2 && rx.data[0]==UN_CANCEL_REPLY && rx.data[1]==0);
+ assert(control_n==1 && control[0]==UR_CLOSE && un_client.state==UC_IDLE);
+ cu_esp_txl("UNC",3);request(UN_CANCEL,NULL,0);
+ assert(decode(&rx)==2 && rx.data[1]==0); /* partial close fence is insufficient */
+ cu_esp_txl("X",1);request(UN_CANCEL,NULL,0);
+ assert(decode(&rx)==2 && rx.data[1]==1 && !un_capture && !un_ticket_pending);
+ request(UN_CANCEL,NULL,0);assert(decode(&rx)==2 && rx.data[1]==1 && control_n==1);
+ request(UN_EXIT,NULL,0);assert(!un_session.active);
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: CANCEL waits for complete Room close fence, remains retry-safe, then permits EXIT");
+}
+int main(int argc,char **argv)
+{
+ if(argc==2){
+  if(!strcmp(argv[1],"duplex"))duplex_uart();
+  else if(!strcmp(argv[1],"cancel"))cancel_fence();
+#ifdef ENABLE_OPENSSL
+  else if(!strcmp(argv[1],"recovery"))stream_recovery();
+#endif
+  else assert(!"unknown case");
+  return 0;
+ }
  es.serial_route=CU_ESP_SERIAL_ESP_MODULE;es.emulation_model=1;
  es.baud_rate=115200;cu_uzenet_reset();
  step(150);assert(!cu_uzenet_enabled() && !un_session.active);
@@ -182,5 +312,9 @@ int main(void)
  assert(!cu_uzenet_uart_write(0x7e,cpu.cycle));
  assert(cu_uzenet_pina(0x5a,cpu.cycle)==0x5a);
  puts("Uzenet adapter GPIO/ACK/flow/framing/retry/profiles/EXIT: PASS");
+ duplex_uart();cancel_fence();
+#ifdef ENABLE_OPENSSL
+ stream_recovery();
+#endif
  return 0;
 }
