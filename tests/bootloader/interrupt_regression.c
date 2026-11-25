@@ -214,6 +214,70 @@ static int pin_toggle_test(void (*step)(void))
  return 0;
 }
 
+/* ATmega644 section 6.4: SBI/CBI touch only their selected low-I/O bit,
+** including W1C status. OUT/STS still write their entire supplied byte. */
+static int timer_flag_bit_test(void (*step)(void))
+{
+ static unsigned const flag_bits[] = {0U, 1U, 2U, 5U};
+ for (unsigned pattern = 0U; pattern < 16U; ++pattern){
+  unsigned initial = 0U;
+  for (unsigned i = 0U; i < 4U; ++i){
+   if (pattern & (1U << i)) initial |= 1U << flag_bits[i];
+  }
+  for (unsigned bit = 0U; bit < 8U; ++bit){
+   for (unsigned set = 0U; set < 2U; ++set){
+    setup();
+    cpu_state.iors[CU_IO_TIMSK1] = 0U;
+    cpu_state.iors[CU_IO_TIFR1] = initial;
+    instruction(0, (set ? 0x9A00U : 0x9800U) | ((CU_IO_TIFR1 - 0x20U) << 3) | bit);
+    step();
+    CHECK(cpu_state.iors[CU_IO_TIFR1] == (set ? initial & ~(1U << bit) : initial),
+          "SBI clears only selected timer flag; CBI preserves all timer flags");
+    CHECK(cpu_state.cycle == 2U && cpu_state.pc == 1U, "timer flag bit operation takes two cycles");
+   }
+  }
+ }
+ setup();
+ cpu_state.iors[CU_IO_TIMSK1] = 0U;
+ cpu_state.iors[CU_IO_TIFR1] = 0x27U;
+ cpu_state.iors[16] = 6U;
+ instruction(0, 0xBB06U); /* OUT TIFR1, r16 */
+ instruction(1, 0x9300U); instruction(2, CU_IO_TIFR1); /* STS TIFR1, r16 */
+ step();
+ CHECK(cpu_state.iors[CU_IO_TIFR1] == 0x21U, "OUT clears every timer flag written as one");
+ cpu_state.iors[CU_IO_TIFR1] = 0x27U;
+ step();
+ CHECK(cpu_state.iors[CU_IO_TIFR1] == 0x21U, "STS retains whole-byte W1C semantics");
+
+ for (unsigned skip_set = 0U; skip_set < 2U; ++skip_set){
+  setup(); cpu_state.iors[CU_IO_TIMSK1] = 0U;
+  cpu_state.iors[CU_IO_TIFR1] = 0x27U;
+  instruction(0, (skip_set ? 0x9B00U : 0x9900U) | ((CU_IO_TIFR1 - 0x20U) << 3) | 1U);
+  instruction(1, 0U);
+  step();
+  CHECK(cpu_state.pc == (skip_set ? 2U : 1U), "SBIS/SBIC inspect timer flag normally");
+  CHECK(cpu_state.iors[CU_IO_TIFR1] == 0x27U, "timer flag bit tests never clear flags");
+ }
+
+ for (unsigned set = 0U; set < 2U; ++set){
+  setup(); cpu_state.iors[CU_IO_TIMSK1] = 0U;
+  compare_after(1U);
+  cpu_state.iors[CU_IO_TIFR1] = 0x25U;
+  instruction(0, (set ? 0x9A00U : 0x9800U) | ((CU_IO_TIFR1 - 0x20U) << 3));
+  step();
+  CHECK(cpu_state.iors[CU_IO_TIFR1] == (set ? 0x26U : 0x27U),
+        "unselected timer flag raised during bit operation survives");
+ }
+
+ setup(); cpu_state.iors[CU_IO_TIMSK1] = 0U;
+ cpu_state.iors[CU_IO_GPIOR0] = 0xA5U;
+ instruction(0, 0x9A00U | ((CU_IO_GPIOR0 - 0x20U) << 3) | 1U);
+ instruction(1, 0x9800U | ((CU_IO_GPIOR0 - 0x20U) << 3));
+ step(); CHECK(cpu_state.iors[CU_IO_GPIOR0] == 0xA7U, "ordinary SBI still sets its bit");
+ step(); CHECK(cpu_state.iors[CU_IO_GPIOR0] == 0xA6U, "ordinary CBI still clears its bit");
+ return 0;
+}
+
 static int peripherals_test(void)
 {
  static auint const vectors[] = { VECT_WDT, VECT_T1COMPA, VECT_T1COMPB,
@@ -552,10 +616,12 @@ int main(void)
  if (run_decoder(cu_avr_exec) || run_decoder(cu_avr_exec_table) || peripherals_test()) return 1;
  if (uart_timer_test(cu_avr_exec) || uart_timer_test(cu_avr_exec_table)) return 1;
  if (pin_toggle_test(cu_avr_exec) || pin_toggle_test(cu_avr_exec_table)) return 1;
+ if (timer_flag_bit_test(cu_avr_exec) || timer_flag_bit_test(cu_avr_exec_table)) return 1;
  if (hex_hints_test(cu_avr_exec) || hex_hints_test(cu_avr_exec_table)) return 1;
  puts("HEX hints passed for both decoders.");
  puts("Interrupt timing regression passed for switch and function-table decoders.");
  puts("UART transmit-complete timer regression passed for both decoders.");
  puts("PINx toggle regression passed for switch and function-table decoders.");
+ puts("Timer1 flag bit-access regression passed for both decoders (512 pattern cases plus timing/whole-byte controls).");
  return 0;
 }

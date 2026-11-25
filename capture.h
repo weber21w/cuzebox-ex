@@ -34,7 +34,7 @@
 
 /* Bump when core semantics can change deterministic execution. Not an ABI. */
 #include "cu_hw_features.h"
-#define CAPTURE_BEHAVIOR_ID (0x20261015U ^ (CU_HW_FEATURES << 24))
+#define CAPTURE_BEHAVIOR_ID (0x20261122U ^ (CU_HW_FEATURES << 24))
 
 
 

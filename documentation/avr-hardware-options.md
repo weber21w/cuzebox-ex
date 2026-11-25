@@ -42,16 +42,18 @@ value is cached at writes, including the optimized PIXEL instruction, so the
 video loop does not resolve GPIO for each pixel. Both instruction decoders use
 the same behavior.
 
-With both flags disabled, the separately compiled Linux `-O3` core's `.text`
-section matches the baseline byte for byte. No new instructions remain in that
-core's timer, I/O or rendering paths.
+The original hardware-option comparison found that with both flags disabled,
+the Linux `-O3` core's `.text` matched its pre-option baseline byte for byte.
+The later Timer1 bit-access correction below applies independently of those
+flags and changes both enabled and disabled builds.
 
 ## Save states and replay
 
 Enabled builds append a 24-byte `CZH1` hardware trailer to save states, carrying
 the compiled feature mask, divider phase and external GPIO inputs. The CPU
 structure and version-1 save-state header remain unchanged. Builds with both
-flags disabled keep the original state layout and replay behavior identifier.
+flags disabled keep the original state layout. The common replay behavior base
+also changes when core semantics change, independently of the feature mask.
 
 Each enabled combination has a distinct replay behavior identifier. Strict
 movie/checkpoint validation requires the same hardware features. Restoring an
@@ -84,3 +86,19 @@ directions, both PIXEL decoders, and existing interrupt/movie regressions.
 UNTestRig's actual AVR ROM also passes LAN discovery, polled AT/SPI/SD tests,
 and restoration of video/communications with both flags enabled. Physical
 hardware timing comparison remains a separate measurement.
+
+## Timer1 flag bit access
+
+Both instruction decoders implement the ATmega644 section 6.4 rule for `TIFR1`:
+`SBI` writes one only to its selected flag, clearing that flag; `CBI` writes
+zero to its selected bit and leaves all flags unchanged. Whole-byte `OUT` and
+`STS` writes retain normal write-one-to-clear behavior. Unrelated pending flags,
+including one raised during the two-cycle instruction, survive. PINx toggling
+and ordinary register bit operations retain their existing behavior.
+
+The regression exercises 512 initial-pattern/bit/opcode cases across both
+decoders, plus instruction timing, newly raised flags, whole-byte writes and
+read-only bit tests. It runs with the Timer1 clock model enabled and disabled.
+The strict replay behavior base is `0x20261122`; save-state layout is unchanged.
+This correction does not add Timer0/Timer2 counters or qualify any new physical
+hardware timing.

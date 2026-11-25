@@ -786,8 +786,8 @@ static void op_3B(auint arg1, auint arg2) /* SBIW */
 
 static void op_3C(auint arg1, auint arg2) /* CBI */
 {
- /* On a PINx, CBI writes only its zero bit: nothing toggles */
- auint tmp   = CU_IO_IS_PIN(arg1) ? 0U : (cu_avr_read_io(arg1) & (~arg2));
+ /* PINx and W1C flags receive only the selected zero: no side effect. */
+ auint tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? 0U : (cu_avr_read_io(arg1) & (~arg2));
  oub_tail();
 }
 
@@ -802,8 +802,8 @@ static void op_3D(auint arg1, auint arg2) /* SBIC */
 
 static void op_3E(auint arg1, auint arg2) /* SBI */
 {
- /* On a PINx, SBI writes only its own bit: that one bit toggles */
- auint tmp   = CU_IO_IS_PIN(arg1) ? arg2 : (cu_avr_read_io(arg1) | ( arg2));
+ /* Toggle/clear only the selected PINx/W1C bit (ATmega644 section 6.4). */
+ auint tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? arg2 : (cu_avr_read_io(arg1) | ( arg2));
  oub_tail();
 }
 

@@ -195,6 +195,37 @@ static int states_test(void)
  return 0;
 }
 
+static int prior_behavior_test(void)
+{
+ uint8 chunk_header[12], meta[MOVIE_META_SIZE];
+ FILE *file;
+ cu_avr_reset(); cu_vfat_reset(); appcfg_defaults(&main_cfg);
+ capture_set_compact(FALSE);
+ CHECK(capture_start("prior-behavior.cic", FALSE), "record valid current movie");
+ capture_finalize();
+ file = fopen("prior-behavior.cic", "r+b");
+ CHECK(file && fseek(file, 16, SEEK_SET) == 0, "open movie metadata");
+ CHECK(fread(chunk_header, 1, sizeof(chunk_header), file) == sizeof(chunk_header) &&
+       !memcmp(chunk_header, "META", 4) && get32(chunk_header+4) == sizeof(meta), "locate metadata chunk");
+ CHECK(fread(meta, 1, sizeof(meta), file) == sizeof(meta) &&
+       get32(meta+72) == CAPTURE_BEHAVIOR_ID && get32(meta+76) == 1U, "new movie carries current behavior identity");
+ put32(meta+72, 0x20261015U ^ (CU_HW_FEATURES << 24));
+ put32(chunk_header+8, crc(meta, sizeof(meta)));
+ CHECK(fseek(file, 16, SEEK_SET) == 0 &&
+       fwrite(chunk_header, 1, sizeof(chunk_header), file) == sizeof(chunk_header) &&
+       fwrite(meta, 1, sizeof(meta), file) == sizeof(meta), "write checked pre-fix movie metadata");
+ CHECK(fclose(file) == 0, "close prior-behavior fixture");
+ cu_avr_get_state()->pc = 123U;
+ cu_avr_get_state()->iors[CU_IO_TIFR1] = 0x27U;
+ CHECK(!capture_start("prior-behavior.cic", TRUE) &&
+       strstr(capture_get_status(), "behavior identifier differs"), "pre-fix movie rejected by semantic guard");
+ CHECK(cu_avr_get_state()->pc == 123U && cu_avr_get_state()->iors[CU_IO_TIFR1] == 0x27U,
+       "behavior rejection occurs before restoring old CPU state");
+ CHECK(remove("prior-behavior.cic") == 0, "remove prior-behavior fixture");
+ puts("Replay behavior: PASS (pre-fix identity rejected before state mutation)");
+ return 0;
+}
+
 static int state_paths_test(void)
 {
  char original[1024],work[64],absolute[1024];struct stat info;FILE* file;
@@ -247,7 +278,7 @@ static int state_paths_test(void)
 int main(int argc, char **argv)
 {
  (void)argv;
- if (crc_test(argc > 1) || chunks_test() || blocks_test() || states_test() || state_paths_test()) return 1;
+ if (crc_test(argc > 1) || chunks_test() || blocks_test() || states_test() || state_paths_test() || prior_behavior_test()) return 1;
  puts("Movie CRC/buffer and savestate validation regression passed.");
  return 0;
 }
