@@ -49,6 +49,9 @@ def main():
     assert index.count(frontend) == 1
     index = index.replace(old['active_browser'], runtime + '.js').replace(frontend, net)
     shutil.copytree(args.base_site, args.output)
+    previous_source = 'source-base-' + hashlib.sha256(
+        (args.base_site / 'source.tar.gz').read_bytes()).hexdigest()[:16] + '.tar.gz'
+    shutil.copyfile(args.base_site / 'source.tar.gz', args.output / previous_source)
     (args.output / (runtime + '.js')).write_text(js.replace('"cuzebox.wasm"', '"' + runtime + '.wasm"'))
     shutil.copyfile(args.build / 'cuzebox.wasm', args.output / (runtime + '.wasm'))
     shutil.copyfile(assets / 'uzenet-audio47-20261207.js', args.output / net)
@@ -64,6 +67,7 @@ def main():
     manifest.update(revision=git('rev-parse', 'HEAD').decode().strip(),
                     release=args.release, active_browser=runtime + '.js', active_frontend=net,
                     base_release=old.get('release'),
+                    retained_base_source=previous_source,
                     retained_features=old.get('features', []))
     manifest['features'] = list(dict.fromkeys(old.get('features', []) + [
         'github-main-e88b4b2-sd-input-data-paths-v1',
