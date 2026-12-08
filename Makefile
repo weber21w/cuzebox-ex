@@ -150,6 +150,9 @@ $(OBD)/browser_endpoint.o: browser_endpoint.c $(wildcard browser_firmware/includ
 endif
 
 DEPS     = $(wildcard *.h *.inc microui/*.h) Makefile Make_defines.mk Make_config.mk Make_platform.mk
+ifeq ($(TSYS),emscripten)
+DEPS += packaging/uzenet/bootloader_builtin.h
+endif
 # These generated assets are checked into release/source archives.  Ordinary
 # builds consume them directly; their explicit maintenance targets below are
 # used only when intentionally regenerating them from source data.

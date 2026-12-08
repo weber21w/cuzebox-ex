@@ -53,7 +53,11 @@
 #include "cu_haptic.h"
 #include "cu_hfile.h"
 #include "cu_avr.h"
+#ifdef TARGET_EMSCRIPTEN
+#include "packaging/uzenet/bootloader_builtin.h"
+#else
 #include "bootloader_builtin.h"
+#endif
 #include "cu_avrc.h"
 #include "cu_ctr.h"
 #include "cu_spir.h"
