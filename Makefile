@@ -147,7 +147,7 @@ endif
 
 
 ifeq ($(TSYS),emscripten)
-CFLAGS += -Ibrowser_firmware/include
+CFLAGS += -I. -Ibrowser_firmware/include
 BROWSER_FIRMWARE = wire endpoint services game client direct relay pace oob
 OBJECTS += $(OBD)/browser_endpoint.o $(addprefix $(OBD)/browser_un_,$(addsuffix .o,$(BROWSER_FIRMWARE)))
 $(OBD)/browser_un_%.o: browser_firmware/src/un_%.c $(wildcard browser_firmware/include/*.h)
