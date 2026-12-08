@@ -74,6 +74,13 @@ void  filesys_setpath(char const* path, char* name, auint len)
 
 
 
+char const* filesys_getleaf(void)
+{
+ return "";
+}
+
+
+
 /*
 ** Opens a file. Position is at the beginning. Returns TRUE on success.
 ** Initially the file internally is opened for reading (so write protected

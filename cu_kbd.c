@@ -111,6 +111,16 @@ void cu_kbd_set_state(cu_state_kbd_t const* state)
 
 /* Scan codes */
 const auint cu_kbd_scan_codes[][2] = {
+ {0x01,SDLK_F9},
+ {0x03,SDLK_F5},
+ {0x04,SDLK_F3},
+ {0x05,SDLK_F1},
+ {0x06,SDLK_F2},
+ {0x07,SDLK_F12},
+ {0x09,SDLK_F10},
+ {0x0a,SDLK_F8},
+ {0x0b,SDLK_F6},
+ {0x0c,SDLK_F4},
  {0x0d,SDLK_TAB},
  {0x0e,SDLK_BACKQUOTE},
  {0x11,SDLK_LALT},
@@ -161,6 +171,7 @@ const auint cu_kbd_scan_codes[][2] = {
  {0x52,SDLK_QUOTE},
  {0x54,SDLK_LEFTBRACKET},
  {0x55,SDLK_EQUALS},
+ {0x58,SDLK_CAPSLOCK},
  {0x59,SDLK_RSHIFT},
  {0x5a,SDLK_RETURN},
  {0x5b,SDLK_RIGHTBRACKET},
@@ -175,18 +186,36 @@ const auint cu_kbd_scan_codes[][2] = {
  {0x73,SDLK_KP_5},
  {0x74,SDLK_KP_6},
  {0x75,SDLK_KP_8},
+ {0x76,SDLK_ESCAPE},
+#ifndef USE_SDL1
+ {0x77,SDLK_NUMLOCKCLEAR},
+#endif
+ {0x78,SDLK_F11},
  {0x79,SDLK_KP_PLUS},
  {0x7a,SDLK_KP_3},
  {0x7b,SDLK_KP_MINUS},
  {0x7c,SDLK_KP_MULTIPLY},
  {0x7d,SDLK_KP_9},
+#ifndef USE_SDL1
+ {0x7e,SDLK_SCROLLLOCK},
+#endif
+ {0x83,SDLK_F7},
  {0,0}
 };
 
 const auint cu_kbd_ext_codes[][2] = {
+ {0x11,SDLK_RALT},
+ {0x14,SDLK_RCTRL},
+#ifndef USE_SDL1
+ {0x1f,SDLK_LGUI},
+ {0x27,SDLK_RGUI},
+ {0x2f,SDLK_APPLICATION},
+#endif
+ {0x4a,SDLK_KP_DIVIDE},
+ {0x5a,SDLK_KP_ENTER},
  {0x69,SDLK_END},
  {0x6b,SDLK_LEFT},
- {0x6b,SDLK_HOME},
+ {0x6c,SDLK_HOME},
  {0x70,SDLK_INSERT},
  {0x71,SDLK_DELETE},
  {0x72,SDLK_DOWN},
@@ -303,9 +332,30 @@ static boole cu_kbd_pending_push_byte(auint port, uint8 value)
 	return cu_kbd_queue_push_byte(&cu_kbd_port_pending[port], value);
 }
 
+/* Whether a keyboard virtual device is plugged anywhere on a port */
+static boole cu_kbd_port_has_vdev(auint port)
+{
+	auint slot;
+	for (slot = 0U; slot < CU_MULTITAP_MAX_SLOTS; ++slot){
+		cu_vdev_t const* dev;
+		auint id = cu_multitap_get_slot_vdev(port, slot);
+		if (id == CU_VDEV_INVALID){ continue; }
+		dev = cu_vdev_get(id);
+		if ((dev != NULL) && (dev->type == CU_VDEV_TYPE_KEYBOARD)){ return TRUE; }
+	}
+	return FALSE;
+}
+
 void cu_kbd_frame_boundary(void)
 {
 	auint port;
+	/* A ROM polls in short sessions, but host keys arrive between them. So once
+	** polled, a port keeps receiving keys until its keyboard is unplugged. */
+	for (port = 0U; port < CU_KBD_PORTS; ++port){
+		if ((cu_kbd_port_active[port] != FALSE) && !cu_kbd_port_has_vdev(port)){
+			cu_kbd_port_active[port] = FALSE;
+		}
+	}
 	for (port = 0U; port < CU_KBD_PORTS; ++port){
 		cu_kbd_queue_t* src = &cu_kbd_port_pending[port];
 		while (src->out != src->in){
@@ -341,10 +391,25 @@ static void cu_kbd_queue_route_event(SDL_Event const* ev)
 	boole route_port[CU_KBD_PORTS] = { FALSE, FALSE };
 	uint16 i;
 	auint port;
+	auint code;
+	boole extended = FALSE;
 
 	if (ev == NULL){
 		return;
 	}
+
+	/* Left Ctrl + F1 is the fixed way out of keyboard capture. */
+	if (ev->key.keysym.sym == SDLK_LCTRL){
+		cu_kbd_held_lctrl = (ev->type == SDL_KEYDOWN) ? 1U : 0U;
+	}else if ((ev->type == SDL_KEYDOWN) && (ev->key.keysym.sym == SDLK_F1) && (cu_kbd_held_lctrl != 0U)){
+		cu_kbd_held_lctrl = 0U;
+		cu_kbd_enabled = 0U;
+		cu_kbd_bypassed = 255U;
+		cu_kbd_reset_sessions();
+		print_unf("KEYBOARD PASSTHROUGH ENABLED\n");
+		return;
+	}
+
 	for (port = 0U; port < CU_KBD_PORTS; ++port){
 		if ((cu_kbd_port_active[port] != FALSE) || (cu_kbd_port[port].state != KBD_STOP)){
 			route_port[port] = TRUE;
@@ -357,63 +422,30 @@ static void cu_kbd_queue_route_event(SDL_Event const* ev)
 		return;
 	}
 
-	if (ev->type == SDL_KEYUP){
-		for (port = 0U; port < CU_KBD_PORTS; ++port){
-			if (!route_port[port]){ continue; }
-			(void)cu_kbd_queue_push_or_hook(port, 0xF0U);
-		}
-	}
-
 	i = 0U;
 	while (cu_kbd_scan_codes[i][1] && (cu_kbd_scan_codes[i][1] != (auint)ev->key.keysym.sym)){
 		i++;
 	}
-	if (cu_kbd_scan_codes[i][1] == (auint)ev->key.keysym.sym){
-		for (port = 0U; port < CU_KBD_PORTS; ++port){
-			if (!route_port[port]){ continue; }
-			(void)cu_kbd_queue_push_or_hook(port, (uint8)(cu_kbd_scan_codes[i][0] & 0xFFU));
+	if (cu_kbd_scan_codes[i][1] != 0U){
+		code = cu_kbd_scan_codes[i][0];
+	}else{
+		i = 0U;
+		while (cu_kbd_ext_codes[i][1] && (cu_kbd_ext_codes[i][1] != (auint)ev->key.keysym.sym)){
+			i++;
 		}
-		cu_kbd_sync_legacy_queue();
-		return;
+		if (cu_kbd_ext_codes[i][1] == 0U){
+			return; /* Not on a PS/2 keyboard. A lone 0xF0 would eat the next key. */
+		}
+		code = cu_kbd_ext_codes[i][0];
+		extended = TRUE;
 	}
 
-	i = 0U;
-	while (cu_kbd_ext_codes[i][1] && (cu_kbd_ext_codes[i][1] != (auint)ev->key.keysym.sym)){
-		i++;
-	}
-	if (cu_kbd_ext_codes[i][1] == (auint)ev->key.keysym.sym){
-		for (port = 0U; port < CU_KBD_PORTS; ++port){
-			if (!route_port[port]){ continue; }
-			(void)cu_kbd_queue_push_or_hook(port, 0xE0U);
-			(void)cu_kbd_queue_push_or_hook(port, (uint8)(cu_kbd_ext_codes[i][0] & 0xFFU));
-		}
-		cu_kbd_sync_legacy_queue();
-		return;
-	}
-
-	if (ev->type == SDL_KEYDOWN){
-		if (ev->key.keysym.sym == SDLK_LCTRL){
-			cu_kbd_held_lctrl = 1U;
-		}else if (ev->key.keysym.sym == SDLK_UP){
-			for (port = 0U; port < CU_KBD_PORTS; ++port){
-				if (!route_port[port]){ continue; }
-				(void)cu_kbd_queue_push_or_hook(port, 0xE0U);
-				(void)cu_kbd_queue_push_or_hook(port, 0x6BU);
-			}
-		}else if (cu_kbd_held_lctrl){
-			if (ev->key.keysym.sym == SDLK_F1){
-				cu_kbd_enabled = 0U;
-				cu_kbd_bypassed = 255U;
-				cu_kbd_reset_sessions();
-				print_unf("KEYBOARD PASSTHROUGH ENABLED\n");
-			}else if (ev->key.keysym.sym == SDLK_F6){
-				cu_adjust_mouse_scale();
-			}
-		}
-	}else if (ev->type == SDL_KEYUP){
-		if (ev->key.keysym.sym == SDLK_LCTRL){
-			cu_kbd_held_lctrl = 0U;
-		}
+	/* Make: [E0] code, break: [E0] F0 code */
+	for (port = 0U; port < CU_KBD_PORTS; ++port){
+		if (!route_port[port]){ continue; }
+		if (extended){ (void)cu_kbd_queue_push_or_hook(port, 0xE0U); }
+		if (ev->type == SDL_KEYUP){ (void)cu_kbd_queue_push_or_hook(port, 0xF0U); }
+		(void)cu_kbd_queue_push_or_hook(port, (uint8)(code & 0xFFU));
 	}
 	cu_kbd_sync_legacy_queue();
 }
@@ -607,7 +639,11 @@ auint cu_kbd_process(auint prev, auint curr)
 	auint out = 0U;
 	boole legacy_direct = FALSE;
 
-	if (cu_multitap_get_tap_present(1U) == 0U){
+	/* A keyboard virtual device on P2 is handled by cu_ctr. Both would take keys
+	** from the same queue. A ROM polling one on P1 drives the same wires, which
+	** must not make a keyboard appear on P2 as well. */
+	if ((cu_multitap_get_tap_present(1U) == 0U) && !cu_kbd_port_has_vdev(1U) &&
+	    ((cu_kbd_enabled != 0U) || !cu_kbd_port_has_vdev(0U))){
 		legacy_direct = TRUE;
 	}
 

@@ -6,6 +6,6 @@ CUEX native download packages, built from the same tagged source.
 
 SDL2/runtime libraries and the FFmpeg recording helper are included. No game ROMs, personal configuration, credentials, saves or recordings are included.
 
-Windows ZIPs default to portable storage. Linux/macOS use the platform CUEX user-data folder. Use --data-dir to select another writable folder; --print-paths reports resolved locations. Existing configurations and user-edited theme files are preserved. An explicitly loaded ROM's containing directory remains its virtual SD root.
+Windows ZIPs default to portable storage. Linux/macOS use the per-user cuzebox-ex folder, or the earlier uzenet/CUEX folder if you already have one. Use --data-dir to select another writable folder; --print-paths reports resolved locations. Existing configurations and user-edited theme files are preserved. An explicitly loaded ROM's containing directory remains its virtual SD root.
 
 Each platform includes SHA256SUMS and BUILDINFO source/binary provenance. The source archive includes the release build scripts and pinned FFmpeg/tool inputs. macOS desktop, controller and physical serial-device testing remains required before promoting test packages to a supported stable Mac release.

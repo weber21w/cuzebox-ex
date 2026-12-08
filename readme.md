@@ -144,8 +144,8 @@ test ZIPs. FFmpeg and native dependencies are bundled. Manual runs produce
 Actions artifacts; version tags create a draft release after all jobs pass.
 See [release packaging and storage modes](documentation/releases.md). Installed
 Linux/macOS packages use writable per-user data; Windows ZIPs default portable.
-Existing unmarked developer/handheld launches keep their working-directory
-behavior. Use `--user-data`, `--portable`, `--data-dir`, and `--print-paths`
+Plain desktop builds also use per-user data unless the working directory already
+has a `config.cfg`; handheld builds keep using the working directory. Use `--user-data`, `--portable`, `--data-dir`, and `--print-paths`
 to select or inspect native storage locations.
 
 Use `CCOMP`, `CCNAT`, `CC_INC`, `CC_LIB`, `SDL2_CONFIG`, or `PKG_CONFIG`
@@ -315,7 +315,8 @@ Bootloaders that depend on live network response timing may need this off.
 
 In MicroUI builds, use the top bar to load games, select recent ROMs,
 configure devices, save/load states, and open tools. Settings live in
-`config.cfg` in the working directory by default. Use `--config "path/to/player.cfg"`
+`config.cfg` in the [data folder](documentation/releases.md#storage-modes), shown
+by `--print-paths`. Use `--config "path/to/player.cfg"`
 to select a separate configuration for one instance, including ESP certificate
 settings and a separate Uzenet profile sidecar. **Save** writes immediately; edits
 are also saved on normal exit. **Reload** restores saved values, and
@@ -371,7 +372,10 @@ private SD data. Legacy raw captures are rejected. See
 
 Extended SD file/folder changes require `SdAllowNewFiles=1`, exposed by the
 GUI's SD access option. Enable it for guest software whose file changes you
-intend to allow. See [preference persistence](documentation/preference-persistence.md)
+intend to allow. Turning **SD SUBFOLDERS** off (`SdSubfolders=0`) leaves
+subfolders off the emulated card, which speeds up resets and game loading from
+folders with huge trees, for example on handhelds; a card which allows new files
+always has them. See [preference persistence](documentation/preference-persistence.md)
 for storage locations and save behavior.
 
 ## Controls

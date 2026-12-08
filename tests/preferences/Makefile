@@ -151,6 +151,14 @@ input-playback-test: $(OBD)/input_playback_regression.exe
 $(OBD)/input_playback_regression.exe: tests/gui/input_playback_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
 	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
+.PHONY: device-input-test
+device-input-test: $(OBD)/device_input_regression.exe
+	mkdir -p $(OBD)/device-input-run
+	cd $(OBD)/device-input-run && ../device_input_regression.exe
+
+$(OBD)/device_input_regression.exe: tests/gui/device_input_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
+	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 $(GUI_TEST_OBJECTS): | $(OBD)
 .PHONY: filedialog-test
 filedialog-test: $(OBD)/filedialog_regression.exe

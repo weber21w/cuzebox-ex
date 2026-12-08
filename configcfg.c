@@ -183,6 +183,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->filter_crt_mode = FILTER_CRT_NONE;
 	cfg->spiram_pages_mode = 0U;
 	cfg->sd_allow_new_files = FALSE;
+	cfg->sd_subfolders = TRUE;
 	/* NORMAL is exactly the original cu_spisd.c hardcoded timing model. */
 	cfg->sd_timing_preset = 4U; /* .UZE HINT; absent/unknown hints resolve to NORMAL. */
 	cfg->sd_init_ms = 500U;
@@ -227,6 +228,7 @@ void appcfg_defaults(app_config_t* cfg)
 	appcfg_set_color(cfg->gui_colors[12], 98U, 58U, 18U, 255U);
 	appcfg_set_color(cfg->gui_colors[13], 70U, 38U, 10U, 255U);
 	appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, "roms");
+	cfg->rom_browse_path[0] = 0;
 	appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, "screenshots");
 	cfg->screenshot_include_gui = FALSE;
 	cfg->screenshot_bypass_filters = TRUE;
@@ -381,6 +383,8 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "SpiRamPagesMode=%u\n", (unsigned)cfg->spiram_pages_mode);
 	fprintf(f, "# SdAllowNewFiles: permit trusted emulated SD software to create/resize/rename/delete host files and folders\n");
 	fprintf(f, "SdAllowNewFiles=%u\n", cfg->sd_allow_new_files ? 1U : 0U);
+	fprintf(f, "# SdSubfolders: 0 leaves subfolders off the SD card, so huge folder trees load faster (ignored with SdAllowNewFiles=1)\n");
+	fprintf(f, "SdSubfolders=%u\n", cfg->sd_subfolders ? 1U : 0U);
 	fprintf(f, "# SD timing model: 0=custom, 1=slow, 2=normal (original CUzeBox constants), 3=fast\n");
 	fprintf(f, "# SdTimingPreset: 0=CUSTOM, 1=SLOW, 2=NORMAL, 3=FAST, 4=.UZE HINT\n");
 	fprintf(f, "SdTimingPreset=%u\n", (unsigned)cfg->sd_timing_preset);
@@ -445,7 +449,9 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "\n");
 
 	fprintf(f, "# Paths\n");
+	fprintf(f, "# RomPath: ROM library, also receives downloads. RomBrowsePath: last folder a ROM was loaded from\n");
 	fprintf(f, "RomPath=%s\n", cfg->rom_path);
+	fprintf(f, "RomBrowsePath=%s\n", cfg->rom_browse_path);
 	fprintf(f, "ScreenshotPath=%s\n", cfg->screenshot_path);
 	fprintf(f, "ScreenshotIncludeGui=%u\n", cfg->screenshot_include_gui ? 1U : 0U);
 	fprintf(f, "ScreenshotBypassFilters=%u\n", cfg->screenshot_bypass_filters ? 1U : 0U);
@@ -639,6 +645,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->filter_crt_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "SpiRamPagesMode") == 0){
 			cfg->spiram_pages_mode = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "SdSubfolders") == 0){
+			cfg->sd_subfolders = appcfg_parse_bool(val, cfg->sd_subfolders);
 		}else if (strcmp(key, "SdAllowNewFiles") == 0){
 			cfg->sd_allow_new_files = appcfg_parse_bool(val, cfg->sd_allow_new_files);
 		}else if (strcmp(key, "SdTimingPreset") == 0){
@@ -708,6 +716,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			/* Ignored: title height is compile-time fixed. */
 		}else if (strcmp(key, "RomPath") == 0){
 			appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, val);
+		}else if (strcmp(key, "RomBrowsePath") == 0){
+			appcfg_copy_str(cfg->rom_browse_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ScreenshotPath") == 0){
 			appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ScreenshotIncludeGui") == 0){

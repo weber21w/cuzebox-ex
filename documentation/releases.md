@@ -37,19 +37,26 @@ credentials, saves, EEPROM, SD directories or recordings are packaged.
 
 ## Storage modes
 
-Unmarked developer/handheld executables retain the original working-directory
-behavior. Existing commands, `config.cfg` files and relative paths keep their
-meaning. Packaged executables identify their defaults with small marker files:
+Desktop executables without a marker file (a plain `make`) use the same
+per-user directory as installed packages, so launching from different places
+does not scatter files. They keep using the working directory when:
+
+- it already contains a `config.cfg`;
+- `--headless` or `--config` is given, so automated runs stay isolated;
+- the build targets a handheld (AArch64, RGB30 or PortMaster); or
+- the per-user directory cannot be used.
+
+Packaged executables identify their defaults with small marker files:
 
 - `cuex-user-data` in the resource directory selects installed mode.
 - `cuex-portable` beside the executable selects portable mode.
 - Explicit command-line mode choices override these package markers.
 
-Installed mode uses SDL2's `SDL_GetPrefPath("uzenet", "CUEX")` directory:
-typically `~/.local/share/uzenet/CUEX/` on Linux,
-`~/Library/Application Support/uzenet/CUEX/` on macOS, and
-`%APPDATA%\uzenet\CUEX\` on Windows. This becomes the process working directory,
-so relative settings, captures and FFmpeg temporary files are writable without
+The per-user directory is typically `~/.local/share/cuzebox-ex/` on Linux,
+`~/Library/Application Support/cuzebox-ex/` on macOS, and
+`%APPDATA%\cuzebox-ex\` on Windows. Earlier packages used `uzenet/CUEX` in the
+same place; that directory stays in use if it exists and the new one is empty
+or missing. The chosen directory becomes the process working directory, so relative settings, captures and FFmpeg temporary files are writable without
 modifying an AppImage mount, signed app bundle or installation directory.
 
 `config.cfg`, `roms/`, `savestates/`, `screenshots/`, `video/`, profiles and other
@@ -83,6 +90,9 @@ virtual SD root, including sibling files and subdirectories. Package/user-data
 directories are not substituted for that root. With no ROM, installed/portable
 packages expose their writable `roms/` directory to the built-in Bootloader 5.
 EEPROM and game-side SD writes retain their existing ROM-adjacent semantics.
+
+`RomPath` is the ROM library and receives downloads. Loading a game elsewhere
+only changes `RomBrowsePath`, the folder where the ROM picker opens next.
 
 Old developer configs are not silently imported into an installed profile.
 Use an absolute `--config` path or copy the desired config deliberately. Relative
