@@ -74,6 +74,9 @@ typedef struct{
 /* Base path of files */
 static char filesys_path[PATH_SIZE] = {0U};
 
+/* File name which was on the end of the path passed to filesys_setpath() */
+static char filesys_leaf[PATH_SIZE] = {0U};
+
 /* Channels */
 static filesys_ch_t filesys_ch[FILESYS_CH_NO] = {
  { {0U}, NULL, FALSE, FALSE, 0U, 0U, FALSE},
@@ -334,6 +337,7 @@ void  filesys_setpath(char const* path, char* name, auint len)
    break;
   }
  }
+ strcpy(filesys_leaf, &(filesys_path[i])); /* Same size buffers, always fits */
  filesys_path[i] = 0; /* Trim everything after last path separator */
 
  /* If returning the name was requested, do it */
@@ -350,6 +354,17 @@ void  filesys_setpath(char const* path, char* name, auint len)
  }
 
  return;
+}
+
+
+
+/*
+** Returns the file name part of the last path passed to filesys_setpath(), or
+** an empty string if it had none.
+*/
+char const* filesys_getleaf(void)
+{
+ return filesys_leaf;
 }
 
 

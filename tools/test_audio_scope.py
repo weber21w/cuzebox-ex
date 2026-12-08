@@ -24,8 +24,9 @@ HARNESS=r'''
 #include <string.h>
 #include "audio.h"
 static SDL_AudioCallback g_cb;
+static unsigned opens;
 int SDL_InitSubSystem(Uint32 f){(void)f;return 0;}
-SDL_AudioDeviceID SDL_OpenAudioDevice(const char*a,int b,const SDL_AudioSpec*d,SDL_AudioSpec*h,int flags){(void)a;(void)b;(void)flags;*h=*d;g_cb=d->callback;return 1U;}
+SDL_AudioDeviceID SDL_OpenAudioDevice(const char*a,int b,const SDL_AudioSpec*d,SDL_AudioSpec*h,int flags){(void)a;(void)b;(void)flags;*h=*d;g_cb=d->callback;opens++;return 1U;}
 void SDL_CloseAudioDevice(SDL_AudioDeviceID d){(void)d;}
 void SDL_PauseAudioDevice(SDL_AudioDeviceID d,int p){(void)d;(void)p;}
 void SDL_LockAudioDevice(SDL_AudioDeviceID d){(void)d;}
@@ -34,7 +35,16 @@ int main(void){
  uint8 in[16],got[16]; auint i; SDL_AudioCallback normal,armed; audio_scope_status_t st;
  for(i=0;i<16U;i++)in[i]=(uint8)(0x20U+i);
  assert(audio_init()); normal=g_cb; assert(normal!=0 && !audio_scope_output_enabled());
- audio_reset(); audio_sendframe(in,16U); assert(audio_scope_copy_source(got,16U)==16U); assert(memcmp(in,got,16U)==0);
+ audio_reset();
+ {unsigned before=opens;
+  for(unsigned rate=1;rate<=3;rate++){
+   audio_source_multiplier_set(rate);
+   assert(opens==before && g_cb==normal);
+   assert(audio_output_rate_get()==AUDIO_OUTRATE_48000);
+  }
+  audio_source_multiplier_set(1);
+ }
+ audio_sendframe(in,16U); assert(audio_scope_copy_source(got,16U)==16U); assert(memcmp(in,got,16U)==0);
  audio_scope_output_enable(TRUE); armed=g_cb; assert(armed!=0 && armed!=normal && audio_scope_output_enabled());
  audio_scope_get_status(&st); assert(st.output_capture_enabled);
  audio_scope_output_enable(FALSE); assert(g_cb==normal && !audio_scope_output_enabled());

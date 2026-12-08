@@ -752,6 +752,11 @@ static void op_38(auint arg1, auint arg2) /* IN */
 static void op_39(auint arg1, auint arg2) /* OUT */
 {
  auint tmp = cpu_state.iors[arg2];
+ if (arg1 == CU_IO_PINC){ /* Match the pixel cycle used by OUT PORTC. */
+  cu_avr_write_io(arg1, tmp);
+  cy1_tail();
+  return;
+ }
  out_tail();
 }
 
@@ -781,7 +786,8 @@ static void op_3B(auint arg1, auint arg2) /* SBIW */
 
 static void op_3C(auint arg1, auint arg2) /* CBI */
 {
- auint tmp   = cu_avr_read_io(arg1) & (~arg2);
+ /* PINx and W1C flags receive only the selected zero: no side effect. */
+ auint tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? 0U : (cu_avr_read_io(arg1) & (~arg2));
  oub_tail();
 }
 
@@ -796,7 +802,8 @@ static void op_3D(auint arg1, auint arg2) /* SBIC */
 
 static void op_3E(auint arg1, auint arg2) /* SBI */
 {
- auint tmp   = cu_avr_read_io(arg1) | ( arg2);
+ /* Toggle/clear only the selected PINx/W1C bit (ATmega644 section 6.4). */
+ auint tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? arg2 : (cu_avr_read_io(arg1) | ( arg2));
  oub_tail();
 }
 
@@ -886,8 +893,7 @@ static void op_49(auint arg1, auint arg2) /* PIXEL */
 {
  /* Note: Normally should execute after UPDATE_HARDWARE, here it doesn't
  ** matter (just shifts visual output one cycle left) */
- cpu_state.iors[CU_IO_PORTC] = cpu_state.iors[arg2] &
-                               cpu_state.iors[CU_IO_DDRC];
+ CU_AVR_PIXEL_WRITE(cpu_state.iors[arg2]);
  cy1_tail();
 }
 

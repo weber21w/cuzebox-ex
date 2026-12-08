@@ -67,18 +67,23 @@
 #include "cu_gun.h"
 #include "cu_multitap.h"
 #include "cu_esp.h"
+#include "cu_esp_uzenet.h"
 #include "midi.h"
 #include "filesys.h"
 #include "guicore.h"
 #include "audio.h"
 #include "ginput.h"
 #include "frame.h"
+#include "screenshot_png.h"
+#include "screenshot_options.h"
 #include "netplay.h"
 #include "netplay_host.h"
 #include "eepdump.h"
 #include "romdump.h"
 #include "textgui.h"
 #include "configcfg.h"
+#include "cu_vfat.h"
+#include "runtime_paths.h"
 #include "mainui.h"
 #include "renderpath.h"
 #include "cheats.h"
@@ -106,8 +111,9 @@ static const char main_title[] = "CUzeboxEX";
 #ifdef TARGET_EMSCRIPTEN
 static const char* main_cfgfile = "/user/config.cfg";
 #else
-static const char main_cfgfile[] = "config.cfg";
+static const char* main_cfgfile = "config.cfg";
 #endif
+static boole main_cfg_explicit = FALSE;
 static app_config_t main_cfg;
 static boole        main_cfg_dirty = FALSE;
 static boole        main_runtime_apply_pending = FALSE;
@@ -121,6 +127,14 @@ static void main_join_path(char* dst, auint cap, char const* a, char const* b);
 static boole main_mkdirs(char const* path);
 static auint main_resolve_spiram_banks(boole is_uze, auint hint_banks);
 static void main_apply_spiram_policy(boole is_uze, auint hint_banks);
+static void main_hex_hint(auint command, auint value);
+static uint8 main_hex_video;
+static auint main_hex_spiram;
+static boole main_hex_spiram_set;
+static boole main_hex_esp8266;
+static boole main_hex_esp8266_ap;
+static boole main_hex_uzelink;
+static auint main_hex_sd_timing;
 static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t const* ufhead);
 static void main_seed_builtin_bootloader(uint8* crom);
 static boole main_try_external_bootloader_override(uint8* crom);
@@ -243,6 +257,14 @@ static char        main_loaded_rom_path[APPCFG_PATH_MAX] = "";
 
 #ifdef ENABLE_VCAP
 static boole main_isvcap = FALSE;
+
+#ifdef ENABLE_VCAP
+/* Frames until a stopped video dump is encoded. Encoding blocks, so a few
+** frames are let through first to get the notice about it on the screen. */
+#define MAIN_VCAP_FINISH_FRAMES 4U
+#define MAIN_VCAP_FINISH_TEXT   "ENCODING VIDEO - PLEASE WAIT"
+static auint main_vcap_finish = 0U;
+#endif
 #endif
 static boole main_input_private_storage = FALSE;
 #ifdef ENABLE_ICAP
@@ -821,7 +843,9 @@ static void main_cfg_apply_virtual_runtime(void)
 
 static void main_avr_reset(void)
 {
+ cu_avr_set_hex_hint_hook(main_hex_hint);
  cu_avr_reset();
+ frame_capture_reset();
  /* A CPU reset clears bus state; the configured controllers stay connected. */
  main_cfg_apply_virtual_runtime();
 }
@@ -891,6 +915,7 @@ static void main_cfg_capture_runtime(void)
 	strncpy(main_cfg.video_dump_file, avconv_get_filename(), APPCFG_PATH_MAX - 1U);
 	main_cfg.video_dump_file[APPCFG_PATH_MAX - 1U] = 0;
 	main_cfg.video_dump_autoinc = avconv_get_autoinc();
+	main_cfg.video_dump_omit_messages = avconv_get_omit_messages();
 #endif
 #ifdef ENABLE_MICROUI
 	if (!main_headless){ main_cfg_capture_gui_runtime(); }
@@ -920,13 +945,42 @@ static void main_cfg_save_immediate(void)
 }
 
 static void main_sd_apply_policy(void);
+static auint main_video_hint(void) { return main_rom_is_uze ? main_rom_head.video : main_hex_video; }
+
+boole mainui_get_area_weighted(void)
+{
+ return main_cfg.area_weighted_mode == 2U ||
+  (main_cfg.area_weighted_mode == 0U && (main_video_hint() & VIDEO_AREA_WEIGHTED));
+}
+/* The hi-res selection: area sampling, and display filters that keep the full
+** width of each line, so a 3-cycle dot is neither unevenly sized nor dropped. */
+static void main_apply_area_weighted(void)
+{
+ boole hires = mainui_get_area_weighted();
+ frame_set_area_weighted(hires);
+ guicore_set_full_width(hires);
+}
+auint mainui_get_area_weighted_mode(void) { return main_cfg.area_weighted_mode; }
+void mainui_set_area_weighted_mode(auint mode)
+{
+ if (mode > 2U || main_cfg.area_weighted_mode == mode) return;
+ main_cfg.area_weighted_mode = mode;
+ main_apply_area_weighted();
+ main_cfg_mark_dirty();
+}
+void mainui_set_area_weighted(boole enabled)
+{
+ mainui_set_area_weighted_mode(enabled ? 2U : 1U);
+}
+
 static void main_interlace_apply_policy(void)
 {
  boole enabled = main_cfg.interlace_mode >= 2U ||
-  (main_cfg.interlace_mode == 0U && main_rom_is_uze && (main_rom_head.video & 1U));
+  (main_cfg.interlace_mode == 0U && (main_video_hint() & 1U));
+ main_apply_area_weighted();
  cu_avr_set_interlace(enabled);
  guicore_set_field_presentation(main_cfg.interlace_presentation == 2U ||
-  (main_cfg.interlace_presentation == 0U && main_rom_is_uze && (main_rom_head.video & 3U) == 3U));
+  (main_cfg.interlace_presentation == 0U && (main_video_hint() & 3U) == 3U));
  frame_invalidate_merge();
 }
 
@@ -967,7 +1021,7 @@ static void main_sd_apply_policy(void)
  cu_spisd_model_t m;
  auint selection = main_cfg.sd_timing_preset;
  if (selection == CU_SPISD_PRESET_UZE_HINT){
-  auint hint = main_rom_is_uze ? main_rom_head.sd_timing : 0U;
+  auint hint = main_rom_is_uze ? main_rom_head.sd_timing : main_hex_sd_timing;
   if (hint < CU_SPISD_PRESET_SLOW || hint > CU_SPISD_PRESET_FAST){ hint = CU_SPISD_PRESET_NORMAL; }
   cu_spisd_model_preset(hint, &m);
  }else if (selection >= CU_SPISD_PRESET_SLOW && selection <= CU_SPISD_PRESET_FAST){
@@ -978,6 +1032,18 @@ static void main_sd_apply_policy(void)
   main_sd_model_from_cfg(&m);
  }
  cu_spisd_model_set(&m);
+}
+
+/* Subfolders may be kept off the card only while the guest cannot create files:
+** it could otherwise recreate a folder it does not see, then overwrite what is
+** inside. So enabling file creation remounts a card which lacks any. */
+static void main_sd_apply_access(void)
+{
+	filesys_set_sd_allow_new_files(main_cfg.sd_allow_new_files);
+	cu_vfat_set_subfolders(main_cfg.sd_subfolders || main_cfg.sd_allow_new_files);
+	if (main_cfg.sd_allow_new_files && cu_vfat_subfolders_hidden()){
+		cu_spisd_reset(cu_avr_getcycle());
+	}
 }
 
 static void main_cfg_apply_runtime(void)
@@ -1027,7 +1093,7 @@ static void main_cfg_apply_runtime(void)
 	ginput_set2palloc(main_cfg.input_player2alloc);
 	cu_mouse_set_enabled(main_cfg.mouse_enable ? 1U : 0U);
 	cu_mouse_set_scale((uint8)main_cfg.mouse_scale);
-	filesys_set_sd_allow_new_files(main_cfg.sd_allow_new_files);
+	main_sd_apply_access();
 	main_sd_apply_policy();
 	main_interlace_apply_policy();
 	main_cfg_apply_virtual_runtime();
@@ -1079,6 +1145,7 @@ static void main_cfg_apply_runtime(void)
 #ifdef ENABLE_VCAP
 	avconv_set_filename(main_cfg.video_dump_file);
 	avconv_set_autoinc(main_cfg.video_dump_autoinc);
+	avconv_set_omit_messages(main_cfg.video_dump_omit_messages);
 #endif
 #ifdef ENABLE_MICROUI
 	main_copy_str(main_gui_theme_name, sizeof(main_gui_theme_name), main_cfg.gui_theme_name);
@@ -1842,6 +1909,11 @@ auint mainui_get_spiram_pages_mode(void)
 	return main_cfg.spiram_pages_mode;
 }
 
+boole mainui_get_sd_subfolders(void)
+{
+	return main_cfg.sd_subfolders;
+}
+
 boole mainui_get_sd_allow_new_files(void)
 {
 	return main_cfg.sd_allow_new_files;
@@ -1971,6 +2043,11 @@ char const* mainui_get_host_midi_port_label_at(auint idx)
 char const* mainui_get_rom_path(void)
 {
 	return main_cfg.rom_path;
+}
+
+char const* mainui_get_rom_browse_path(void)
+{
+	return main_cfg.rom_browse_path[0] ? main_cfg.rom_browse_path : main_cfg.rom_path;
 }
 
 char const* mainui_get_screenshot_path(void)
@@ -2352,6 +2429,7 @@ char const* mainui_get_video_dump_active_file(void)
 char const* mainui_get_video_dump_status(void)
 {
 #ifdef ENABLE_VCAP
+	if (main_vcap_finish != 0U){ return MAIN_VCAP_FINISH_TEXT; }
 	return avconv_get_status();
 #else
 	return "VIDEO DUMP IS DISABLED IN THIS BUILD.";
@@ -2376,10 +2454,46 @@ boole mainui_get_video_dump_reset_first(void)
 #endif
 }
 
+boole mainui_get_video_dump_omit_messages(void)
+{
+ return main_cfg.video_dump_omit_messages;
+}
+
+void mainui_set_video_dump_omit_messages(boole enable)
+{
+ main_cfg.video_dump_omit_messages=enable?TRUE:FALSE;
+#ifdef ENABLE_VCAP
+ avconv_set_omit_messages(main_cfg.video_dump_omit_messages);
+#endif
+ main_cfg_mark_dirty();
+}
+
+#ifdef ENABLE_VCAP
+static void main_video_dump_finish(void)
+{
+	main_vcap_finish = 0U;
+	avconv_finalize();
+	if (avconv_get_status()[0] != 0){
+		main_system_message("%s", avconv_get_status());
+	}else{
+		main_system_message("VIDEO DUMP STOPPED");
+	}
+}
+
+/* Call after presenting a frame */
+static void main_video_dump_tick(void)
+{
+	if (main_vcap_finish == 0U){ return; }
+	main_vcap_finish--;
+	if (main_vcap_finish == 0U){ main_video_dump_finish(); }
+}
+#endif
+
 static void main_video_dump_set_active(boole active, boole reset_first)
 {
 #ifdef ENABLE_VCAP
 	if (active){
+		if (main_vcap_finish != 0U){ main_video_dump_finish(); }
 		if (!main_isvcap){
 			/* Reset while capture is still disabled so the recording starts at
 			 * the first post-reset emulation frame rather than including reload
@@ -2392,11 +2506,11 @@ static void main_video_dump_set_active(boole active, boole reset_first)
 		main_isvcap = TRUE;
 	}else{
 		if (main_isvcap){
-			avconv_finalize();
-			if (avconv_get_status()[0] != 0){
-				main_system_message("%s", avconv_get_status());
+			if (main_headless || !avconv_is_initialized()){
+				main_video_dump_finish();
 			}else{
-				main_system_message("VIDEO DUMP STOPPED");
+				main_vcap_finish = MAIN_VCAP_FINISH_FRAMES;
+				main_system_message(MAIN_VCAP_FINISH_TEXT);
 			}
 		}
 		main_isvcap = FALSE;
@@ -2603,7 +2717,7 @@ static boole main_screenshot_build_path(char* out, auint out_size)
 	if (j == 0U){ strcpy(stem, "cuzebox"); }
 	else{ stem[j] = 0; }
 	for (i = 0U; i < 10000U; i++){
-		snprintf(candidate, sizeof(candidate), "%s/%s_shot_%04u.bmp", base, stem, (unsigned)i);
+		snprintf(candidate, sizeof(candidate), "%s/%s_shot_%04u.png", base, stem, (unsigned)i);
 		fp = fopen(candidate, "rb");
 		if (fp == NULL){
 			strncpy(out, candidate, out_size - 1U);
@@ -2615,12 +2729,12 @@ static boole main_screenshot_build_path(char* out, auint out_size)
 	return FALSE;
 }
 
-static boole main_save_screenshot_pixels(char const* path, uint32 const* pixels, auint pitch, auint texw, auint texh)
+static boole main_save_screenshot_pixels(char const* path, uint32 const* pixels, auint pitch, auint texw, auint texh,boole gui)
 {
 #ifdef TARGET_EMSCRIPTEN
     /* MEMFS retains each saved file until tab closure. No file-writing tools
      * in the gameplay web build, including shortcut-driven screenshots. */
-    (void)path; (void)pixels; (void)pitch; (void)texw; (void)texh;
+    (void)path; (void)pixels; (void)pitch; (void)texw; (void)texh;(void)gui;
     return FALSE;
 #else
 	guicore_pixfmt_t pixfmt;
@@ -2646,6 +2760,16 @@ static boole main_save_screenshot_pixels(char const* path, uint32 const* pixels,
 		}
 	}
 	guicore_getpixfmt(&pixfmt);
+	if (!SDL_strcasecmp(strrchr(path,'.') ? strrchr(path,'.') : "", ".png")){
+		uint8* png=NULL;auint bytes=0U;FILE* f;boole ok;
+		if(!screenshot_png_encode(pixels,pitch,texw,texh,pixfmt.rsh,pixfmt.gsh,pixfmt.bsh,&png,&bytes))return FALSE;
+		{char meta[1400];mainui_screenshot_metadata(meta,sizeof(meta),texw,texh,FALSE,gui);
+		 if(!screenshot_png_annotate(&png,&bytes,meta)){free(png);return FALSE;}}
+		f=fopen(path,"wb");if(!f){free(png);return FALSE;}
+		ok=fwrite(png,1U,bytes,f)==bytes;
+		if(fclose(f)!=0)ok=FALSE;
+		free(png);return ok;
+	}
 	rmask = 0xFFUL << pixfmt.rsh;
 	gmask = 0xFFUL << pixfmt.gsh;
 	bmask = 0xFFUL << pixfmt.bsh;
@@ -2660,18 +2784,91 @@ static boole main_save_screenshot_pixels(char const* path, uint32 const* pixels,
 #endif
 }
 
+static boole main_capture_game_screenshot(uint32** pixels,auint* w,auint* h)
+{
+ return main_cfg.screenshot_bypass_filters ? frame_capture_cycle_pixels_ex(pixels,w,h,
+     main_cfg.screenshot_x_width,main_cfg.screenshot_y_scale,main_cfg.screenshot_sampling) :
+     guicore_capture_game_pixels(pixels,w,h);
+}
+
 static boole main_save_screenshot_to_path(char const* path)
 {
  uint32* pixels;
  auint w, h;
  boole ok;
- if (!guicore_capture_pixels(&pixels, &w, &h)){ return FALSE; }
- ok = main_save_screenshot_pixels(path, pixels, w, w, h);
+ /* Explicit non-PNG paths retain the historical BMP export for old tools,
+  * including extensionless filenames. Automatic screenshots use PNG. */
+ char const* ext=path?strrchr(path,'.'):NULL;
+ boole bmp=!ext||SDL_strcasecmp(ext,".png");
+ if(!path||!*path)return FALSE;
+ if (!(bmp ? guicore_capture_pixels(&pixels,&w,&h) : main_capture_game_screenshot(&pixels,&w,&h)))return FALSE;
+ ok = main_save_screenshot_pixels(path, pixels, w, w, h,FALSE);
  free(pixels);
  return ok;
 }
 
 boole mainui_get_screenshot_include_gui(void){ return main_cfg.screenshot_include_gui; }
+boole mainui_get_screenshot_bypass_filters(void){ return main_cfg.screenshot_bypass_filters; }
+auint mainui_get_screenshot_x_width(void){return main_cfg.screenshot_x_width;}
+auint mainui_get_screenshot_y_scale(void){return main_cfg.screenshot_y_scale;}
+auint mainui_get_screenshot_sampling(void){return main_cfg.screenshot_sampling;}
+boole mainui_set_screenshot_scale(auint w,auint y,auint sampling)
+{
+ if(w<1U||w>2880U||y<1U||y>10U||sampling>2U)return FALSE;
+ main_cfg.screenshot_x_width=w;main_cfg.screenshot_y_scale=y;main_cfg.screenshot_sampling=sampling;
+ main_cfg_mark_dirty();return TRUE;
+}
+
+void mainui_screenshot_metadata(char* json,auint cap,auint width,auint height,boole legacy,boole gui)
+{
+ auint first,rows,fields,pw,ph;boole valid,interlaced;
+ boole cycle=!legacy&&!gui&&main_cfg.screenshot_bypass_filters;
+ frame_capture_geometry(&first,&rows,&valid,&interlaced);fields=interlaced?2U:1U;
+ pw=cycle?main_cfg.screenshot_x_width:width;ph=cycle?rows*main_cfg.screenshot_y_scale:height;
+ snprintf(json,cap,"{\"schema\":\"cuex-shot-1\",\"path\":\"%s\",\"filters_bypassed\":%u,\"scale_applied\":%u,\"source_valid\":%u,\"source_cycle_begin\":%u,\"source_width_cycles\":%u,\"source_row_first\":%u,\"source_rows\":%u,\"source_fields\":%u,\"requested_x_width\":%u,\"requested_y_scale\":%u,\"sampling\":\"%s\",\"x_scale_num\":%u,\"x_scale_den\":%u,\"y_scale_num\":%u,\"y_scale_den\":%u,\"pre_rotation_width\":%u,\"pre_rotation_height\":%u,\"width\":%u,\"height\":%u,\"jamma_flags\":%u,\"cycle_exact_x\":%u}",
+ legacy?"legacy_bmp":gui?"gui":cycle?"cycle":"display",cycle,cycle,cycle&&valid,
+ cycle?299U:0U,cycle?1440U:0U,cycle?first:0U,cycle?rows:0U,cycle?fields:0U,
+ main_cfg.screenshot_x_width,main_cfg.screenshot_y_scale,shot_sampling_name(main_cfg.screenshot_sampling),
+ cycle?pw:0U,cycle?1440U:0U,cycle?main_cfg.screenshot_y_scale:0U,cycle?fields:0U,
+ pw,ph,width,height,(unsigned)guicore_get_jamma(),cycle&&pw==1440U);
+}
+
+boole mainui_screenshot_settings(char const* args,char* json,auint cap)
+{
+ char op[24]="STATUS",key[32]="",value[32]="",extra[2];int n;
+ auint w=main_cfg.screenshot_x_width,y=main_cfg.screenshot_y_scale,s=main_cfg.screenshot_sampling,i,pos;
+ n=sscanf(args?args:"","%23s %31s %31s %1s",op,key,value,extra);
+ if(!SDL_strcasecmp(op,"PRESET")&&n==2){
+  for(i=0U;i<SHOT_PRESET_COUNT;i++)if(!SDL_strcasecmp(key,shot_preset_name(i)))break;
+  if(i==SHOT_PRESET_COUNT)return FALSE;
+  mainui_set_screenshot_scale(shot_preset_width(i),shot_preset_y(i),s);
+ }else if(!SDL_strcasecmp(op,"SET")&&n==3){
+  char* end;unsigned long v=strtoul(value,&end,10);
+  if(!SDL_strcasecmp(key,"SAMPLING")){
+   for(s=0U;s<3U;s++)if(!SDL_strcasecmp(value,shot_sampling_name(s)))break;
+   if(s==3U)return FALSE;
+  }else{
+   if(!value[0]||*end||value[0]=='-'||v>2880UL)return FALSE;
+   if(!SDL_strcasecmp(key,"X_WIDTH"))w=(auint)v;
+   else if(!SDL_strcasecmp(key,"Y_SCALE"))y=(auint)v;
+   else if(!SDL_strcasecmp(key,"BYPASS_FILTERS")&&v<=1UL)mainui_set_screenshot_bypass_filters(v!=0);
+   else if(!SDL_strcasecmp(key,"INCLUDE_GUI")&&v<=1UL)mainui_set_screenshot_include_gui(v!=0);
+   else return FALSE;
+  }
+  if(!mainui_set_screenshot_scale(w,y,s))return FALSE;
+ }else if(SDL_strcasecmp(op,"STATUS")||n>1)return FALSE;
+ w=main_cfg.screenshot_x_width;y=main_cfg.screenshot_y_scale;s=main_cfg.screenshot_sampling;
+ pos=(auint)snprintf(json,cap,"{\"ok\":1,\"x_width\":%u,\"y_scale\":%u,\"sampling\":\"%s\",\"bypass_filters\":%u,\"include_gui\":%u,\"preset\":\"%s\",\"x_min\":1,\"x_max\":2880,\"y_min\":1,\"y_max\":10,\"x_choices\":[",w,y,shot_sampling_name(s),main_cfg.screenshot_bypass_filters,main_cfg.screenshot_include_gui,shot_preset_name(shot_preset_index(w,y)));
+ for(i=0U;i<SHOT_WIDTH_COUNT&&pos<cap;i++)pos+=(auint)snprintf(json+pos,cap-pos,"%s%u",i?",":"",shot_width(i));
+ if(pos<cap)pos+=(auint)snprintf(json+pos,cap-pos,"],\"sampling_choices\":[\"NEAREST\",\"AREA\",\"LINEAR\"],\"presets\":[");
+ for(i=0U;i<SHOT_PRESET_COUNT&&pos<cap;i++)pos+=(auint)snprintf(json+pos,cap-pos,"%s{\"name\":\"%s\",\"x_width\":%u,\"y_scale\":%u}",i?",":"",shot_preset_name(i),shot_preset_width(i),shot_preset_y(i));
+ if(pos<cap)pos+=(auint)snprintf(json+pos,cap-pos,"]}");
+ return pos<cap;
+}
+void mainui_set_screenshot_bypass_filters(boole enable)
+{
+ main_cfg.screenshot_bypass_filters=enable;main_cfg_mark_dirty();
+}
 void mainui_set_screenshot_include_gui(boole enable)
 {
  main_cfg.screenshot_include_gui = enable;
@@ -2685,12 +2882,12 @@ boole mainui_save_screenshot_gui(uint32 const* pixels, auint pitch, auint width,
  boole ok;
  if (!main_screenshot_build_path(path, sizeof(path))){ return FALSE; }
  if (!main_cfg.screenshot_include_gui){
-  if (!guicore_capture_game_pixels(&game, &width, &height)){ return FALSE; }
+  if (!main_capture_game_screenshot(&game, &width, &height)){ return FALSE; }
   pixels = game;
   pitch = width;
  }
  if (!pixels || pitch < width || width == 0U || height == 0U){ free(game); return FALSE; }
- ok = main_save_screenshot_pixels(path, pixels, pitch, width, height);
+ ok = main_save_screenshot_pixels(path, pixels, pitch, width, height,main_cfg.screenshot_include_gui);
  free(game);
  if (ok && out_path != NULL && out_size){ main_copy_str(out_path, out_size, path); }
  return ok; /* GUI reports the result; do not queue a second OSD notification. */
@@ -2723,6 +2920,21 @@ boole mainui_save_screenshot_file(char const* path)
 	}
 	main_system_message("SCREENSHOT SAVED: %s", main_path_basename(path));
 	return TRUE;
+}
+
+boole mainui_capture_screenshot_png(uint8** out_data,auint* out_size,auint* out_width,auint* out_height)
+{
+ uint32* pixels=NULL;auint w,h;boole ok;guicore_pixfmt_t fmt;
+ if(!out_data||!out_size)return FALSE;
+ *out_data=NULL;*out_size=0U;
+ if(!main_capture_game_screenshot(&pixels,&w,&h))return FALSE;
+ guicore_getpixfmt(&fmt);
+ ok=screenshot_png_encode(pixels,w,w,h,fmt.rsh,fmt.gsh,fmt.bsh,out_data,out_size);
+ if(ok){char meta[1400];mainui_screenshot_metadata(meta,sizeof(meta),w,h,FALSE,FALSE);
+  if(!screenshot_png_annotate(out_data,out_size,meta)){free(*out_data);*out_data=NULL;*out_size=0U;ok=FALSE;}}
+ free(pixels);
+ if(ok){if(out_width)*out_width=w;if(out_height)*out_height=h;}
+ return ok;
 }
 
 static void main_bmp_put16(uint8* p, auint v)
@@ -3108,7 +3320,7 @@ void mainui_set_filter_scale_mode(auint mode)
 
 void mainui_set_filter_crt_mode(auint mode)
 {
-	if ((mode == 7U) || (mode == 8U) || (mode > FILTER_CRT_HEATWAVE)){ mode = FILTER_CRT_NONE; }
+	if ((mode == 7U) || (mode == 8U) || (mode > FILTER_CRT_MODE_MAX)){ mode = FILTER_CRT_NONE; }
 	if (main_cfg.filter_crt_mode == mode){ return; }
 	main_cfg.filter_crt_mode = mode;
 	main_cfg_apply_runtime();
@@ -3133,7 +3345,17 @@ void mainui_set_sd_allow_new_files(boole enable)
 	enable = enable ? TRUE : FALSE;
 	if (main_cfg.sd_allow_new_files == enable){ return; }
 	main_cfg.sd_allow_new_files = enable;
-	filesys_set_sd_allow_new_files(enable);
+	main_sd_apply_access();
+	main_cfg_mark_dirty();
+}
+
+/* Takes effect when the card is next mounted, rather than under a running game. */
+void mainui_set_sd_subfolders(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if (main_cfg.sd_subfolders == enable){ return; }
+	main_cfg.sd_subfolders = enable;
+	main_sd_apply_access();
 	main_cfg_mark_dirty();
 }
 
@@ -3198,6 +3420,41 @@ void mainui_set_esp_at_firmware_profile(auint profile)
 	main_cfg_mark_dirty();
 }
 
+const char *mainui_get_config_path(void){ return main_cfgfile; }
+
+const char *mainui_apply_esp_identity(auint slot, const char *cert, const char *key, const char *ca)
+{
+	cu_state_esp_t *es = cu_esp_get_state();
+	char old_cert[ESP_SSL_PATH_MAX], old_key[ESP_SSL_PATH_MAX], old_ca[ESP_SSL_PATH_MAX];
+	uint8 old_slot = es->ssl_pki_num[0], old_ca_slot = es->ssl_ca_num[0], old_auth = es->ssl_auth_mode[0];
+	const char *error;
+	if(slot >= ESP_SSL_SLOT_COUNT) return "INVALID CERTIFICATE SLOT";
+	error = cu_esp_validate_identity(cert, key, ca);
+	if(error) return error;
+	memcpy(old_cert, es->ssl_pki_cert_path[slot], sizeof(old_cert));
+	memcpy(old_key, es->ssl_pki_key_path[slot], sizeof(old_key));
+	memcpy(old_ca, es->ssl_ca_path[slot], sizeof(old_ca));
+	main_copy_str((char *)es->ssl_pki_cert_path[slot], ESP_SSL_PATH_MAX, cert);
+	main_copy_str((char *)es->ssl_pki_key_path[slot], ESP_SSL_PATH_MAX, key);
+	if(ca[0]) main_copy_str((char *)es->ssl_ca_path[slot], ESP_SSL_PATH_MAX, ca);
+	es->ssl_pki_num[0] = (uint8)slot;
+	/* Empty CA preserves the active server trust configuration. */
+	es->ssl_ca_num[0] = ca[0] ? (uint8)slot : old_ca_slot;
+	es->ssl_auth_mode[0] = 3;
+	main_cfg_capture_runtime();
+	if(!appcfg_save(&main_cfg, main_cfgfile)){
+		memcpy(es->ssl_pki_cert_path[slot], old_cert, sizeof(old_cert));
+		memcpy(es->ssl_pki_key_path[slot], old_key, sizeof(old_key));
+		memcpy(es->ssl_ca_path[slot], old_ca, sizeof(old_ca));
+		es->ssl_pki_num[0] = old_slot; es->ssl_ca_num[0] = old_ca_slot; es->ssl_auth_mode[0] = old_auth;
+		return "COULD NOT SAVE CONFIG; IDENTITY UNCHANGED";
+	}
+	main_cfg_dirty = FALSE;
+	cu_esp_reset_pin(0, cu_avr_get_state()->cycle);
+	cu_esp_reset_pin(1, cu_avr_get_state()->cycle);
+	return NULL;
+}
+
 void mainui_set_uart_profile(auint profile)
 {
 	if (cu_esp_get_uart_profile() == profile){ return; }
@@ -3259,6 +3516,7 @@ void mainui_set_rom_path(char const* path)
 {
 	strncpy(main_cfg.rom_path, (path == NULL) ? "" : path, APPCFG_PATH_MAX - 1U);
 	main_cfg.rom_path[APPCFG_PATH_MAX - 1U] = 0;
+	main_cfg.rom_browse_path[0] = 0; /* Browse the newly chosen library next */
 	main_cfg_mark_dirty();
 }
 
@@ -6235,7 +6493,7 @@ static auint main_resolve_spiram_banks(boole is_uze, auint hint_banks)
 		if (hint_banks == 0U){ return 2U; }
 		return hint_banks;
 	}
-	return 2U;
+	return main_hex_spiram_set ? main_hex_spiram : 2U;
 }
 
 static void main_apply_spiram_policy(boole is_uze, auint hint_banks)
@@ -6243,16 +6501,66 @@ static void main_apply_spiram_policy(boole is_uze, auint hint_banks)
 	cu_spir_set_size(main_resolve_spiram_banks(is_uze, hint_banks));
 }
 
+static void main_hex_hint(auint command, auint value)
+{
+ if (command == 0xFFU){
+  main_hex_video = 0U;
+  main_hex_spiram_set = FALSE;
+  main_hex_spiram = 0U;
+  main_hex_esp8266 = FALSE;
+  main_hex_esp8266_ap = FALSE;
+  main_hex_uzelink = FALSE;
+  main_hex_sd_timing = 0U;
+  main_sd_apply_policy();
+  main_interlace_apply_policy();
+  main_apply_spiram_policy(main_rom_is_uze, main_rom_head.spiram_banks);
+  main_apply_rom_peripheral_policy(main_rom_is_uze, main_rom_is_uze ? &main_rom_head : NULL);
+  return;
+ }
+ if (main_rom_is_uze) return;
+ if (command > 0U && command <= 7U){
+  main_hex_video = (main_hex_video & ~command) | (value & command);
+  main_interlace_apply_policy();
+ }else if (command == 0x81U && value <= 1U){
+  main_hex_esp8266 = value != 0U;
+  main_apply_rom_peripheral_policy(FALSE, NULL);
+ }else if (command == 0x83U && value <= CU_SPISD_PRESET_FAST){
+  main_hex_sd_timing = value;
+  main_sd_apply_policy();
+ }else if (command == 0x84U && value <= 1U){
+  main_hex_uzelink = value != 0U;
+  main_apply_rom_peripheral_policy(FALSE, NULL);
+ }else if (command == 0x85U && value <= 1U){
+  main_hex_esp8266_ap = value != 0U;
+  main_apply_rom_peripheral_policy(FALSE, NULL);
+ }else if (command == 0x80U && value <= 128U && (value & (value - 1U)) == 0U){
+  main_hex_spiram = value;
+  main_hex_spiram_set = TRUE;
+  if (main_cfg.spiram_pages_mode == 0U){
+   cu_spir_reset(cu_avr_getcycle());
+   main_apply_spiram_policy(FALSE, 0U);
+  }
+ }
+}
+
 static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t const* ufhead)
 {
     auint route = CU_ESP_SERIAL_DISCONNECTED;
+    boole esp_default = FALSE;
+    boole link_default = FALSE;
+    boole ap_default = FALSE;
     if(is_uze && ufhead != NULL){
-        boole esp_default = (ufhead->pdefault & (PERIPHERAL_ESP8266 | PERIPHERAL_ESP8266_AP)) != 0U;
-        boole link_default = (ufhead->uart & UART_UZELINK_DEFAULT) != 0U;
-        /* Conflicting defaults in malformed ROMs resolve to disconnected. */
-        if(esp_default && !link_default) route = CU_ESP_SERIAL_ESP_MODULE;
-        if(link_default && !esp_default) route = CU_ESP_SERIAL_TCP_SERIAL;
+        ap_default = (ufhead->pdefault & PERIPHERAL_ESP8266_AP) != 0U;
+        esp_default = (ufhead->pdefault & PERIPHERAL_ESP8266) != 0U || ap_default;
+        link_default = (ufhead->uart & UART_UZELINK_DEFAULT) != 0U;
+    }else if(!is_uze){
+        ap_default = main_hex_esp8266_ap;
+        esp_default = main_hex_esp8266 || ap_default;
+        link_default = main_hex_uzelink;
     }
+    /* Conflicting defaults resolve to disconnected, regardless of hint order. */
+    if(esp_default && !link_default) route = CU_ESP_SERIAL_ESP_MODULE;
+    if(link_default && !esp_default) route = CU_ESP_SERIAL_TCP_SERIAL;
     cu_esp_set_serial_hint(route);
 
 	boole enable = FALSE;
@@ -6264,7 +6572,7 @@ static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t con
 			enable = FALSE;
 			break;
 		default:
-			enable = (boole)((is_uze && (ufhead != NULL) && ((ufhead->pdefault & PERIPHERAL_ESP8266_AP) != 0U)) ? TRUE : FALSE);
+			enable = ap_default;
 			break;
 	}
 	cu_esp_set_softap_enabled(enable);
@@ -6590,25 +6898,21 @@ static boole main_mkdirs(char const* path)
 	return TRUE;
 }
 
-static void main_cfg_set_rom_dir_from_file(char const* path)
+/* Remember where the ROM picker was. The ROM library (rom_path) is also where
+** downloads go, so loading a game must not move it. */
+static void main_cfg_set_rom_browse_from_file(char const* path)
 {
-	auint i = 0U;
+	char* dir = main_cfg.rom_browse_path;
+	size_t i;
 	if (path == NULL){ return; }
-	while ((i < (APPCFG_PATH_MAX - 1U)) && (path[i] != 0)){
-		main_cfg.rom_path[i] = path[i];
-		i++;
-	}
-	main_cfg.rom_path[i] = 0;
-	while (i != 0U){
-		i--;
-		if ((main_cfg.rom_path[i] == '/') || (main_cfg.rom_path[i] == '\\')){
-			main_cfg.rom_path[i] = 0;
-			break;
-		}
-	}
-	if (main_cfg.rom_path[0] == 0){
-		strcpy(main_cfg.rom_path, ".");
-	}
+	i = strlen(path);
+	while ((i != 0U) && (path[i - 1U] != '/') && (path[i - 1U] != '\\')){ i--; }
+	if (i >= APPCFG_PATH_MAX){ return; }
+	if (i == 0U){ strcpy(dir, "."); return; }
+	memcpy(dir, path, i);
+	dir[i] = 0;
+	/* Drop the separator, except in "/" and "C:\" */
+	if ((i > 1U) && (dir[i - 2U] != ':')){ dir[i - 1U] = 0; }
 }
 
 static boole main_boot_image_has_game_or_boot(uint8 const* crom, boole* hasgame, boole* hasboot)
@@ -6810,6 +7114,8 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 	memcpy(&(ecpu->crom[0]), &(new_crom[0]), sizeof(new_crom));
 	memcpy(&(ecpu->eepr[0]), &(new_eepr[0]), sizeof(new_eepr));
 	cu_avr_autofuse(bootpri);
+	main_rom_is_uze = uzefile;
+	main_rom_head = ufhead;
 	main_apply_spiram_policy(uzefile ? TRUE : FALSE, uzefile ? ufhead.spiram_banks : 0U);
 	cu_spir_reset(0U);
 	main_avr_reset();
@@ -6853,7 +7159,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 	}else{
 		cheats_set_current_path(main_cheatfile);
 	}
-	main_cfg_set_rom_dir_from_file(path);
+	main_cfg_set_rom_browse_from_file(path);
 	strncpy(main_loaded_rom_path, path, sizeof(main_loaded_rom_path) - 1U);
 	main_loaded_rom_path[sizeof(main_loaded_rom_path) - 1U] = 0;
 	main_frame_counter = 0U;
@@ -7055,6 +7361,9 @@ static void main_web_flush(boole force_config)
 void main_web_save(void) { main_web_flush(TRUE); }
 
 uint32 main_web_frame_count(void) { return main_frame_counter; }
+auint main_web_speed_state(void) {
+ return (cu_avr_speed_requested() ? 1U : 0U) | (main_acceleration_active ? 2U : 0U);
+}
 #endif
 
 static void main_loop(void)
@@ -7412,6 +7721,10 @@ static void main_loop(void)
 
  }
 
+#ifdef ENABLE_VCAP
+ main_video_dump_tick();
+#endif
+
  if (main_isadvfr){
   main_isadvfr = FALSE;
   main_ispause = TRUE;
@@ -7473,6 +7786,10 @@ int main (int argc, char** argv)
  boole             startup_builtin_bootloader = FALSE;
  boole             startup_has_path = FALSE;
  boole             startup_paused = FALSE;
+ int               startup_path_mode = RP_AUTO;
+ char const*       startup_data_dir = NULL;
+ char const*       startup_resource_dir = NULL;
+ boole             startup_print_paths = FALSE;
  int               arg;
 
  /* Parse before config, devices, or server initialization. These overrides
@@ -7482,6 +7799,26 @@ int main (int argc, char** argv)
   if (!strcmp(value, "--headless")){ main_headless = TRUE; }
   else if (!strcmp(value, "--paused")){ startup_paused = TRUE; }
   else if (!strcmp(value, "--unthrottled")){ main_unthrottled = TRUE; }
+  else if (!strcmp(value,"--user-data")||!strcmp(value,"--portable")){
+   int wanted=!strcmp(value,"--user-data")?RP_USER:RP_PORTABLE;
+   if(startup_path_mode!=RP_AUTO&&startup_path_mode!=wanted){fprintf(stderr,"Choose --user-data or --portable\n");return 1;}
+   startup_path_mode=wanted;
+  }
+  else if(!strcmp(value,"--data-dir")||!strcmp(value,"--resource-dir")){
+   boole data=!strcmp(value,"--data-dir");
+   if(++arg>=argc||!argv[arg][0]){fprintf(stderr,"%s requires a directory\n",value);return 1;}
+   if(data)startup_data_dir=argv[arg];else startup_resource_dir=argv[arg];
+  }
+  else if(!strcmp(value,"--print-paths")){startup_print_paths=TRUE;}
+  else if (!strcmp(value, "--config")){
+   if (++arg >= argc || !argv[arg][0] || strlen(argv[arg]) >= APPCFG_PATH_MAX){
+    fprintf(stderr, "--config requires a path shorter than %u bytes\n", (unsigned)APPCFG_PATH_MAX); return 1;
+   }
+   main_cfgfile = argv[arg];
+   main_cfg_explicit = TRUE;
+   cu_esp_set_config_path(main_cfgfile);
+   cu_uzenet_set_config_path(main_cfgfile);
+  }
   else if (!strcmp(value, "--api-port")){
    char* end;
    unsigned long port;
@@ -7492,19 +7829,34 @@ int main (int argc, char** argv)
    }
    main_cli_api_port = (auint)port;
   }else if (!strcmp(value, "--help") || !strcmp(value, "-h")){
-   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--unthrottled] [ROM]\n"
+   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [ROM]\n"
           "  --headless      No window, GUI, controllers, or speakers; enable TCP API\n"
           "  --paused        Start paused for API-controlled tests\n"
+          "  --config PATH   Load/save this config instead of the default config.cfg\n"
+          "  --user-data     Keep writable files in the per-user cuzebox-ex directory\n"
+          "  --portable      Keep writable files beside the executable\n"
+          "  --data-dir DIR  Override the user-data directory (implies --user-data)\n"
+          "  --resource-dir DIR  Override the packaged resource directory\n"
+          "  --print-paths   Initialize and print resolved paths, then exit\n"
           "  --api-port PORT Override the TCP API port for this process\n"
           "  --unthrottled   Run headless emulation without the default 60 Hz limit\n");
    return 0;
   }else if (value[0] == '-' || startup_has_path){
    fprintf(stderr, "Unknown argument or extra ROM: %s\n", value); return 1;
   }else{
+   if(strlen(value)>=sizeof(startup_game)){fprintf(stderr,"ROM path is too long\n");return 1;}
    main_copy_str(startup_game, sizeof(startup_game), value);
    startup_has_path = TRUE;
   }
  }
+ if(startup_data_dir&&startup_path_mode==RP_PORTABLE){fprintf(stderr,"--data-dir conflicts with --portable\n");return 1;}
+ if(!runtime_paths_prepare(startup_path_mode,main_headless||main_cfg_explicit,startup_data_dir,startup_resource_dir,
+     main_cfg_explicit?main_cfgfile:NULL,startup_has_path?startup_game:NULL,sizeof(startup_game))){
+  fprintf(stderr,"Unable to initialize CUEX paths (directory inaccessible or path too long): %s\n",strerror(errno));return 1;
+ }
+ main_cfgfile=runtime_paths.config;
+ cu_esp_set_config_path(main_cfgfile);cu_uzenet_set_config_path(main_cfgfile);
+ if(startup_print_paths){runtime_paths_print();return 0;}
  if (main_unthrottled && !main_headless){ fprintf(stderr, "--unthrottled requires --headless\n"); return 1; }
 #ifndef ENABLE_API_SERVER
  if (main_headless || main_cli_api_port){ fprintf(stderr, "This build has no API server support\n"); return 1; }
@@ -7520,8 +7872,11 @@ int main (int argc, char** argv)
 
  print_unf(main_title);
  print_message(" %08X\n", VER_DATE);
+ print_message("Data folder: %s\n", runtime_paths.data);
 
- appcfg_load_or_create(&main_cfg, main_cfgfile);
+ if(!appcfg_load_or_create(&main_cfg, main_cfgfile) && main_cfg_explicit){
+  fprintf(stderr,"Cannot load/create config: %s\n", main_cfgfile); return 1;
+ }
  textgui_log_set_enabled(main_cfg.display_system_messages);
  textgui_log_set_level(main_cfg.log_verbosity);
  main_cfg_dirty = FALSE;
@@ -7553,7 +7908,7 @@ int main (int argc, char** argv)
  remote_roms_set_host(main_cfg.remote_roms_host[0] ? main_cfg.remote_roms_host : "uzenet.us");
 
  if (!startup_has_path){
-  strncpy(startup_game, "Bootloader.hex", sizeof(startup_game) - 1U);
+  strncpy(startup_game, runtime_paths.mode!=RP_LEGACY?"roms/Bootloader.hex":"Bootloader.hex", sizeof(startup_game) - 1U);
   startup_game[sizeof(startup_game) - 1U] = 0;
   startup_builtin_bootloader = TRUE;
  }
@@ -7681,6 +8036,10 @@ int main (int argc, char** argv)
   main_rom_name[sizeof(main_rom_name) - 1U] = 0;
   strncpy(main_loaded_rom_path, &(startup_game[0]), sizeof(main_loaded_rom_path) - 1U);
   main_loaded_rom_path[sizeof(main_loaded_rom_path) - 1U] = 0;
+  /* As main_load_rom_file_internal() does for a .hex: without it a ROM named
+  ** on the command line ran with no SPI RAM (a .uze gets it from its header). */
+  main_apply_spiram_policy(FALSE, 0U);
+  cu_spir_reset(0U);
   main_serial_profile_load();
   main_apply_rom_peripheral_policy(FALSE, NULL);
  }

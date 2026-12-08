@@ -19,6 +19,22 @@ timer1-test: $(OBD)/timer1_regression.exe
 $(OBD)/timer1_regression.exe: tests/bootloader/timer1_regression.c tests/preferences/Makefile cu_avr.c main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
 	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSPD)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
+.PHONY: timer2-test
+timer2-test: $(OBD)/timer2_regression.exe
+	mkdir -p $(OBD)/timer2-run
+	cd $(OBD)/timer2-run && ../timer2_regression.exe
+
+$(OBD)/timer2_regression.exe: tests/bootloader/timer2_regression.c tests/preferences/Makefile cu_avr.c main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSPD)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
+.PHONY: hardware-test
+hardware-test: $(OBD)/hardware_regression.exe
+	mkdir -p $(OBD)/hardware-run
+	cd $(OBD)/hardware-run && ../hardware_regression.exe
+
+$(OBD)/hardware_regression.exe: tests/bootloader/hardware_regression.c tests/bootloader/timer1_regression.c cu_avr.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSPD)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 # Local comparison only: snapshot cu_avr.c to _obj_/timer1-baseline.c before editing.
 $(OBD)/timer1_old_cpu.o: _obj_/timer1-baseline.c $(DEPS) | $(OBD)
 	$(CC) -I. -c $< -o $@ $(filter-out -flto -flto=auto,$(CFSPD))
@@ -36,12 +52,35 @@ headless-test: $(OBD)/headless_regression.exe
 $(OBD)/headless_regression.exe: tests/gui/headless_regression.c guicore.c audio.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
 	$(CC) -o $@ $< $(filter-out $(OBD)/guicore.o $(OBD)/audio.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
-.PHONY: screenshot-test
+.PHONY: screenshot-test cycle-screenshot-test
+.PHONY: video-messages-test
+video-messages-test: $(OBD)/video_messages_regression.exe
+	mkdir -p $(OBD)/video-messages-run
+	cd $(OBD)/video-messages-run && ../video_messages_regression.exe
+
+$(OBD)/video_messages_regression.exe: tests/gui/video_messages_regression.c main.c avconv.c frame.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -o $@ $< $(filter-out $(OBD)/avconv.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
+cycle-screenshot-test: $(OBD)/cycle_screenshot_regression.exe
+	mkdir -p $(OBD)/cycle-screenshot-run
+	cd $(OBD)/cycle-screenshot-run && ../cycle_screenshot_regression.exe
+
+$(OBD)/cycle_screenshot_regression.exe: tests/gui/cycle_screenshot_regression.c main.c frame.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out $(OBD)/frame.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 screenshot-test: $(OBD)/screenshot_regression.exe
 	mkdir -p $(OBD)/screenshot-run
 	cd $(OBD)/screenshot-run && ../screenshot_regression.exe
 
 $(OBD)/screenshot_regression.exe: tests/gui/screenshot_regression.c main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -o $@ $< $(PREF_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
+.PHONY: filter-width-test
+filter-width-test: $(OBD)/filter_width_regression.exe
+	mkdir -p $(OBD)/filter-width-run
+	cd $(OBD)/filter-width-run && ../filter_width_regression.exe
+
+$(OBD)/filter_width_regression.exe: tests/gui/filter_width_regression.c main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
 	$(CC) -o $@ $< $(PREF_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
 .PHONY: source-step-test
@@ -128,6 +167,14 @@ input-playback-test: $(OBD)/input_playback_regression.exe
 $(OBD)/input_playback_regression.exe: tests/gui/input_playback_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
 	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
+.PHONY: device-input-test
+device-input-test: $(OBD)/device_input_regression.exe
+	mkdir -p $(OBD)/device-input-run
+	cd $(OBD)/device-input-run && ../device_input_regression.exe
+
+$(OBD)/device_input_regression.exe: tests/gui/device_input_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
+	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 $(GUI_TEST_OBJECTS): | $(OBD)
 .PHONY: filedialog-test
 filedialog-test: $(OBD)/filedialog_regression.exe
@@ -163,7 +210,7 @@ video-settings-test: $(OBD)/video_settings_regression.exe
 	cd $(OBD)/video-settings-run && ../video_settings_regression.exe
 
 $(OBD)/video_settings_regression.exe: tests/gui/video_settings_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
-	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+	$(CC) -o $@ $< $(filter-out $(OBD)/frame.o,$(GUI_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
 .PHONY: interlace-test
 interlace-test: $(OBD)/interlace_regression.exe
@@ -172,3 +219,14 @@ interlace-test: $(OBD)/interlace_regression.exe
 
 $(OBD)/interlace_regression.exe: tests/gui/interlace_regression.c video_interlace.h main.c $(PREF_TEST_OBJECTS) $(DEPS)
 	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
+# Requires FLAG_OPENSSL=1 and the openssl command-line tool.
+.PHONY: uzenet-identity-test
+uzenet-identity-test: $(OBD)/uzenet_identity_regression.exe
+	mkdir -p $(OBD)/identity-run
+	openssl req -x509 -newkey rsa:2048 -nodes -keyout $(OBD)/identity-run/client.key -out $(OBD)/identity-run/client.crt -days 1 -subj /CN=identity-test
+	openssl genrsa -out $(OBD)/identity-run/wrong.key 2048
+	cd $(OBD)/identity-run && ../uzenet_identity_regression.exe client.crt client.key wrong.key client.crt
+
+$(OBD)/uzenet_identity_regression.exe: tests/gui/uzenet_identity_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
+	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))

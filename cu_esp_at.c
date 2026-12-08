@@ -25,10 +25,15 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "cu_esp_uzenet.h"
 #include "cu_esp.h"
 #include "cu_uart.h"
 #include "midi.h"
 #include "cu_types.h"
+#ifdef ENABLE_ESP_ROM
+#include "cu_avr.h"
+void cu_esp_rom_output(const uint8 *bytes,unsigned length){cu_esp_txl((const char*)bytes,length);}
+#endif
 
 #include <time.h>
 #include <stdio.h>
@@ -117,6 +122,8 @@ void cu_esp_timed_stall(auint cycles){ (void)cycles; }
 auint cu_esp_update_timer_counts(auint cycle){ return cycle; }
 void cu_esp_service_host_state(void){}
 sint32 cu_esp_process_ipd(void){ return 0; }
+void cu_esp_set_config_path(const char *path){(void)path;}
+const char *cu_esp_validate_identity(const char *cert,const char *key,const char *ca){(void)cert;(void)key;(void)ca;return "ESP DISABLED IN THIS BUILD";}
 void cu_esp_save_config(void){}
 auint cu_esp_load_config(void){ return 0u; }
 auint cu_esp_reload_config_runtime(void){ return 0u; }
@@ -507,6 +514,7 @@ static uint8 cu_esp_at_is_busy(void){
 
 void cu_esp_service_host_state(void){
 	sint32 err = 0;
+    if(cu_esp_rom_blocked() && esp_state.serial_route==CU_ESP_SERIAL_ESP_MODULE)return;
 
 	cu_esp_net_tick();
 
@@ -662,6 +670,15 @@ static uint16 cu_esp_cipbuf_pop(cu_state_esp_t *es, uint8 link, uint8 *dst, uint
 /* ------------------------------------------------------------------------- */
 auint cu_esp_update_timer_counts(auint cycle){
 
+#ifdef ENABLE_ESP_ROM
+ if(cu_esp_rom_reboot_pending() && esp_state.read_buf_pos_in==esp_state.read_buf_pos_out){
+  cu_esp_reset_pin(0,cycle);cu_esp_reset_pin(1,cycle);
+ }
+#endif
+ if(cu_esp_rom_blocked() && esp_state.serial_route==CU_ESP_SERIAL_ESP_MODULE){
+  esp_state.last_cycle_tick=cycle;return esp_state.read_buf_pos_in;
+ }
+	cu_uzenet_tick(cycle);
 	if(cu_uart_route_is_host_serial() || cu_uart_route_is_tcp_serial() || cu_uart_route_is_midi())
 		return 0;
 	if(cu_uart_runtime_is_inert()){
@@ -692,7 +709,8 @@ auint cu_esp_update_timer_counts(auint cycle){
 				}
 			}
 
-			esp_state.unvarnished_end_cycle = WRAP32(cycle + ESP_UNVARNISHED_DELAY);
+			/* No pending bytes: let the next packet start its own deadline. */
+			esp_state.unvarnished_end_cycle = 0;
 			cu_esp_net_send_unvarnished(esp_state.write_buf, esp_state.unvarnished_bytes);
 
 			esp_state.write_buf_pos_in = 0;
@@ -704,6 +722,11 @@ auint cu_esp_update_timer_counts(auint cycle){
 	for(uint8 i = 0; i < (uint8)CU_ARRLEN(esp_state.delay_pos); i++){
 		if(!esp_state.delay_len[i])
 			continue;
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+		/* Relative response chunks wait for their actual first UART frame,
+		 * which may be late when host socket completion is delayed. */
+		if(esp_state.delay_pos[i]&CU_ESP_CAPTURE_RELATIVE)continue;
+#endif
 		if(esp_state.delay_len[i] <= tdelta)
 			esp_state.delay_len[i] = 0;
 		else
@@ -751,6 +774,13 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 			}
 		}
 	}else if(!esp_state.reset_pin){
+		/* The module reset reloads ESP NVS, not the AVR's USART registers.
+		 * Games may configure their USART before releasing the ESP reset pin. */
+		auint host_a = esp_state.uart_ucsr0a;
+		auint host_b = esp_state.uart_ucsr0b;
+		auint host_c = esp_state.uart_ucsr0c;
+		auint host_l = esp_state.uart_ubrr0l;
+		auint host_h = esp_state.uart_ubrr0h;
 		esp_state.reset_pin = 1;
 
 		cu_esp_load_config();
@@ -759,6 +789,11 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 		esp_state.reset_pin = 1u;
 		esp_state.last_cycle_tick = cycle;
 		cu_esp_reset_uart();
+		cu_esp_uzebox_modify(CU_IO_UBRR0H, host_h, cycle);
+		cu_esp_uzebox_modify(CU_IO_UBRR0L, host_l, cycle);
+		cu_esp_uzebox_modify(CU_IO_UCSR0A, host_a, cycle);
+		cu_esp_uzebox_modify(CU_IO_UCSR0C, host_c, cycle);
+		cu_esp_uzebox_modify(CU_IO_UCSR0B, host_b, cycle);
 
 		/*
 		 * Raw UART endpoint routes are not tied to the emulated ESP reset pin.
@@ -772,19 +807,30 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 			return;
 		}
 
-		/*
-		 * SerialRoute=0 only disconnects the UART route. EspEmulationModel=0 is
-		 * the actual master disable for ESP module emulation. When both are
-		 * disabled, keep the ESP backend fully inert and do not touch
-		 * LAN/network/MIDI state.
-		 */
-		if((esp_state.serial_route == CU_ESP_SERIAL_DISCONNECTED) &&
-		   (esp_state.emulation_model == 0u)){
+		/* The module master switch also disables its ROM and flash model. */
+		if(esp_state.emulation_model == 0u){
 			print_message("ESP: Disabled\n");
 			return;
 		}
 
 		/* Real ESP8266 boots with CIPMUX=0 (single connection). */
+#ifdef ENABLE_ESP_ROM
+        cu_state_cpu_t *cpu=cu_avr_get_state();
+        int low=(cpu->iors[CU_IO_DDRA]&0x80u)&&!(cpu->iors[CU_IO_PORTA]&0x80u);
+        int boot=cu_esp_rom_reset(low);
+        cu_uzenet_reset();
+        if(boot==4 || boot==1 || boot==3){
+            esp_state.user_input_mode=ESP_USER_MODE_AT;
+            esp_state.state &= ~ESP_READY;
+            cu_esp_txp(boot==4?"\r\nets ROM UART download mode\r\n":"\r\nets unsupported/incomplete flash image\r\n");
+            return;
+        }
+        if(boot==2){
+            esp_state.at_firmware_profile=CU_ESP_AT_FW_UZENET;
+            esp_state.baud_rate=9600;
+            esp_state.uart_baud_bits_module=(ESP_UZEBOX_CORE_FREQUENCY/(9600u*(esp_state.uart_double_speed?8u:16u)))-1u;
+        }
+#endif
 		esp_state.state &= ~ESP_MUX;
 
 		memset(esp_state.link_is_ssl, 0, sizeof(esp_state.link_is_ssl));
@@ -803,9 +849,8 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 		memset(esp_state.ssl_psk_key, 0, sizeof(esp_state.ssl_psk_key));
 		memset(esp_state.ssl_psk_bin, 0, sizeof(esp_state.ssl_psk_bin));
 		memset(esp_state.ssl_psk_bin_len, 0, sizeof(esp_state.ssl_psk_bin_len));
-		memset(esp_state.ssl_ca_path, 0, sizeof(esp_state.ssl_ca_path));
-		memset(esp_state.ssl_pki_cert_path, 0, sizeof(esp_state.ssl_pki_cert_path));
-		memset(esp_state.ssl_pki_key_path, 0, sizeof(esp_state.ssl_pki_key_path));
+		/* Certificate slot paths are provisioned configuration, just restored
+		 * above. Keep them for saved mutual-TLS connections after reset. */
 		esp_state.server_max_conn = ESP_MAX_LINKS;
 
 		for(int i = 0; i < ESP_GPIO_PIN_COUNT; i++){
@@ -846,7 +891,7 @@ static void cu_esp_at_persist_setting(const sint8 *cmd_buf)
 {
 	/* Explicit legacy _CUR commands are temporary even when SYSSTORE is on. */
 	if(cmd_buf && strstr((const char*)cmd_buf, "_CUR")){ return; }
-	if(esp_state.at_firmware_profile == CU_ESP_AT_FW_ESPAT_230){
+	if(esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230){
 		if(esp_state.sysstore_mode){
 			esp_state.flash_dirty = 1u;
 			cu_esp_save_config();
@@ -862,7 +907,7 @@ static void cu_esp_at_persist_setting(const sint8 *cmd_buf)
 void cu_esp_at_cwsap(sint8 *cmd_buf){
 	const sint8 *q = (const sint8*)strchr((const char*)cmd_buf, '?');
 	const sint8 *eq = (const sint8*)strchr((const char*)cmd_buf, '=');
-	const uint8 modern = (esp_state.at_firmware_profile == CU_ESP_AT_FW_ESPAT_230);
+	const uint8 modern = (esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230);
 	sint8 ssid[33];
 	sint8 pass[65];
 	int ch = 0, enc = 0, max_conn = esp_state.soft_ap_max_conn ? esp_state.soft_ap_max_conn : 4;
@@ -968,7 +1013,7 @@ static uint32 cu_esp_cwlap_scan_delay_cycles(sint32 channel_filter, sint32 scan_
 }
 
 void cu_esp_at_cwlapopt(sint8 *cmd_buf){
-	const sint8 *p = cmd_buf + 12; /* after "AT+CWLAPOPT" */
+	const sint8 *p = cmd_buf + 11; /* after "AT+CWLAPOPT" */
 	sint32 reserved = 0;
 	sint32 print_mask = 0;
 	sint32 rssi_filter = -100;
@@ -2272,7 +2317,8 @@ void cu_esp_at_sysmsg(sint8 *cmd_buf){
 	const char *q=strchr((char*)cmd_buf,'?'),*e=strchr((char*)cmd_buf,'=');
 	if(q&&(!e||q<e)){
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+SYSMSG:");cu_esp_txi((sint32)esp_state.sysmsg_flags);cu_esp_txp("\r\n");cu_esp_txp_ok();return;
+		cu_esp_txp("+SYSMSG:");cu_esp_txi((sint32)esp_state.sysmsg_flags);cu_esp_txp("\r\n");
+		if(cu_esp_at23_enabled())cu_esp_txp("OK\r\n");else cu_esp_txp_ok();return;
 	}
 	if(e){
 		const sint8 *p=(const sint8*)e+1;int v=0;
@@ -2859,7 +2905,7 @@ void cu_esp_at_ciprecvmode(sint8 *cmd_buf){
 void cu_esp_at_ciprecvlen(sint8 *cmd_buf){
 	const char*q=strchr((char*)cmd_buf,'?'),*e=strchr((char*)cmd_buf,'=');
 	if(q&&(!e||q<e)){
-		if(esp_state.state&ESP_MUX){cu_esp_txp("+CIPRECVLEN:");for(uint8 i=0;i<ESP_MAX_LINKS;i++){if(i)cu_esp_txp(",");uint16 n=cu_esp_cipbuf_avail(&esp_state,i);if(n)cu_esp_txi(n);}cu_esp_txp("\r\n");cu_esp_txp_ok();return;}
+		if(esp_state.state&ESP_MUX){cu_esp_txp("+CIPRECVLEN:");for(uint8 i=0;i<ESP_MAX_LINKS;i++){if(i)cu_esp_txp(",");uint16 n=cu_esp_cipbuf_avail(&esp_state,i);if(n||cu_esp_at23_enabled())cu_esp_txi(n);}cu_esp_txp("\r\n");cu_esp_txp_ok();return;}
 		cu_esp_txp("+CIPRECVLEN:");cu_esp_txi(cu_esp_cipbuf_avail(&esp_state,0));cu_esp_txp("\r\n");cu_esp_txp_ok();return;
 	}
 	if(e&&(esp_state.state&ESP_MUX)){const sint8*p=(const sint8*)e+1;auint id;if(!cu_esp_parse_u32_8(p,&id,&p)||id>=ESP_MAX_LINKS||!cu_esp_expect_crlf(p)){cu_esp_txp_error();return;}cu_esp_txp("+CIPRECVLEN:");cu_esp_txi(id);cu_esp_txp(",");cu_esp_txi(cu_esp_cipbuf_avail(&esp_state,(uint8)id));cu_esp_txp("\r\n");cu_esp_txp_ok();return;}cu_esp_txp_error();
@@ -3064,6 +3110,12 @@ void cu_esp_at_restore(sint8 *cmd_buf){
 /* CIPDINFO                                                                   */
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_cipdinfo(sint8 *cmd_buf){
+	/* RTOS query uses textual booleans and one CRLF before OK, unlike
+	 * the ordinary numeric setting queries. Verified on physical 805b233a. */
+	if(cu_esp_at23_enabled() && !strcmp((const char*)cmd_buf,"AT+CIPDINFO?\r\n")){
+		cu_esp_txp((esp_state.state&ESP_CIPDINFO)?"+CIPDINFO:true\r\nOK\r\n":"+CIPDINFO:false\r\nOK\r\n");
+		return;
+	}
 	const sint8 *e = (const sint8*)strchr((const char*)cmd_buf, '=');
 	int v = 0;
 
@@ -3146,6 +3198,11 @@ void cu_esp_at_ping(sint8 *cmd_buf){
 		cu_esp_txp_error();
 		return;
 	}
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+	/* Physical RTOS single-ping sessions report completion after their
+	 * one-second interval, independently of the RTT number in +PING. */
+	if(cu_esp_at23_enabled())cu_esp_timed_stall(ESP_UZEBOX_CORE_FREQUENCY);
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3154,6 +3211,10 @@ void cu_esp_at_ping(sint8 *cmd_buf){
 void cu_esp_at_cwautoconn(sint8 *cmd_buf){
 	const sint8 *e = (const sint8*)strchr((const char*)cmd_buf, '=');
 	int v = 0;
+	if(cu_esp_at23_enabled() && !strcmp((const char*)cmd_buf,"AT+CWAUTOCONN?\r\n")){
+		cu_esp_txp("+CWAUTOCONN:");cu_esp_txi((esp_state.state&ESP_AUTOCONNECT)?1:0);
+		cu_esp_txp("\r\nOK\r\n");return;
+	}
 
 	if(!e){
 		cu_esp_txp_error();
@@ -3280,6 +3341,14 @@ void cu_esp_at_gmr(void){
 	}else cu_esp_txp(at_gmr_string);
 }
 
+static void cu_esp_at_uzfw(sint8 *cmd){
+	const char *suffix=(const char *)cmd+7;
+	if(esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET &&
+	   suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1))
+		cu_esp_txp("+UZFW:4,1\r\n\r\nOK\r\n");
+	else cu_esp_txp_error();
+}
+
 /* ------------------------------------------------------------------------- */
 /* Baud helpers                                                               */
 /* ------------------------------------------------------------------------- */
@@ -3338,7 +3407,12 @@ void cu_esp_at_ciobaud(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 static void cu_esp_uart_emit(boole defaults){
 	cu_esp_txp(defaults ? "+UART_DEF:" : "+UART_CUR:");
-	cu_esp_txi((sint32)(defaults && esp_state.uart_baud_rate_default ? esp_state.uart_baud_rate_default : esp_state.baud_rate));
+	auint baud=defaults && esp_state.uart_baud_rate_default ? esp_state.uart_baud_rate_default : esp_state.baud_rate;
+	/* ESP8266 RTOS UART_CUR reads the hardware divider, rather than echoing
+	 * the requested rate. Captured at 115200: +UART_CUR:115273,8,1,0,0. */
+	if(!defaults && cu_esp_at23_enabled() && baud && baud<=80000000u)
+		baud=80000000u/(80000000u/baud);
+	cu_esp_txi((sint32)baud);
 	cu_esp_txp(",8,1,0,0\r\n");
 	cu_esp_txp_ok();
 }
@@ -3454,6 +3528,9 @@ sint32 cu_esp_process_ipd(void){
 			break;
 
 		sint32 read_len = budget;
+		auint capacity=cu_uzenet_stock_capacity();
+		if(!capacity)break;
+		if(read_len>(sint32)capacity)read_len=(sint32)capacity;
 		if(read_len > (sint32)sizeof(es->rx_packet))
 			read_len = (sint32)sizeof(es->rx_packet);
 		sint32 num_bytes = cu_esp_net_recv((uint32)i, es->rx_packet, read_len, 0);
@@ -3558,6 +3635,7 @@ void cu_esp_txp(const char *s){
 }
 
 void cu_esp_txl(const char *s, auint len){
+	if(cu_uzenet_stock_write(s,len))return;
 	auint buf_sz = (auint)sizeof(esp_state.read_buf);
 
 	auint in = esp_state.read_buf_pos_in;
@@ -3608,8 +3686,8 @@ void cu_esp_txi(sint32 i){
 	cu_esp_txl(p, (auint)(&buf[sizeof(buf)] - p));
 }
 
-void cu_esp_txp_error(void){ cu_esp_txp("ERROR\r\n"); }
-void cu_esp_txp_ok(void){ cu_esp_txp("OK\r\n"); }
+void cu_esp_txp_error(void){ cu_esp_txp(cu_esp_at23_enabled()?"\r\nERROR\r\n":"ERROR\r\n"); }
+void cu_esp_txp_ok(void){ cu_esp_txp(cu_esp_at23_enabled()?"\r\nOK\r\n":"OK\r\n"); }
 static void cu_esp_txp_busy_p(void){ cu_esp_txp("busy p...\r\n"); }
 
 #include "cu_esp_at23.inc"
@@ -3679,6 +3757,7 @@ typedef enum{
 	CU_AT_ID_CWSTATE,
 	CU_AT_ID_CWSTOPSMART,
 	CU_AT_ID_GMR,
+	CU_AT_ID_UZFW,
 	CU_AT_ID_GSLP,
 	CU_AT_ID_IPR,
 	CU_AT_ID_MDNS,
@@ -3829,6 +3908,7 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UART", CU_AT_ID_UART),
 	CU_AT_ENTRY("UART_CUR", CU_AT_ID_UART_CUR),
 	CU_AT_ENTRY("UART_DEF", CU_AT_ID_UART_DEF),
+	CU_AT_ENTRY("UZFW", CU_AT_ID_UZFW),
 	CU_AT_ENTRY("WPS", CU_AT_ID_WPS),
 };
 #undef CU_AT_ENTRY
@@ -3916,6 +3996,7 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_CWSTATE: cu_esp_at_cwstate(cmd_buf); return;
 		case CU_AT_ID_CWSTOPSMART: cu_esp_at_cwstopsmart(cmd_buf); return;
 		case CU_AT_ID_GMR: cu_esp_at_gmr(); return;
+		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;
 		case CU_AT_ID_IPR: cu_esp_at_ipr(cmd_buf); return;
 		case CU_AT_ID_MDNS: cu_esp_at_mdns(cmd_buf); return;
@@ -3960,8 +4041,12 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 	}
 }
 
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+#include "cu_esp_at_capture.inc"
+#endif
 void cu_esp_process_at(sint8 *cmd_buf)
 {
+    if(cu_esp_rom_blocked())return;
 	const char *cmd = (const char *)cmd_buf;
 	const char *name;
 	auint len = 0u;
@@ -3969,6 +4054,19 @@ void cu_esp_process_at(sint8 *cmd_buf)
 
 	CU_ESP_AT_LOG("PROCESS AT [%s]\n", cmd);
 	if(cu_esp_at_is_busy()){ cu_esp_txp_busy_p(); return; }
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+	if(cu_esp_at23_enabled()){
+		auint capture_base=esp_state.read_buf_pos_in;
+		auint delay=cu_esp_at_capture_delay(cmd,0u);
+		if(delay)cu_esp_timed_stall(delay);
+		if(esp_state.state&ESP_ECHO){
+			cu_esp_txp(cmd);
+			delay=cu_esp_at_capture_delay(cmd,1u);
+			if(delay)cu_esp_timed_stall(delay);
+		}
+		cu_esp_at_capture_pause(cmd,capture_base);
+	}
+#endif
 
 	if(cmd[0] != 'A' || cmd[1] != 'T'){ cu_esp_txp_error(); return; }
 	if(cmd[2] != '+'){

@@ -223,6 +223,11 @@ static void cu_ctr_build_slot_state(auint player, auint slot,
 		out &= ~((uint64_t)0xFFFFFFFFULL);
 		out |= (((uint64_t)(~cu_ctr_override_packet[player][slot])) & 0xFFFFFFFFULL);
 		out_bits = (cu_ctr_override_bits[player][slot] > 16U) ? 32U : 16U;
+	}else if ((player == 0U) && (slot == 0U) && (cu_mouse_get_enabled() != 0U)){
+		out = ~(uint64_t)0;
+		out &= ~((uint64_t)0xFFFFFFFFULL);
+		out |= (uint64_t)cu_vdev_build_snes_mouse_packet();
+		out_bits = 32U;
 	}else if (!cu_ctr_build_slot_vdev_state(player, slot, &out, &out_bits)){
 		out = ~(uint64_t)0;
 		out &= ~((uint64_t)0xFFFFFFFFULL);
@@ -259,9 +264,7 @@ static void cu_ctr_ubus_reset_port(auint port)
 	if (port > 1U){
 		return;
 	}
-	if (cu_ctr_ubus[port].dev_type == CU_CTR_UBUS_DEV_KBD){
-		cu_kbd_set_vdev_session(port, FALSE);
-	}
+	/* Key routing outlives the session, see cu_kbd_frame_boundary() */
 	memset(&cu_ctr_ubus[port], 0, sizeof(cu_ctr_ubus[port]));
 	cu_ctr_ubus[port].state = CU_CTR_UBUS_STOP;
 	cu_ctr_ubus[port].dev_type = CU_CTR_UBUS_DEV_NONE;
@@ -332,9 +335,10 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 		if (start_curr == 0x08U){
 			up->state = CU_CTR_UBUS_TX_READY;
 			up->clock = 8U;
-			up->tx_byte = (up->dev_type == CU_CTR_UBUS_DEV_KBD) ? (cu_kbd_response_for_port_command(port, up->kbd_cmd_hold) & 0xFFU) : 0U;
+			up->tx_byte = 0U; /* Fetched on the first clock; doing it here too would lose a key */
 			up->rx_byte = 0U;
-		}else if (start_curr != 0x04U){
+		}else if ((start_curr != 0x04U) && (start_curr != 0U)){
+			/* Kernels lower LATCH before raising CLOCK. */
 			cu_ctr_ubus_reset_port(port);
 		}
 		return 0U;
@@ -386,8 +390,9 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 				cu_ctr_ubus_reset_port(port);
 			}
 		}
-	}else if (start_curr == 0U){
-		/* Shared UzeBus session returns to idle when lines do. */
+	}else if ((start_curr == 0U) && (up->dev_type != CU_CTR_UBUS_DEV_KBD)){
+		/* Keyboard sessions end with KBD_SEND_END: unrelated PORTA writes (SPI RAM
+		** select) may happen while both lines are low. Shared UzeBus session returns to idle when lines do. */
 		cu_ctr_ubus_reset_port(port);
 	}
 
@@ -488,13 +493,13 @@ auint cu_ctr_process(auint prev, auint curr)
 	auint ret = 0U;
 	auint tick = cu_avr_getcycle();
 	uint8 kbd_enabled   = cu_kbd_get_enabled();
-	uint8 mouse_enabled = cu_mouse_get_enabled();
 	uint8 gun_enabled   = (uint8)cu_gun_any_enabled();
 	auint slot[2];
 	boole port_use_ctr[2];
 	boole port_kbd_vdev[2];
 	boole port_hap_vdev[2];
 	auint ubus_bits[2];
+	boole ubus_idle[2]; /* Before this write: the last bit of a session is not idle */
 
 	cu_multitap_apply_timeouts(tick);
 	cu_multitap_process_ctrl(prev, curr, tick);
@@ -506,14 +511,12 @@ auint cu_ctr_process(auint prev, auint curr)
 		}
 		port_kbd_vdev[i] = cu_ctr_slot_is_keyboard_vdev(i, slot[i]);
 		port_hap_vdev[i] = cu_ctr_slot_is_haptic_vdev(i, slot[i]);
-		ubus_bits[i] = cu_ctr_ubus_process_port(i, prev, curr, port_kbd_vdev[i], port_hap_vdev[i]);
+		ubus_idle[i] = (cu_ctr_ubus_bus_active(i) == 0U) ? TRUE : FALSE;
+		ubus_bits[i] = cu_ctr_ubus_process_port(i, prev, curr, port_kbd_vdev[i] && (cu_kbd_bypassed == 0U), port_hap_vdev[i]);
 		port_use_ctr[i] = TRUE;
 	}
 
 	/* Legacy direct devices still own their historical ports. */
-	if (mouse_enabled){
-		port_use_ctr[0U] = FALSE;
-	}
 	if (kbd_enabled){
 		port_use_ctr[1U] = FALSE;
 	}
@@ -522,6 +525,9 @@ auint cu_ctr_process(auint prev, auint curr)
 	for (i = 0U; i < 2U; ++i){
 		if (port_kbd_vdev[i]){
 			port_use_ctr[i] = FALSE;
+			/* Data is low active for controller reads: an idle keyboard must leave
+			** it high or ROMs and the bootloader see every button held. */
+			if (ubus_idle[i] && (cu_ctr_ubus_bus_active(i) == 0U)){ ubus_bits[i] |= ((auint)1U << i); }
 		}
 		if (cu_ctr_ubus_bus_active(i) != 0U){
 			port_use_ctr[i] = FALSE;

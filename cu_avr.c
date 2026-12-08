@@ -27,7 +27,9 @@
 
 
 
+#include "cu_esp_uzenet.h"
 #include "cu_avr.h"
+#include "cu_hw_features.h"
 #ifdef TARGET_EMSCRIPTEN
 extern void web_uart_gpio(auint,auint,auint);
 extern void web_uart_reset_gpio(auint,auint);
@@ -369,6 +371,68 @@ auint           cycle_next_event;
 auint           timer1_base;
 /* TCNT1 writes inhibit compare matches on the next running timer clock. */
 static boole    timer1_compare_blocked;
+/* Timer2 in normal mode, counted when it is read or set (a stopwatch's needs):
+** timer2_tick0 prescaler ticks at cycle timer2_base, timer2_ovf the overflows
+** already flagged in TOV2. Its PWM modes (the audio output) and CTC are not
+** counted, and TOV2 is a flag only: no overflow interrupt. Not in cpu_state (a
+** saved state keeps its layout): cu_avr_io_update() restarts it from TCNT2. */
+static auint    timer2_base;
+static auint    timer2_tick0;
+static auint    timer2_ovf;
+static const uint8 timer2_ps[8] = {0U, 0U, 3U, 5U, 6U, 7U, 8U, 10U}; /* log2 of the prescaler by CS2 */
+#if FLAG_AVR_TIMER1_CLOCK
+/* Internal Timer1 clock and shared synchronous prescaler phase. */
+typedef struct {
+ uint32_t cycle, phase_origin;
+ uint16_t count;
+ uint8_t source, held;
+} cu_timer1_clock_t;
+static inline uint32_t cu_timer1_period(const cu_timer1_clock_t *s)
+{
+ static const uint16_t periods[8] = {0, 1, 8, 64, 256, 1024, 0, 0};
+ return s->held ? 0U : periods[s->source & 7U];
+}
+static inline uint32_t cu_timer1_advance(cu_timer1_clock_t *s, uint32_t cycle)
+{
+ uint32_t delta = cycle - s->cycle;
+ uint32_t period = cu_timer1_period(s), ticks = 0U;
+ if (period){
+  uint32_t first = period - ((s->cycle - s->phase_origin) & (period - 1U));
+  if (delta >= first){ ticks = 1U + (delta - first) / period; }
+ }
+ s->count = (uint16_t)(s->count + ticks);
+ s->cycle = cycle;
+ return ticks;
+}
+/* ticks is a positive number of future counter edges. */
+static inline uint32_t cu_timer1_until(const cu_timer1_clock_t *s, uint32_t ticks)
+{
+ uint32_t period = cu_timer1_period(s);
+ return period ? period - ((s->cycle - s->phase_origin) & (period - 1U)) +
+                 (ticks - 1U) * period : UINT32_MAX;
+}
+
+static cu_timer1_clock_t timer1_clock;
+static auint timer1_value(void)
+{
+ cu_timer1_advance(&timer1_clock, (uint32_t)cpu_state.cycle);
+ return timer1_clock.count;
+}
+#endif
+#if FLAG_AVR_GPIO
+static uint8 gpio_drive_mask[4], gpio_drive_value[4];
+static auint gpio_pixels;
+#define CU_AVR_PIXEL_VALUE gpio_pixels
+#define CU_AVR_PIXEL_WRITE(value) do { \
+ cpu_state.iors[CU_IO_PORTC] = (value); \
+ gpio_pixels = cpu_state.iors[CU_IO_PORTC] & cpu_state.iors[CU_IO_DDRC]; \
+} while(0)
+#else
+#define CU_AVR_PIXEL_VALUE cpu_state.iors[CU_IO_PORTC]
+#define CU_AVR_PIXEL_WRITE(value) do { \
+ cpu_state.iors[CU_IO_PORTC] = (value) & cpu_state.iors[CU_IO_DDRC]; \
+} while(0)
+#endif
 
 /* Interrupt might be waiting to be serviced flag. This is set nonzero by
 ** any event which should trigger an IT including setting the I flag in the
@@ -389,6 +453,8 @@ boole           eeprom_changed;
 boole           crom_changed;
 static boole    flash_activity;
 static boole    speed_requested;
+static void (*hex_hint_hook)(auint, auint);
+void cu_avr_set_hex_hint_hook(void (*hook)(auint, auint)) { hex_hint_hook = hook; }
 
 /* Watchdog-based debug counter: Time of last WDR execution */
 auint           wd_last;
@@ -500,7 +566,7 @@ auint           wd_interval_end[2];
    /* UPDATE_HARDWARE samples after advancing the absolute clock. Convert \
    ** the live instruction-boundary position back to the cycle just emitted. */ \
    if (cu_beam_cycle_ != 0U){ cu_beam_cycle_ --; } \
-   if (cu_beam_cycle_ < 2032U){ video_beam_pixels[cu_beam_cycle_] = cpu_state.iors[CU_IO_PORTC]; } \
+   if (cu_beam_cycle_ < 2032U){ video_beam_pixels[cu_beam_cycle_] = CU_AVR_PIXEL_VALUE; } \
   } \
  }while(0)
 #else
@@ -511,7 +577,7 @@ auint           wd_interval_end[2];
  do{ \
   cpu_state.cycle = WRAP32(cpu_state.cycle + 1U); \
   if (cycle_next_event == cpu_state.cycle){ cu_avr_hwexec(); } \
-  video_row.pixels[video_cycle] = cpu_state.iors[CU_IO_PORTC]; \
+  video_row.pixels[video_cycle] = CU_AVR_PIXEL_VALUE; \
   video_cycle ++; \
   UPDATE_VIDEO_BEAM; \
  }while(0)
@@ -546,6 +612,26 @@ auint           wd_interval_end[2];
 #define VECT_USART0_TX 0x002CU
 
 
+/* AVR TX timing belongs to the MCU, not its optional ESP/serial peer. Keep
+** the shift deadline in the existing saved CPU state; UDRE distinguishes an
+** empty holding register from a queued second byte. No host polling is needed
+** to complete a frame or request the interrupt used by RLE scanline modes. */
+static auint cu_avr_uart_frame_cycles(void)
+{
+ auint a = cpu_state.iors[CU_IO_UCSR0A];
+ auint b = cpu_state.iors[CU_IO_UCSR0B];
+ auint c = cpu_state.iors[CU_IO_UCSR0C];
+ auint ubrr = cpu_state.iors[CU_IO_UBRR0L] | ((cpu_state.iors[CU_IO_UBRR0H] & 15U) << 8);
+ auint mode = c >> 6;
+ auint size = ((c >> 1) & 3U) | (b & 4U);
+ auint bits = 1U + (size == 7U ? 9U : 5U + (size & 3U)) +
+              ((c & 8U) ? 2U : 1U) + ((c & 0x30U) ? 1U : 0U);
+ auint scale = mode ? 2U : ((a & 2U) ? 8U : 16U);
+ if (mode == 3U){ bits = 8U; } /* MSPIM has no start/parity/stop bits. */
+ return (ubrr + 1U) * scale * bits;
+}
+
+
 
 /*
 ** Get Watchdog timeout ticks (WDP3 ignored, should be zero)
@@ -573,6 +659,11 @@ static void  cu_avr_reset_wd(void)
  }
  cpu_state.iors[CU_IO_SPL] = 0xFFU;
  cpu_state.iors[CU_IO_SPH] = 0x10U;
+ cpu_state.iors[CU_IO_UCSR0A] = 1U << UDRE0;
+ cpu_state.iors[CU_IO_UCSR0C] = 6U; /* USART reset format: asynchronous 8N1. */
+ cu_esp_uzebox_modify(CU_IO_UCSR0B, 0U, cpu_state.cycle);
+ cpu_state.usr0_tran = FALSE;
+ cpu_state.usr0_end = 0U;
 
  cpu_state.latch = 0U;
 
@@ -591,6 +682,7 @@ static void  cu_avr_reset_wd(void)
  cu_spi_reset(cpu_state.cycle);
 
  cu_avr_io_update();
+ if (hex_hint_hook) hex_hint_hook(0xFFU, 0U);
 }
 
 
@@ -600,6 +692,49 @@ static void  cu_avr_reset_wd(void)
 ** UPDATE_HARDWARE macro if cycle_next_event matches the cycle counter (a new
 ** HW event is to be processed).
 */
+#if FLAG_AVR_TIMER1_CLOCK
+static auint timer1_clock_exec(void)
+{
+ uint32_t ticks = cu_timer1_advance(&timer1_clock, (uint32_t)cpu_state.cycle);
+ auint count = timer1_clock.count, flags = 0U, next;
+ auint a = ((cpu_state.iors[CU_IO_OCR1AH] << 8) | cpu_state.iors[CU_IO_OCR1AL]) + 1U;
+ auint b = ((cpu_state.iors[CU_IO_OCR1BH] << 8) | cpu_state.iors[CU_IO_OCR1BL]) + 1U;
+ auint mode = ((cpu_state.iors[CU_IO_TCCR1B] >> 1) & 12U) | (cpu_state.iors[CU_IO_TCCR1A] & 3U);
+ a &= 65535U;
+ b &= 65535U;
+ /* Only a counter edge can consume inhibition or latch a timer flag. */
+ if (ticks){
+  if (count == 0U){ flags |= 1U; }
+  if (timer1_compare_blocked){ timer1_compare_blocked = FALSE; }
+  else if (mode == 0U || mode == 4U){
+   if (count == b){ flags |= 4U; }
+   if (count == a){
+    flags |= 2U;
+    if (mode == 4U){ timer1_clock.count = 0U; count = 0U; }
+   }
+  }
+ }
+ cpu_state.iors[CU_IO_TIFR1] |= flags;
+ if (flags){ event_it = TRUE; }
+#if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
+ if(cu_debug_timing_trace_gate){
+  if(flags&1U)cu_debug_timing_trace_event(CU_TIMING_EVT_T1_OVF,1U,0U,video_beam_pulse,VIDEO_BEAM_CYCLE_NOW(),cpu_state.cycle);
+  if(flags&2U)cu_debug_timing_trace_event(CU_TIMING_EVT_T1_COMPA,1U,a,video_beam_pulse,VIDEO_BEAM_CYCLE_NOW(),cpu_state.cycle);
+  if(flags&4U)cu_debug_timing_trace_event(CU_TIMING_EVT_T1_COMPB,1U,b,video_beam_pulse,VIDEO_BEAM_CYCLE_NOW(),cpu_state.cycle);
+ }
+#endif
+ next = 65536U - count;
+ if (timer1_compare_blocked){ next = 1U; }
+ else if (mode == 0U || mode == 4U){
+  auint distance = (a - count) & 65535U;
+  if (distance && distance < next){ next = distance; }
+  distance = (b - count) & 65535U;
+  if (distance && distance < next){ next = distance; }
+ }
+ timer1_base = WRAP32(cpu_state.cycle - count);
+ return (auint)cu_timer1_until(&timer1_clock, next);
+}
+#endif
 static void cu_avr_hwexec(void)
 {
  auint nextev = ~0U;
@@ -609,6 +744,9 @@ static void cu_avr_hwexec(void)
 
  /* Timer 1 */
 
+#if FLAG_AVR_TIMER1_CLOCK
+ nextev=timer1_clock_exec();
+#else
  if ((cpu_state.iors[CU_IO_TCCR1B] & 0x07U) != 0U){ /* Timer 1 started */
 
   t0 = (cpu_state.cycle - timer1_base) & 0xFFFFU;   /* Current TCNT1 value */
@@ -707,6 +845,7 @@ static void cu_avr_hwexec(void)
 
  }
 
+#endif
  /* Watchdog (in Uzebox used to seed random number generators and soft reset) */
 
  if ((cpu_state.iors[CU_IO_WDTCSR] & 0x48U) != 0U){ /* Watchdog is operational */
@@ -726,21 +865,27 @@ static void cu_avr_hwexec(void)
 
  }
 
- /* USART0 peripherals (RLE mode end scanline) */
+ /* USART0 transmit shift register (also used as a scanline timer). */
 
  if (cpu_state.usr0_tran){
 
   if (cpu_state.cycle == cpu_state.usr0_end){
 
-   cpu_state.usr0_tran = FALSE;
-   cpu_state.iors[CU_IO_UCSR0A] |= 0x40U; /* USART0 TX complete flag */
-   event_it = TRUE;
-
-  }else{
-
+   /* Advance the peer's existing transmitter too, without doing RX/socket
+   ** polling. It must see frame completion even when the AVR waits in an ISR. */
+   (void)cu_esp_uzebox_write_ready(cpu_state.cycle);
+   if (!(cpu_state.iors[CU_IO_UCSR0A] & (1U << UDRE0))){
+    cpu_state.iors[CU_IO_UCSR0A] |= 1U << UDRE0;
+    cpu_state.usr0_end = WRAP32(cpu_state.cycle + cu_avr_uart_frame_cycles());
+   }else{
+    cpu_state.usr0_tran = FALSE;
+    cpu_state.iors[CU_IO_UCSR0A] |= 1U << TXC0;
+    event_it = TRUE;
+   }
+  }
+  if (cpu_state.usr0_tran){
    t0 = WRAP32(cpu_state.usr0_end - cpu_state.cycle);
    if (nextev > t0){ nextev = t0; }
-
   }
 
  }
@@ -831,6 +976,12 @@ static void cu_avr_hwexec(void)
   }
 
  }else{}
+
+ /* Service the custom firmware even while the AVR is busy or UART is paused. */
+ if (cu_uzenet_enabled()){
+  cu_uzenet_tick(cpu_state.cycle);
+  if (nextev > 28636U){ nextev = 28636U; }
+ }
 
  /* Calculate next event's cycle */
 
@@ -950,6 +1101,33 @@ static void cu_avr_itcheck(void)
 
 
 /*
+** Brings Timer2's count up to the current cycle: TCNT2, and TOV2 if it
+** overflowed. Not counting (stopped, or a PWM mode), time passes with no tick.
+*/
+static void  cu_avr_timer2_sync(void)
+{
+ auint cs = cpu_state.iors[CU_IO_TCCR2B] & 7U;
+ auint t0;
+
+ if ( (cs == 0U) ||
+      ((cpu_state.iors[CU_IO_TCCR2A] & 3U) != 0U) ||
+      ((cpu_state.iors[CU_IO_TCCR2B] & 8U) != 0U) ){
+  timer2_base = cpu_state.cycle;
+  return;
+ }
+ t0 = WRAP32(cpu_state.cycle - timer2_base) >> timer2_ps[cs];
+ timer2_tick0 = WRAP32(timer2_tick0 + t0);
+ timer2_base  = WRAP32(timer2_base + (t0 << timer2_ps[cs]));
+ if ((timer2_tick0 >> 8) != timer2_ovf){
+  cpu_state.iors[CU_IO_TIFR2] |= 0x01U; /* TOV2 */
+  timer2_ovf = timer2_tick0 >> 8;
+ }
+ cpu_state.iors[CU_IO_TCNT2] = timer2_tick0 & 0xFFU;
+}
+
+
+
+/*
 ** Writes an I/O port
 */
 static void  cu_avr_write_io(auint port, auint val)
@@ -974,6 +1152,15 @@ static void  cu_avr_write_io(auint port, auint val)
 #ifdef ENABLE_DEBUGGER
  if (cu_debug_mem_active){ cu_avr_debug_mem_event(CU_AVR_WATCH_REGION_IO, CU_AVR_WATCH_WRITE, port & 0x00FFU, cval); }
 #endif
+
+ /* Writing a one to a PINx bit toggles that bit of PORTx (ATmega644
+ ** datasheet, "Toggling the Pin"); PINx itself is not written. Done as a
+ ** PORTx write so the port's side effects (sync, chip selects) follow.
+ ** Video modes that output pixels as PINC toggles depend on this. */
+ if (CU_IO_IS_PIN(port)){
+  cu_avr_write_io(port + 2U, cpu_state.iors[port + 2U] ^ cval);
+  return;
+ }
 
  switch (port){
 
@@ -1161,19 +1348,33 @@ static void  cu_avr_write_io(auint port, auint val)
 
   case CU_IO_PORTC:   /* Pixel output */
 
+#if FLAG_AVR_GPIO
+   gpio_pixels = cval & cpu_state.iors[CU_IO_DDRC];
+#else
    /* Special shortcut masking with the DDR register. This port tolerates a
    ** bit of inaccuracy since it is only graphics and is most frequently
    ** written "normally" (the DDR is used for fade effects on it) */
    cval &= cpu_state.iors[CU_IO_DDRC];
+#endif
    break;
+
+#if FLAG_AVR_GPIO
+  case CU_IO_DDRC:
+   gpio_pixels = cpu_state.iors[CU_IO_PORTC] & cval;
+   break;
+#endif
 
   case CU_IO_PORTD:   /* SD card Chip Select */
   case CU_IO_DDRD:
 #ifdef TARGET_EMSCRIPTEN
    web_uart_reset_gpio(port==CU_IO_DDRD?cval:cpu_state.iors[CU_IO_DDRD],port==CU_IO_PORTD?cval:cpu_state.iors[CU_IO_PORTD]);
 #endif
-   if((pval & (1<<3)) != (cval & (1<<3))) /* ESP8266 reset pin changed */
-     cu_esp_reset_pin(((cval & (1<<3)) ? 1:0), cpu_state.cycle);
+   if((pval & (1<<3)) != (cval & (1<<3))){ /* ESP8266 reset pin changed */
+     /* ESP_RESET has a board pull-up: an input releases the open-drain line. */
+     auint esp_ddr=(port==CU_IO_DDRD)?cval:cpu_state.iors[CU_IO_DDRD];
+     auint esp_port=(port==CU_IO_PORTD)?cval:cpu_state.iors[CU_IO_PORTD];
+     cu_esp_reset_pin((!(esp_ddr&8u)||(esp_port&8u))?1:0, cpu_state.cycle);
+   }
 
    if (port == CU_IO_PORTD){
     cio = cval & cpu_state.iors[CU_IO_DDRD];
@@ -1211,6 +1412,10 @@ static void  cu_avr_write_io(auint port, auint val)
 
    t0    = (cpu_state.latch << 8) | cval;
    timer1_base = WRAP32(cpu_state.cycle - t0);
+#if FLAG_AVR_TIMER1_CLOCK
+   timer1_clock.count = (uint16_t)t0;
+   timer1_clock.cycle = (uint32_t)cpu_state.cycle;
+#endif
    timer1_compare_blocked = TRUE;
    cycle_next_event = WRAP32(cpu_state.cycle + 1U); /* Request HW processing */
    break;
@@ -1218,6 +1423,24 @@ static void  cu_avr_write_io(auint port, auint val)
   case CU_IO_TIFR1:   /* Timer1 interrupt flags */
 
    cval  = pval & (~cval);
+   break;
+
+  case CU_IO_TCCR2A:  /* Timer2: counted up to here under the old setting */
+  case CU_IO_TCCR2B:
+
+   cu_avr_timer2_sync();
+   break;
+
+  case CU_IO_TCNT2:   /* Timer2 counter */
+
+   cu_avr_timer2_sync();
+   timer2_tick0 = (timer2_tick0 & (~0xFFU)) | cval;
+   break;
+
+  case CU_IO_TIFR2:   /* Timer2 interrupt flags: a one clears */
+
+   cu_avr_timer2_sync();
+   cval  = cpu_state.iors[CU_IO_TIFR2] & (~cval);
    break;
 
   case CU_IO_TIMSK1:
@@ -1237,22 +1460,53 @@ static void  cu_avr_write_io(auint port, auint val)
   case CU_IO_TCCR1A:  /* Timer1 mode */
   case CU_IO_TCCR1B:  /* Timer1 control */
 
+#if FLAG_AVR_TIMER1_CLOCK
+   (void)timer1_value();
+   if (port == CU_IO_TCCR1B){ timer1_clock.source = (uint8)(cval & 7U); }
+#endif
    cycle_next_event = WRAP32(cpu_state.cycle + 1U); /* Request HW processing */
    break;
 
+#if FLAG_AVR_TIMER1_CLOCK
+  case CU_IO_GTCCR:
+   (void)timer1_value();
+   if ((cval & 1U) || timer1_clock.held){ timer1_clock.phase_origin = (uint32_t)cpu_state.cycle; }
+   timer1_clock.held = ((cval & 0x81U) == 0x81U);
+   if (!(cval & 0x80U)){ cval &= ~3U; }
+   cycle_next_event = WRAP32(cpu_state.cycle + 1U);
+   break;
+#endif
+
 
   case CU_IO_UDR0:    /* USART0 data */
-   cu_esp_uzebox_write(cval, cpu_state.cycle); /* module will handle dropping based off UART settings and state... */
-//   cpu_state.usr0_tran = TRUE;
-//   cpu_state.usr0_end  = WRAP32( cpu_state.cycle + 1304 );
-//   if ( (WRAP32(cycle_next_event  - cpu_state.cycle)) >
-//        (WRAP32(cpu_state.usr0_end - cpu_state.cycle)) ){
-//    cycle_next_event = cpu_state.usr0_end; /* Set USR HW processing target */
-//   }
+   if ((cpu_state.iors[CU_IO_UCSR0B] & (1U << TXEN0)) &&
+       (cpu_state.iors[CU_IO_UCSR0A] & (1U << UDRE0))){
+    cu_esp_uzebox_write(cval, cpu_state.cycle);
+    if (cpu_state.usr0_tran){
+     cpu_state.iors[CU_IO_UCSR0A] &= ~(1U << UDRE0);
+    }else{
+     cpu_state.usr0_tran = TRUE;
+     cpu_state.usr0_end = WRAP32(cpu_state.cycle + cu_avr_uart_frame_cycles());
+     if (WRAP32(cycle_next_event - cpu_state.cycle) >
+         WRAP32(cpu_state.usr0_end - cpu_state.cycle)){
+      cycle_next_event = cpu_state.usr0_end;
+     }
+    }
+   }else{ cval = pval; } /* Disabled or full: hardware ignores the write. */
    break;
 
-  case CU_IO_UCSR0B: /* Rx/Tx on/off */
-  case CU_IO_UCSR0A: /* UART double speed mode */
+  case CU_IO_UCSR0A: /* U2X/MPCM writable; TXC is write-one-to-clear. */
+   /* Acknowledging TXC must not reconfigure the peer or flush pending RX. */
+   if ((pval ^ cval) & 3U){ cu_esp_uzebox_modify(port, cval, cpu_state.cycle); }
+   cval = (pval & ~3U) | (cval & 3U);
+   if (val & (1U << TXC0)){ cval &= ~(1U << TXC0); }
+   break;
+
+  case CU_IO_UCSR0B: /* Interrupt mask changes may expose a latched TXC. */
+   if ((pval ^ cval) & 0x1DU){ cu_esp_uzebox_modify(port, cval, cpu_state.cycle); }
+   event_it = TRUE;
+   break;
+
   case CU_IO_UCSR0C: /* UART frame settings(ie 8N1) */
   case CU_IO_UBRR0L: /* Baud bits 0-7 */
   case CU_IO_UBRR0H: /* Baud bits 8-11 */
@@ -1440,6 +1694,12 @@ static void  cu_avr_write_io(auint port, auint val)
  }
 #endif
  cpu_state.iors[port] = cval;
+ if(port==CU_IO_PORTA || port==CU_IO_DDRA){
+  cu_uzenet_tick(cpu_state.cycle);
+  if (cu_uzenet_enabled()){
+   cycle_next_event = WRAP32(cpu_state.cycle + 1U);
+  }
+ }
 }
 
 
@@ -1447,6 +1707,28 @@ static void  cu_avr_write_io(auint port, auint val)
 /*
 ** Reads from an I/O port
 */
+#if FLAG_AVR_GPIO
+static auint gpio_read(auint pin)
+{
+ auint n = (pin - CU_IO_PINA) / 3U;
+ auint ddr = cpu_state.iors[pin + 1U], latch = cpu_state.iors[pin + 2U];
+ auint mask = 0U, value = 0U, board_pullups = 0U;
+ if (n == 0U){ mask = 3U; value = cpu_state.iors[CU_IO_PINA] & 3U; board_pullups = 0x80U; }
+ if (n == 3U){ board_pullups = 8U; } /* ESP reset's board pull-up. */
+ value = (value & ~gpio_drive_mask[n]) | (gpio_drive_value[n] & gpio_drive_mask[n]);
+ mask |= gpio_drive_mask[n];
+ auint pulls = (cpu_state.iors[CU_IO_MCUCR] & 0x10U) ? 0U : latch;
+ auint inputs = (value & mask) | ((pulls | board_pullups) & ~mask);
+ return ((latch & ddr) | (inputs & ~ddr)) & 255U;
+}
+void cu_avr_gpio_set_input(auint port,auint mask,auint value)
+{
+ if (port < 4U){
+  gpio_drive_mask[port] = (uint8)mask;
+  gpio_drive_value[port] = (uint8)value;
+ }
+}
+#endif
 static auint cu_avr_read_io(auint port)
 {
  auint t0;
@@ -1456,9 +1738,30 @@ static auint cu_avr_read_io(auint port)
 
  switch (port){
 
-#ifdef TARGET_EMSCRIPTEN
   case CU_IO_PINA:
+#if FLAG_AVR_GPIO
+   ret=gpio_read(CU_IO_PINA);
+#ifdef TARGET_EMSCRIPTEN
+   ret=web_uart_pina(ret,cpu_state.cycle);
+#else
+   ret=cu_uzenet_pina(ret,cpu_state.cycle);
+#endif
+   if(gpio_drive_mask[0]&0x80U)ret&=gpio_drive_value[0]|0x7fU;
+   ret=(ret&~cpu_state.iors[CU_IO_DDRA])|
+       (cpu_state.iors[CU_IO_PORTA]&cpu_state.iors[CU_IO_DDRA]);
+#else
+#ifdef TARGET_EMSCRIPTEN
    ret=web_uart_pina(cpu_state.iors[CU_IO_PINA],cpu_state.cycle);
+#else
+   ret = cu_uzenet_pina(cpu_state.iors[CU_IO_PINA],cpu_state.cycle);
+#endif
+#endif
+   break;
+#if FLAG_AVR_GPIO
+  case CU_IO_PINB:
+  case CU_IO_PINC:
+  case CU_IO_PIND:
+   ret=gpio_read(port);
    break;
 #endif
   case CU_IO_SPSR:
@@ -1472,7 +1775,11 @@ static auint cu_avr_read_io(auint port)
    break;
 
   case CU_IO_TCNT1L:
+#if FLAG_AVR_TIMER1_CLOCK
+   t0=timer1_value();
+#else
    t0  = WRAP32(cpu_state.cycle - timer1_base); /* Current TCNT1 value */
+#endif
    cpu_state.latch = (t0 >> 8) & 0xFFU;
    ret = t0 & 0xFFU;
    break;
@@ -1481,13 +1788,21 @@ static auint cu_avr_read_io(auint port)
    ret = cpu_state.latch;
    break;
 
+  case CU_IO_TCNT2:
+  case CU_IO_TIFR2:
+   cu_avr_timer2_sync();
+   ret = cpu_state.iors[port];
+   break;
+
   case CU_IO_UDR0: /* read a UART byte */
    ret = cu_esp_uzebox_read(cpu_state.cycle); /* module will do the appropriate thing based on settings and state... */
    break;
 
   case CU_IO_UCSR0A: /* UART Rx/Tx ready status */
-   cpu_state.iors[CU_IO_UCSR0A] &= ~((1<<UDRE0) | (1<<RXC0) | (1<<TXC0) | (1<<FE0) | (1<<DOR0) | (1<<UPE0));
-   cpu_state.iors[CU_IO_UCSR0A] |= cu_esp_uzebox_status(cpu_state.cycle);
+   /* TX flags are MCU state: importing the peer's idle-level TXC would
+   ** reassert an acknowledged interrupt forever. Only RX comes from it. */
+   cpu_state.iors[CU_IO_UCSR0A] &= ~((1<<RXC0) | (1<<FE0) | (1<<DOR0) | (1<<UPE0));
+   cpu_state.iors[CU_IO_UCSR0A] |= cu_esp_uzebox_read_ready(cpu_state.cycle);
 
    ret = cpu_state.iors[CU_IO_UCSR0A];
    break;
@@ -1660,8 +1975,10 @@ static void cu_avr_speed_marker(void)
      p[4] <= 1U && p[5] == 0U && p[6] == (255U - p[4]) && p[7] == 255U){
   speed_requested = (p[4] != 0U);
  }else if (p[0] == 0x55U && p[1] == 0x43U && p[2] == 0x48U && p[3] == 0x48U &&
-           p[4] == 0x86U && p[6] == (255U - p[4]) && p[7] == (255U - p[5])){
-  audio_native_set(p[5]);
+           p[6] == (255U - p[4]) && p[7] == (255U - p[5]) && p[4] != 0xFFU){
+  /* Dynamic audio hints work in both UZE and HEX, independent of host hooks. */
+  if (p[4] == 0x86U) audio_native_set(p[5]);
+  else if (hex_hint_hook) hex_hint_hook(p[4], p[5]);
  }
 }
 
@@ -1772,6 +2089,15 @@ void  cu_avr_reset(void)
  cycle_next_event   = WRAP32(cpu_state.cycle + 1U);
  timer1_base        = cpu_state.cycle;
  timer1_compare_blocked = FALSE;
+#if FLAG_AVR_TIMER1_CLOCK
+ memset(&timer1_clock, 0, sizeof(timer1_clock));
+ timer1_clock.cycle = (uint32_t)cpu_state.cycle;
+#endif
+#if FLAG_AVR_GPIO
+ memset(gpio_drive_mask, 0, sizeof(gpio_drive_mask));
+ memset(gpio_drive_value, 0, sizeof(gpio_drive_value));
+ gpio_pixels = 0U;
+#endif
  event_it           = TRUE;
  event_it_enter     = FALSE;
  wd_last            = cpu_state.cycle;
@@ -1828,6 +2154,7 @@ void  cu_avr_reset(void)
  cu_ctr_reset();
  cu_spi_reset(cpu_state.cycle);
  cu_esp_reset_pin(0U, 0U);
+ if (hex_hint_hook) hex_hint_hook(0xFFU, 0U);
  cpu_state.crom_mod = FALSE; /* Initial code ROM state: not modified. */
 }
 
@@ -2641,10 +2968,15 @@ boole cu_avr_crom_ismod(void)
 */
 cu_state_cpu_t* cu_avr_get_state(void)
 {
+#if FLAG_AVR_TIMER1_CLOCK
+ auint t0=timer1_value();
+#else
  auint t0 = WRAP32(cpu_state.cycle - timer1_base); /* Current TCNT1 value */
+#endif
 
  cpu_state.iors[CU_IO_TCNT1H] = (t0 >> 8) & 0xFFU;
  cpu_state.iors[CU_IO_TCNT1L] = (t0     ) & 0xFFU;
+ cu_avr_timer2_sync(); /* TCNT2 and TOV2 as they are now */
 
  return &cpu_state;
 }
@@ -2713,6 +3045,19 @@ void  cu_avr_io_update(void)
          (cpu_state.iors[CU_IO_TCNT1L]     );
  timer1_base = WRAP32(cpu_state.cycle - t0);
  timer1_compare_blocked = FALSE;
+#if FLAG_AVR_TIMER1_CLOCK
+ timer1_clock.count = (uint16_t)t0;
+ timer1_clock.cycle = (uint32_t)cpu_state.cycle;
+ timer1_clock.phase_origin = (uint32_t)cpu_state.cycle;
+ timer1_clock.source = (uint8)(cpu_state.iors[CU_IO_TCCR1B] & 7U);
+ timer1_clock.held = ((cpu_state.iors[CU_IO_GTCCR] & 0x81U) == 0x81U);
+#endif
+#if FLAG_AVR_GPIO
+ gpio_pixels = cpu_state.iors[CU_IO_PORTC] & cpu_state.iors[CU_IO_DDRC];
+#endif
+ timer2_base  = cpu_state.cycle; /* Timer2 goes on from TCNT2 */
+ timer2_tick0 = cpu_state.iors[CU_IO_TCNT2];
+ timer2_ovf   = 0U;
 
  cycle_next_event = WRAP32(cpu_state.cycle + 1U); /* Request HW processing */
  event_it         = TRUE; /* Request interrupt processing */
@@ -2725,6 +3070,39 @@ void cu_avr_timer1_restore_compare_block(boole blocked)
  timer1_compare_blocked = blocked;
  cycle_next_event = WRAP32(cpu_state.cycle + 1U);
 }
+
+#if CU_HW_FEATURES
+void cu_avr_hardware_state(uint32 *phase,uint32 *mask,uint32 *value)
+{
+ *phase=0U;*mask=0U;*value=0U;
+#if FLAG_AVR_TIMER1_CLOCK
+ *phase=((uint32)cpu_state.cycle-timer1_clock.phase_origin)&1023U;
+#endif
+#if FLAG_AVR_GPIO
+ for(auint i=0;i<4U;i++){
+  *mask|=(uint32)gpio_drive_mask[i]<<(i*8U);
+  *value|=(uint32)gpio_drive_value[i]<<(i*8U);
+ }
+#endif
+}
+void cu_avr_hardware_restore(uint32 phase,uint32 mask,uint32 value)
+{
+#if FLAG_AVR_TIMER1_CLOCK
+ timer1_clock.phase_origin=(uint32)cpu_state.cycle-(phase&1023U);
+#else
+ (void)phase;
+#endif
+#if FLAG_AVR_GPIO
+ for(auint i=0;i<4U;i++){
+  gpio_drive_mask[i]=(uint8)(mask>>(i*8U));gpio_drive_value[i]=(uint8)(value>>(i*8U));
+ }
+ gpio_pixels=cpu_state.iors[CU_IO_PORTC]&cpu_state.iors[CU_IO_DDRC];
+#else
+ (void)mask;(void)value;
+#endif
+ cycle_next_event = WRAP32(cpu_state.cycle + 1U);
+}
+#endif
 
 
 

@@ -1,0 +1,114 @@
+name: macOS builds and tests
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Artifact version
+        type: string
+        default: preview
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: preview
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      VERSION: ${{ inputs.version || 'preview' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        id: dependencies
+        run: |
+          brew install sdl2 x264 pkg-config nasm make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          SDK_HASH="$( { brew list --versions x264; clang --version; sw_vers; } | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "helper-sdk=$SDK_HASH" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: helper-cache
+        with:
+          path: _obj_/ffmpeg
+          key: cuex-ffmpeg-macos15-${{ matrix.arch }}-${{ steps.dependencies.outputs.helper-sdk }}-${{ hashFiles('packaging/release/build-ffmpeg.sh', 'packaging/release/tools.lock.json') }}
+      - name: Build recording helper
+        if: steps.helper-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p _obj_/ci-logs
+          bash packaging/release/build-ffmpeg.sh _obj_/ffmpeg 2>&1 | tee _obj_/ci-logs/ffmpeg.log
+      - uses: actions/cache/save@v4
+        if: steps.helper-cache.outputs.cache-hit != 'true'
+        with:
+          path: _obj_/ffmpeg
+          key: ${{ steps.helper-cache.outputs.cache-primary-key }}
+      - name: Build and test native CUEX
+        run: |
+          mkdir -p _obj_/ci-logs
+          export PATH="$PWD/_obj_/ffmpeg/prefix/bin:$PATH"
+          export DATE="0x$(git show -s --format=%cd --date=format:%Y%m%d HEAD)"
+          bash -euo pipefail <<'CUEX_SCRIPT' 2>&1 | tee _obj_/ci-logs/native.log
+            make -j2 TSYS=macos OBD=_obj_/release OUT=_obj_/release/cuzebox FLAG_REMOTE_ROMS_LIBCURL=0 EXTRA_CFLAGS=-DCUEX_DISTRIBUTION=1 VER_DATE="$DATE"
+            python3 tools/source_audit.py
+            python3 tools/test_runtime_paths.py _obj_/release/cuzebox
+            python3 tools/test_headless_api.py _obj_/release/cuzebox
+            python3 tools/test_release_tools.py
+            python3 tools/test_build_dependencies.py
+            make -j2 -f tests/preferences/Makefile TSYS=macos OBD=_obj_/release OUT=_obj_/release/cuzebox FLAG_REMOTE_ROMS_LIBCURL=0 EXTRA_CFLAGS=-DCUEX_DISTRIBUTION=1 VER_DATE="$DATE" preferences-test interrupt-test timer1-test hardware-test storage-test interlace-test screenshot-test cycle-screenshot-test screenshot-tool-test video-messages-test device-input-test
+            python3 tools/test_screenshot_png.py _obj_/release
+            python3 tools/test_video_messages.py _obj_/release
+          CUEX_SCRIPT
+      - name: Create signed app bundle
+        timeout-minutes: 5
+        run: |
+          python3 -u tools/release_package.py build --platform macos --arch '${{ matrix.arch }}' --version "$VERSION" --binary _obj_/release/cuzebox --ffmpeg _obj_/ffmpeg/prefix/bin/ffmpeg --ffprobe _obj_/ffmpeg/prefix/bin/ffprobe 2>&1 | tee _obj_/ci-logs/package.log
+      - name: Test packaged headless recording
+        timeout-minutes: 3
+        run: |
+          python3 -u tools/test_release_package.py --macos dist/*macos*.zip 2>&1 | tee _obj_/ci-logs/package-headless.log
+      - name: Test packaged Cocoa window
+        timeout-minutes: 3
+        run: |
+          python3 -u tools/test_macos_app.py dist/*macos*.zip 2>&1 | tee _obj_/ci-logs/package-cocoa.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuex-macos-${{ matrix.arch }}-unsigned
+          path: dist/
+          if-no-files-found: error
+      - name: Report build failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for p in Path('_obj_/ci-logs').glob('*.log'):
+              text=p.read_text(errors='replace')[-3500:]
+              text=text.replace('%','%25').replace('\r','%0D').replace('\n','%0A')
+              print('::error title='+p.name+'::'+text)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-macos-${{ matrix.arch }}
+          path: |
+            _obj_/ci-logs/
+            _obj_/ffmpeg/build/ffbuild/config.log
+          if-no-files-found: ignore

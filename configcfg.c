@@ -138,6 +138,7 @@ void appcfg_defaults(app_config_t* cfg)
 #else
 	cfg->frame_merge = FALSE;
 #endif
+	cfg->area_weighted_mode = 0U;
 	cfg->interlace_mode = 0U;
 	cfg->interlace_presentation = 0U;
 	cfg->tv_sync_pll = FALSE;
@@ -182,6 +183,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->filter_crt_mode = FILTER_CRT_NONE;
 	cfg->spiram_pages_mode = 0U;
 	cfg->sd_allow_new_files = FALSE;
+	cfg->sd_subfolders = TRUE;
 	/* NORMAL is exactly the original cu_spisd.c hardcoded timing model. */
 	cfg->sd_timing_preset = 4U; /* .UZE HINT; absent/unknown hints resolve to NORMAL. */
 	cfg->sd_init_ms = 500U;
@@ -208,6 +210,7 @@ void appcfg_defaults(app_config_t* cfg)
 	appcfg_copy_str(cfg->video_dump_file, APPCFG_PATH_MAX, "video/CAPTURE001.MP4");
 	cfg->video_dump_autoinc = TRUE;
 	cfg->video_dump_reset_first = FALSE;
+	cfg->video_dump_omit_messages = TRUE;
 	appcfg_copy_str(cfg->gui_theme_name, sizeof(cfg->gui_theme_name), "BOOTLOADER");
 	appcfg_copy_str(cfg->gui_theme_file, sizeof(cfg->gui_theme_file), "themes/bootloader.cfg");
 	appcfg_set_color(cfg->gui_colors[0], 255U, 232U, 196U, 255U);
@@ -225,8 +228,13 @@ void appcfg_defaults(app_config_t* cfg)
 	appcfg_set_color(cfg->gui_colors[12], 98U, 58U, 18U, 255U);
 	appcfg_set_color(cfg->gui_colors[13], 70U, 38U, 10U, 255U);
 	appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, "roms");
+	cfg->rom_browse_path[0] = 0;
 	appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, "screenshots");
 	cfg->screenshot_include_gui = FALSE;
+	cfg->screenshot_bypass_filters = TRUE;
+	cfg->screenshot_x_width = 1440U;
+	cfg->screenshot_y_scale = 5U;
+	cfg->screenshot_sampling = 0U;
 	appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, "savestates");
 	appcfg_copy_str(cfg->controllerdb_path, APPCFG_PATH_MAX, "");
 	cfg->resident_bootloader_enable = TRUE;
@@ -236,7 +244,11 @@ void appcfg_defaults(app_config_t* cfg)
 		cfg->recent_roms[i][0] = 0;
 	}
 	cfg->recent_roms_frozen = FALSE;
+#ifdef CUEX_DISTRIBUTION
+	cfg->api_server = FALSE;
+#else
 	cfg->api_server = TRUE;
+#endif
 	cfg->api_server_port = API_SERVER_DEFAULT_PORT;
 	cfg->cheats_enabled = TRUE;
 	cfg->cheats_autoloadsave = TRUE;
@@ -245,6 +257,7 @@ void appcfg_defaults(app_config_t* cfg)
 		cfg->tap_active_slot[i] = 0U;
 		memset(cfg->tap_slot_vdev[i], 0xFF, sizeof(cfg->tap_slot_vdev[i]));
 	}
+	if (cfg->area_weighted_mode > 2U) cfg->area_weighted_mode = 0U;
 	if (cfg->interlace_mode > 3U) cfg->interlace_mode = 0U;
 	if (cfg->interlace_presentation > 2U) cfg->interlace_presentation = 0U;
 	if (cfg->tv_sync_strength > 100U){ cfg->tv_sync_strength = 100U; }
@@ -316,6 +329,8 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "FrameRateLimiter=%u\n", cfg->frame_rate_limiter ? 1U : 0U);
 	fprintf(f, "FrameMerge=%u\n", cfg->frame_merge ? 1U : 0U);
 	fprintf(f, "# InterlaceMode: 0=ROM hint, 1=off, 2=on, 3=detect; presentation: 0=hint, 1=field, 2=weave\n");
+	fprintf(f, "# AreaWeightedMode: 0=ROM hint (otherwise off), 1=off, 2=on; also keeps full width in the filters\n");
+	fprintf(f, "AreaWeightedMode=%u\n", (unsigned)cfg->area_weighted_mode);
 	fprintf(f, "InterlaceMode=%u\n", (unsigned)cfg->interlace_mode);
 	fprintf(f, "InterlacePresentation=%u\n", (unsigned)cfg->interlace_presentation);
 	fprintf(f, "TvSyncPll=%u\n", cfg->tv_sync_pll ? 1U : 0U);
@@ -358,7 +373,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "# FilterScaleMode: 0=nearest, 1=scale2x, 2=hq2x, 3=xbr2x\n");
 	fprintf(f, "# FilterCrtMode: 0=none, 1=scan25, 2=scan37, 3=scan50, 4=grille,\n");
 	fprintf(f, "#                5=shadowmask, 6=curvature, 9=grille+scanlines, 10=mask+scanlines,\n");
-	fprintf(f, "#                11=bumpmap, 12=lucid, 13=heatwave\n");
+	fprintf(f, "#                11=bumpmap, 12=lucid, 13=heatwave, 14=scan12\n");
 	fprintf(f, "MouseEnable=%u\n", cfg->mouse_enable ? 1U : 0U);
 	fprintf(f, "MouseScale=%u\n", (unsigned)cfg->mouse_scale);
 	fprintf(f, "FilterPreMode=%u\n", (unsigned)cfg->filter_pre_mode);
@@ -368,6 +383,8 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "SpiRamPagesMode=%u\n", (unsigned)cfg->spiram_pages_mode);
 	fprintf(f, "# SdAllowNewFiles: permit trusted emulated SD software to create/resize/rename/delete host files and folders\n");
 	fprintf(f, "SdAllowNewFiles=%u\n", cfg->sd_allow_new_files ? 1U : 0U);
+	fprintf(f, "# SdSubfolders: 0 leaves subfolders off the SD card, so huge folder trees load faster (ignored with SdAllowNewFiles=1)\n");
+	fprintf(f, "SdSubfolders=%u\n", cfg->sd_subfolders ? 1U : 0U);
 	fprintf(f, "# SD timing model: 0=custom, 1=slow, 2=normal (original CUzeBox constants), 3=fast\n");
 	fprintf(f, "# SdTimingPreset: 0=CUSTOM, 1=SLOW, 2=NORMAL, 3=FAST, 4=.UZE HINT\n");
 	fprintf(f, "SdTimingPreset=%u\n", (unsigned)cfg->sd_timing_preset);
@@ -402,7 +419,8 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "RemoteRomsHost=%s\n", cfg->remote_roms_host);
 	fprintf(f, "VideoDumpFile=%s\n", cfg->video_dump_file);
 	fprintf(f, "VideoDumpAutoInc=%u\n", (unsigned)(cfg->video_dump_autoinc ? 1U : 0U));
-	fprintf(f, "VideoDumpResetFirst=%u\n\n", (unsigned)(cfg->video_dump_reset_first ? 1U : 0U));
+	fprintf(f, "VideoDumpResetFirst=%u\n", (unsigned)(cfg->video_dump_reset_first ? 1U : 0U));
+	fprintf(f, "VideoDumpOmitMessages=%u\n\n", (unsigned)(cfg->video_dump_omit_messages ? 1U : 0U));
 
 	fprintf(f, "# Bootloader / flash persistence\n");
 	fprintf(f, "# ResidentBootloader: retain Bootloader 5 for UZE loads (default on); HEX replaces flash.\n");
@@ -431,9 +449,13 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "\n");
 
 	fprintf(f, "# Paths\n");
+	fprintf(f, "# RomPath: ROM library, also receives downloads. RomBrowsePath: last folder a ROM was loaded from\n");
 	fprintf(f, "RomPath=%s\n", cfg->rom_path);
+	fprintf(f, "RomBrowsePath=%s\n", cfg->rom_browse_path);
 	fprintf(f, "ScreenshotPath=%s\n", cfg->screenshot_path);
 	fprintf(f, "ScreenshotIncludeGui=%u\n", cfg->screenshot_include_gui ? 1U : 0U);
+	fprintf(f, "ScreenshotBypassFilters=%u\n", cfg->screenshot_bypass_filters ? 1U : 0U);
+	fprintf(f, "ScreenshotXWidth=%u\nScreenshotYScale=%u\nScreenshotSampling=%u\n", (unsigned)cfg->screenshot_x_width, (unsigned)cfg->screenshot_y_scale, (unsigned)cfg->screenshot_sampling);
 	fprintf(f, "SavePath=%s\n", cfg->save_path);
 	fprintf(f, "ControllerDbPath=%s\n\n", cfg->controllerdb_path);
 
@@ -445,7 +467,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "\n");
 
 	fprintf(f, "# API server\n");
-	fprintf(f, "# ApiServer is temporary default-on for development. Change to 0 before release.\n");
+	fprintf(f, "# ApiServer controls localhost API/web tools; distribution builds default off.\n");
 	fprintf(f, "ApiServer=%u\n", cfg->api_server ? 1U : 0U);
 	fprintf(f, "ApiServerPort=%u\n\n", (unsigned)cfg->api_server_port);
 
@@ -567,6 +589,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->frame_rate_limiter = appcfg_parse_bool(val, cfg->frame_rate_limiter);
 		}else if (strcmp(key, "FrameMerge") == 0){
 			cfg->frame_merge = appcfg_parse_bool(val, cfg->frame_merge);
+		}else if (strcmp(key, "AreaWeightedMode") == 0){
+			cfg->area_weighted_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "InterlaceMode") == 0){
 			cfg->interlace_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "InterlacePresentation") == 0){
@@ -621,6 +645,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->filter_crt_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "SpiRamPagesMode") == 0){
 			cfg->spiram_pages_mode = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "SdSubfolders") == 0){
+			cfg->sd_subfolders = appcfg_parse_bool(val, cfg->sd_subfolders);
 		}else if (strcmp(key, "SdAllowNewFiles") == 0){
 			cfg->sd_allow_new_files = appcfg_parse_bool(val, cfg->sd_allow_new_files);
 		}else if (strcmp(key, "SdTimingPreset") == 0){
@@ -684,14 +710,26 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->video_dump_autoinc = appcfg_parse_bool(val, cfg->video_dump_autoinc);
 		}else if (strcmp(key, "VideoDumpResetFirst") == 0){
 			cfg->video_dump_reset_first = appcfg_parse_bool(val, cfg->video_dump_reset_first);
+		}else if (strcmp(key, "VideoDumpOmitMessages") == 0){
+			cfg->video_dump_omit_messages = appcfg_parse_bool(val, cfg->video_dump_omit_messages);
 		}else if (strcmp(key, "GuiTitleHeight") == 0){
 			/* Ignored: title height is compile-time fixed. */
 		}else if (strcmp(key, "RomPath") == 0){
 			appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, val);
+		}else if (strcmp(key, "RomBrowsePath") == 0){
+			appcfg_copy_str(cfg->rom_browse_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ScreenshotPath") == 0){
 			appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ScreenshotIncludeGui") == 0){
 			cfg->screenshot_include_gui = appcfg_parse_bool(val, cfg->screenshot_include_gui);
+		}else if (strcmp(key, "ScreenshotBypassFilters") == 0){
+			cfg->screenshot_bypass_filters = appcfg_parse_bool(val, cfg->screenshot_bypass_filters);
+		}else if (strcmp(key, "ScreenshotXWidth") == 0){
+			cfg->screenshot_x_width = (auint)strtoul(val,NULL,10);
+		}else if (strcmp(key, "ScreenshotYScale") == 0){
+			cfg->screenshot_y_scale = (auint)strtoul(val,NULL,10);
+		}else if (strcmp(key, "ScreenshotSampling") == 0){
+			cfg->screenshot_sampling = (auint)strtoul(val,NULL,10);
 		}else if (strcmp(key, "SavePath") == 0){
 			appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ControllerDbPath") == 0){
@@ -836,7 +874,7 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if (cfg->filter_pre_mode > FILTER_PRE_BLACK_WHITE){ cfg->filter_pre_mode = FILTER_PRE_NONE; }
 	if (cfg->filter_scale_mode > FILTER_SCALE_XBR2X){ cfg->filter_scale_mode = FILTER_SCALE_NONE; }
 	if ((cfg->filter_crt_mode == 7U) || (cfg->filter_crt_mode == 8U)){ cfg->filter_crt_mode = FILTER_CRT_NONE; }
-	if (cfg->filter_crt_mode > FILTER_CRT_HEATWAVE){ cfg->filter_crt_mode = FILTER_CRT_NONE; }
+	if (cfg->filter_crt_mode > FILTER_CRT_MODE_MAX){ cfg->filter_crt_mode = FILTER_CRT_NONE; }
 	if (cfg->audio_output_rate > AUDIO_OUTRATE_96000){ cfg->audio_output_rate = AUDIO_OUTRATE_48000; }
 	if (cfg->audio_latency > AUDIO_LATENCY_SAFE){ cfg->audio_latency = AUDIO_LATENCY_NORMAL; }
 	if (cfg->audio_resampler > AUDIO_RESAMPLER_CUBIC){ cfg->audio_resampler = AUDIO_RESAMPLER_LINEAR; }
@@ -858,6 +896,7 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if (cfg->netplay_rom_sync_mode > NETPLAY_ROM_SYNC_ALWAYS){ cfg->netplay_rom_sync_mode = NETPLAY_ROM_SYNC_MISMATCH; }
 	if (cfg->netplay_rom_tcp_port > 65535U){ cfg->netplay_rom_tcp_port = 0U; }
 	if (cfg->netplay_rom_max_size == 0U){ cfg->netplay_rom_max_size = 4U * 1024U * 1024U; }
+	if (cfg->area_weighted_mode > 2U) cfg->area_weighted_mode = 0U;
 	if (cfg->interlace_mode > 3U) cfg->interlace_mode = 0U;
 	if (cfg->interlace_presentation > 2U) cfg->interlace_presentation = 0U;
 	if (cfg->tv_sync_strength > 100U){ cfg->tv_sync_strength = 100U; }
@@ -869,6 +908,9 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if (cfg->netplay_relay_host[0] == 0){ appcfg_copy_str(cfg->netplay_relay_host, APPCFG_PATH_MAX, "uzenet.us"); }
 	if (cfg->remote_roms_host[0] == 0){ appcfg_copy_str(cfg->remote_roms_host, APPCFG_PATH_MAX, "uzenet.us"); }
 	if (cfg->screenshot_path[0] == 0){ appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, "screenshots"); }
+	if(cfg->screenshot_x_width<1U||cfg->screenshot_x_width>2880U)cfg->screenshot_x_width=1440U;
+	if(cfg->screenshot_y_scale<1U||cfg->screenshot_y_scale>10U)cfg->screenshot_y_scale=5U;
+	if(cfg->screenshot_sampling>2U)cfg->screenshot_sampling=0U;
 	if (cfg->save_path[0] == 0){ appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, "savestates"); }
 	if (cfg->log_verbosity > CU_LOG_TRACE){ cfg->log_verbosity = CU_LOG_INFO; }
 	if (cfg->resident_bootloader_file[0] == 0){ appcfg_copy_str(cfg->resident_bootloader_file, APPCFG_PATH_MAX, "Bootloader.hex"); }

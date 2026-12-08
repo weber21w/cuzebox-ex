@@ -778,8 +778,8 @@ void  ginput_sendevent(SDL_Event const* ev)
   sint32 mdx = ev->motion.xrel;
   sint32 mdy = ev->motion.yrel;
   uint8 msc = cu_mouse_get_scale();
-  ginput_host_mouse_dx += (mdx >> msc);
-  ginput_host_mouse_dy += (mdy >> msc);
+  ginput_host_mouse_dx += mdx; /* Scaled when consumed */
+  ginput_host_mouse_dy += mdy;
   ginput_host_mouse_buttons = ev->motion.state;
 
   if (cu_mouse_get_enabled()){ /* legacy direct SNES mouse path */
@@ -955,10 +955,15 @@ void ginput_host_get_mouse_buttons(auint* buttons)
 
 void ginput_host_consume_mouse_delta(sint32* dx, sint32* dy)
 {
- if (dx != NULL){ *dx = ginput_host_mouse_dx; }
- if (dy != NULL){ *dy = ginput_host_mouse_dy; }
- ginput_host_mouse_dx = 0;
- ginput_host_mouse_dy = 0;
+ /* Keep the remainder: shifting each event lost slow motion to the right and
+ ** down, but not to the left and up, so the pointer drifted. */
+ sint32 div = (sint32)1 << (cu_mouse_get_scale() & 7U);
+ sint32 sx = ginput_host_mouse_dx / div;
+ sint32 sy = ginput_host_mouse_dy / div;
+ if (dx != NULL){ *dx = sx; }
+ if (dy != NULL){ *dy = sy; }
+ ginput_host_mouse_dx -= sx * div;
+ ginput_host_mouse_dy -= sy * div;
 }
 
 /*

@@ -510,6 +510,10 @@ mul_tail_fmul:
 
   case 0x39U: /* OUT */
    tmp = cpu_state.iors[arg2];
+   if (arg1 == CU_IO_PINC){ /* Match the pixel cycle used by OUT PORTC. */
+    cu_avr_write_io(arg1, tmp);
+    goto cy1_tail;
+   }
    goto out_tail;
 
   case 0x3AU: /* ADIW */
@@ -541,7 +545,8 @@ adiw_tail:
    goto cy2_tail;
 
   case 0x3CU: /* CBI */
-   tmp   = cu_avr_read_io(arg1) & (~arg2);
+   /* PINx and W1C flags receive only the selected zero: no side effect. */
+   tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? 0U : (cu_avr_read_io(arg1) & (~arg2));
    goto oub_tail;
 
   case 0x3DU: /* SBIC */
@@ -551,7 +556,8 @@ adiw_tail:
    goto skip_tail;
 
   case 0x3EU: /* SBI */
-   tmp   = cu_avr_read_io(arg1) | ( arg2);
+   /* Toggle/clear only the selected PINx/W1C bit (ATmega644 section 6.4). */
+   tmp   = (CU_IO_IS_PIN(arg1) || arg1 == CU_IO_TIFR1) ? arg2 : (cu_avr_read_io(arg1) | ( arg2));
 oub_tail:
    UPDATE_HARDWARE;
 out_tail:
@@ -640,8 +646,7 @@ skip_tail:
   case 0x49U: /* PIXEL */
    /* Note: Normally should execute after UPDATE_HARDWARE, here it doesn't
    ** matter (just shifts visual output one cycle left) */
-   cpu_state.iors[CU_IO_PORTC] = cpu_state.iors[arg2] &
-                                 cpu_state.iors[CU_IO_DDRC];
+   CU_AVR_PIXEL_WRITE(cpu_state.iors[arg2]);
    goto cy1_tail;
 
   default:

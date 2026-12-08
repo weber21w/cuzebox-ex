@@ -135,6 +135,7 @@ Configured by `FilterCrtMode`.
 Available modes:
 
 - `0` = none
+- `14` = scanlines 12.5% (listed first in the menu, after NONE)
 - `1` = scanlines 25%
 - `2` = scanlines 37%
 - `3` = scanlines 50%
@@ -285,3 +286,43 @@ presentation only after a stable alternating field signal is found. Existing
 ON settings retain the same signal-validation requirement; DETECT is an explicit
 name for that automatic behavior, not a forced odd/even guess. OFF and unhinted
 HINT retain the normal decoder without interlace monitoring.
+
+## Area-weighted sampling
+
+CONFIG > VIDEO has a **SAMPLING** dropdown with **.UZE HINT**, **NEAREST**,
+and **AREA-WEIGHTED** choices for the staged render path. It blends source cycles by their coverage of each output pixel,
+reducing uneven strokes in narrow-pixel text modes. It costs additional CPU
+work only when enabled; the default nearest-cycle pixel loop is unchanged.
+Classic paths retain their existing filters; Potato always uses nearest sampling.
+The video window is enlarged and scrolls on smaller displays.
+
+By default, sampling is off unless requested by a ROM. Choosing NEAREST or AREA-WEIGHTED
+sets a persistent override. **.UZE HINT** restores ROM selection.
+`AreaWeightedMode` in config.cfg is 0 for ROM hint (otherwise off), 1 for forced
+off, or 2 for forced on. Changing the setting takes effect immediately and
+invalidates previous-frame blending. Loading HEX does not inherit a UZE hint.
+
+The `.uze` video byte at offset `0x19C` reserves bit 2 (`0x04`) for area sampling:
+clear means off, set means on. Bits 0 and 1 retain their interlace meanings;
+other bits must be preserved. This defines the future packrom property
+`areaweight=0` or `areaweight=1`; packrom support is not implemented here.
+Older zero-filled headers remain off. Program hints never replace saved user
+preferences.
+
+### Full width in the filters
+
+The same selection marks a hi-res game for the display filters. The filters
+normally take every other pixel of each 640-pixel line, 320 across, and the 2x
+scalers double them back: right for pixel art, but a mode 80 text dot is about
+1.3 pixels wide, so whole dots are dropped and letters lose strokes. With area
+sampling on, a pre-filter or CRT effect takes all 640 pixels, each line is
+drawn twice to the height the CRT effects expect, and the 2x scalers (Scale2x,
+HQ2x, xBR2x) are skipped. The CRT effects run on the same 620x456 image as
+before; the capture and any pre-filter cover twice the pixels. The small (1x)
+window and the unfiltered display are unchanged.
+
+The API exposes `area_weighted` and `area_weighted_mode` in `EMU_STATUS`.
+`EMU_SET area_weighted 0|1` forces off/on; `EMU_SET area_weighted_mode 0`
+restores ROM hints. The sampling algorithm is adapted from uze6666's PR #11.
+
+HEX programs can also request these settings using [.hex hints](hex-hints.md).

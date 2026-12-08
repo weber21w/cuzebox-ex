@@ -1,5 +1,7 @@
 # ESP8266 Emulation
 
+For UNTool flashing and recovery, see [ESP8266 ROM loader and virtual flash](esp-rom-loader.md).
+
 The ESP8266 emulation layer is one of the most important parts of CUzeBox for networked Uzebox development.
 
 It serves two jobs at once:
@@ -10,6 +12,23 @@ It serves two jobs at once:
 This page documents the current model, the major code paths, the intended workflows, and the limits that matter during development.
 
 ## Scope
+
+The standard build enables `FLAG_ESP_AT_HARDWARE_TIMING=1`. For the modern
+ESP-AT profile, measured UART divider timing, command readiness and internal
+reply pauses are replayed from 1,096 observations across 80 command/baud/sleep
+cases on firmware `805b233a`. Command bytes still serialize at the selected
+baud before dispatch; host socket completion remains required. Measured echo-enabled cases include 9600 baud (AT, UART query and invalid
+command, modes 0/3), plus 57600 baud (AT, modes 0/3; UART query, mode 0).
+Other combinations use the existing timing behavior. Set the flag to `0` explicitly
+to build without the empirical timing data.
+
+The measurements cover modem-sleep modes 0, 1 and 3, not CPU light sleep.
+Observed sample ranges are not guaranteed latency bounds. In particular,
+Windows TCP refusal can still take longer than the physical module; replay
+does not invent a connection result before the host reports one. Exact AT
+response fixes and the portable UzeNet protocol implementation apply with
+either timing setting. The standard Timer1 and GPIO models are documented in
+[AVR hardware build options](avr-hardware-options.md).
 
 In CUzeBox, "ESP8266 emulation" means the virtual module available through the `ESP MODULE` serial route.
 
@@ -437,6 +456,13 @@ CUzeBox can expose two ESP8266 AT-command personalities from **Devices -> ESP Fi
 - `ESP-AT 2.3.0.0` is the default for new configurations and targets the current Espressif ESP8266 ESP-AT command surface.
 
 The 2.3 personality is not just a different `AT+GMR` string. It enables the modern command syntax and state model, including five simultaneous link IDs (`0` through `4`), passive receive commands, extended Wi-Fi state, modern SSL controls, IPv6-aware TCP/UDP operation, persistent transparent links, and the stock ESP8266 MQTT command family.
+
+### Custom Uzenet firmware
+
+The optional **UZENET UART V4** profile adds the custom firmware's PA7 entry,
+binary UART protocol and portable endpoint services. See
+[Uzenet firmware emulation](uzenet-firmware.md) for setup, build dependencies,
+tests and current network validation limits.
 
 ### TLS
 

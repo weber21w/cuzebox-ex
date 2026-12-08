@@ -58,9 +58,28 @@ and build with `FLAG_NOGAMEFILE=0`. For a filesystem-free embedded game,
 
 - Included: MicroUI, virtual keyboard, controllers, audio, pause/frame advance,
   save states, EEPROM/flash saves and the virtual SD filesystem.
-- Excluded: native API/web server, source debugger and traces, ESP/networking,
+- Excluded: native API/web server, source debugger and traces, full ESP/AT emulation,
   netplay, Remote ROMs, display filters and native video/input capture/replay.
 - Whisper console logging defaults off; override `FLAG_PRINTF_WHISPER` if needed.
+
+## UzeNet browser integration
+
+The browser build includes the portable UART-v4 UzeNet endpoint from
+`third_party/uzenet`, shared with the native firmware adapter. It models PA7
+entry/acknowledgement, flow control and AVR UART divider timing. The limited
+provisioned-link bootstrap accepts `+++`, `AT`, `AT+UART_CUR` at 9600, 57600 or
+115200 baud (8N1), and `AT+CIPSEND`; other AT commands return ERROR.
+
+The standalone page runs ROMs locally. Online matches require a hosting page
+and authenticated WebSocket-to-Room relay, such as the integration in
+[UzeNet](https://github.com/weber21w/uzenet-main). The host connects the exported
+functions and Module callbacks in `browser_endpoint.c` and `browser_uart.inc`
+to that relay. Browser networking cannot use native UDP hole punching.
+Wi-Fi provisioning and flashing remain native features.
+
+The bundled Bootloader 5.0.13 includes the SD/chainload fixes used by the browser
+build. Its matching source is in `third_party/bootloader5`; root `Bootloader.hex`
+and `bootloader_builtin.h` are generated release artifacts.
 
 User files live under `/user` and synchronize to IndexedDB. This includes
 preferences, uploaded ROMs, profiles and saves. Pending preference and device

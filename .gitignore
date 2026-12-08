@@ -1,5 +1,7 @@
 # Build outputs (generated source headers are intentionally retained).
 /_obj_/
+/build/
+/dist/
 /cuzebox
 /cuzebox.exe
 /cuzebox.js
@@ -63,3 +65,10 @@ __pycache__/
 /.idea/
 /.DS_Store
 /Thumbs.db
+
+/uzenet-profiles.bin
+/uzenet-profiles.bin.tmp
+
+# Simulated ESP flash may contain provisioned private credentials.
+esp-flash.bin
+*.esp-flash.bin

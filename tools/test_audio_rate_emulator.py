@@ -38,7 +38,7 @@ def run(exe,work,rom,frames=12):
     cfg=work/'config.cfg';cfg.write_text('ResidentBootloader=0\nSerialRoute="0"\nEspEmulationModel="0"\n')
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     with (work/'emulator.log').open('w') as log:
-        proc=subprocess.Popen([str(exe),'--headless','--unthrottled','--paused','--api-port',str(port),str(rom)],cwd=work,stdout=log,stderr=log,env=dict(os.environ,SDL_VIDEODRIVER='dummy',SDL_AUDIODRIVER='dummy'))
+        proc=subprocess.Popen([str(exe),'--headless','--unthrottled','--paused','--config',str(cfg),'--api-port',str(port),str(rom)],cwd=work,stdout=log,stderr=log,env=dict(os.environ,SDL_VIDEODRIVER='dummy',SDL_AUDIODRIVER='dummy'))
         api=CUzeBoxApi(port=port)
         try:
             api.wait_ready(20)

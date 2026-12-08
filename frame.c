@@ -33,6 +33,11 @@
 #include "textgui.h"
 #include "renderpath.h"
 #include "cu_esp.h"
+#include "cu_ufile.h"
+#ifdef ENABLE_VCAP
+#include "avconv.h"
+#include "mainui.h"
+#endif
 
 
 
@@ -77,6 +82,16 @@ static uint8  frame_iof[256U];
 static auint  frame_raw_xmap[ROW_PIXELS];
 static boole  frame_raw_xmap_init = FALSE;
 
+/* Area-weighted map for the staged path: a target pixel covers
+** ROW_ACTIVE_CYCLES / ROW_PIXELS (2.31) cycles, so up to RAW_TAPS of them,
+** each weighted by the share of it covered (weights sum to 256). Nearest-
+** cycle sampling made a 3-cycle Uzebox pixel 1 or 2 target pixels wide
+** depending on its position: uneven strokes in 80-column text. */
+#define RAW_TAPS 4U
+static auint  frame_blend_x0[ROW_PIXELS];
+static auint  frame_blend_w[ROW_PIXELS][RAW_TAPS];
+static boole  frame_blend_init = FALSE;
+
 /* Frame counter to time memory access logic */
 static auint  frame_ctr = 0U;
 
@@ -89,6 +104,131 @@ static auint  frame_break_addr = 0U;
 
 /* Previous state of frame merging */
 static boole  frame_pmerge = FALSE;
+
+/* Three palette-index banks retain completed fields while a partial frame is
+** being rendered. About 950 KiB; collection is memcpy per visible scanline,
+** never an additional operation in the per-cycle CPU macros. */
+static uint8 frame_shot_rows[3][RPULSE_NO*ROW_ACTIVE_CYCLES];
+static uint8 frame_shot_seen[3][RPULSE_NO];
+static auint frame_shot_front[2]={0U,1U},frame_shot_work=2U;
+static boole frame_shot_valid[2],frame_shot_interlaced;
+
+void frame_capture_reset(void)
+{
+ memset(frame_shot_seen,0,sizeof(frame_shot_seen));
+ frame_shot_valid[0]=frame_shot_valid[1]=FALSE;
+ frame_shot_interlaced=FALSE;
+}
+
+static void frame_capture_row(cu_row_t const* row)
+{
+ auint y=row->pno-RPULSE_START;
+ if(y>=RPULSE_NO)return;
+ memcpy(frame_shot_rows[frame_shot_work]+y*ROW_ACTIVE_CYCLES,
+        row->pixels+ROW_BEGINCY,ROW_ACTIVE_CYCLES);
+ frame_shot_seen[frame_shot_work][y]=1U;
+}
+
+static void frame_capture_commit(boole interlaced,auint parity)
+{
+ auint old;
+ parity=interlaced?(parity&1U):0U;
+ if(interlaced!=frame_shot_interlaced)frame_shot_valid[0]=frame_shot_valid[1]=FALSE;
+ old=frame_shot_front[parity];frame_shot_front[parity]=frame_shot_work;frame_shot_work=old;
+ frame_shot_valid[parity]=TRUE;frame_shot_interlaced=interlaced;
+ if(!interlaced)frame_shot_valid[1]=FALSE;
+ memset(frame_shot_seen[frame_shot_work],0,RPULSE_NO);
+}
+
+void frame_capture_geometry(auint* first_row,auint* count,boole* valid,boole* interlaced)
+{
+ auint first=RPULSE_NO,last=0U,p,y;
+ for(p=0U;p<2U;p++)if(frame_shot_valid[p]){
+  auint bank=frame_shot_front[p];
+  for(y=0U;y<RPULSE_NO;y++)if(frame_shot_seen[bank][y]){
+   if(y<first)first=y;
+   if(y>last)last=y;
+  }
+ }
+ *valid=first!=RPULSE_NO;
+ if(!*valid){first=0U;last=RPULSE_NO-1U;}
+ *first_row=RPULSE_START+first;*count=last-first+1U;*interlaced=frame_shot_interlaced;
+}
+
+/* Box and linear filters operate on RGB channel values, before rotation. */
+static uint32 frame_shot_sample(uint8 const* src,auint x,auint w,auint sampling,
+                               uint32 const* pal,guicore_pixfmt_t const* fmt)
+{
+ auint shifts[3]={fmt->rsh,fmt->gsh,fmt->bsh},c;uint32 result=pal[0]&
+     ~((0xFFU<<fmt->rsh)|(0xFFU<<fmt->gsh)|(0xFFU<<fmt->bsh));
+ if(!src)return pal[0];
+ if(!sampling||w==ROW_ACTIVE_CYCLES)return pal[src[x*ROW_ACTIVE_CYCLES/w]];
+ for(c=0U;c<3U;c++){
+  auint sum=0U,den;
+  if(sampling==1U){
+   auint begin=x*ROW_ACTIVE_CYCLES,end=begin+ROW_ACTIVE_CYCLES,i=begin/w;
+   while(i*w<end){
+    auint lo=begin>i*w?begin:i*w,hi=end<(i+1U)*w?end:(i+1U)*w;
+    sum+=((pal[src[i]]>>shifts[c])&255U)*(hi-lo);i++;
+   }
+   den=ROW_ACTIVE_CYCLES;
+  }else{
+   int pos=(int)((2U*x+1U)*ROW_ACTIVE_CYCLES)-(int)w;
+   auint i,t;den=2U*w;
+   if(pos<0)pos=0;
+   if((auint)pos>(ROW_ACTIVE_CYCLES-1U)*den)pos=(int)((ROW_ACTIVE_CYCLES-1U)*den);
+   i=(auint)pos/den;t=(auint)pos%den;
+   sum=((pal[src[i]]>>shifts[c])&255U)*(den-t);
+   if(t)sum+=((pal[src[i+1U]]>>shifts[c])&255U)*t;
+  }
+  result|=((sum+den/2U)/den)<<shifts[c];
+ }
+ return result;
+}
+
+boole frame_capture_cycle_pixels_ex(uint32** pixels,auint* width,auint* height,auint w,auint y_scale,auint sampling)
+{
+ auint first,rows,x,y,h,flags=guicore_get_jamma(),rot=0U,previous=~0U;
+ boole valid,interlaced;uint32* out;uint32 row[2880];
+ uint32 const* pal=guicore_getpalette();guicore_pixfmt_t fmt;
+ if(!pixels||!width||!height)return FALSE;
+ *pixels=NULL;*width=*height=0U;
+ if(w<1U||w>2880U||y_scale<1U||y_scale>10U||sampling>2U)return FALSE;
+ frame_capture_geometry(&first,&rows,&valid,&interlaced);first-=RPULSE_START;
+ guicore_getpixfmt(&fmt);h=rows*y_scale;
+ if(flags&JAMMA_ROTATE_90)rot=1U;
+ else if(flags&JAMMA_ROTATE_180)rot=2U;
+ else if(flags&JAMMA_ROTATE_270)rot=3U;
+ *width=(rot&1U)?h:w;*height=(rot&1U)?w:h;
+ out=(uint32*)malloc((size_t)w*h*sizeof(*out));if(!out)return FALSE;
+ for(y=0U;y<h;y++){
+  /* Woven source rows are half a progressive scanline high. Nearest-neighbor
+  ** Y/2 scaling retains the same field aspect. */
+  auint line=(y*(interlaced?2U:1U))/y_scale,parity=interlaced?(line&1U):0U;
+  auint source=first+(interlaced?line/2U:line);
+  if(!frame_shot_valid[parity])parity^=1U;
+  auint bank=frame_shot_front[parity];
+  if(line!=previous){
+   uint8 const* src=(valid&&frame_shot_valid[parity]&&frame_shot_seen[bank][source])?
+       frame_shot_rows[bank]+source*ROW_ACTIVE_CYCLES:NULL;
+   for(x=0U;x<w;x++)row[x]=frame_shot_sample(src,x,w,sampling,pal,&fmt);
+   previous=line;
+  }
+  for(x=0U;x<w;x++){
+   auint dx=x,dy=y;
+   if(rot==1U){dx=h-1U-y;dy=x;}
+   else if(rot==2U){dx=w-1U-x;dy=h-1U-y;}
+   else if(rot==3U){dx=y;dy=w-1U-x;}
+   if(flags&JAMMA_FLIP_H)dx=*width-1U-dx;
+   if(flags&JAMMA_FLIP_V)dy=*height-1U-dy;
+   out[dy*(*width)+dx]=row[x];
+  }
+ }
+ *pixels=out;return TRUE;
+}
+
+boole frame_capture_cycle_pixels(uint32** pixels,auint* width,auint* height)
+{return frame_capture_cycle_pixels_ex(pixels,width,height,1440U,5U,0U);}
 
 void frame_invalidate_merge(void) { frame_pmerge = FALSE; guicore_reset_fields(); }
 
@@ -171,6 +311,66 @@ static void frame_init_raw_xmap(void)
  frame_raw_xmap_init = TRUE;
 }
 
+static void frame_init_blend_map(void)
+{
+ auint dp;
+ auint t;
+ auint beg;   /* Target pixel's span, in units of 1 / ROW_PIXELS cycle */
+ auint end;
+ auint c0;
+ auint lo;
+ auint hi;
+ auint sum;
+ if (frame_blend_init){ return; }
+ for (dp = 0U; dp < ROW_PIXELS; dp ++){
+  beg = dp * ROW_ACTIVE_CYCLES;
+  end = beg + ROW_ACTIVE_CYCLES;
+  c0  = beg / ROW_PIXELS;
+  frame_blend_x0[dp] = c0;
+  sum = 0U;
+  for (t = 0U; t < RAW_TAPS; t ++){
+   lo = (c0 + t) * ROW_PIXELS;
+   hi = lo + ROW_PIXELS;
+   if (lo < beg){ lo = beg; }
+   if (hi > end){ hi = end; }
+   frame_blend_w[dp][t] = (hi > lo) ?
+       ((((hi - lo) * 256U) + (ROW_ACTIVE_CYCLES >> 1)) / ROW_ACTIVE_CYCLES) : 0U;
+   sum += frame_blend_w[dp][t];
+  }
+  /* Rounding: the largest weight absorbs the difference, so sum is 256 */
+  for (t = 1U, lo = 0U; t < RAW_TAPS; t ++){
+   if (frame_blend_w[dp][t] > frame_blend_w[dp][lo]){ lo = t; }
+  }
+  frame_blend_w[dp][lo] = frame_blend_w[dp][lo] + 256U - sum;
+  /* Never read past the active window: a zero-weight tap stays in it */
+  for (t = 0U; t < RAW_TAPS; t ++){
+   if ((c0 + t) >= ROW_ACTIVE_CYCLES){ frame_blend_w[dp][t] = 0U; }
+  }
+ }
+ frame_blend_init = TRUE;
+}
+
+/* One target pixel from the cycles it covers. src is the first cycle of the
+** active window. Channels are blended in two 16-bit lanes each (weights sum
+** to 256, so 255 * 256 fits). */
+static uint32 frame_blend_px(uint8 const* src, auint dp, uint32 const* pal)
+{
+ auint  x0 = frame_blend_x0[dp];
+ auint  t;
+ auint  w;
+ uint32 c;
+ uint32 rb = 0U;
+ uint32 ga = 0U;
+ for (t = 0U; t < RAW_TAPS; t ++){
+  w = frame_blend_w[dp][t];
+  if (w == 0U){ continue; }
+  c = pal[src[x0 + t]];
+  rb += ( c        & 0x00FF00FFU) * w;
+  ga += ((c >> 8U) & 0x00FF00FFU) * w;
+ }
+ return ((rb >> 8U) & 0x00FF00FFU) | (ga & 0xFF00FF00U);
+}
+
 static auint frame_get_render_path(void)
 {
  auint mode = guicore_get_render_path();
@@ -185,9 +385,24 @@ static boole frame_use_classic_render(void)
  return RENDER_PATH_IS_CLASSIC(frame_get_render_path());
 }
 
+static boole frame_area_weighted;
+void frame_set_area_weighted(boole enabled)
+{
+ if (frame_area_weighted == enabled) return;
+ frame_area_weighted = enabled;
+ frame_invalidate_merge();
+}
+
+/* Area sampling is optional; Potato retains nearest-cycle sampling. */
+static boole frame_use_blend(void)
+{
+ return frame_area_weighted && RENDER_PATH_IS_STAGED(frame_get_render_path());
+}
+
 /*
-** Renders a line by explicitly sampling the active video window in the
-** cycle domain without applying any built-in blur / shrink filter.
+** Renders a line from the active video window in the cycle domain: in the
+** staged path each target pixel blends the cycles it covers, by area; in
+** Potato it takes the nearest cycle.
 ** dest is the target line to fill; len is in target pixels.
 */
 static void frame_line32_raw(uint32* dest,
@@ -197,6 +412,13 @@ static void frame_line32_raw(uint32* dest,
  auint dp;
  auint sp;
 
+ if (frame_use_blend()){
+  frame_init_blend_map();
+  for (dp = 0U; dp < len; dp ++){
+   dest[dp] = frame_blend_px(src + off, dp, pal);
+  }
+  return;
+ }
  frame_init_raw_xmap();
  for (dp = 0U; dp < len; dp ++){
   sp = off + frame_raw_xmap[dp];
@@ -253,6 +475,17 @@ static void frame_line32_copy_raw(uint32* dest,
  uint32 c0;
  uint32 c1;
 
+ if (frame_use_blend()){
+  frame_init_blend_map();
+  for (dp = 0U; dp < len; dp ++){
+   c0 = frame_blend_px(src + off, dp, pal);
+   c1 = frame_blend_px(dsu, dp, pal);
+   dest[dp] = (((c0 & 0xFEFEFEFEU) >> 1) +
+               ((c1 & 0xFEFEFEFEU) >> 1));
+  }
+  memcpy(dsu, src + off, ROW_ACTIVE_CYCLES);
+  return;
+ }
  frame_init_raw_xmap();
  for (dp = 0U; dp < len; dp ++){
   sp = frame_raw_xmap[dp];
@@ -507,6 +740,7 @@ auint frame_run(boole drop, boole merge)
   if ((ret & CU_GET_ROW) != 0U){
 
    erowd = cu_avr_get_row();
+   frame_capture_row(erowd);
    tv_offset = cu_avr_get_tv_sync_offset();
    frame_audio[row] = (uint8)(erowd->sample);
    if ( ((erowd->pno) >=  (RPULSE_START            )) &&
@@ -740,11 +974,23 @@ auint frame_run(boole drop, boole merge)
 
  /* Add text GUI elements */
 
+#ifdef ENABLE_VCAP
+ if(!drop&&mainui_get_video_dump_active()){ avconv_stage_clean_frame(); }
+#endif
  if (!guicore_is_headless()){ textgui_draw(drop || gonly, drop); }
  if(!field_complete) guicore_reset_fields();
  if(field_complete && !drop){
   boole interlaced=cu_avr_interlace_field(&field_parity);
   guicore_commit_field(interlaced, field_parity);
+ }
+ if(field_complete){
+  boole interlaced=cu_avr_interlace_field(&field_parity);
+  frame_capture_commit(interlaced,field_parity);
+ }else if(!frame_breakpoint_hit(FALSE,NULL)){
+  /* Like the on-screen renderer, retain bounded output from imperfect-sync
+  ** programs too. A debugger stop is different: keep its last complete image. */
+  if(ret)frame_capture_commit(FALSE,0U);
+  else memset(frame_shot_seen[frame_shot_work],0,RPULSE_NO);
  }
 
  return ret;

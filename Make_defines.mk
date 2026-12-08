@@ -264,13 +264,13 @@ OUT=cuzebox
 CFLAGS+= -DTARGET_MACOS
 ifeq ($(FLAG_USE_SDL1),0)
 ifneq ($(SDL2_CONFIG_BIN),)
-CFLAGS+= $(shell $(SDL2_CONFIG_BIN) --cflags)
+CFLAGS+= $(shell $(SDL2_CONFIG_BIN) --cflags) -I$(shell $(SDL2_CONFIG_BIN) --prefix)/include
 LINKB+= $(shell $(SDL2_CONFIG_BIN) --libs)
 else ifeq ($(SDL2_PKG_OK),yes)
-CFLAGS+= $(shell $(PKG_CONFIG) --cflags sdl2)
+CFLAGS+= $(shell $(PKG_CONFIG) --cflags sdl2) -I$(shell $(PKG_CONFIG) --variable=includedir sdl2)
 LINKB+= $(shell $(PKG_CONFIG) --libs sdl2)
 else ifneq ($(SDL2_BREW_PREFIX),)
-CFLAGS+= -I$(SDL2_BREW_PREFIX)/include/SDL2 -D_THREAD_SAFE
+CFLAGS+= -I$(SDL2_BREW_PREFIX)/include -I$(SDL2_BREW_PREFIX)/include/SDL2 -D_THREAD_SAFE
 LINKB+= -L$(SDL2_BREW_PREFIX)/lib -lSDL2
 else
 LINKB+= -lSDL2
@@ -358,6 +358,14 @@ endif
 #
 ifeq ($(TSYS),emscripten)
 # Browser-native SDL2/MicroUI build. Native servers and OS backends stay absent.
+# Browser UART/GPIO is supplied by its separate web overlay. Keep its existing
+# AVR feature combination unless the browser builder explicitly selects one.
+ifeq ($(origin FLAG_AVR_TIMER1_CLOCK),file)
+FLAG_AVR_TIMER1_CLOCK:=0
+endif
+ifeq ($(origin FLAG_AVR_GPIO),file)
+FLAG_AVR_GPIO:=0
+endif
 OBD?=_obj_/emscripten
 OUT?=$(OBD)/cuzebox.html
 ifeq ($(FLAG_USE_SDL1),1)
@@ -373,7 +381,7 @@ CFLAGS+= -DTARGET_EMSCRIPTEN --use-port=sdl2
 LINKB+= --use-port=sdl2 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=1048576 -sENVIRONMENT=web
 LINKB+= -sNO_EXIT_RUNTIME=1 -lidbfs.js --shell-file packaging/web/shell.html --pre-js packaging/web/pre.js
 LINKB+= -sEXPORTED_RUNTIME_METHODS=FS,ccall
-LINKB+= -sEXPORTED_FUNCTIONS=_main,_mainui_load_rom_file,_mainui_get_current_rom_name,_mainui_debug_is_paused,_mainui_debug_set_paused,_mainui_debug_step_frame,_main_web_save,_main_web_frame_count,_mainui_get_audio_source_freq_hz
+LINKB+= -sEXPORTED_FUNCTIONS=_main,_mainui_load_rom_file,_mainui_get_current_rom_name,_mainui_debug_is_paused,_mainui_debug_set_paused,_mainui_debug_step_frame,_main_web_save,_main_web_frame_count,_main_web_speed_state,_mainui_get_audio_source_freq_hz
 ENABLE_VCAP=0
 ENABLE_ICAP=0
 ENABLE_IREP=0
@@ -474,6 +482,10 @@ ifneq ($(FLAG_HEADLESS),0)
 CFLAGS+= -DHEADLESS=1
 endif
 CFLAGS+= -DFLAG_PRINTF_WHISPER=$(FLAG_PRINTF_WHISPER)
+CFLAGS+= -DFLAG_AVR_TIMER1_CLOCK=$(FLAG_AVR_TIMER1_CLOCK) -DFLAG_AVR_GPIO=$(FLAG_AVR_GPIO)
+ifneq ($(FLAG_ESP_AT_HARDWARE_TIMING),0)
+CFLAGS+= -DCU_ESP_AT_CAPTURE_PROFILE=1
+endif
 ifneq ($(ENABLE_MICROUI),0)
 CFLAGS+= -DENABLE_MICROUI=1
 endif
@@ -509,7 +521,11 @@ ifneq ($(ENABLE_API_SERVER),0)
 CFLAGS+= -DENABLE_API_SERVER=1
 endif
 ifneq ($(ENABLE_ESP),0)
-CFLAGS+= -DENABLE_ESP=1
+CFLAGS+= -DENABLE_ESP=1 -DENABLE_UZENET=1 -DENABLE_ESP_ROM=1
+ifeq ($(FLAG_OPENSSL),1)
+CFLAGS+= -DENABLE_OPENSSL=1
+LINKB+= -lssl -lcrypto
+endif
 endif
 ifneq ($(ENABLE_NETPLAY),0)
 CFLAGS+= -DENABLE_NETPLAY=1

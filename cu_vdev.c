@@ -299,6 +299,24 @@ static uint8 cu_vdev_encode_delta(sint32 d)
 	return result;
 }
 
+/* Bit 15 of a mouse's report is always set, this is how games recognize it */
+#define CU_VDEV_MOUSE_SIGNATURE 0x8000U
+
+uint32 cu_vdev_build_snes_mouse_packet(void)
+{
+	sint32 dx = 0;
+	sint32 dy = 0;
+	auint  buttons = 0U;
+	uint32 low16 = CU_VDEV_MOUSE_SIGNATURE;
+	ginput_host_consume_mouse_delta(&dx, &dy);
+	ginput_host_get_mouse_buttons(&buttons);
+	if ((buttons & 1U) != 0U){ low16 |= CU_CTR_SNES_M_X; } /* Left */
+	if ((buttons & 2U) != 0U){ low16 |= CU_CTR_SNES_M_A; } /* Right */
+	return ((uint32)cu_vdev_encode_delta(dx) << 24) |
+	       ((uint32)cu_vdev_encode_delta(dy) << 16) |
+	       (~low16 & 0xFFFFU);
+}
+
 static sint32 cu_vdev_apply_axis_tuning(cu_vdev_t const* v, sint32 d, boole invert, auint scale_pct)
 {
 	sint32 mag;
@@ -386,7 +404,8 @@ boole cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auin
 				if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 					sint32 tx = cu_vdev_apply_axis_tuning(v, mdx, v->sm_invert_x, v->sm_scale_x_pct);
 					sint32 ty = cu_vdev_apply_axis_tuning(v, mdy, v->sm_invert_y, v->sm_scale_y_pct);
-					high16 = (((auint)cu_vdev_encode_delta(tx)) << 8) | ((auint)cu_vdev_encode_delta(ty));
+					/* Encoded low active, high16 is inverted when building the packet */
+					high16 = ~((((auint)cu_vdev_encode_delta(tx)) << 8) | ((auint)cu_vdev_encode_delta(ty))) & 0xFFFFU;
 					v->rel_x_accum += tx;
 					v->rel_y_accum += ty;
 				}
@@ -431,6 +450,8 @@ boole cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auin
 	}
 
 	if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
+		/* The lightgun has its own signature in these bits */
+		if ((v->options & CU_VDEV_OPT_LIGHT_SENSE) == 0U){ low16 |= CU_VDEV_MOUSE_SIGNATURE; }
 		out  = ((uint32)(~(low16  & 0xFFFFU))) & 0xFFFFU;
 		out |= (((uint32)(~(high16 & 0xFFFFU))) & 0xFFFFU) << 16;
 		*packet = out;

@@ -67,6 +67,13 @@ OBJECTS += $(OBD)/cu_uart.o
 OBJECTS += $(OBD)/cu_esp_at.o
 OBJECTS += $(OBD)/cu_esp_ap.o
 OBJECTS += $(OBD)/cu_esp_net.o
+ifneq ($(ENABLE_ESP),0)
+UZENET_SOURCES := $(wildcard third_party/uzenet/src/*.c)
+OBJECTS += $(OBD)/cu_esp_rom.o
+UZENET_HEADERS := $(wildcard third_party/uzenet/include/*.h)
+OBJECTS += $(OBD)/cu_esp_uzenet.o
+OBJECTS += $(patsubst third_party/uzenet/src/%.c,$(OBD)/uzenet_%.o,$(UZENET_SOURCES))
+endif
 OBJECTS += $(OBD)/midi.o
 OBJECTS += $(OBD)/cu_haptic.o
 ifeq ($(FLAG_SELFCONT), 0)
@@ -426,6 +433,9 @@ $(OBD)/cu_uart.o: cu_uart.c $(DEPS)
 $(OBD)/cu_esp_at.o: cu_esp_at.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
+$(OBD)/cu_esp_rom.o: cu_esp_rom.c cu_esp_rom.h $(DEPS)
+	$(CC) -c $< -o $@ $(CFSPD)
+
 $(OBD)/cu_esp_ap.o: cu_esp_ap.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
@@ -647,6 +657,16 @@ $(OBD)/movie_regression: tests/input_movie/movie_regression.c main.c $(filter-ou
 $(OBD)/logical_storage_regression: tests/logical_storage_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))
 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
 
+$(OBD)/cu_esp_uzenet.o: cu_esp_uzenet.c $(DEPS) $(UZENET_HEADERS)
+	$(CC) -c $< -o $@ $(CFSPD) -Ithird_party/uzenet/include
 
+$(OBD)/uzenet_%.o: third_party/uzenet/src/%.c $(UZENET_HEADERS) $(DEPS)
+	$(CC) -c $< -o $@ $(CFSPD) -Ithird_party/uzenet/include
+
+# Guest speed hints and host pacing policy, using the production core.
+$(OBD)/speed_hint_regression: tests/speed_hint_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))
+	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
+
+# Dynamic DAC-rate hints: production CPU decoders and host audio DSP.
 $(OBD)/audio_rate_regression: tests/audio_rate_regression.c main.c cu_avr.c audio.c $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS))
 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS)) $(CFSPD) $(LINK)

@@ -1,4 +1,6 @@
 #include "savestate.h"
+#include "frame.h"
+#include "cu_hw_features.h"
 #include "diagnostics.h"
 #ifdef ENABLE_ICAP
 #include "capture.h"
@@ -87,6 +89,10 @@ typedef struct{
  uint32 compare_blocked;
 } savestate_timer1_t;
 #define SAVESTATE_TIMER1_MAGIC 0x435a5431UL /* CZT1 */
+typedef struct{
+ uint32 magic,size,features,phase,drive_mask,drive_value;
+} savestate_hardware_t;
+#define SAVESTATE_HARDWARE_MAGIC 0x435a4831UL /* CZH1 */
 
 #define SAVESTATE_MAGIC	0x435a5356UL	/* CZSV */
 #define SAVESTATE_VERSION	1UL
@@ -206,20 +212,37 @@ static boole savestate_mkdirs(char const* path)
 	return TRUE;
 }
 
-static char const* savestate_slot_name(auint slot)
+static void savestate_slot_directory(char* path,auint cap,boole legacy)
 {
-	static char path[1024];
 	char romdir[256];
 	char savedir[512];
+	char const* root=mainui_get_save_path();
+	if(root==NULL||root[0]==0){ root="savestates"; }
+	savestate_sanitize_name(romdir, sizeof(romdir), mainui_get_current_rom_name());
+	/* SavePath already names the state directory. The extra component is
+	 * retained only for reading files written before the path correction. */
+	if(legacy){ savestate_join_path(savedir,sizeof(savedir),root,"savestates"); }
+	else{ savestate_copy_str(savedir,sizeof(savedir),root); }
+	savestate_join_path(path,cap,savedir,romdir);
+}
+
+static char const* savestate_slot_name(auint slot,boole legacy)
+{
+	static char path[1024];
 	char base[512];
 	char leaf[64];
-	savestate_sanitize_name(romdir, sizeof(romdir), mainui_get_current_rom_name());
-	savestate_join_path(savedir, sizeof(savedir), mainui_get_save_path(), "savestates");
-	savestate_join_path(base, sizeof(base), savedir, romdir);
-	(void)savestate_mkdirs(base);
+	savestate_slot_directory(base,sizeof(base),legacy);
 	snprintf(leaf, sizeof(leaf), "slot_%u.czs", (unsigned)(slot % SAVESTATE_SLOT_COUNT));
 	savestate_join_path(path, sizeof(path), base, leaf);
 	return path;
+}
+
+static FILE* savestate_open_slot_read(auint slot)
+{
+	FILE* fp=fopen(savestate_slot_name(slot,FALSE),"rb");
+	/* An unreadable or invalid newer save must not silently select stale data. */
+	if(fp==NULL&&errno==ENOENT){ fp=fopen(savestate_slot_name(slot,TRUE),"rb"); }
+	return fp;
 }
 
 static void savestate_sanitize_esp(cu_state_esp_t *esp)
@@ -314,6 +337,7 @@ static boole savestate_build_blob(savestate_blob_t *blob)
 	cu_state_vdev_t vdev;
 	savestate_input_hdr_t input_hdr;
 	savestate_timer1_t timer1;
+	savestate_hardware_t hardware;
 	uint8 *dst;
 	auint total_size;
 
@@ -364,6 +388,8 @@ static boole savestate_build_blob(savestate_blob_t *blob)
 	timer1.magic = SAVESTATE_TIMER1_MAGIC;
 	timer1.size = sizeof(timer1);
 	timer1.compare_blocked = cu_avr_timer1_compare_blocked() ? 1U : 0U;
+	hardware.magic=SAVESTATE_HARDWARE_MAGIC;hardware.size=sizeof(hardware);hardware.features=CU_HW_FEATURES;
+	cu_avr_hardware_state(&hardware.phase,&hardware.drive_mask,&hardware.drive_value);
 
 	total_size = (auint)sizeof(hdr) +
 			 (auint)hdr.cpu_size +
@@ -372,7 +398,7 @@ static boole savestate_build_blob(savestate_blob_t *blob)
 			 (auint)hdr.spisd_size +
 			 (auint)hdr.vfat_size +
 			 (auint)hdr.esp_size +
-			 (auint)input_hdr.size + (auint)sizeof(timer1);
+			 (auint)input_hdr.size + (auint)sizeof(timer1) + (CU_HW_FEATURES?(auint)sizeof(hardware):0U);
 
 	savestate_free_blob(blob);
 	blob->data = (uint8*)malloc(total_size);
@@ -417,6 +443,7 @@ static boole savestate_build_blob(savestate_blob_t *blob)
 	memcpy(dst, &vdev, sizeof(vdev));
 	dst += sizeof(vdev);
 	memcpy(dst, &timer1, sizeof(timer1));
+	if(CU_HW_FEATURES){dst+=sizeof(timer1);memcpy(dst,&hardware,sizeof(hardware));}
 
 	return TRUE;
 }
@@ -476,15 +503,28 @@ boole savestate_validate_blob(savestate_blob_t const *blob)
      in.ctr_size!=sizeof(cu_state_ctr_t) || in.kbd_size!=sizeof(cu_state_kbd_t) ||
      in.gun_size!=sizeof(cu_state_gun_t) || in.vdev_size!=sizeof(cu_state_vdev_t) ||
      in.size!=sizeof(in)+in.multitap_size+in.ctr_size+in.kbd_size+in.gun_size+in.vdev_size ||
-     (uint64_t)base+in.size+sizeof(timer1)!=blob->size){ return FALSE; }
+     (uint64_t)base+in.size+sizeof(timer1)+(CU_HW_FEATURES?sizeof(savestate_hardware_t):0U)!=blob->size){ return FALSE; }
  memcpy(&timer1, blob->data + base + in.size, sizeof(timer1));
  if (timer1.magic != SAVESTATE_TIMER1_MAGIC || timer1.size != sizeof(timer1) ||
      timer1.compare_blocked > 1U){ return FALSE; }
+ if(CU_HW_FEATURES){
+  savestate_hardware_t hardware;
+  memcpy(&hardware,blob->data+base+in.size+sizeof(timer1),sizeof(hardware));
+  if(hardware.magic!=SAVESTATE_HARDWARE_MAGIC||hardware.size!=sizeof(hardware)||
+     hardware.features!=CU_HW_FEATURES||hardware.phase>=1024U)return FALSE;
+ }
  return TRUE;
 }
 
 static boole savestate_restore_impl(savestate_blob_t const *blob, boole preserve_movie)
 {
+	/* Reject a different compiled hardware model before mutating machine state. */
+	if(blob && blob->data && blob->size>=sizeof(savestate_hardware_t)){
+	 savestate_hardware_t hardware;
+	 memcpy(&hardware,blob->data+blob->size-sizeof(hardware),sizeof(hardware));
+	 if(hardware.magic==SAVESTATE_HARDWARE_MAGIC && (hardware.size!=sizeof(hardware)||
+	    hardware.features!=CU_HW_FEATURES||hardware.phase>=1024U))return FALSE;
+	}
 	savestate_hdr_t hdr;
 	savestate_spir_meta_t spir_meta;
 	savestate_input_hdr_t input_hdr;
@@ -609,8 +649,18 @@ static boole savestate_restore_impl(savestate_blob_t const *blob, boole preserve
 		memcpy(&timer1, src, sizeof(timer1));
 		if (timer1.magic == SAVESTATE_TIMER1_MAGIC && timer1.size == sizeof(timer1) && timer1.compare_blocked <= 1U){
 			cu_avr_timer1_restore_compare_block(timer1.compare_blocked ? TRUE : FALSE);
+			src+=sizeof(timer1);
 		}
 	}
+	remaining=(auint)(blob->data+blob->size-src);
+	cu_avr_hardware_restore(0U,0U,0U);
+	if(remaining>=sizeof(savestate_hardware_t)){
+	 savestate_hardware_t hardware;memcpy(&hardware,src,sizeof(hardware));
+	 if(hardware.magic==SAVESTATE_HARDWARE_MAGIC && hardware.size==sizeof(hardware)&&
+	    hardware.features==CU_HW_FEATURES&&hardware.phase<1024U)
+	  cu_avr_hardware_restore(hardware.phase,hardware.drive_mask,hardware.drive_value);
+	}
+	frame_capture_reset(); /* Never export pixels from a different machine state. */
 
 	return TRUE;
 }
@@ -652,6 +702,7 @@ boole savestate_save_slot(auint slot)
 {
 	savestate_blob_t blob;
 	FILE *fp;
+	char directory[512];
 	boole ok = FALSE;
 
 	slot %= SAVESTATE_SLOT_COUNT;
@@ -661,7 +712,8 @@ boole savestate_save_slot(auint slot)
 		return FALSE;
 	}
 
-	fp = fopen(savestate_slot_name(slot), "wb");
+	savestate_slot_directory(directory,sizeof(directory),FALSE);
+	fp = savestate_mkdirs(directory) ? fopen(savestate_slot_name(slot,FALSE), "wb") : NULL;
 	if (fp == NULL){
 		print_error("savestate: unable to open slot file for write\n");
 	}else if (fwrite(blob.data, 1U, blob.size, fp) != blob.size){
@@ -691,7 +743,7 @@ boole savestate_load_slot(auint slot)
 
 	slot %= SAVESTATE_SLOT_COUNT;
 	savestate_blob_reset(&blob);
-	fp = fopen(savestate_slot_name(slot), "rb");
+	fp = savestate_open_slot_read(slot);
 	if (fp == NULL){
 		savestate_system_message("SAVE STATE %u LOAD FAILED", (unsigned)slot);
 		return FALSE;
@@ -735,7 +787,7 @@ boole savestate_load_slot(auint slot)
 boole savestate_slot_exists(auint slot)
 {
 	FILE* fp;
-	fp = fopen(savestate_slot_name(slot), "rb");
+	fp = savestate_open_slot_read(slot);
 	if (fp == NULL){ return FALSE; }
 	fclose(fp);
 	return TRUE;

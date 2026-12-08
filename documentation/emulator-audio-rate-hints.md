@@ -49,7 +49,8 @@ segment; returning to the legacy path discards that transition's mixed-rate audi
 Validation:
 
 ```sh
-make TSYS=linux FLAG_OPENSSL=0 FLAG_NETPLAY=0 OBD=_obj_/audio-hints OUT=_obj_/audio-hints/cuzebox all _obj_/audio-hints/audio_rate_regression
+python3 tools/test_hex_hint_helper.py
+make TSYS=linux FLAG_OPENSSL=1 OBD=_obj_/audio-hints OUT=_obj_/audio-hints/cuzebox all _obj_/audio-hints/audio_rate_regression
 _obj_/audio-hints/audio_rate_regression
 python3 tools/test_audio_rate_emulator.py _obj_/audio-hints/cuzebox
 ```

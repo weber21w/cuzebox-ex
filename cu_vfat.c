@@ -15,6 +15,12 @@
 #include "filesys.h"
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <strings.h>
+#define VFAT_HOST_NAMECMP strcasecmp
+#else
+#define VFAT_HOST_NAMECMP strcmp
+#endif
 #include <stdint.h>
 
 /* Disk geometry. One cluster is 64 512-byte sectors (32768 bytes). */
@@ -28,6 +34,9 @@
 #define VFAT_NODE_NONE       0xFFFFFFFFU
 #define VFAT_PATH_MAX        1024U
 #define VFAT_IMPORT_DEPTH    64U
+/* Clusters subdirectory contents may not use (64 MiB), so a huge host tree
+** cannot leave the card without room for saves. */
+#define VFAT_IMPORT_RESERVE  2048U
 
 /* Sparse sectors are the backing store for FAT subdirectories and for data
 ** sectors written before a directory entry links their cluster. Ordinary
@@ -50,6 +59,9 @@ typedef struct{
  char name[CU_VFAT_HNAME_SIZE];
  auint size;
  boole isdir;
+ boole first;   /* The loaded game: must get on the card, before any name
+                ** which looks the same in 8.3 form */
+ auint order;   /* Host directory order */
 } vfat_import_ent_t;
 
 static cu_state_vfat_t vfat_state;
@@ -64,6 +76,10 @@ static vfat_node_t* vfat_nodes;
 static auint vfat_node_count;
 static auint vfat_node_cap;
 static auint vfat_build_cpos;
+static auint vfat_build_end;     /* First cluster the import may not use */
+static auint vfat_build_omitted; /* Entries which did not fit */
+static boole vfat_subfolders = TRUE;
+static boole vfat_hidden;        /* Subfolders were kept off the current card */
 
 static const uint8 vfat_data_mbr[] = {
  /* Sector 0 is a FAT16 volume boot record, not a partition-table MBR.
@@ -126,7 +142,7 @@ static auint vfat_alloc_chain(auint count)
  auint first;
  auint i;
  if (count == 0U){ count = 1U; }
- if ((vfat_build_cpos < 2U) || (count > (VFAT_DATA_END - vfat_build_cpos))){ return 0U; }
+ if ((vfat_build_cpos < 2U) || (vfat_build_cpos >= vfat_build_end) || (count > (vfat_build_end - vfat_build_cpos))){ return 0U; }
  first = vfat_build_cpos;
  for (i = 0U; i < count; ++i){
   auint cl = vfat_build_cpos++;
@@ -582,7 +598,10 @@ static boole vfat_import_collect(char const* rel, vfat_import_ent_t** out, auint
  auint sz;
  if (!filesys_find_dir_reset(rel)){ *out = NULL; *count = 0U; return FALSE; }
  while ((sz = filesys_find_next_info(name, sizeof(name), &isdir)) != 0xFFFFFFFFU){
-  if (n >= limit){ continue; }
+  /* Dot names (.git, .cache...) have no valid 8.3 form */
+  if (name[0] == '.'){ continue; }
+  if (isdir && (!vfat_subfolders)){ vfat_hidden = TRUE; continue; }
+  if (n >= limit){ vfat_build_omitted++; continue; }
   if (n == cap){
    auint nc = (cap == 0U) ? 16U : cap * 2U;
    vfat_import_ent_t* np = (vfat_import_ent_t*)realloc(a, (size_t)nc * sizeof(*np));
@@ -590,9 +609,51 @@ static boole vfat_import_collect(char const* rel, vfat_import_ent_t** out, auint
    a = np; cap = nc;
   }
   strncpy(a[n].name, name, CU_VFAT_HNAME_SIZE-1U); a[n].name[CU_VFAT_HNAME_SIZE-1U]=0;
-  a[n].size = sz; a[n].isdir = isdir; n++;
+  a[n].size = sz; a[n].isdir = isdir; a[n].first = FALSE; a[n].order = n; n++;
  }
  *out = a; *count = n; return TRUE;
+}
+
+static auint vfat_import_clusters(auint size)
+{
+ auint cc = (size >> 15) + (((size & (VFAT_CLUSTER_BYTES - 1U)) != 0U) ? 1U : 0U);
+ return (cc == 0U) ? 1U : cc;
+}
+
+/* The game, then files before directories, otherwise in host order. */
+static int vfat_import_cmp(void const* a, void const* b)
+{
+ vfat_import_ent_t const* x = (vfat_import_ent_t const*)a;
+ vfat_import_ent_t const* y = (vfat_import_ent_t const*)b;
+ if (x->first != y->first){ return (x->first != FALSE) ? -1 : 1; }
+ if ((x->isdir != FALSE) != (y->isdir != FALSE)){ return (x->isdir != FALSE) ? 1 : -1; }
+ return (x->order < y->order) ? -1 : 1;
+}
+
+/* For when not everything fits: the game, then files from the smallest. */
+static int vfat_import_cmp_tight(void const* a, void const* b)
+{
+ vfat_import_ent_t const* x = (vfat_import_ent_t const*)a;
+ vfat_import_ent_t const* y = (vfat_import_ent_t const*)b;
+ if (x->first != y->first){ return (x->first != FALSE) ? -1 : 1; }
+ if ((x->isdir == FALSE) && (y->isdir == FALSE) && (x->size != y->size)){ return (x->size < y->size) ? -1 : 1; }
+ return vfat_import_cmp(a, b);
+}
+
+/* Subdirectories may be arbitrarily large, so they are imported only after the
+** files beside them. game is the loaded game's name, NULL below the root. */
+static void vfat_import_sort(vfat_import_ent_t* list, auint count, auint slots, char const* game)
+{
+ uint64_t need = 0U;
+ auint i;
+ if (count < 2U){ return; }
+ for (i = 0U; i < count; ++i){
+  if (list[i].isdir){ continue; }
+  need += vfat_import_clusters(list[i].size);
+  if ((game != NULL) && (VFAT_HOST_NAMECMP(list[i].name, game) == 0)){ list[i].first = TRUE; }
+ }
+ qsort(list, count, sizeof(*list),
+       ((count > slots) || (need > (uint64_t)VFAT_DATA_SIZE)) ? vfat_import_cmp_tight : vfat_import_cmp);
 }
 
 static void vfat_make_entry(uint8* e, char const* name, boole isdir, auint start, auint size)
@@ -631,7 +692,10 @@ static boole vfat_import_directory(char const* rel, auint parent_cluster, auint 
  auint count = 0U, i, used = 2U, clusters, start;
  uint8 ent[32U];
  if (depth > VFAT_IMPORT_DEPTH){ return FALSE; }
+ /* Do not go on walking the host's disk for a card which is already full. */
+ if (vfat_build_cpos >= vfat_build_end){ vfat_build_omitted++; return FALSE; }
  if (!vfat_import_collect(rel, &list, &count, 0xFFF0U)){ return FALSE; }
+ vfat_import_sort(list, count, 0xFFF0U, NULL);
  clusters = ((count + 2U) + 1023U) / 1024U; if (clusters == 0U){ clusters = 1U; }
  start = vfat_alloc_chain(clusters);
  if (start == 0U){ free(list); return FALSE; }
@@ -646,8 +710,8 @@ static boole vfat_import_directory(char const* rel, auint parent_cluster, auint 
   if (list[i].isdir){
    if (!vfat_import_directory(child, start, depth + 1U, &cstart)){ continue; }
   }else{
-   auint cc = (list[i].size + VFAT_CLUSTER_BYTES - 1U) / VFAT_CLUSTER_BYTES; if (cc == 0U){ cc = 1U; }
-   cstart = vfat_alloc_chain(cc); if (cstart == 0U){ continue; }
+   cstart = vfat_alloc_chain(vfat_import_clusters(list[i].size));
+   if (cstart == 0U){ vfat_build_omitted++; continue; }
   }
   vfat_make_entry(ent, list[i].name, list[i].isdir, cstart, list[i].size);
   if (!vfat_sparse_set_entry(start, used, ent, &sec, &idx)){ continue; }
@@ -672,6 +736,9 @@ static void vfat_rebuild_root_nodes(void)
  }
 }
 
+void cu_vfat_set_subfolders(boole enable){ vfat_subfolders = enable ? TRUE : FALSE; }
+boole cu_vfat_subfolders_hidden(void){ return vfat_hidden; }
+
 void cu_vfat_reset(void)
 {
  vfat_import_ent_t* list = NULL;
@@ -684,14 +751,19 @@ void cu_vfat_reset(void)
  memcpy(&vfat_state.sys[0x200U], vfat_data_fat, sizeof(vfat_data_fat));
  memcpy(&vfat_state.sys[0x20200U], &vfat_state.sys[0x200U], 0x20000U);
  vfat_build_cpos = 2U;
- if (vfat_import_collect("", &list, &count, CU_VFAT_ROOT_SIZE)){
+ vfat_build_end = VFAT_DATA_END;
+ vfat_build_omitted = 0U;
+ vfat_hidden = FALSE;
+ if (vfat_import_collect("", &list, &count, 0xFFF0U)){
+  vfat_import_sort(list, count, CU_VFAT_ROOT_SIZE, filesys_getleaf());
   for (i = 0U; (i < count) && (slot < CU_VFAT_ROOT_SIZE); ++i){
    auint start;
    if (list[i].isdir){
+    vfat_build_end = VFAT_DATA_END - VFAT_IMPORT_RESERVE;
     if (!vfat_import_directory(list[i].name, 0U, 1U, &start)){ continue; }
    }else{
-    auint cc = (list[i].size + VFAT_CLUSTER_BYTES - 1U) / VFAT_CLUSTER_BYTES; if (cc == 0U){ cc = 1U; }
-    start = vfat_alloc_chain(cc); if (start == 0U){ continue; }
+    start = vfat_alloc_chain(vfat_import_clusters(list[i].size));
+    if (start == 0U){ vfat_build_omitted++; continue; }
    }
    vfat_make_entry(ent, list[i].name, list[i].isdir, start, list[i].size);
    memcpy(&vfat_state.sys[VFAT_ROOT_BASE + slot * 32U], ent, 32U);
@@ -699,8 +771,12 @@ void cu_vfat_reset(void)
    (void)vfat_node_add(VFAT_ROOT_SECTOR + (slot >> 4), slot & 15U, 0U, start, ent[11], list[i].name);
    slot++;
   }
+  vfat_build_omitted += count - i;
  }
  free(list);
+ if (vfat_build_omitted != 0U){
+  print_error("SD CARD: folder is too large, %u or more entries were left off the card\n", (unsigned)vfat_build_omitted);
+ }
  memcpy(vfat_root_shadow, &vfat_state.sys[VFAT_ROOT_BASE], sizeof(vfat_root_shadow));
  vfat_state.isacc = FALSE;
  vfat_last_node = VFAT_NODE_NONE; vfat_lnode = VFAT_NODE_NONE; vfat_broken = FALSE;
@@ -716,6 +792,10 @@ static void vfat_buffer_data_sector(auint sector)
   if (vfat_node_isdir(&vfat_nodes[ni])){
    sp = vfat_sparse_get(sector, FALSE); if (sp != NULL){ memcpy(vfat_state.rwbuf, sp->data, 512U); }
   }else{
+   /* A sector written before its cluster was linked to this file reaches the
+   ** host file only on the next directory update; until then it is current. */
+   sp = vfat_sparse_get(sector, FALSE);
+   if (sp != NULL){ memcpy(vfat_state.rwbuf, sp->data, 512U); return; }
    if (vfat_lnode != ni){ filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
    filesys_setpos(FILESYS_CH_SD, fpos); (void)filesys_read(FILESYS_CH_SD, vfat_state.rwbuf, 512U);
   }
@@ -769,7 +849,16 @@ void cu_vfat_write(auint pos, auint data)
    sp = vfat_sparse_get(sector, TRUE); if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }
   }else if (ni != VFAT_NODE_NONE){
    if (vfat_lnode != ni){ filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
-   filesys_setpos(FILESYS_CH_SD, fpos); (void)filesys_write(FILESYS_CH_SD, vfat_state.rwbuf, 512U);
+   asint fi = vfat_sparse_find(sector);
+   boole wrote;
+   filesys_setpos(FILESYS_CH_SD, fpos);
+   wrote = (filesys_write(FILESYS_CH_SD, vfat_state.rwbuf, 512U) == 512U);
+   /* Any copy from before the cluster was linked is now stale: it must not be
+   ** written back over this data by vfat_write_file_sparse(). */
+   if (fi >= 0){
+    if (wrote){ vfat_sparse_remove_index((auint)fi); }
+    else{ memcpy(vfat_sparse[(auint)fi].data, vfat_state.rwbuf, 512U); }
+   }
   }else{
    vfat_sparse_sector_t* sp = vfat_sparse_get(sector, TRUE); if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }
   }

@@ -60,6 +60,7 @@ typedef struct{
 	boole gui_virtual_keyboard;
 	boole frame_rate_limiter;
 	boole frame_merge;
+	auint area_weighted_mode; /* 0=ROM hint (otherwise off), 1=off, 2=on */
 	auint interlace_mode; /* 0=ROM hint, 1=off, 2=on, 3=detect */
 	auint interlace_presentation; /* 0=ROM hint, 1=fields, 2=weave */
 	boole tv_sync_pll;
@@ -88,6 +89,7 @@ typedef struct{
 	auint filter_crt_mode;
 	auint spiram_pages_mode;
 	boole sd_allow_new_files;
+	boole sd_subfolders;
 	auint sd_timing_preset;
 	auint sd_init_ms;
 	auint sd_cmd_wait_bytes;
@@ -115,12 +117,18 @@ typedef struct{
 	char  video_dump_file[APPCFG_PATH_MAX];
 	boole video_dump_autoinc;
 	boole video_dump_reset_first;
+	boole video_dump_omit_messages;
 	uint8 gui_colors[APPCFG_GUI_COLOR_COUNT][4];
 	char gui_theme_name[32];
 	char gui_theme_file[APPCFG_PATH_MAX];
-	char  rom_path[APPCFG_PATH_MAX];
+	char  rom_path[APPCFG_PATH_MAX];        /* ROM library, downloads go here */
+	char  rom_browse_path[APPCFG_PATH_MAX]; /* Last folder a ROM was loaded from */
 	char  screenshot_path[APPCFG_PATH_MAX];
 	boole screenshot_include_gui;
+	boole screenshot_bypass_filters;
+	auint screenshot_x_width;
+	auint screenshot_y_scale;
+	auint screenshot_sampling;
 	char  save_path[APPCFG_PATH_MAX];
 	ginput_controller_options_t controller_options[GINPUT_MAX_CONTROLLERS];
 	shortcut_binding_t shortcuts[SHORTCUT_COUNT];
