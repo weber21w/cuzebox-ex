@@ -11,10 +11,30 @@ with tempfile.TemporaryDirectory(prefix='cuex-paths-') as tmp:
     (assets/'config.default.cfg').write_text('ApiServer=0\nVideoDumpOmitMessages=1\n')
     (assets/'themes').mkdir();(assets/'themes/default.cfg').write_text('GuiTheme=TEST\n')
     data=root/'user data'
-    def paths(*args):
-        return json.loads(subprocess.check_output([str(exe),*args,'--print-paths'],cwd=launch,text=True))
-    legacy=paths();assert legacy['mode']=='legacy' and Path(legacy['data'])==launch
-    assert not (launch/'config.cfg').exists()
+    def paths(*args,env=None):
+        return json.loads(subprocess.check_output([str(exe),*args,'--print-paths'],cwd=launch,text=True,env=env))
+    def is_legacy(p):return p['mode']=='legacy' and Path(p['data']).resolve()==launch
+    # An existing config, headless runs and --config keep the working directory.
+    (launch/'config.cfg').touch();assert is_legacy(paths())
+    (launch/'config.cfg').unlink();assert is_legacy(paths('--headless'))
+    assert is_legacy(paths('--config','explicit.cfg'))
+    # Otherwise per-user data, without littering the working directory. Only
+    # Linux can redirect that folder away from the real account.
+    if sys.platform.startswith('linux'):
+        def user(name,*args):return paths(*args,env=dict(os.environ,XDG_DATA_HOME=str(root/name)))
+        for args in ((),('--user-data',)):
+            p=user('fresh',*args)
+            assert p['mode']=='user-data' and Path(p['data']).resolve()==root/'fresh/cuzebox-ex',p
+        old=root/'upgrade/uzenet/CUEX';old.mkdir(parents=True);(old/'config.cfg').write_text('ApiServer=0\n')
+        for _ in range(2):
+            assert Path(user('upgrade')['data']).resolve()==old
+            assert not (root/'upgrade/cuzebox-ex').exists()
+        (root/'upgrade/cuzebox-ex').mkdir();(root/'upgrade/cuzebox-ex/config.cfg').touch()
+        assert Path(user('upgrade')['data']).resolve()==root/'upgrade/cuzebox-ex'
+        # Plain launches still work where the per-user folder cannot be made.
+        (root/'blocked').write_text('not a directory')
+        assert is_legacy(user('blocked'))
+    assert not list(launch.iterdir())
     p=paths('--data-dir','../user data','--resource-dir','../assets')
     assert p['mode']=='user-data' and Path(p['config']).resolve()==data/'config.cfg'
     assert (data/'config.cfg').read_text().startswith('ApiServer=0')
@@ -60,13 +80,19 @@ with tempfile.TemporaryDirectory(prefix='cuex-paths-') as tmp:
             assert b'SIBLING BIN' in raw and b'CONFIG  CFG' not in raw,payload
             r=api.command('SAVESTATE SAVE 0');assert r['ok'],r
             assert list((data/'savestates').glob('*/slot_0.czs'))
+            # Loading a game elsewhere must not move the download library.
+            other=root/'elsewhere';other.mkdir();shutil.copy2(game/'GAME.HEX',other)
+            r=api.command('LOAD_ROM WAIT '+str(other/'GAME.HEX'));assert r['ok'],r
+            assert api.command('EMU_STATUS')['rom_dir']=='roms'
             api.command('CONFIG SAVE')
             assert not (launch/'config.cfg').exists()
-            assert 'ScreenshotYScale=3' in (data/'config.cfg').read_text()
+            saved=(data/'config.cfg').read_text().splitlines()
+            assert 'ScreenshotYScale=3' in saved and 'RomPath=roms' in saved
+            assert 'RomBrowsePath='+str(other) in saved
         finally:
             try:api.command('QUIT')
             except Exception:pass
             api.close()
             try:process.wait(timeout=5)
             except subprocess.TimeoutExpired:process.terminate();process.wait(timeout=5)
-print('Runtime paths: PASS (legacy, portable/package markers, isolated user data, preserved config/templates, relative ROM and SD siblings)')
+print('Runtime paths: PASS (working-directory rules, per-user folder and upgrade, ROM library, portable/package markers, isolated user data, preserved config/templates, relative ROM and SD siblings)')

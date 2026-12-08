@@ -64,6 +64,14 @@ void  cu_vfat_reset(void);
 
 
 /*
+** Selects whether the next reset puts the host folder's subfolders on the card
+** (default), and tells whether the current card lacks any because of this.
+*/
+void  cu_vfat_set_subfolders(boole enable);
+boole cu_vfat_subfolders_hidden(void);
+
+
+/*
 ** Reads a byte from a given byte position in the file system's (virtual) disk
 ** image. Note that a FAT16 volume is at most 2^31 bytes large (64K * 32Kbytes
 ** clusters), so a 32 bit value is sufficient to address it. Reading the first

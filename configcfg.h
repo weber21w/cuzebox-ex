@@ -89,6 +89,7 @@ typedef struct{
 	auint filter_crt_mode;
 	auint spiram_pages_mode;
 	boole sd_allow_new_files;
+	boole sd_subfolders;
 	auint sd_timing_preset;
 	auint sd_init_ms;
 	auint sd_cmd_wait_bytes;
@@ -120,7 +121,8 @@ typedef struct{
 	uint8 gui_colors[APPCFG_GUI_COLOR_COUNT][4];
 	char gui_theme_name[32];
 	char gui_theme_file[APPCFG_PATH_MAX];
-	char  rom_path[APPCFG_PATH_MAX];
+	char  rom_path[APPCFG_PATH_MAX];        /* ROM library, downloads go here */
+	char  rom_browse_path[APPCFG_PATH_MAX]; /* Last folder a ROM was loaded from */
 	char  screenshot_path[APPCFG_PATH_MAX];
 	boole screenshot_include_gui;
 	boole screenshot_bypass_filters;

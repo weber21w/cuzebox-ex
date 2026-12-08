@@ -3008,6 +3008,12 @@ static boole mui_point_in_any_ui(int x, int y)
 	    mui_point_in_container(mui_filedialog_get_title(&mui_dir_dialog), x, y)){ return TRUE; }
 	if (mui_filedialog_is_open(&mui_cfg_file_dialog) &&
 	    mui_point_in_container(mui_filedialog_get_title(&mui_cfg_file_dialog), x, y)){ return TRUE; }
+	/* Dropdown popups are root containers of their own which may extend past
+	** the window that opened them. */
+	for (i = 0U; i < (auint)mui_state.ctx->root_list.idx; ++i){
+		mu_Container const* cnt = mui_state.ctx->root_list.items[i];
+		if (cnt->open && mui_point_in_rect(x, y, cnt->rect)){ return TRUE; }
+	}
 	return FALSE;
 }
 
@@ -3587,7 +3593,7 @@ static void mui_build_game_window(mu_Context* ctx)
 		mui_separator(ctx);
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		if (mu_button(ctx, "LOAD")){
-			mui_filedialog_open(&mui_rom_dialog, "ROM LOAD", mainui_get_rom_path(), ".uze;.hex");
+			mui_filedialog_open(&mui_rom_dialog, "ROM LOAD", mainui_get_rom_browse_path(), ".uze;.hex");
 		}
 		if (mu_button(ctx, "RUN")){
 #ifdef ENABLE_DEBUGGER
@@ -4130,19 +4136,7 @@ static void mui_build_rom_dialog(mu_Context* ctx)
 
 static void mui_apply_pending_rom_load(void)
 {
-	char dirbuf[MUI_FILEDIALOG_PATH_CAP];
-	char const* slash;
 	if (mui_pending_rom_load[0] == 0){ return; }
-	strncpy(dirbuf, mui_pending_rom_load, sizeof(dirbuf) - 1U);
-	dirbuf[sizeof(dirbuf) - 1U] = 0;
-	slash = strrchr(dirbuf, '/');
-	if (slash == NULL){ slash = strrchr(dirbuf, '\\'); }
-	if (slash != NULL){
-		size_t dlen = (size_t)(slash - dirbuf);
-		dirbuf[dlen] = 0;
-		if (dlen == 0U){ strcpy(dirbuf, "/"); }
-		mainui_set_rom_path(dirbuf);
-	}
 	if (mainui_load_rom_file(mui_pending_rom_load)){
 		mui_state.show_game = FALSE;
 		mui_set_game_status("ROM LOADED");
@@ -4565,7 +4559,7 @@ static void mui_file_dialog_start_dir(char* out, auint cap, char const* path)
 	char const* slash;
 	if ((out == NULL) || (cap == 0U)){ return; }
 	if ((path == NULL) || (path[0] == 0)){
-		strncpy(out, mainui_get_rom_path(), cap - 1U);
+		strncpy(out, mainui_get_rom_browse_path(), cap - 1U);
 		out[cap - 1U] = 0;
 		return;
 	}
@@ -4578,7 +4572,7 @@ static void mui_file_dialog_start_dir(char* out, auint cap, char const* path)
 		out[dlen] = 0;
 		if (dlen == 0U){ strcpy(out, "/"); }
 	}else{
-		strncpy(out, mainui_get_rom_path(), cap - 1U);
+		strncpy(out, mainui_get_rom_browse_path(), cap - 1U);
 		out[cap - 1U] = 0;
 	}
 }
@@ -4678,6 +4672,7 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 {
 	auint i;
 	auint visible;
+	auint maxrows = 8U;
 	boole changed = FALSE;
 	char panel_id[96];
 	mu_Container* popup = NULL;
@@ -4686,9 +4681,13 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 		mu_open_popup(ctx, popup_id);
 	}
 	popup = mu_find_container(ctx, popup_id);
+	/* Scroll only if the choices do not fit on the canvas (handhelds) */
+	i = (mui_state.texh > 48U) ? ((mui_state.texh - 48U) / (auint)(24 + ctx->style->spacing)) : 0U;
+	if (i > 12U){ i = 12U; }
+	if (i > maxrows){ maxrows = i; }
     /* Keep all choices reachable near the bottom/right of the canvas. */
     if (popup != NULL){
-        int rows = (int)(count > 8U ? 8U : count);
+        int rows = (int)(count > maxrows ? maxrows : count);
         int height = rows * (24 + ctx->style->spacing) + 2 * ctx->style->padding;
         int right = (int)mui_state.texw - width - 2 * ctx->style->padding;
         int bottom = (int)mui_state.texh - height;
@@ -4697,7 +4696,7 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
     }
 	if (mu_begin_popup(ctx, popup_id)){
 		visible = count;
-		if (visible > 8U){ visible = 8U; }
+		if (visible > maxrows){ visible = maxrows; }
 		if (count > visible){
 			snprintf(panel_id, sizeof(panel_id), "%s_list", popup_id);
 			mu_layout_row(ctx, 1, (int[]){ width }, (int)(visible * 24U));
@@ -5285,6 +5284,15 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			mu_label(ctx, "OFF: EXISTING SD FILES MAY STILL BE MODIFIED.");
 			mu_label(ctx, "CREATE/RESIZE/RENAME/DELETE FILES");
 			mu_label(ctx, "OR FOLDERS REQUIRE THIS OPTION.");
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
+			state = mainui_get_sd_subfolders() ? 1 : 0;
+			if (mu_checkbox(ctx, "SD SUBFOLDERS", &state)){
+				mainui_set_sd_subfolders(state ? TRUE : FALSE);
+				mui_system_message("SD SUBFOLDERS: APPLIES ON RESET");
+			}
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			mu_label(ctx, "OFF: LOADS HUGE FOLDERS FASTER.");
+			mu_label(ctx, "ALWAYS ON WITH ALLOW NEW SD FILES.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 42);
 			mu_label(ctx, "");
 		}else if (mui_cfg_page == 3){
@@ -8048,7 +8056,7 @@ static void mui_build_tool_video_window(mu_Context* ctx)
 			boole next = mainui_get_video_dump_active() ? FALSE : TRUE;
 			mainui_set_video_dump_file(mui_toolvideo_file);
 			mainui_set_video_dump_active(next);
-			snprintf(mui_toolvideo_status, sizeof(mui_toolvideo_status), next ? "VIDEO DUMP RUNNING" : "VIDEO DUMP FINALIZED");
+			snprintf(mui_toolvideo_status, sizeof(mui_toolvideo_status), next ? "VIDEO DUMP RUNNING" : "VIDEO DUMP STOPPED");
 		}
 		mu_label(ctx, mui_toolvideo_status);
 #else
@@ -8782,7 +8790,7 @@ void mui_open_rom_load_window(void)
 	mui_state.bar_visible = TRUE;
 	mui_state.bar_pinned = TRUE;
 	mui_window_open(mui_state.ctx, MUI_WIN_GAME);
-	mui_filedialog_open(&mui_rom_dialog, "ROM LOAD", mainui_get_rom_path(), ".uze;.hex");
+	mui_filedialog_open(&mui_rom_dialog, "ROM LOAD", mainui_get_rom_browse_path(), ".uze;.hex");
 	mui_set_game_status("SELECT ROM");
 }
 

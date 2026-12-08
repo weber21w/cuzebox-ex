@@ -1,4 +1,6 @@
-/* Native package startup. Legacy source/handheld launches retain their CWD.
+/* Native startup. Desktop builds keep their files in a per-user folder unless
+ * the working directory already has a config.cfg; handheld, headless and
+ * explicit --config launches retain their CWD.
  * Bundled resources are read-only inputs; all generated files use a writable
  * working directory. Explicit paths are resolved before switching directory. */
 #ifndef CUEX_RUNTIME_PATHS_H
@@ -16,17 +18,24 @@
 #define RP_GETCWD _getcwd
 #define RP_CHDIR _chdir
 #define RP_MKDIR(p) _mkdir(p)
+#define RP_RMDIR _rmdir
 #define RP_PATH_SEP ';'
 #else
 #define RP_GETCWD getcwd
 #define RP_CHDIR chdir
 #define RP_MKDIR(p) mkdir(p,0700)
+#define RP_RMDIR rmdir
 #define RP_PATH_SEP ':'
 #endif
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
 #define RP_CAP 1024U
+#if defined(__EMSCRIPTEN__)||defined(USE_SDL1)||defined(TARGET_LINUX_AARCH64)||defined(TARGET_RGB30)||defined(TARGET_PORTMASTER)
+#define RP_DEFAULT_CWD 1
+#else
+#define RP_DEFAULT_CWD 0
+#endif
 enum { RP_AUTO, RP_LEGACY, RP_USER, RP_PORTABLE };
 static struct {
  int mode;
@@ -109,11 +118,33 @@ static boole rp_seed_resources(boole explicit_config)
  if(!rp_join(src,sizeof(src),runtime_paths.resources,"gamecontrollerdb.txt"))return FALSE;
  return rp_seed_file(src,"gamecontrollerdb.txt");
 }
-static boole runtime_paths_prepare(int requested,char const* data_override,char const* resource_override,
+/* The per-user data directory. Early packages used uzenet/CUEX beside it: that
+ * one stays in use when it exists and the current one holds nothing. */
+static boole rp_user_dir(char* out,size_t cap)
+{
+#ifdef USE_SDL1
+ (void)out;(void)cap;return FALSE;
+#else
+ char parent[RP_CAP],old[RP_CAP];struct stat st;size_t end;
+ char* pref=SDL_GetPrefPath("","cuzebox-ex"); /* Also creates it */
+ if(!pref||!rp_copy(out,cap,pref)){SDL_free(pref);return FALSE;}
+ SDL_free(pref);
+ end=strlen(out);
+ while(end>1U&&(out[end-1U]=='/'||out[end-1U]=='\\'))out[--end]=0;
+ if(!rp_copy(parent,sizeof(parent),out))return FALSE;
+ while(end&&parent[end-1U]!='/'&&parent[end-1U]!='\\')end--;
+ parent[end]=0;
+ if(rp_join(old,sizeof(old),parent,"uzenet/CUEX")&&stat(old,&st)==0&&S_ISDIR(st.st_mode)&&
+    RP_RMDIR(out)==0)return rp_copy(out,cap,old); /* rmdir fails unless empty */
+ return TRUE;
+#endif
+}
+static boole runtime_paths_prepare(int requested,boole keep_cwd,char const* data_override,char const* resource_override,
                                    char const* config_override,char* rom,size_t rom_cap)
 {
- char *base=NULL,*pref=NULL;char candidate[RP_CAP],marker[RP_CAP],absolute[RP_CAP];
+ char *base=NULL;char candidate[RP_CAP],marker[RP_CAP],absolute[RP_CAP];
  int mode=requested;
+ boole automatic=FALSE; /* Nobody asked for user data: fall back to the CWD */
  memset(&runtime_paths,0,sizeof(runtime_paths));
  if(!RP_GETCWD(runtime_paths.initial,sizeof(runtime_paths.initial)))return FALSE;
 #ifndef USE_SDL1
@@ -130,9 +161,20 @@ static boole runtime_paths_prepare(int requested,char const* data_override,char 
  if(mode==RP_AUTO){
   if(rp_join(marker,sizeof(marker),runtime_paths.binary,"cuex-portable")&&rp_file(marker))mode=RP_PORTABLE;
   else if(rp_join(marker,sizeof(marker),runtime_paths.resources,"cuex-user-data")&&rp_file(marker))mode=RP_USER;
-  else mode=RP_LEGACY;
+  else if(RP_DEFAULT_CWD||keep_cwd||rp_file("config.cfg"))mode=RP_LEGACY;
+  else{mode=RP_USER;automatic=TRUE;}
  }
  if(data_override&&data_override[0])mode=RP_USER;
+ else if(mode==RP_USER){
+  boole ok=rp_user_dir(runtime_paths.data,sizeof(runtime_paths.data));
+  if(automatic){
+   ok=ok&&rp_join(candidate,sizeof(candidate),runtime_paths.data,"config.cfg")&&strlen(candidate)<APPCFG_PATH_MAX&&
+      rp_join(candidate,sizeof(candidate),runtime_paths.data,"roms")&&rp_mkdirs(candidate)&&
+      (!rom||!rom[0]||(rp_absolute(absolute,sizeof(absolute),rom)&&strlen(absolute)<rom_cap));
+   if(!ok)mode=RP_LEGACY;
+  }
+  else if(!ok)return FALSE;
+ }
  runtime_paths.mode=mode;
  if(mode==RP_LEGACY){
   rp_copy(runtime_paths.data,sizeof(runtime_paths.data),runtime_paths.initial);
@@ -151,13 +193,6 @@ static boole runtime_paths_prepare(int requested,char const* data_override,char 
   }else rp_copy(runtime_paths.data,sizeof(runtime_paths.data),runtime_paths.binary);
  }
  else if(data_override){if(!rp_absolute(runtime_paths.data,sizeof(runtime_paths.data),data_override))return FALSE;}
- else{
-#ifndef USE_SDL1
-  pref=SDL_GetPrefPath("uzenet","CUEX");
-#endif
-  if(!pref||!rp_copy(runtime_paths.data,sizeof(runtime_paths.data),pref)){SDL_free(pref);return FALSE;}
-  SDL_free(pref);
- }
  if(!config_override&&!rp_join(runtime_paths.config,sizeof(runtime_paths.config),runtime_paths.data,"config.cfg"))return FALSE;
  /* ESP and application path preferences currently use 256-byte paths. */
  if(strlen(runtime_paths.config)>=APPCFG_PATH_MAX){errno=ENAMETOOLONG;return FALSE;}

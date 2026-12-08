@@ -76,7 +76,7 @@ jobs:
       - name: File picker regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile filedialog-test
       - name: Eight controllers and GUI mapping regression
-        run: make -j2 TSYS=linux -f tests/preferences/Makefile controller-mapping-test
+        run: make -j2 TSYS=linux -f tests/preferences/Makefile controller-mapping-test device-input-test
       - name: Keyboard and controller shortcut regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile shortcuts-test
       - name: Cheat editor Save regression

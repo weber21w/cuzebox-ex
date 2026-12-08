@@ -1,7 +1,7 @@
 # GUI preference persistence
 
 Preferences use the commented `key=value` file `config.cfg` in the application's
-working directory. **Save** writes immediately; ordinary preference edits are
+data folder (see [storage modes](releases.md#storage-modes)). **Save** writes immediately; ordinary preference edits are
 also saved on normal exit. **Reload** reads the saved values; **Defaults** changes
 the live preferences and marks them modified until saved. Recent ROM changes
 save immediately. Crashes or forced termination can lose edits not yet saved.

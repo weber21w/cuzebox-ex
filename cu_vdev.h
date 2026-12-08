@@ -93,6 +93,8 @@ boole       cu_vdev_reset_binding_map(auint id, auint bind_index);
 boole       cu_vdev_reset_supermouse_tuning(auint id);
 auint       cu_vdev_duplicate(auint id, char const* name);
 boole       cu_vdev_restore(auint id, cu_vdev_t const* src);
+/* 32 bit low active packet of a plain SNES mouse driven by the host mouse */
+uint32      cu_vdev_build_snes_mouse_packet(void);
 boole       cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auint* bits);
 void        cu_vdev_haptic_pulse(auint id, auint motor_mask, auint duration_ms);
 void        cu_vdev_haptic_set_state(auint id, auint bus_id, auint state);

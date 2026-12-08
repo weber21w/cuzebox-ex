@@ -78,6 +78,7 @@
 #include "romdump.h"
 #include "textgui.h"
 #include "configcfg.h"
+#include "cu_vfat.h"
 #include "runtime_paths.h"
 #include "mainui.h"
 #include "renderpath.h"
@@ -248,6 +249,14 @@ static char        main_loaded_rom_path[APPCFG_PATH_MAX] = "";
 
 #ifdef ENABLE_VCAP
 static boole main_isvcap = FALSE;
+
+#ifdef ENABLE_VCAP
+/* Frames until a stopped video dump is encoded. Encoding blocks, so a few
+** frames are let through first to get the notice about it on the screen. */
+#define MAIN_VCAP_FINISH_FRAMES 4U
+#define MAIN_VCAP_FINISH_TEXT   "ENCODING VIDEO - PLEASE WAIT"
+static auint main_vcap_finish = 0U;
+#endif
 #endif
 static boole main_input_private_storage = FALSE;
 #ifdef ENABLE_ICAP
@@ -1009,6 +1018,18 @@ static void main_sd_apply_policy(void)
  cu_spisd_model_set(&m);
 }
 
+/* Subfolders may be kept off the card only while the guest cannot create files:
+** it could otherwise recreate a folder it does not see, then overwrite what is
+** inside. So enabling file creation remounts a card which lacks any. */
+static void main_sd_apply_access(void)
+{
+	filesys_set_sd_allow_new_files(main_cfg.sd_allow_new_files);
+	cu_vfat_set_subfolders(main_cfg.sd_subfolders || main_cfg.sd_allow_new_files);
+	if (main_cfg.sd_allow_new_files && cu_vfat_subfolders_hidden()){
+		cu_spisd_reset(cu_avr_getcycle());
+	}
+}
+
 static void main_cfg_apply_runtime(void)
 {
 	auint flags;
@@ -1056,7 +1077,7 @@ static void main_cfg_apply_runtime(void)
 	ginput_set2palloc(main_cfg.input_player2alloc);
 	cu_mouse_set_enabled(main_cfg.mouse_enable ? 1U : 0U);
 	cu_mouse_set_scale((uint8)main_cfg.mouse_scale);
-	filesys_set_sd_allow_new_files(main_cfg.sd_allow_new_files);
+	main_sd_apply_access();
 	main_sd_apply_policy();
 	main_interlace_apply_policy();
 	main_cfg_apply_virtual_runtime();
@@ -1872,6 +1893,11 @@ auint mainui_get_spiram_pages_mode(void)
 	return main_cfg.spiram_pages_mode;
 }
 
+boole mainui_get_sd_subfolders(void)
+{
+	return main_cfg.sd_subfolders;
+}
+
 boole mainui_get_sd_allow_new_files(void)
 {
 	return main_cfg.sd_allow_new_files;
@@ -2001,6 +2027,11 @@ char const* mainui_get_host_midi_port_label_at(auint idx)
 char const* mainui_get_rom_path(void)
 {
 	return main_cfg.rom_path;
+}
+
+char const* mainui_get_rom_browse_path(void)
+{
+	return main_cfg.rom_browse_path[0] ? main_cfg.rom_browse_path : main_cfg.rom_path;
 }
 
 char const* mainui_get_screenshot_path(void)
@@ -2382,6 +2413,7 @@ char const* mainui_get_video_dump_active_file(void)
 char const* mainui_get_video_dump_status(void)
 {
 #ifdef ENABLE_VCAP
+	if (main_vcap_finish != 0U){ return MAIN_VCAP_FINISH_TEXT; }
 	return avconv_get_status();
 #else
 	return "VIDEO DUMP IS DISABLED IN THIS BUILD.";
@@ -2420,10 +2452,32 @@ void mainui_set_video_dump_omit_messages(boole enable)
  main_cfg_mark_dirty();
 }
 
+#ifdef ENABLE_VCAP
+static void main_video_dump_finish(void)
+{
+	main_vcap_finish = 0U;
+	avconv_finalize();
+	if (avconv_get_status()[0] != 0){
+		main_system_message("%s", avconv_get_status());
+	}else{
+		main_system_message("VIDEO DUMP STOPPED");
+	}
+}
+
+/* Call after presenting a frame */
+static void main_video_dump_tick(void)
+{
+	if (main_vcap_finish == 0U){ return; }
+	main_vcap_finish--;
+	if (main_vcap_finish == 0U){ main_video_dump_finish(); }
+}
+#endif
+
 static void main_video_dump_set_active(boole active, boole reset_first)
 {
 #ifdef ENABLE_VCAP
 	if (active){
+		if (main_vcap_finish != 0U){ main_video_dump_finish(); }
 		if (!main_isvcap){
 			/* Reset while capture is still disabled so the recording starts at
 			 * the first post-reset emulation frame rather than including reload
@@ -2436,11 +2490,11 @@ static void main_video_dump_set_active(boole active, boole reset_first)
 		main_isvcap = TRUE;
 	}else{
 		if (main_isvcap){
-			avconv_finalize();
-			if (avconv_get_status()[0] != 0){
-				main_system_message("%s", avconv_get_status());
+			if (main_headless || !avconv_is_initialized()){
+				main_video_dump_finish();
 			}else{
-				main_system_message("VIDEO DUMP STOPPED");
+				main_vcap_finish = MAIN_VCAP_FINISH_FRAMES;
+				main_system_message(MAIN_VCAP_FINISH_TEXT);
 			}
 		}
 		main_isvcap = FALSE;
@@ -3275,7 +3329,17 @@ void mainui_set_sd_allow_new_files(boole enable)
 	enable = enable ? TRUE : FALSE;
 	if (main_cfg.sd_allow_new_files == enable){ return; }
 	main_cfg.sd_allow_new_files = enable;
-	filesys_set_sd_allow_new_files(enable);
+	main_sd_apply_access();
+	main_cfg_mark_dirty();
+}
+
+/* Takes effect when the card is next mounted, rather than under a running game. */
+void mainui_set_sd_subfolders(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if (main_cfg.sd_subfolders == enable){ return; }
+	main_cfg.sd_subfolders = enable;
+	main_sd_apply_access();
 	main_cfg_mark_dirty();
 }
 
@@ -3436,6 +3500,7 @@ void mainui_set_rom_path(char const* path)
 {
 	strncpy(main_cfg.rom_path, (path == NULL) ? "" : path, APPCFG_PATH_MAX - 1U);
 	main_cfg.rom_path[APPCFG_PATH_MAX - 1U] = 0;
+	main_cfg.rom_browse_path[0] = 0; /* Browse the newly chosen library next */
 	main_cfg_mark_dirty();
 }
 
@@ -6817,25 +6882,21 @@ static boole main_mkdirs(char const* path)
 	return TRUE;
 }
 
-static void main_cfg_set_rom_dir_from_file(char const* path)
+/* Remember where the ROM picker was. The ROM library (rom_path) is also where
+** downloads go, so loading a game must not move it. */
+static void main_cfg_set_rom_browse_from_file(char const* path)
 {
-	auint i = 0U;
+	char* dir = main_cfg.rom_browse_path;
+	size_t i;
 	if (path == NULL){ return; }
-	while ((i < (APPCFG_PATH_MAX - 1U)) && (path[i] != 0)){
-		main_cfg.rom_path[i] = path[i];
-		i++;
-	}
-	main_cfg.rom_path[i] = 0;
-	while (i != 0U){
-		i--;
-		if ((main_cfg.rom_path[i] == '/') || (main_cfg.rom_path[i] == '\\')){
-			main_cfg.rom_path[i] = 0;
-			break;
-		}
-	}
-	if (main_cfg.rom_path[0] == 0){
-		strcpy(main_cfg.rom_path, ".");
-	}
+	i = strlen(path);
+	while ((i != 0U) && (path[i - 1U] != '/') && (path[i - 1U] != '\\')){ i--; }
+	if (i >= APPCFG_PATH_MAX){ return; }
+	if (i == 0U){ strcpy(dir, "."); return; }
+	memcpy(dir, path, i);
+	dir[i] = 0;
+	/* Drop the separator, except in "/" and "C:\" */
+	if ((i > 1U) && (dir[i - 2U] != ':')){ dir[i - 1U] = 0; }
 }
 
 static boole main_boot_image_has_game_or_boot(uint8 const* crom, boole* hasgame, boole* hasboot)
@@ -7071,7 +7132,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 	}else{
 		cheats_set_current_path(main_cheatfile);
 	}
-	main_cfg_set_rom_dir_from_file(path);
+	main_cfg_set_rom_browse_from_file(path);
 	strncpy(main_loaded_rom_path, path, sizeof(main_loaded_rom_path) - 1U);
 	main_loaded_rom_path[sizeof(main_loaded_rom_path) - 1U] = 0;
 	main_frame_counter = 0U;
@@ -7628,6 +7689,10 @@ static void main_loop(void)
 
  }
 
+#ifdef ENABLE_VCAP
+ main_video_dump_tick();
+#endif
+
  if (main_isadvfr){
   main_isadvfr = FALSE;
   main_ispause = TRUE;
@@ -7735,8 +7800,8 @@ int main (int argc, char** argv)
    printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [ROM]\n"
           "  --headless      No window, GUI, controllers, or speakers; enable TCP API\n"
           "  --paused        Start paused for API-controlled tests\n"
-          "  --config PATH   Load/save this config instead of ./config.cfg\n"
-          "  --user-data     Use the platform's writable CUEX user-data directory\n"
+          "  --config PATH   Load/save this config instead of the default config.cfg\n"
+          "  --user-data     Keep writable files in the per-user cuzebox-ex directory\n"
           "  --portable      Keep writable files beside the executable\n"
           "  --data-dir DIR  Override the user-data directory (implies --user-data)\n"
           "  --resource-dir DIR  Override the packaged resource directory\n"
@@ -7753,7 +7818,7 @@ int main (int argc, char** argv)
   }
  }
  if(startup_data_dir&&startup_path_mode==RP_PORTABLE){fprintf(stderr,"--data-dir conflicts with --portable\n");return 1;}
- if(!runtime_paths_prepare(startup_path_mode,startup_data_dir,startup_resource_dir,
+ if(!runtime_paths_prepare(startup_path_mode,main_headless||main_cfg_explicit,startup_data_dir,startup_resource_dir,
      main_cfg_explicit?main_cfgfile:NULL,startup_has_path?startup_game:NULL,sizeof(startup_game))){
   fprintf(stderr,"Unable to initialize CUEX paths (directory inaccessible or path too long): %s\n",strerror(errno));return 1;
  }
@@ -7775,6 +7840,7 @@ int main (int argc, char** argv)
 
  print_unf(main_title);
  print_message(" %08X\n", VER_DATE);
+ print_message("Data folder: %s\n", runtime_paths.data);
 
  if(!appcfg_load_or_create(&main_cfg, main_cfgfile) && main_cfg_explicit){
   fprintf(stderr,"Cannot load/create config: %s\n", main_cfgfile); return 1;

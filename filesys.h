@@ -70,6 +70,13 @@ void  filesys_setpath(char const* path, char* name, auint len);
 
 
 /*
+** Returns the file name part of the last path passed to filesys_setpath(), or
+** an empty string if it had none. Normally this is the loaded game's file.
+*/
+char const* filesys_getleaf(void);
+
+
+/*
 ** Opens a file. Position is at the beginning. Returns TRUE on success.
 ** Initially the file internally is opened for reading (so write protected
 ** files may also be opened), adding write access is only attempted when
