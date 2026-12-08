@@ -50,6 +50,11 @@ jobs:
           python3 tools/web_assets_to_c.py --check
       - name: Pinned UzeNet firmware and adapter regression
         run: python3 tools/test_uzenet.py
+      - name: Netplay rollback regression
+        run: |
+          mkdir -p _obj_
+          gcc -Wall -I. tests/netplay/rollback_regression.c rollback.c -o _obj_/rollback_regression
+          _obj_/rollback_regression
       - name: Build full application
         run: make -j2
       - name: Development validation

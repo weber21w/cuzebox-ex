@@ -681,6 +681,9 @@ static auint             main_np_local_pad_map[ROLLBACK_MAX_PLAYERS] = { 0U, 1U,
 static auint             main_np_physical_buttons[ROLLBACK_MAX_PLAYERS] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
 static auint             main_np_input_delay = 1U;
 static uint16            main_np_dev_event_seq = 1U;
+static auint             main_np_local_next[ROLLBACK_MAX_PLAYERS]; /* First frame without a sent local input */
+static boole             main_np_start_valid = FALSE;
+static uint8             main_np_start_state[NETPLAY_START_STATE_SIZE];
 static auint             main_np_resim_from = 0U;
 static auint             main_np_resim_to = 0U;
 
@@ -1442,17 +1445,90 @@ static void main_netplay_runtime_reset(void)
 	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
 		main_np_local_pad_map[i] = i;
 		main_np_physical_buttons[i] = 0U;
+		main_np_local_next[i] = 0U;
 	}
 	main_np_resim_from = 0U;
 	main_np_resim_to = 0U;
 	main_np_dev_event_seq = 1U;
 }
 
-static void main_netplay_sync_reset_start_state(void)
+static void main_netplay_put_u32(uint8 *dst, uint32 value)
+{
+	dst[0] = (uint8)(value >> 24); dst[1] = (uint8)(value >> 16); dst[2] = (uint8)(value >> 8); dst[3] = (uint8)value;
+}
+
+static uint32 main_netplay_get_u32(uint8 const *src)
+{
+	return ((uint32)src[0] << 24) | ((uint32)src[1] << 16) | ((uint32)src[2] << 8) | (uint32)src[3];
+}
+
+/* Start state: EEPROM, then random seed, SPI RAM banks, resident bootloader
+** and the SD timing model as big-endian words. */
+#define MAIN_NP_START_WORDS 2048U
+
+void main_netplay_start_state_save(uint8 *dst)
+{
+	cu_spisd_model_t const *sd = cu_spisd_model_get();
+	uint32 words[11];
+	auint i;
+	words[0] = ((uint32)rand() << 16) ^ (uint32)rand() ^ (uint32)time(NULL);
+	words[1] = cu_spir_get_state()->size / 65536U;
+	words[2] = main_cfg.resident_bootloader_enable ? 1U : 0U;
+	words[3] = sd->preset;
+	words[4] = sd->init_ms;
+	words[5] = sd->cmd_wait_bytes;
+	words[6] = sd->read_wait_bytes;
+	words[7] = sd->write_busy_ms;
+	words[8] = sd->cs_high_ms;
+	words[9] = sd->init_min_byte_cycles;
+	words[10] = sd->init_max_byte_cycles;
+	memset(dst, 0, NETPLAY_START_STATE_SIZE);
+	memcpy(dst, cu_avr_get_state()->eepr, 2048U);
+	for (i = 0U; i < 11U; i++){ main_netplay_put_u32(dst + MAIN_NP_START_WORDS + (i * 4U), words[i]); }
+}
+
+char const* main_netplay_start_state_load(uint8 const *src)
+{
+	uint32 banks = main_netplay_get_u32(src + MAIN_NP_START_WORDS + 4U);
+	if ((banks > (MAX_SPI_RAM_SIZE / 65536U)) || ((banks & (banks - 1U)) != 0U)){ return "unsupported SPI RAM size"; }
+	memcpy(main_np_start_state, src, sizeof(main_np_start_state));
+	main_np_start_valid = TRUE;
+	return NULL;
+}
+
+static void main_netplay_apply_start_state(void)
+{
+	uint8 const *w = &(main_np_start_state[MAIN_NP_START_WORDS]);
+	cu_spisd_model_t sd;
+	memcpy(cu_avr_get_state()->eepr, main_np_start_state, 2048U);
+	cu_avr_get_state()->wd_seed = main_netplay_get_u32(w);
+	cu_spir_set_size((auint)main_netplay_get_u32(w + 4U));
+	sd.preset = main_netplay_get_u32(w + 12U);
+	sd.init_ms = main_netplay_get_u32(w + 16U);
+	sd.cmd_wait_bytes = main_netplay_get_u32(w + 20U);
+	sd.read_wait_bytes = main_netplay_get_u32(w + 24U);
+	sd.write_busy_ms = main_netplay_get_u32(w + 28U);
+	sd.cs_high_ms = main_netplay_get_u32(w + 32U);
+	sd.init_min_byte_cycles = main_netplay_get_u32(w + 36U);
+	sd.init_max_byte_cycles = main_netplay_get_u32(w + 40U);
+	cu_spisd_model_set(&sd);
+}
+
+static void main_netplay_sync_reset_start_state(boole is_host)
 {
 	if (main_loaded_rom_path[0] != 0){
+		/* Load with the host's bootloader choice, keeping the saved one. */
+		boole resident = main_cfg.resident_bootloader_enable;
+		if (main_np_start_valid){
+			main_cfg.resident_bootloader_enable = main_netplay_get_u32(&(main_np_start_state[MAIN_NP_START_WORDS + 8U])) ? TRUE : FALSE;
+		}
 		(void)main_load_rom_file_internal(main_loaded_rom_path);
+		main_cfg.resident_bootloader_enable = resident;
 	}else{
+		if (main_peepch || cu_avr_eeprom_ischanged(TRUE)){
+			if (!main_input_private_storage){ eepdump_save(&(cu_avr_get_state()->eepr[0])); }
+			main_peepch = FALSE;
+		}
 		main_avr_reset();
 		main_netplay_runtime_reset();
 		main_t5_cc = cu_avr_getcycle();
@@ -1467,6 +1543,12 @@ static void main_netplay_sync_reset_start_state(void)
 	/* Games seed their random numbers from the watchdog at boot. Loading picks
 	** that seed with the host's own rand(), which peers cannot agree on. */
 	cu_avr_get_state()->wd_seed = main_rom_head.crc32;
+	if (main_np_start_valid){
+		main_netplay_apply_start_state();
+		main_np_start_valid = FALSE;
+		/* A guest plays on the host's EEPROM: its own save must survive. */
+		if (!is_host){ main_input_private_storage = TRUE; }
+	}
 	/* A reset keeps RAM contents, which are whatever each peer ran before. */
 	memset(cu_avr_get_state()->sram, 0, sizeof(cu_avr_get_state()->sram));
 	if (cu_spir_get_state()->ram != NULL){
@@ -1537,7 +1619,7 @@ static void main_netplay_sync_runtime_state(void)
 	active = st.enabled && st.connected && st.compat_ok && st.session_started;
 	if (active){
 		if (!main_np_session_active){
-			main_netplay_sync_reset_start_state();
+			main_netplay_sync_reset_start_state(st.mode == NETPLAY_MODE_SERVER);
 			netplay_get_status(&st);
 			main_netplay_session_begin(&st);
 		}
@@ -1687,6 +1769,7 @@ static boole main_netplay_prepare_live_frame(void)
 	rollback_prepare_t prep;
 	auint raw_buttons[ROLLBACK_MAX_PLAYERS];
 	auint local_buttons = 0U;
+	boole sent = FALSE;
 	auint i;
 
 	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
@@ -1708,19 +1791,24 @@ static boole main_netplay_prepare_live_frame(void)
 			if (pad >= ROLLBACK_MAX_PLAYERS){
 				pad = i;
 			}
-			/* While stalled this runs again for a frame whose input was already
-			** sent and maybe played by the peer, so the first value must stand. */
-			boole predicted = FALSE;
-			if ((!rollback_get_buttons(target_frame, i, &local_buttons, &predicted)) || predicted){
-				local_buttons = raw_buttons[pad];
-				rollback_submit_local_input(target_frame, i, local_buttons);
+			/* Every frame's input is sent once, in order, and never changes: the
+			** peer may have played it. Waiting adds no frame, so nothing is sent. */
+			while (main_np_local_next[i] <= target_frame){
+				boole predicted = FALSE;
+				if ((!rollback_get_buttons(main_np_local_next[i], i, &local_buttons, &predicted)) || predicted){
+					local_buttons = raw_buttons[pad];
+					rollback_submit_local_input(main_np_local_next[i], i, local_buttons);
+				}
+				(void)netplay_send_input(main_np_local_next[i], i, local_buttons);
+				main_np_local_next[i]++;
+				sent = TRUE;
 			}
-			(void)netplay_send_input(target_frame, i, local_buttons);
 		}else if ((main_np_remote_mask & bit) == 0U){
 			rollback_submit_local_input(main_np_frame, i, 0U);
 		}
 	}
 
+	if (!sent){ netplay_resend_inputs(); }
 	rollback_process_remote_queue();
 	rollback_prepare_frame(main_np_frame, &prep);
 	main_np_last_predicted = prep.predicted_any;

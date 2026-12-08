@@ -165,3 +165,10 @@ mapping, menu/quit chords, and preference/EEPROM/save-state persistence across
 relaunches. Also verify that frontend-triggered termination returns cleanly.
 The package recipe still needs its published source pin and an actual ROCKNIX
 SDK/image build before it is ready to submit upstream.
+
+## Device packages
+
+`make handheld-package PROFILE=rg40xx-stock` builds a ZIP in `dist/` for the Anbernic
+RG40XX on stock firmware. Each folder in `packaging/handheld` is one device and
+firmware; its `pgo` files come from games run on the device with a
+`-fprofile-generate` build, using GCC 11.

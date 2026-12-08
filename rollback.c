@@ -41,8 +41,7 @@ typedef struct{
 	auint	pending_correction_frame;
 	boole	have_seed[ROLLBACK_MAX_PLAYERS];
 	auint	seed_buttons[ROLLBACK_MAX_PLAYERS];
-	boole	have_confirmed_frame[ROLLBACK_MAX_PLAYERS];
-	auint	confirmed_frame[ROLLBACK_MAX_PLAYERS];
+	auint	confirmed_next[ROLLBACK_MAX_PLAYERS]; /* First frame not yet received; none is missing before it */
 	boole	have_prepared_frame;
 	auint	last_prepared_frame;
 } rollback_state_t;
@@ -135,6 +134,19 @@ auint rollback_get_window(void)
 	return rollback_state.window;
 }
 
+static void rollback_advance_confirmed(auint player)
+{
+	for (;;){
+		auint next = rollback_state.confirmed_next[player];
+		rollback_frame_t const *got = &(rollback_state.history[next % ROLLBACK_HISTORY_FRAMES]);
+		if ((got->frame != next) || (!got->player[player].valid) || got->player[player].predicted){
+			break;
+		}
+		rollback_state.seed_buttons[player] = got->player[player].buttons;
+		rollback_state.confirmed_next[player] = next + 1U;
+	}
+}
+
 void rollback_submit_local_input(auint frame, auint player, auint buttons)
 {
 	rollback_frame_t *ent;
@@ -145,8 +157,7 @@ void rollback_submit_local_input(auint frame, auint player, auint buttons)
 	ent->player[player].valid = TRUE;
 	ent->player[player].predicted = FALSE;
 	ent->player[player].buttons = buttons;
-	rollback_state.have_confirmed_frame[player] = TRUE;
-	rollback_state.confirmed_frame[player] = frame;
+	rollback_advance_confirmed(player);
 }
 
 void rollback_seed_remote_input(auint player, auint buttons)
@@ -156,10 +167,6 @@ void rollback_seed_remote_input(auint player, auint buttons)
 	}
 	rollback_state.have_seed[player] = TRUE;
 	rollback_state.seed_buttons[player] = buttons;
-	if (!rollback_state.have_confirmed_frame[player]){
-		rollback_state.have_confirmed_frame[player] = TRUE;
-		rollback_state.confirmed_frame[player] = 0U;
-	}
 }
 
 boole rollback_submit_local_device_event(auint frame, rollback_device_event_t const *ev)
@@ -213,6 +220,13 @@ boole rollback_submit_remote_input(auint frame, auint player, auint buttons,
 		return FALSE;
 	}
 
+	/* Old repeats, and frames too far ahead for the history, are not usable. */
+	if ((frame - rollback_state.confirmed_next[player]) >= (ROLLBACK_HISTORY_FRAMES / 2U)){
+		if (correction != NULL){ *correction = FALSE; }
+		if (correction_frame != NULL){ *correction_frame = frame; }
+		return FALSE;
+	}
+
 	ent = rollback_get_frame(frame);
 	if (ent->player[player].valid){
 		if (!ent->player[player].predicted){
@@ -234,11 +248,7 @@ boole rollback_submit_remote_input(auint frame, auint player, auint buttons,
 	ent->player[player].predicted = FALSE;
 	ent->player[player].buttons = buttons;
 	rollback_state.have_seed[player] = TRUE;
-	rollback_state.seed_buttons[player] = buttons;
-	if ((!rollback_state.have_confirmed_frame[player]) || (frame > rollback_state.confirmed_frame[player])){
-		rollback_state.confirmed_frame[player] = frame;
-	}
-	rollback_state.have_confirmed_frame[player] = TRUE;
+	rollback_advance_confirmed(player);
 
 	if (correction != NULL){
 		*correction = corr;
@@ -300,6 +310,16 @@ void rollback_prepare_frame(auint frame, rollback_prepare_t *prep)
 	rollback_state.have_prepared_frame = TRUE;
 	rollback_state.last_prepared_frame = frame;
 	for (player = 0U; player < ROLLBACK_MAX_PLAYERS; player++){
+		/* Frames past a lost one may have arrived, but running on them would
+		** leave that one out of reach of a correction. */
+		if (rollback_state.have_seed[player] &&
+		    (frame >= (rollback_state.confirmed_next[player] + rollback_state.window))){
+			if (prep != NULL){
+				prep->stall = TRUE;
+				prep->missing_mask |= ((auint)1U << player);
+			}
+			continue;
+		}
 		if (ent->player[player].valid){
 			if (prep != NULL && ent->player[player].predicted){
 				prep->predicted_any = TRUE;
@@ -308,23 +328,11 @@ void rollback_prepare_frame(auint frame, rollback_prepare_t *prep)
 		}
 
 		if (rollback_state.have_seed[player]){
-			boole allow_predict = FALSE;
-			if (rollback_state.have_confirmed_frame[player]){
-				auint max_predict_frame = rollback_state.confirmed_frame[player] + rollback_state.window;
-				if (frame <= max_predict_frame){
-					allow_predict = TRUE;
-				}
-			}
-			if (allow_predict){
-				ent->player[player].valid = TRUE;
-				ent->player[player].predicted = TRUE;
-				ent->player[player].buttons = rollback_state.seed_buttons[player];
-				if (prep != NULL){
-					prep->predicted_any = TRUE;
-				}
-			}else if (prep != NULL){
-				prep->stall = TRUE;
-				prep->missing_mask |= ((auint)1U << player);
+			ent->player[player].valid = TRUE;
+			ent->player[player].predicted = TRUE;
+			ent->player[player].buttons = rollback_state.seed_buttons[player];
+			if (prep != NULL){
+				prep->predicted_any = TRUE;
 			}
 		}else{
 			if (prep != NULL){

@@ -106,13 +106,28 @@ jobs:
             _obj_/ci-logs/
             _obj_/ffmpeg/build/ffbuild/config.log
           if-no-files-found: ignore
+  rg40xx:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libsdl2-dev libasound2-dev pkg-config zip
+      - name: Build and package
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: sh tools/build_handheld.sh rg40xx-stock "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuex-rg40xx-stock
+          path: dist/
+          if-no-files-found: error
   macos:
     uses: ./.github/workflows/macos.yml
     with:
       version: ${{ inputs.version || github.ref_name }}
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, rg40xx]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
