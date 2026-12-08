@@ -709,7 +709,8 @@ auint cu_esp_update_timer_counts(auint cycle){
 				}
 			}
 
-			esp_state.unvarnished_end_cycle = WRAP32(cycle + ESP_UNVARNISHED_DELAY);
+			/* No pending bytes: let the next packet start its own deadline. */
+			esp_state.unvarnished_end_cycle = 0;
 			cu_esp_net_send_unvarnished(esp_state.write_buf, esp_state.unvarnished_bytes);
 
 			esp_state.write_buf_pos_in = 0;

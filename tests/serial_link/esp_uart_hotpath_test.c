@@ -192,6 +192,32 @@ static int test_reply_chunk_boundary(void){
     return 0;
 }
 
+/* Exercise escape recognition through actual shift-register delivery. */
+static int test_escape_packet_boundary(void){
+    const auint frame=29760u,first=2000000u;
+    for(unsigned profile=0u;profile<=CU_ESP_AT_FW_UZENET;++profile){
+        for(unsigned quiet=10u;quiet<=1100u;quiet+=(quiet==10u?40u:1050u)){
+            init_esp_uart();test_state.at_firmware_profile=profile;
+            test_state.user_input_mode=ESP_USER_MODE_UNVARNISHED;
+            test_state.last_plus=first;
+            auint t=first+quiet*ESP_AT_MS_DELAY;
+            for(unsigned i=0u;i<3u;++i){
+                cu_esp_uzebox_write('+',t+i*frame);
+                (void)cu_esp_uzebox_status(t+(i+1u)*frame);
+            }
+            unsigned expect=(quiet>=1000u || (profile>=CU_ESP_AT_FW_ESPAT_230 && quiet>=20u))?3u:0u;
+            if(req(test_state.num_plus==expect,80,"escape pre-guard/profile mismatch"))return 80;
+            if(expect && req(test_state.unvarnished_end_cycle==t+frame+ESP_UZEBOX_CORE_FREQUENCY,81,"escape lost one-second post-guard"))return 81;
+        }
+        init_esp_uart();test_state.at_firmware_profile=profile;
+        test_state.user_input_mode=ESP_USER_MODE_UNVARNISHED;
+        cu_esp_uzebox_write('X',first);(void)cu_esp_uzebox_status(first+frame);
+        auint delay=profile>=CU_ESP_AT_FW_ESPAT_230?20u*ESP_AT_MS_DELAY:ESP_UNVARNISHED_DELAY;
+        if(req(test_state.unvarnished_end_cycle==first+frame+delay,82,"transparent packet deadline/profile mismatch"))return 82;
+    }
+    return 0;
+}
+
 int main(void){
     int rc;
 #ifdef CU_ESP_AT_CAPTURE_PROFILE
@@ -244,6 +270,7 @@ int main(void){
     test_state.wifi_mode = ESP_WIFI_MODE_SOFTAP;
     (void)cu_esp_uzebox_status(200000u);
     if((rc=req(ipd_calls == 1u, 52, "AP-only UART did not poll incoming UDP"))) return rc;
+    rc = test_escape_packet_boundary(); if(rc) return rc;
     rc = test_tx_buffering(); if(rc) return rc;
     init_esp_uart();
     test_state.uart_scramble = 1u;

@@ -16,6 +16,9 @@
 #include <string.h>
 
 #define CU_ESP_ESCAPE_GUARD_CYCLES    (ESP_UZEBOX_CORE_FREQUENCY)
+/* ESP-AT 2.3/UzeNet packet boundary: >20ms before +++, >=1s after.
+ * Keep the legacy firmware profile's one-second pre-guard. */
+#define CU_ESP_PACKET_DELAY_CYCLES (esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230 ? 20UL * ESP_AT_MS_DELAY : ESP_UNVARNISHED_DELAY)
 #define CU_ESP_SERIAL_TRACE_CAP       8192u
 #define CU_ESP_SERIAL_TRACE_GAP_CYCLES (ESP_UZEBOX_CORE_FREQUENCY / 200u)
 
@@ -1203,10 +1206,10 @@ static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
 		if(send_val == '+'){
 			if(esp_state.num_plus == 0u){
 				auint dt = WRAP32(cycle - esp_state.last_plus);
-				if(esp_state.last_plus != 0u && dt < CU_ESP_ESCAPE_GUARD_CYCLES){
+				if(esp_state.last_plus != 0u && dt < (esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230 ? 20UL * ESP_AT_MS_DELAY : CU_ESP_ESCAPE_GUARD_CYCLES)){
 					esp_state.num_plus = 0u;
 					if(esp_state.unvarnished_bytes == 0u)
-						esp_state.unvarnished_end_cycle = WRAP32(cycle + ESP_UNVARNISHED_DELAY);
+						esp_state.unvarnished_end_cycle = WRAP32(cycle + CU_ESP_PACKET_DELAY_CYCLES);
 				}else{
 					esp_state.num_plus = 1u;
 					esp_state.unvarnished_end_cycle = WRAP32(cycle + CU_ESP_ESCAPE_GUARD_CYCLES);
@@ -1221,7 +1224,7 @@ static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
 		esp_state.last_plus = cycle;
 		esp_state.unvarnished_bytes++;
 		if(esp_state.unvarnished_bytes == 1u && esp_state.unvarnished_end_cycle == 0u)
-			esp_state.unvarnished_end_cycle = WRAP32(cycle + ESP_UNVARNISHED_DELAY);
+			esp_state.unvarnished_end_cycle = WRAP32(cycle + CU_ESP_PACKET_DELAY_CYCLES);
 		return;
 	}
 
