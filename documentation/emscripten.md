@@ -87,3 +87,32 @@ startup/audio/frame execution, pause/frame advance, a generated HEX upload,
 a MicroUI audio checkbox change and IndexedDB persistence after reload. `WEB_BROWSER_CHANNEL=msedge`
 selects an installed Edge; otherwise install Playwright's Chromium. The test
 writes its screenshot into the ignored browser build directory.
+
+## Pointer coordinates
+
+The browser refreshes SDL's pointer position before mouse-button events. This
+keeps clicks aligned after page scrolling, responsive resizing, or status text
+moves the canvas beneath a stationary pointer. Relative pointer-lock movement
+remains under SDL control. `node tools/test_web_pointer.js _obj_/emscripten`
+checks the visible audio checkbox before and after a layout shift, at normal and
+CSS-scaled canvas sizes. It requires Playwright and an installed Edge browser
+(or WEB_BROWSER_CHANNEL selecting another installed browser).
+
+MicroUI also checks the current position on a press, so a move and click within
+one rendered frame cannot activate the previous hover. The small native test
+also checks held drags and releases:
+
+```sh
+cc tests/gui/pointer_regression.c microui/microui.c -lm -o /tmp/pointer-test
+/tmp/pointer-test
+```
+
+### Browser controls
+
+Use the page's Fullscreen button; web builds ignore saved DisplayFullscreen
+settings and restore the page position on exit. Click the canvas for keyboard
+focus. Escape does not quit the web emulator. Empty input configurations get
+keyboard/gamepad bindings for player one and a gamepad for player two, while
+custom bindings survive reloads. Controller assignments also survive CPU resets
+and ROM loading. `tools/test_web_controls.js` checks these behaviors; its
+optional HapticDemo.uze argument checks keyboard input through the AVR game.

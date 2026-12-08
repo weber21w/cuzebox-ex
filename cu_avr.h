@@ -61,12 +61,21 @@ void  cu_avr_autofuse(boole bootpri);
 */
 void  cu_avr_reset(void);
 
+/* Transient host pacing hint; cleared on reset or state restore. */
+boole cu_avr_speed_requested(void);
+
 
 /*
 ** Run emulation. Returns according to the return values defined in cu_types
 ** (emulating up to about 2050 cycles).
 */
 auint cu_avr_run(void);
+
+/* Dynamic DAC hint: 1/2/3 samples per 1820 CPU clocks. Default is legacy 1.
+** Bracket a host frame; end returns only samples at the final selected rate. */
+auint cu_avr_audio_multiplier(void);
+void cu_avr_audio_begin(void);
+auint cu_avr_audio_end(uint8* dst, auint capacity);
 
 
 /*

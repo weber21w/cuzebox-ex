@@ -139,6 +139,16 @@ ROMFILE  =
 endif
 
 
+ifeq ($(TSYS),emscripten)
+CFLAGS += -Ibrowser_firmware/include
+BROWSER_FIRMWARE = wire endpoint services game client direct relay pace oob
+OBJECTS += $(OBD)/browser_endpoint.o $(addprefix $(OBD)/browser_un_,$(addsuffix .o,$(BROWSER_FIRMWARE)))
+$(OBD)/browser_un_%.o: browser_firmware/src/un_%.c $(wildcard browser_firmware/include/*.h)
+	$(CC) -c -o $@ $< $(CFSPD)
+$(OBD)/browser_endpoint.o: browser_endpoint.c $(wildcard browser_firmware/include/*.h)
+	$(CC) -c -o $@ $< $(CFSPD)
+endif
+
 DEPS     = $(wildcard *.h *.inc microui/*.h) Makefile Make_defines.mk Make_config.mk Make_platform.mk
 # These generated assets are checked into release/source archives.  Ordinary
 # builds consume them directly; their explicit maintenance targets below are
@@ -633,3 +643,7 @@ $(OBD)/movie_regression: tests/input_movie/movie_regression.c main.c $(filter-ou
 
 $(OBD)/logical_storage_regression: tests/logical_storage_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))
 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
+
+
+$(OBD)/audio_rate_regression: tests/audio_rate_regression.c main.c cu_avr.c audio.c $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS))
+	$(CC) -o $@ $< $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS)) $(CFSPD) $(LINK)

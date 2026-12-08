@@ -48,13 +48,22 @@ boole cu_uart_route_is_host_serial(void){ return FALSE; }
 boole cu_uart_route_is_tcp_serial(void){ return FALSE; }
 boole cu_uart_route_is_midi(void){ return FALSE; }
 boole cu_uart_route_is_loopback(void){ return FALSE; }
-boole cu_uart_runtime_is_inert(void){ return TRUE; }
+boole cu_uart_runtime_is_inert(void){
+#ifdef TARGET_EMSCRIPTEN
+ return FALSE;
+#else
+ return TRUE;
+#endif
+}
 auint cu_uart_get_bit_cycles(void){ return 1u; }
 auint cu_uart_get_frame_bits(void){ return 10u; }
 auint cu_uart_get_frame_cycles(void){ return 10u; }
 void cu_uart_debug_logic_capture_set(boole tx_enable, boole rx_enable){ (void)tx_enable; (void)rx_enable; }
 void cu_uart_debug_logic_capture_get(boole* tx_enable, boole* rx_enable){ if(tx_enable)*tx_enable=FALSE; if(rx_enable)*rx_enable=FALSE; }
 
+#ifdef TARGET_EMSCRIPTEN
+#include "browser_uart.inc"
+#else
 void cu_esp_uzebox_write(uint8 val, auint cycle){ (void)val; (void)cycle; }
 auint cu_esp_uzebox_read(auint cycle){ (void)cycle; return 0xFFu; }
 void cu_esp_uzebox_modify(auint port, auint val, auint cycle){ (void)port; (void)val; (void)cycle; }
@@ -62,6 +71,7 @@ auint cu_esp_uzebox_status(auint cycle){ (void)cycle; return ((1u << UDRE0) | (1
 auint cu_esp_uzebox_read_ready(auint cycle){ return cu_esp_uzebox_status(cycle) & ((1u << RXC0) | (1u << FE0) | (1u << DOR0) | (1u << UPE0)); }
 auint cu_esp_uzebox_write_ready(auint cycle){ return cu_esp_uzebox_status(cycle) & ((1u << UDRE0) | (1u << TXC0)); }
 void cu_esp_reset_uart(void){}
+#endif
 
 boole cu_esp_serial_trace_get_enabled(void){ return FALSE; }
 void cu_esp_serial_trace_set_enabled(boole enable){ (void)enable; }

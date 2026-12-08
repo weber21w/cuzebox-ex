@@ -1520,8 +1520,18 @@ static void mui_window_sync(mu_Context* ctx, mui_window_id_t id)
 	}
 }
 
+static boole mui_window_available(mui_window_id_t id)
+{
+#ifdef TARGET_EMSCRIPTEN
+    mui_window_desc_t const* desc = mui_window_desc(id);
+    if (id == MUI_WIN_TOOLS || (desc && (desc->wclass & MUI_WCLASS_TOOL) && id != MUI_WIN_SD_WRITE_WARNING)) return FALSE;
+#endif
+    return TRUE;
+}
+
 static void mui_window_open(mu_Context* ctx, mui_window_id_t id)
 {
+	if (!mui_window_available(id)){ return; }
 	mui_window_desc_t const* desc;
 	boole* show_flag;
 	desc = mui_window_desc(id);
@@ -1556,6 +1566,7 @@ static boole mui_window_is_open(mu_Context* ctx, mui_window_id_t id)
 
 static void mui_window_toggle(mu_Context* ctx, mui_window_id_t id)
 {
+	if (!mui_window_available(id)){ return; }
 	mui_window_desc_t const* desc;
 	boole* show_flag;
 	desc = mui_window_desc(id);
@@ -1566,6 +1577,7 @@ static void mui_window_toggle(mu_Context* ctx, mui_window_id_t id)
 
 static boole mui_window_begin(mu_Context* ctx, mui_window_id_t id)
 {
+	if (!mui_window_available(id)){ return FALSE; }
 	mui_window_desc_t const* desc;
 	boole* show_flag;
 	desc = mui_window_desc(id);
@@ -3391,21 +3403,26 @@ static void mui_gamepad_tick(void)
 static void mui_build_topbar(mu_Context* ctx)
 {
 	int widths[7];
+	int count = 3;
 
 	widths[0] = mui_get_text_width("v", -1) + 20;
 	widths[1] = mui_get_text_width("GAME", -1) + 20;
 	widths[2] = mui_get_text_width("CONFIG", -1) + 20;
-	widths[3] = mui_get_text_width("NETPLAY", -1) + 20;
-	widths[4] = mui_get_text_width("TOOLS", -1) + 20;
-	widths[5] = -1;
-	widths[6] = mui_get_text_width("HIDE", -1) + 20;
+#ifdef ENABLE_NETPLAY
+	widths[count++] = mui_get_text_width("NETPLAY", -1) + 20;
+#endif
+#ifndef TARGET_EMSCRIPTEN
+	widths[count++] = mui_get_text_width("TOOLS", -1) + 20;
+#endif
+	widths[count++] = -1;
+	widths[count++] = mui_get_text_width("HIDE", -1) + 20;
 
 	if (!mui_state.bar_visible){ return; }
 	if (mu_begin_window_ex(ctx,
 	                       "##topbar",
 	                       mu_rect(0, -1, (int)mui_state.texw, MUI_BAR_HEIGHT + 1),
 	                       MU_OPT_NOFRAME | MU_OPT_NOTITLE | MU_OPT_NOSCROLL | MU_OPT_NORESIZE | MU_OPT_NOCLOSE)){
-		mu_layout_row(ctx, 7, widths, MUI_BAR_ROW_H);
+		mu_layout_row(ctx, count, widths, MUI_BAR_ROW_H);
 		if (mu_button(ctx, "v")){ mui_window_toggle(ctx, MUI_WIN_RECENT_ROMS); }
 		if (mu_button(ctx, "GAME")){ mui_window_toggle(ctx, MUI_WIN_GAME); }
 		if (mu_button(ctx, "CONFIG")){
@@ -3416,8 +3433,12 @@ static void mui_build_topbar(mu_Context* ctx)
 				mui_window_toggle(ctx, MUI_WIN_CONFIG);
 			}
 		}
+#ifdef ENABLE_NETPLAY
 		if (mu_button(ctx, "NETPLAY")){ mui_window_toggle(ctx, MUI_WIN_NETPLAY); }
+#endif
+#ifndef TARGET_EMSCRIPTEN
 		if (mu_button(ctx, "TOOLS")){ mui_window_toggle(ctx, MUI_WIN_TOOLS); }
+#endif
 		mu_label(ctx, "");
 		if (mui_state.bar_pinned){
 			if (mu_button(ctx, "HIDE")){
@@ -3510,9 +3531,13 @@ static void mui_build_game_window(mu_Context* ctx)
 			mui_set_game_status("RESET");
 			mui_close_all_windows();
 		}
+#ifdef ENABLE_REMOTE_ROMS
 		if (mu_button(ctx, "REMOTE ROMS")){
 			mui_window_open(ctx, MUI_WIN_REMOTE_ROMS);
 		}
+#else
+		mui_disabled_button(ctx, "REMOTE ROMS");
+#endif
 		mui_separator(ctx);
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		if (mu_button(ctx, "SAVE STATE")){
@@ -4579,6 +4604,15 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 		mu_open_popup(ctx, popup_id);
 	}
 	popup = mu_find_container(ctx, popup_id);
+    /* Keep all choices reachable near the bottom/right of the canvas. */
+    if (popup != NULL){
+        int rows = (int)(count > 8U ? 8U : count);
+        int height = rows * (24 + ctx->style->spacing) + 2 * ctx->style->padding;
+        int right = (int)mui_state.texw - width - 2 * ctx->style->padding;
+        int bottom = (int)mui_state.texh - height;
+        if (popup->rect.x > right) popup->rect.x = right > 0 ? right : 0;
+        if (popup->rect.y > bottom) popup->rect.y = bottom > 0 ? bottom : 0;
+    }
 	if (mu_begin_popup(ctx, popup_id)){
 		visible = count;
 		if (visible > 8U){ visible = 8U; }
@@ -4851,10 +4885,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				mainui_set_display_gameonly(state ? TRUE : FALSE);
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+#ifdef TARGET_EMSCRIPTEN
+			mu_label(ctx, "FULLSCREEN: USE PAGE BUTTON");
+#else
 			state = mainui_get_display_fullscreen() ? 1 : 0;
 			if (mu_checkbox(ctx, "FULLSCREEN", &state)){
 				mainui_set_display_fullscreen(state ? TRUE : FALSE);
 			}
+#endif
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_system_messages() ? 1 : 0;
 			if (mu_checkbox(ctx, "ON-SCREEN MESSAGES", &state)){
@@ -4864,7 +4902,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				static const char* const levels[] = { "OFF", "ERRORS", "INFO", "DEBUG", "TRACE" };
 				auint level = mainui_get_log_verbosity();
 				if (level > CU_LOG_TRACE){ level = CU_LOG_INFO; }
-				if (mui_labeled_choice_popup(ctx, "LOG VERBOSITY", "log_verbosity", levels[level], levels, 5U, &level, 152, 140)){
+				if (mui_labeled_choice_popup(ctx, "LOG LEVEL", "log_verbosity", levels[level], levels, 5U, &level, 152, 140)){
 					mainui_set_log_verbosity(level);
 				}
 			}
@@ -4908,12 +4946,12 @@ static void mui_build_config_page_window(mu_Context* ctx)
             {
                 auint mode=mainui_get_interlace_mode();
                 auint presentation=mainui_get_interlace_presentation();
-                const char* modes[]={ ".UZE HINT", "OFF", "ON", "DETECT" };
-                const char* presentations[]={ ".UZE HINT", "FIELD (60 HZ)", "WEAVE" };
-                if(mui_labeled_choice_popup(ctx, "INTERLACE", "interlace_mode_popup", modes[mode], modes, 4U, &mode, 132, 220))
-                    mainui_set_interlace_mode(mode);
-                if(mui_labeled_choice_popup(ctx, "METHOD", "interlace_presentation_popup", presentations[presentation], presentations, 3U, &presentation, 132, 220))
-                    mainui_set_interlace_presentation(presentation);
+                const char* choices[]={ ".UZE HINT", "OFF", "DETECT", "FIELD (60HZ)", "WEAVE" };
+                auint choice=mode==0U?0U:mode==1U?1U:mode==3U?2U:presentation==2U?4U:3U;
+                if(mui_labeled_choice_popup(ctx, "INTERLACE", "interlace_mode_popup", choices[choice], choices, 5U, &choice, 132, 220)){
+                    mainui_set_interlace_presentation(choice==4U?2U:choice>=2U?1U:0U);
+                    mainui_set_interlace_mode(choice==0U?0U:choice==1U?1U:choice==2U?3U:2U);
+                }
             }
 			state = mainui_get_tv_sync_pll() ? 1 : 0;
 			if (mu_checkbox(ctx, "TV SYNC PLL", &state)){
@@ -8368,15 +8406,23 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_SCREENSHOT);
 			mui_state.show_tools = FALSE;
 		}
+#ifdef ENABLE_VCAP
 		if (mu_button_ex(ctx, "2. DUMP VIDEO", 0, 0)){
 			mui_sync_toolvideo_file();
 			mui_window_open(ctx, MUI_WIN_DUMP_VIDEO);
 			mui_state.show_tools = FALSE;
 		}
+#else
+		mui_disabled_button(ctx, "2. DUMP VIDEO");
+#endif
+#ifdef ENABLE_ICAP
 		if (mu_button_ex(ctx, "3. INPUT FILES", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_INPUT_CAPTURE);
 			mui_state.show_tools = FALSE;
 		}
+#else
+		mui_disabled_button(ctx, "3. INPUT FILES");
+#endif
 		if (mu_button_ex(ctx, "4. ROM VIEW", 0, 0)){
 			if (mui_try_open_tool_mem_window(ctx, MAINUI_DBG_MEM_FLASH)){
 				mui_state.show_tools = FALSE;
@@ -8403,7 +8449,7 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_state.show_tools = FALSE;
 		}
 #else
-		mu_label(ctx, "8. WEB DEBUGGER (DISABLED)");
+		mui_disabled_button(ctx, "8. WEB DEBUGGER");
 #endif
 		if (mu_button_ex(ctx, "9. VIEW CHEATS", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_VIEW_CHEATS);
@@ -8435,10 +8481,10 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_state.show_tools = FALSE;
 		}
 #else
-		mu_label(ctx, "B. WEB SERIAL (API DISABLED)");
-		mu_label(ctx, "C. WEB NETWORK (API DISABLED)");
-		mu_label(ctx, "D. WEB SD CARD (API DISABLED)");
-		mu_label(ctx, "E. WEB AUDIO (API DISABLED)");
+		mui_disabled_button(ctx, "B. WEB SERIAL");
+		mui_disabled_button(ctx, "C. WEB NETWORK");
+		mui_disabled_button(ctx, "D. WEB SD CARD");
+		mui_disabled_button(ctx, "E. WEB AUDIO");
 #endif
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
 		mu_label(ctx, mui_tools_status);

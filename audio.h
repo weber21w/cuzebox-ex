@@ -103,9 +103,12 @@ void  audio_quit(void);
 
 /*
 ** Send a frame (unsigned 8 bit samples) to the audio device. If NULL is
-** passed, then silence will be added.
+** passed, then silence will be added; len is then a count of legacy rows.
 */
 void  audio_sendframe(uint8 const* samples, auint len);
+/* Select guest DAC cadence without changing device or user DSP preferences.
+** 1=15.734 kHz, 2=31.468 kHz, 3=47.202 kHz; invalid values are ignored. */
+void audio_source_multiplier_set(auint multiplier);
 
 /*
 ** Returns current effective Uzebox source frequency after any dynamic scaling.

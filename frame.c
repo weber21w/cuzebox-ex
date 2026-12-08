@@ -64,7 +64,8 @@
 static uint8  frame_prev[RPULSE_NO * PREVS_WIDTH];
 
 /* Collects audio data */
-static uint8  frame_audio[MAX_ROWS];
+static uint8  frame_audio[MAX_ROWS * 4U];
+static auint frame_audio_count;
 
 /* Fade-out memory accesses */
 static uint8  frame_memf[4096U];
@@ -427,13 +428,15 @@ static void frame_synrep(uint32* pix, auint ptc,
 ** frame is dropped which can be used to help slow targets. If merge is TRUE,
 ** frames following each other are averaged (weak motion blur, cancels out
 ** flickers). Returns the number of rows generated, which is also the number
-** of samples within the audio buffer (normally 262).
+** of samples within the legacy audio buffer (normally 262). Higher-rate
+** callers use frame_getaudio_count() instead.
 */
 auint frame_run(boole drop, boole merge)
 {
  /* Keep host endpoint queues moving independently of AVR UART polling. */
  cu_esp_endpoint_host_tick();
  auint           ret;
+ auint           audio_initial_rate = cu_avr_audio_multiplier();
  uint32 const*   pal = guicore_getpalette();
  uint32          pal_classic[256];
  uint32*         pix = guicore_getpixbuf();
@@ -487,6 +490,7 @@ auint frame_run(boole drop, boole merge)
  frame_break_addr = 0U;
 #endif
  row = 0U;
+ cu_avr_audio_begin();
 
  while (row < MAX_ROWS){
 
@@ -651,6 +655,12 @@ auint frame_run(boole drop, boole merge)
  }
  if (i != 0U){ frame_isauz = FALSE; } /* There was valid audio in the original contents */
 
+ /* Higher-rate audio is timed from CPU clocks, never the number of sync
+ ** pulses (vertical sync includes half lines). Legacy output stays identical. */
+ frame_audio_count = (audio_initial_rate != 1U && cu_avr_audio_multiplier() == 1U) ? 0U : ret;
+ if (cu_avr_audio_multiplier() != 1U)
+  frame_audio_count = cu_avr_audio_end(frame_audio, sizeof(frame_audio));
+
  /* Fill in other areas providing info (only if they are displayed) */
 
  if (!gonly && !guicore_is_headless()){
@@ -771,3 +781,5 @@ uint8 const* frame_getaudio(void)
 {
  return &(frame_audio[0]);
 }
+
+auint frame_getaudio_count(void) { return frame_audio_count; }
