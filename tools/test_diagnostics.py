@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zlib
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 
 def ldi(value):
@@ -57,7 +57,7 @@ def main():
         proc = subprocess.Popen([exe, '--headless', '--paused', '--unthrottled', '--api-port', str(port), str(collision)],
                                 cwd=root, env=dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy'),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        api = CUzeBoxApi(port=port)
+        api = CUzeboxEXApi(port=port)
         try:
             api.wait_ready(20)
             def cmd(command):

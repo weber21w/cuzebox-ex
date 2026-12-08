@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a declarative game test in a private CUzeBox process (stdlib only)."""
+"""Run a declarative game test in a private CUzeboxEX process (stdlib only)."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,7 @@ import socket
 import subprocess
 import time
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 
 def number(value, low=0, high=0xffffffff):
@@ -272,7 +272,7 @@ def run(manifest_path, exe, output, resume=None, failure_capture=False):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
-    api = CUzeBoxApi(port=port)
+    api = CUzeboxEXApi(port=port)
     result = {'status': 'error', 'observations': 0}
     diagnostics = {}
     history = {}

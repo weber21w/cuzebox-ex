@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host regression for CUzeBox API multi-client transport and wait ownership."""
+"""Host regression for CUzeboxEX API multi-client transport and wait ownership."""
 
 from __future__ import annotations
 
@@ -282,7 +282,7 @@ def connect_retry(port: int) -> socket.socket:
             return socket.create_connection(("127.0.0.1", port), timeout=0.2)
         except OSError:
             time.sleep(0.02)
-    raise RuntimeError("mock CUzeBox API did not start")
+    raise RuntimeError("mock CUzeboxEX API did not start")
 
 
 def main() -> int:

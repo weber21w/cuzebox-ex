@@ -737,7 +737,7 @@ static boole cu_lk_start(char const *relay_host, uint32 relay_port, char const *
 	snprintf(cu_lk.relay_host, sizeof(cu_lk.relay_host), "%s", (relay_host && relay_host[0]) ? relay_host : "uzenet.us");
 	cu_lk.relay_port = relay_port ? relay_port : 43810u;
 	cu_lk_normalize_room(cu_lk.room, sizeof(cu_lk.room), room);
-	snprintf(cu_lk.name, sizeof(cu_lk.name), "CUzeBox-%04X", (unsigned)(cu_lk_rand() & 0xFFFFu));
+	snprintf(cu_lk.name, sizeof(cu_lk.name), "CUzeboxEX-%04X", (unsigned)(cu_lk_rand() & 0xFFFFu));
 	cu_lk_stream_reset();
 	if(cu_lk.room[0] == 0){
 		cu_lk_notice("enter a room code first");
@@ -1009,11 +1009,11 @@ static boole cu_lan_start(uint32 disc_port, uint32 tcp_port, uint32 rom)
 	cu_lan.linked = 0u;
 	cu_lan.last_beacon = 0u;
 	do { cu_lan.my_id = cu_lk_rand(); } while(cu_lan.my_id == 0u);
-	snprintf(cu_lan.name, sizeof(cu_lan.name), "CUzeBox-%04X", (unsigned)(cu_lan.my_id & 0xFFFFu));
+	snprintf(cu_lan.name, sizeof(cu_lan.name), "CUzeboxEX-%04X", (unsigned)(cu_lan.my_id & 0xFFFFu));
 	s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if(s == ESP_INVALID_SOCKET || s == (ESP_SOCKET)-1)
 		return FALSE;
-	/* Several CUzeBox instances on one machine all listen for beacons, so
+	/* Several CUzeboxEX instances on one machine all listen for beacons, so
 	 * the discovery port is shared (UDP broadcast reaches every socket). */
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char const *)&one, (int)sizeof(one));
 #ifdef SO_REUSEPORT

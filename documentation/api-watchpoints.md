@@ -1,6 +1,6 @@
 # Automation API watchpoints
 
-CUzeBox already had efficient debugger watchpoint support in the AVR core. This
+CUzeboxEX already had efficient debugger watchpoint support in the AVR core. This
 API layer makes that support scriptable for automated debugging and regression
 tests.
 

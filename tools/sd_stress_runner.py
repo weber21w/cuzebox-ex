@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic CUzeBox SD timing/conformance sweep runner.
+"""Deterministic CUzeboxEX SD timing/conformance sweep runner.
 
 Examples:
   python3 tools/sd_stress_runner.py --frames 600 --sweep cmd_wait_bytes=0:12
@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse, csv, itertools, json, pathlib, sys, time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Tuple
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 MODEL_KEYS=["init_ms","cmd_wait_bytes","read_wait_bytes","write_busy_ms","cs_high_ms","init_min_byte_cycles","init_max_byte_cycles"]
 SETTINGS=set(MODEL_KEYS)
@@ -74,7 +74,7 @@ class Result:
         return d
 
 class StressRunner:
-    def __init__(self,api:CUzeBoxApi,args:argparse.Namespace):
+    def __init__(self,api:CUzeboxEXApi,args:argparse.Namespace):
         self.api=api;self.args=args;self.original=None;self.trace_original=None
     def cmd(self,s:str)->Dict[str,Any]:
         r=self.api.command(s)
@@ -94,7 +94,7 @@ class StressRunner:
         if break_active and not self.args.allow_breaks:
             raise RuntimeError('SD protocol/filesystem break conditions are armed; clear them or pass --allow-breaks')
         if self.args.trace and not self.trace_original.get('built'):
-            raise RuntimeError('--trace requested but SD protocol tracing is not built into this CUzeBox')
+            raise RuntimeError('--trace requested but SD protocol tracing is not built into this CUzeboxEX')
         if self.args.rom:self.cmd(f'LOAD_ROM WAIT {self.args.rom}')
     def restore(self)->None:
         if self.original:
@@ -172,7 +172,7 @@ def write_results(path:str|None,rows:List[Result],as_json:bool)->None:
     with p.open('w',newline='') as f:w=csv.DictWriter(f,fieldnames=keys);w.writeheader();w.writerows(flat)
 
 def main()->int:
-    ap=argparse.ArgumentParser(description='Sweep CUzeBox SD timing parameters and find ROM tolerance thresholds.')
+    ap=argparse.ArgumentParser(description='Sweep CUzeboxEX SD timing parameters and find ROM tolerance thresholds.')
     ap.add_argument('--host',default='127.0.0.1');ap.add_argument('--port',type=int,default=24680);ap.add_argument('--timeout',type=float,default=5.0)
     ap.add_argument('--rom',help='optional ROM path loaded once in WAIT mode before testing')
     ap.add_argument('--frames',type=int,default=600,help='frame budget per case (default: 600)');ap.add_argument('--case-timeout',type=float,default=20.0)
@@ -190,7 +190,7 @@ def main()->int:
     try:sweeps=[parse_sweep(x) for x in args.sweep];threshold=parse_threshold(args.threshold) if args.threshold else None
     except ValueError as e:ap.error(str(e))
     if threshold and sweeps:ap.error('--threshold and --sweep are mutually exclusive')
-    api=CUzeBoxApi(args.host,args.port,args.timeout);runner=StressRunner(api,args);rows=[]
+    api=CUzeboxEXApi(args.host,args.port,args.timeout);runner=StressRunner(api,args);rows=[]
     try:
         api.connect();runner.preflight()
         best=None

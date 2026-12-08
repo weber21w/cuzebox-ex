@@ -255,7 +255,7 @@ static boole remote_http_request(remote_mem_t* out, char const* url, char const*
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeBox-RemoteRoms/1.0");
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeboxEX-RemoteRoms/1.0");
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
 
 	if(post_fields != NULL){

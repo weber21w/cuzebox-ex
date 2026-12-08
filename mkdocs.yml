@@ -1,6 +1,6 @@
-site_name: CUzeBox Documentation
-site_description: Starter documentation for the CUzeBox emulator and development workflow
-repo_name: CUzeBox
+site_name: CUzeboxEX Documentation
+site_description: Starter documentation for the CUzeboxEX emulator and development workflow
+repo_name: CUzeboxEX
 
 docs_dir: documentation
 

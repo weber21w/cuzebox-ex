@@ -215,7 +215,13 @@ boole rollback_submit_remote_input(auint frame, auint player, auint buttons,
 
 	ent = rollback_get_frame(frame);
 	if (ent->player[player].valid){
-		if (ent->player[player].predicted && (ent->player[player].buttons != buttons)){
+		if (!ent->player[player].predicted){
+			/* A confirmed input may already have been played: it never changes. */
+			if (correction != NULL){ *correction = FALSE; }
+			if (correction_frame != NULL){ *correction_frame = frame; }
+			return TRUE;
+		}
+		if (ent->player[player].buttons != buttons){
 			corr = TRUE;
 			if ((!rollback_state.pending_correction) || (frame < rollback_state.pending_correction_frame)){
 				rollback_state.pending_correction = TRUE;

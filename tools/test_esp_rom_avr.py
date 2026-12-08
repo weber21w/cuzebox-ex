@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zlib
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 ROOT=Path(__file__).resolve().parents[1]
 exe=str(Path(sys.argv[1]).resolve())
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="esp-rom-avr-") as directory:
     with (work/"emulator.log").open("w+") as log:
         proc=subprocess.Popen([exe,"--headless","--unthrottled","--api-port",str(port),str(work/"probe.uze")],
                               cwd=work,env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_AUDIODRIVER="dummy"),stdout=log,stderr=log)
-        api=CUzeBoxApi(port=port)
+        api=CUzeboxEXApi(port=port)
         try:
             api.wait_ready(20);deadline=time.monotonic()+45
             while time.monotonic()<deadline:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained transport regression for the CUzeBox web debugger bridge."""
+"""Self-contained transport regression for the CUzeboxEX web debugger bridge."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def main() -> int:
 
     def fake_api() -> None:
         conn, _ = listener.accept()
-        conn.sendall((json.dumps({"ok": 1, "hello": "CUzeBox API", "port": api_port}) + "\n").encode())
+        conn.sendall((json.dumps({"ok": 1, "hello": "CUzeboxEX API", "port": api_port}) + "\n").encode())
         stream = conn.makefile("rwb")
         try:
             for raw in stream:

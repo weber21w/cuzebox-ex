@@ -1,6 +1,6 @@
 # Cheats
 
-This page documents the current cheat system in CUzeBox: how to use it, how the files are stored, and what the implementation currently does.
+This page documents the current cheat system in CUzeboxEX: how to use it, how the files are stored, and what the implementation currently does.
 
 ## What the cheat system is for
 
@@ -61,7 +61,7 @@ The current code also tries a legacy leaf-name fallback when loading older files
 Cheat files are plain text and easy to edit manually. The current saved format looks like this:
 
 ```ini
-# CUzeBox cheats
+# CUzeboxEX cheats
 Version=2
 Enabled=1
 AutoLoadSave=1

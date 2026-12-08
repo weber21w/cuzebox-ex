@@ -26,7 +26,7 @@ Commands:
   to `CYCLES`.
 
 All addresses are AVR word addresses, matching the debugger PC display and the
-symbol table addresses used elsewhere in CUzeBox.
+symbol table addresses used elsewhere in CUzeboxEX.
 
 
 ## Watchpoint companion commands

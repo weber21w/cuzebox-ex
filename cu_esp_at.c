@@ -135,6 +135,7 @@ boole cu_esp_append_config_from_path(FILE *f, const char *path, boole with_comme
 void cu_esp_process_at(sint8 *cmd_buf){ (void)cmd_buf; }
 
 void cu_esp_reset_factory(void){}
+void cu_esp_restore_flash(void){}
 void cu_esp_save_translink(void){}
 void cu_esp_save_uart(void){}
 void cu_esp_save_station_mac(void){}
@@ -3100,10 +3101,9 @@ void cu_esp_at_rfvdd(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_restore(sint8 *cmd_buf){
 	(void)cmd_buf;
-	cu_esp_reset_factory();
+	cu_esp_restore_flash();
 	cu_esp_save_config();
-	cu_esp_txp_ok();
-	cu_esp_at_rst();
+	cu_esp_at_rst(); /* Replies OK, then reboots */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3327,6 +3327,9 @@ void cu_esp_at_rst(void){
 
 	cu_esp_lan_on_cwmode_change(&esp_state);
 	cu_esp_txp_ok();
+	/* The module reboots: it prints its banner again, with echo back on. */
+	esp_state.state |= ESP_ECHO;
+	cu_esp_txp(start_up_string);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3334,8 +3337,8 @@ void cu_esp_at_rst(void){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_gmr(void){
 	if(cu_esp_at23_enabled()){
-		cu_esp_txp("AT version:2.3.0.0(CUzeBox - ESP8266)\r\n");
-		cu_esp_txp("SDK version:v3.4-CUzeBox\r\n");
+		cu_esp_txp("AT version:2.3.0.0(CUzeboxEX - ESP8266)\r\n");
+		cu_esp_txp("SDK version:v3.4-CUzeboxEX\r\n");
 		cu_esp_txp("compile time:Aug 24 2026\r\n");
 		cu_esp_txp("Bin version:2.3.0.0(WROOM-02 compatible)\r\n\r\nOK\r\n");
 	}else cu_esp_txp(at_gmr_string);

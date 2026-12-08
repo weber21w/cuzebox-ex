@@ -67,7 +67,7 @@ Supported modes:
 
 Client mode is useful for tools such as bridges that already listen on a TCP port.
 Server mode is useful when you want the emulator itself to accept a connection.
-Auto mode is meant for linking two CUzeBox instances: it first tries to connect
+Auto mode is meant for linking two CUzeboxEX instances: it first tries to connect
 to host:port, and if nobody is listening there it listens on port itself. Both
 instances can therefore use the same settings and the roles sort themselves out.
 If the peer goes away, auto mode keeps negotiating until it comes back. For a
@@ -85,7 +85,7 @@ Selecting `TCP SERIAL` activates the saved endpoint immediately for compatibilit
 with older configurations. The explicit action button applies any edited host,
 port, mode, and reconnect settings and restarts the endpoint.
 
-### Two CUzeBox instances on one machine
+### Two CUzeboxEX instances on one machine
 
 Simplest: in **both** instances select `TCP SERIAL`, open `BACKEND DETAILS`, and
 press `LOCAL AUTO` (127.0.0.1, port `12001`). The status line shows
@@ -117,7 +117,7 @@ instances. Enter the **same room code** in both. `NEW CODE` makes a random
 * The first player to arrive creates the room on the uzenet relay
   (`uzenet.us`, UDP port 43810, the same relay netplay uses). The second player
   joins it. If both arrive at the same moment, one of them retries as a join.
-* CUzeBox then tries a direct UDP hole punch to the other player. If it works,
+* CUzeboxEX then tries a direct UDP hole punch to the other player. If it works,
   the status note reads `linked (direct)`. Otherwise the bytes keep flowing
   through the relay (`linked (via relay)`). Neither case needs a router change.
 * Serial bytes travel over a small reliable, ordered stream with sequence
@@ -136,7 +136,7 @@ testing there is a mock relay: `python3 tools/uzenet_relay_mock.py --port 43810`
 
 Config keys: `TcpSerialMode="3"`, `LinkRoom`, `LinkRelayHost`, `LinkRelayPort`.
 
-### Finding another CUzeBox on the LAN
+### Finding another CUzeboxEX on the LAN
 
 Press `LAN` and then `START SEARCH` in both instances. They broadcast a small
 beacon on UDP port 12002 (broadcast plus multicast 239.255.85.76) and pair
@@ -147,7 +147,7 @@ and you press `PAIR` on the one you want. Pairing commits only when both sides
 name each other, so a third instance never steals a partner. If the partner
 goes away, the instance goes back to searching.
 
-On Windows, allow CUzeBox through the firewall when asked; otherwise LAN
+On Windows, allow CUzeboxEX through the firewall when asked; otherwise LAN
 beacons from other machines are blocked. Instances on the same PC still find
 each other.
 
@@ -187,7 +187,7 @@ time out the other one.
 ### Link-cable timing
 
 Raw serial routes still use the emulated AVR UART configuration. In the FAST
-profile CUzeBox uses a coarse one-byte-at-a-time scheduler, but each byte now
+profile CUzeboxEX uses a coarse one-byte-at-a-time scheduler, but each byte now
 occupies the complete configured UART frame rather than the raw UBRR divisor.
 For a 9600-baud 8N1 link on the Uzebox clock this is 29760 emulated cycles per
 byte. This is required by direct-UART games whose synchronization loops depend

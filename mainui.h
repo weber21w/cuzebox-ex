@@ -209,7 +209,7 @@ boole mainui_start_input_replay(char const* file, boole reset_first, boole recor
 
 boole mainui_save_screenshot_auto(char* out_path, auint out_size);
 boole mainui_save_screenshot_file(char const* path);
-/* Capture the current CUzeBox display as a complete 24-bit BMP in memory.
+/* Capture the current CUzeboxEX display as a complete 24-bit BMP in memory.
 ** The caller owns *out_data and must free() it. */
 boole mainui_capture_screenshot_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height);
 /* Default game-only PNG, using the saved bypass-filters policy. Caller frees. */

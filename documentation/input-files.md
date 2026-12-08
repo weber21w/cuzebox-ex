@@ -1,7 +1,7 @@
 # Input movies
 
-CUzebox records versioned **CZINPUT v1/v2** movies in `.cic` files
-(**CUzeboxex Input Capture**). Existing CZINPUT movies named `.cap` still open;
+CUzeboxEX records versioned **CZINPUT v1/v2** movies in `.cic` files
+(**CUzeboxEX Input Capture**). Existing CZINPUT movies named `.cap` still open;
 renaming those to `.cic` is sufficient. Raw legacy Uzem `.cap` files are rejected:
 they contain only per-frame P1 buttons, with no starting state or ROM/settings
 identity. A lossless automatic conversion cannot reconstruct that missing data.
@@ -125,7 +125,7 @@ cycle timing, frame counts, CPU memory/register checksums and the SD write strea
 while running. A mismatch stops and pauses playback with a desynchronization
 message rather than silently continuing.
 
-Snapshots currently use CUzebox's existing savestate ABI. Movies require a
+Snapshots currently use CUzeboxEX's existing savestate ABI. Movies require a
 compatible emulator build/architecture; v1 is not a promise of portable states
 across future core changes. Networked games, external serial/MIDI input and
 other external nondeterministic devices are not supported movie sources. Stop

@@ -1,6 +1,6 @@
 # Sound Options
 
-This page describes the host-side audio options exposed by CUzeBox. These settings affect how the emulator presents sound to the host audio device. They do **not** change the logic of the emulated AVR program.
+This page describes the host-side audio options exposed by CUzeboxEX. These settings affect how the emulator presents sound to the host audio device. They do **not** change the logic of the emulated AVR program.
 
 ## Quick start
 

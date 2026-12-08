@@ -43,6 +43,6 @@ Extraction writes `sd=` to its properties output.
 Keep the game's expected filename (`MEGADOOM.UZE`) when deploying the patched
 file into a separate game directory; games may open their own UZE by name.
 
-CUzebox defaults new preferences to `.UZE HINT`. Old/unknown hints and HEX files
+CUzeboxEX defaults new preferences to `.UZE HINT`. Old/unknown hints and HEX files
 resolve to NORMAL. A manual SD timing choice takes precedence, including saved
 preferences from older builds. Older emulators ignore the new hint byte.

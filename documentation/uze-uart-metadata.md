@@ -16,7 +16,7 @@ UzeLink default combined with either `esp8266=default` or `esp8266_ap=default`,
 including conflicts inherited when patching an existing UZE. Supporting both is
 valid. These flags do not specify a server, pairing token, baud rate, or protocol.
 
-CUzeBox reads, displays, and preserves this metadata when exporting a UZE.
+CUzeboxEX reads, displays, and preserves this metadata when exporting a UZE.
 The default UART selection for new configurations is **.UZE HINT** (`SerialRoute=7`).
 It selects ESP MODULE for an ESP8266 or ESP8266 AP default, or TCP SERIAL for a
 UzeLink default, using the saved TCP endpoint/mode settings. A missing default,

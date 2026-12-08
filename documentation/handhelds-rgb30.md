@@ -22,8 +22,8 @@ make rgb30-package
 make rgb30-package FLAG_DEBUGGER=1 FLAG_API_SERVER=1
 ```
 
-This creates `cuzebox-rgb30-portmaster.zip`. Its root contains `CUzeBox.sh`,
-`CUzeBox/`, `port.json` and the package README. The launcher uses PortMaster
+This creates `cuzebox-rgb30-portmaster.zip`. Its root contains `CUzeboxEX.sh`,
+`CUzeboxEX/`, `port.json` and the package README. The launcher uses PortMaster
 controls and platform setup/cleanup when installed, and also runs standalone.
 It preserves ROM arguments and uses native SDL controller input. No game ROMs,
 compatibility executable, or runtime libraries are bundled. Build against the
@@ -51,7 +51,7 @@ It does not substitute for testing on a physical handheld.
 The intended delivery is a **standalone emulator integrated into ROCKNIX**.
 This does not require a PortMaster installation. ROCKNIX already has an
 [Uzebox system](https://rocknix.org/systems/uzebox/); its existing Uzem core can
-remain available alongside CUzeBox EX.
+remain available alongside CUzeboxEX.
 
 ## Build locally
 
@@ -118,7 +118,7 @@ check them against the release being targeted. Follow ROCKNIX's
    ```
 
    Keep the existing Uzem registration. `false` leaves the existing default
-   intact; users can select CUzeBox EX in the system/game emulator settings.
+   intact; users can select CUzeboxEX in the system/game emulator settings.
 3. In `config/emulators/uzebox.conf`, include `.hex` alongside `.uze` in
    `SYSTEM_EXTENSION` (and uppercase equivalents if desired).
 4. In the emulator dispatch in

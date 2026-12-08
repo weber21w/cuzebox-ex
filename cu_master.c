@@ -311,7 +311,7 @@ static void cu_master_absorb_listing(char const* msg, struct sockaddr_in const* 
 		ent->join_port = (uint16)cu_master_parse_dec(tok, 0U);
 	}
 	if (cu_master_get_token_value(msg, "game", ent->game, sizeof(ent->game)) == NULL){
-		strcpy(ent->game, "CUzeBox");
+		strcpy(ent->game, "CUzeboxEX");
 	}
 	if (cu_master_get_token_value(msg, "name", ent->name, sizeof(ent->name)) == NULL){
 		strcpy(ent->name, "host");
@@ -391,7 +391,7 @@ void cu_master_init(void)
 	cu_master_state.cur_players       = cu_master_get_env_u32("CUZEBOX_MASTER_CUR", CU_MASTER_DEFAULT_CUR_PLAYERS);
 	cu_master_state.max_players       = cu_master_get_env_u32("CUZEBOX_MASTER_MAX", CU_MASTER_DEFAULT_MAX_PLAYERS);
 	cu_master_state.join_port         = cu_master_get_env_u32("CUZEBOX_MASTER_JOIN_PORT", 0U);
-	cu_master_copy_env(cu_master_state.game, sizeof(cu_master_state.game), "CUZEBOX_MASTER_GAME", "CUzeBox");
+	cu_master_copy_env(cu_master_state.game, sizeof(cu_master_state.game), "CUZEBOX_MASTER_GAME", "CUzeboxEX");
 	cu_master_copy_env(cu_master_state.name, sizeof(cu_master_state.name), "CUZEBOX_MASTER_NAME", "host");
 	cu_master_copy_env(cu_master_state.room, sizeof(cu_master_state.room), "CUZEBOX_MASTER_ROOM", "public");
 	cu_master_copy_env(cu_master_state.join_host, sizeof(cu_master_state.join_host), "CUZEBOX_MASTER_JOIN_HOST", "");

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
                 cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=dict(os.environ, SDL_VIDEODRIVER="invalid-handheld-test",
                          SDL_AUDIODRIVER="invalid-handheld-test"))
-            client = CUzeBoxApi(port=port)
+            client = CUzeboxEXApi(port=port)
             try:
                 client.wait_ready(15)
                 result = client.command("EMU_SET system_messages 0")

@@ -357,12 +357,12 @@ for a selected row, bounded dominant-PC cycle attribution.
 
 Source commands use AVR **word addresses**, matching `DISASM`, breakpoints and
 the PC reported by the debugger. Source information is loaded from the ELF's
-DWARF line table inside CUzeBox and is therefore available equally to the web
+DWARF line table inside CUzeboxEX and is therefore available equally to the web
 debugger and other API clients.
 
 ### `LOAD_SYMBOLS <AUTO|PATH>`
 
-Loads debugger symbols. When the selected file is an ELF, CUzeBox also parses
+Loads debugger symbols. When the selected file is an ELF, CUzeboxEX also parses
 its DWARF 2-4 `.debug_line` data. `AUTO` replaces the current ROM extension
 with `.elf` and tries that sibling file. Explicit `.map` and text symbol files
 continue to work but do not provide source-line mappings.
@@ -388,7 +388,7 @@ address interval. Returns `mapped:0` when the address has no source row.
 
 ### `SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]`
 
-Reads source text through the CUzeBox API. The web server does not bypass the
+Reads source text through the CUzeboxEX API. The web server does not bypass the
 API to read source files. `COUNT` defaults to 40 and is clamped to 128 lines.
 
 ### `SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]`
@@ -398,7 +398,7 @@ breakpoint. The response includes the actual resolved line and address.
 
 ## DWARF variables and types
 
-When an ELF contains `.debug_info`/`.debug_abbrev`, CUzeBox also imports the
+When an ELF contains `.debug_info`/`.debug_abbrev`, CUzeboxEX also imports the
 DWARF variable/type graph. The evaluator is AVR-aware and supports the normal
 `-gdwarf-2` locations emitted by AVR-GCC: absolute data addresses, register
 locations, frame-base-relative locals, register-relative addresses, location
@@ -470,7 +470,7 @@ when a scan command is issued, so inactive scans add no execution-path cost.
 
 ## Profiler
 
-Profiler commands are available when CUzeBox is built with debugger support.
+Profiler commands are available when CUzeboxEX is built with debugger support.
 They use AVR word addresses, matching the debugger PC display.
 
 ### `PROFILE ON`
@@ -497,7 +497,7 @@ Returns the hottest profiler entries. `COUNT` defaults to 16 and is clamped to
 
 ## Breakpoints
 
-Breakpoint commands are available when CUzeBox is built with debugger support.
+Breakpoint commands are available when CUzeboxEX is built with debugger support.
 They use AVR word addresses, matching the debugger PC display and profiler API.
 
 ### `BREAK SET <ADDR>`
@@ -533,7 +533,7 @@ Cancels a pending instruction-step countdown.
 
 ## Watchpoints
 
-Watchpoint commands are available when CUzeBox is built with debugger support.
+Watchpoint commands are available when CUzeboxEX is built with debugger support.
 They expose the existing debugger watchpoint engine through the automation API,
 without changing the efficient AVR instruction path when no watchpoints are
 armed. Watchpoint regions are intentionally limited to `SRAM` and `IO`, which
@@ -726,7 +726,7 @@ all events and frame checks. Playback automatically detects either format.
 `INPUT_MOVIE RECORD RESET <path>` records from reset; `RECORD HERE <path>`
 embeds the current starting state. `INPUT_MOVIE PLAY <path>` validates the ROM
 and restores the recorded state. `INPUT_MOVIE STOP` finishes the session.
-Use `.cic` (CUzeboxex Input Capture) for new recordings. Existing CZINPUT `.cap`
+Use `.cic` (CUzeboxEX Input Capture) for new recordings. Existing CZINPUT `.cap`
 files also play without conversion. Paths may include spaces. Record/Play resume execution; playback completion
 pauses automatically. See [Input movies](../input-files.md).
 

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zlib
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,7 +65,7 @@ def main():
         process = subprocess.Popen([str(exe), "--headless", "--paused", "--unthrottled", "--api-port", str(port), str(folder / "game.uze")],
             cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        client = CUzeBoxApi(port=port, timeout=20)
+        client = CUzeboxEXApi(port=port, timeout=20)
         try:
             client.wait_ready(20)
             def command(text):

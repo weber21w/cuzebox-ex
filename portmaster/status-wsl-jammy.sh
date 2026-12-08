@@ -14,5 +14,5 @@ apt-cache policy \
 	libcurl4-openssl-dev:arm64 \
 	zlib1g-dev:arm64 \
 	libpng-dev:arm64 || true
-printf '\nCUzeBox PortMaster doctor:\n\n'
+printf '\nCUzeboxEX PortMaster doctor:\n\n'
 "$SCRIPT_DIR/doctor-rg40xxh.sh"

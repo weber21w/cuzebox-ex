@@ -2,7 +2,7 @@
 
 This page starts with **how to use netplay** in the emulator, then moves into the developer-facing details.
 
-Netplay in CUzeBox is built around rollback-style gameplay synchronization. The practical result is:
+Netplay in CUzeboxEX is built around rollback-style gameplay synchronization. The practical result is:
 
 - both sides run the same game locally
 - inputs are exchanged over the network
@@ -259,7 +259,7 @@ The local side may predict ahead until it reaches the rollback window. After tha
 
 That is a known consequence of audio not being truly rollback-safe.
 
-CUzeBox now intentionally flushes queued local audio at rollback-correction and stall-entry boundaries so stale audio does not keep trailing behind corrected gameplay state.
+CUzeboxEX now intentionally flushes queued local audio at rollback-correction and stall-entry boundaries so stale audio does not keep trailing behind corrected gameplay state.
 
 That behavior is the least-wrong compromise because audio already handed toward the host device cannot be reliably unplayed.
 
@@ -410,7 +410,7 @@ Good follow-up additions for this page would be:
 
 ## Deterministic smart-device input
 
-Traditional rollback netplay only needs per-frame controller state. CUzeBox now also has a second class of deterministic inputs for selected-slot smart devices such as keyboard dongles and tap control.
+Traditional rollback netplay only needs per-frame controller state. CUzeboxEX now also has a second class of deterministic inputs for selected-slot smart devices such as keyboard dongles and tap control.
 
 The important rules are:
 
@@ -457,7 +457,7 @@ That keeps the protocol smaller, easier to validate, and easier to replay during
 
 ## Tap and selected-slot device events
 
-CUzeBox does not synchronize raw controller-line activity for UzeTap or selected-slot UzeBus devices. Instead, netplay synchronizes decoded events at deterministic frame boundaries:
+CUzeboxEX does not synchronize raw controller-line activity for UzeTap or selected-slot UzeBus devices. Instead, netplay synchronizes decoded events at deterministic frame boundaries:
 
 - tap select (`TAP_SELECT`)
 - tap probe-next-read (`TAP_PROBE`)
@@ -477,9 +477,9 @@ Netplay now requires both peers to agree on the effective input topology used fo
 - slot-to-virtual-device assignment
 - virtual-device emulation type/options/packet defaults
 
-Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeBox will reject the session as an input-topology mismatch.
+Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeboxEX will reject the session as an input-topology mismatch.
 
 
 ## Input Trace Window
 
-CUzeBox now includes an **INPUT TRACE** tool window. It records per-frame packet snapshots for all emulated seats plus applied decoded device events such as tap select/probe and keyboard byte visibility. This is intended for debugging topology, rollback timing, and keyboard/tap behavior without reading raw controller line traffic. The trace window now also supports basic **filtering** (frames/tap/keyboard, P1/P2) and **export** of either the filtered view or the full captured buffer to text files.
+CUzeboxEX now includes an **INPUT TRACE** tool window. It records per-frame packet snapshots for all emulated seats plus applied decoded device events such as tap select/probe and keyboard byte visibility. This is intended for debugging topology, rollback timing, and keyboard/tap behavior without reading raw controller line traffic. The trace window now also supports basic **filtering** (frames/tap/keyboard, P1/P2) and **export** of either the filtered view or the full captured buffer to text files.

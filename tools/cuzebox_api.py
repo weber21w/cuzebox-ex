@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small standard-library client for the CUzeBox localhost command API."""
+"""Small standard-library client for the CUzeboxEX localhost command API."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict, List
 
 
-class CUzeBoxApi:
+class CUzeboxEXApi:
     def __init__(self, host: str = "127.0.0.1", port: int = 24680, timeout: float = 5.0):
         self.host = host
         self.port = port
@@ -82,3 +82,7 @@ class CUzeBoxApi:
             time.sleep(0.01)
             state = self.get_state()
         raise RuntimeError("Timed out waiting for RUN_FRAMES to complete")
+
+
+# Earlier name, kept for existing scripts.
+CUzeBoxApi = CUzeboxEXApi

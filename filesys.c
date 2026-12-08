@@ -607,7 +607,7 @@ boole filesys_resize_sd(char const* name, auint size)
    return TRUE;
   }
   /* Shrinking never increases aggregate SD usage, so permit it even if the
-  ** host directory was already over the configured cap before CUzeBox ran. */
+  ** host directory was already over the configured cap before CUzeboxEX ran. */
   if ((st.st_size < 0) || ((uint64_t)size > (uint64_t)st.st_size)){
    if (!filesys_sd_size_allowed(&(path[0]), (uint64_t)size)){ return FALSE; }
   }

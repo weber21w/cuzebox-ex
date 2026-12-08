@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import zlib
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +42,7 @@ def main():
                                     env=dict(os.environ, SDL_VIDEODRIVER="dummy",
                                              SDL_AUDIODRIVER="dummy"),
                                     stdout=log, stderr=log)
-            api = CUzeBoxApi(port=port)
+            api = CUzeboxEXApi(port=port)
             try:
                 api.wait_ready(20)
                 assert api.command("SERIAL_STATUS")["at_firmware"] == 2

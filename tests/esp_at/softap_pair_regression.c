@@ -25,6 +25,13 @@ static int peer(int station)
 {
  uint8 tx[768],rx[768];unsigned n;int got=0;
  srand((unsigned)getpid());cu_esp_reset_factory();
+ /* AT+RESTORE must reset the module only, not the AVR UART, pin, route or worker. */
+ state.emulation_model=1;state.reset_pin=1;state.uart_ubrr0l=30;state.uart_ucsr0b=0x18;state.serial_route=CU_ESP_SERIAL_ESP_MODULE;
+ state.async_sync_init=1;state.baud_rate=state.uart_baud_rate_default=9600;strcpy((char*)state.wifi_name,"saved");
+ cu_esp_restore_flash();
+ CHECK(state.emulation_model==1 && state.reset_pin==1 && state.uart_ubrr0l==30 && state.uart_ucsr0b==0x18 && state.serial_route==CU_ESP_SERIAL_ESP_MODULE && state.async_sync_init==1,"restore keeps host state");
+ CHECK(state.baud_rate==ESP_FACTORY_BAUD_RATE && state.uart_baud_rate_default==ESP_FACTORY_BAUD_RATE && strcmp((char*)state.wifi_name,"saved"),"restore resets module flash");
+ cu_esp_reset_factory();
  state.emulation_model=1;cu_esp_reset_network();state.ip_delay_timer=0;
  state.wifi_mode=station?ESP_WIFI_MODE_STATION:ESP_WIFI_MODE_SOFTAP;
  snprintf((char*)state.soft_ap_name,sizeof(state.soft_ap_name),"TankFu-regression");

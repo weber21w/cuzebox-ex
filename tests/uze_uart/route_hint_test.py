@@ -7,7 +7,7 @@ import tempfile
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 exe = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory(prefix='uart-hint-') as tmp:
@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='uart-hint-') as tmp:
         with (root/'output.log').open('w') as log:
             env = dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy')
             process = subprocess.Popen([exe, '--headless', '--paused', '--api-port', '24981', str(root/(initial+'.uze'))], cwd=root, stdout=log, stderr=log, env=env)
-            api = CUzeBoxApi(port=24981)
+            api = CUzeboxEXApi(port=24981)
             def command(text):
                 result = api.command(text)
                 assert result.get('ok'), (text, result)

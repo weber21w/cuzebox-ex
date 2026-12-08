@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate CUzeBox's built-in resident bootloader C header from Intel HEX.
+"""Generate CUzeboxEX's built-in resident bootloader C header from Intel HEX.
 
 By default the script searches the project tree for a file named
 ``bootloader.hex`` case-insensitively, extracts the ATmega644 4 KiB boot

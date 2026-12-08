@@ -354,7 +354,7 @@ boole cheats_save_file(char const* path)
 	if (!cheats_mkdirs_for_file(usepath)){ return FALSE; }
 	f = fopen(usepath, "w");
 	if (f == NULL){ return FALSE; }
-	fprintf(f, "# CUzeBox cheats\n");
+	fprintf(f, "# CUzeboxEX cheats\n");
 	fprintf(f, "Version=%u\n", (unsigned)CHEATS_FILE_VERSION);
 	fprintf(f, "Enabled=%u\n", cheats_master_enabled ? 1U : 0U);
 	fprintf(f, "AutoLoadSave=%u\n", cheats_autoloadsave ? 1U : 0U);

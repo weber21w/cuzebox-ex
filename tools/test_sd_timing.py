@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host regression for the runtime CUzeBox SD timing model."""
+"""Host regression for the runtime CUzeboxEX SD timing model."""
 from __future__ import annotations
 import os, pathlib, shutil, subprocess, tempfile
 ROOT=pathlib.Path(__file__).resolve().parent.parent

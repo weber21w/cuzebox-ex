@@ -55,7 +55,6 @@ typedef struct{
 typedef struct{
 	boole	initialized;
 	auint	active_slot;
-	auint	next_checkpoint;
 	savestate_checkpoint_t	checkpoints[SAVESTATE_DEFAULT_CHECKPOINTS];
 } savestate_state_t;
 
@@ -801,14 +800,15 @@ void savestate_checkpoint_clear(void)
 		savestate_state.checkpoints[i].valid = FALSE;
 		savestate_state.checkpoints[i].frame = 0U;
 	}
-	savestate_state.next_checkpoint = 0U;
 }
 
 boole savestate_checkpoint_capture(auint frame)
 {
 	savestate_checkpoint_t *cp;
 
-	cp = &(savestate_state.checkpoints[savestate_state.next_checkpoint % SAVESTATE_DEFAULT_CHECKPOINTS]);
+	/* One slot per frame: a replayed frame replaces its earlier, mispredicted
+	** checkpoint, which must never be restored again. */
+	cp = &(savestate_state.checkpoints[frame % SAVESTATE_DEFAULT_CHECKPOINTS]);
 	savestate_free_blob(&(cp->blob));
 	if (!savestate_capture_to_mem(&(cp->blob))){
 		cp->valid = FALSE;
@@ -816,7 +816,6 @@ boole savestate_checkpoint_capture(auint frame)
 	}
 	cp->valid = TRUE;
 	cp->frame = frame;
-	savestate_state.next_checkpoint = (savestate_state.next_checkpoint + 1U) % SAVESTATE_DEFAULT_CHECKPOINTS;
 	return TRUE;
 }
 

@@ -135,7 +135,7 @@ static const char *cu_esp_inet_ntop(int af, const void *src, char *dst, size_t d
 #define cu_esp_inet_ntop inet_ntop
 #endif
 
-/* project globals from other CUzeBox units */
+/* project globals from other CUzeboxEX units */
 #define esp_state (*cu_esp_get_state())
 
 /* Host permission comes from the GUI/UZE policy, not emulated ESP NVS.
@@ -1187,7 +1187,7 @@ static void cu_esp_tcp_serial_kick_listen(void)
 		return;
 	}
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
-	/* No SO_REUSEADDR on Windows: it would let a second CUzeBox bind the same
+	/* No SO_REUSEADDR on Windows: it would let a second CUzeboxEX bind the same
 	 * port and silently split incoming connections between the two. */
 	(void)one;
 	{
@@ -2064,7 +2064,7 @@ static unsigned int cu_tls_psk_client_cb(SSL *ssl, const char *hint, char *ident
 		return 0u;
 
 	/* ESP-AT's <hint> is the TLS PSK identity; <psk> is the actual
-	 * pre-shared secret.  Earlier CUzeBox code used the two backwards. */
+	 * pre-shared secret.  Earlier CUzeboxEX code used the two backwards. */
 	id = (const char *)esp_state.ssl_psk_key[sock];
 	key_len = (size_t)esp_state.ssl_psk_bin_len[sock];
 	if(!id || !id[0] || key_len == 0u)
@@ -3483,7 +3483,7 @@ sint16 ping_udp(const char *host, sint16 timeout_ms)
 	start_ms = cu_esp_now_ms();
 
 	{
-		const char payload[] = "CUzeBox UDP ping";
+		const char payload[] = "CUzeboxEX UDP ping";
 		int sent = (int)sendto(esp_state.ping_sock[1],
 			(const char *)payload, (int)sizeof(payload), 0,
 			res->ai_addr, (int)res->ai_addrlen);
@@ -3601,7 +3601,7 @@ static sint16 cu_ping_icmp_impl(const char *host, sint16 timeout_ms)
 	IPAddr ip;
 	DWORD rc;
 	uint8 reply_buf[sizeof(ICMP_ECHO_REPLY) + 64];
-	const char payload[] = "CUzeBox ICMP ping";
+	const char payload[] = "CUzeboxEX ICMP ping";
 
 	if(!host || !*host)
 		return -1;
@@ -4711,7 +4711,7 @@ static void cu_esp_factory_defaults_state(cu_state_esp_t *st)
 		st->country_start_ch = ESP_DEFAULT_COUNTRY_START_CH;
 		st->country_count = ESP_DEFAULT_COUNTRY_COUNT;
 
-		cu_esp_s8cpy(st->soft_ap_name, sizeof(st->soft_ap_name), "CUzeBox SoftAP");
+		cu_esp_s8cpy(st->soft_ap_name, sizeof(st->soft_ap_name), "CUzeboxEX SoftAP");
 		cu_esp_s8cpy(st->soft_ap_pass, sizeof(st->soft_ap_pass), "s0m3p4ssw0rd");
 		cu_esp_s8cpy(st->soft_ap_mac, sizeof(st->soft_ap_mac), "ec:44:4a:67:cb:d8");
 		cu_esp_s8cpy(st->soft_ap_ip, sizeof(st->soft_ap_ip), "10.0.0.1");
@@ -4752,12 +4752,12 @@ static void cu_esp_factory_defaults_state(cu_state_esp_t *st)
 		cu_esp_s8cpy(st->host_serial_device_name, sizeof(st->host_serial_device_name), "COM3");
 		st->host_serial_port = INVALID_HANDLE_VALUE;
 		cu_esp_s8cpy(st->host_midi_port_name, sizeof(st->host_midi_port_name), "");
-		cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeBox MIDI");
+		cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeboxEX MIDI");
 	#else
 		cu_esp_s8cpy(st->host_serial_device_name, sizeof(st->host_serial_device_name), "/dev/ttyUSB0");
 		st->host_serial_port = -1;
-		cu_esp_s8cpy(st->host_midi_port_name, sizeof(st->host_midi_port_name), "CUzeBox MIDI");
-		cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeBox MIDI");
+		cu_esp_s8cpy(st->host_midi_port_name, sizeof(st->host_midi_port_name), "CUzeboxEX MIDI");
+		cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeboxEX MIDI");
 	#endif
 		st->host_serial_enabled = 0u;
 		st->host_midi_enabled = 0u;
@@ -4817,9 +4817,79 @@ static void cu_esp_factory_defaults_state(cu_state_esp_t *st)
 		if(st == &esp_state) cu_esp_config_normalize(st, FALSE);
 }
 
+/* Initializes the whole state; only for use before the module is running. */
 void cu_esp_reset_factory(void)
 {
 	cu_esp_factory_defaults_state(&esp_state);
+}
+
+/* AT+RESTORE erases what the module keeps in its flash. The live state also
+** holds the AVR's USART registers, the reset pin latch, the user's serial
+** route and the resolver thread with its locks, none of which the module
+** owns: clearing those hung the emulator and silenced the module. */
+void cu_esp_restore_flash(void)
+{
+	cu_state_esp_t* def = (cu_state_esp_t*)(malloc(sizeof(*def)));
+	if(def == NULL){ return; }
+	cu_esp_factory_defaults_state(def);
+#define KEEP_DEFAULT(f) memcpy(&esp_state.f, &def->f, sizeof(esp_state.f))
+	KEEP_DEFAULT(rf_power);
+	KEEP_DEFAULT(sleep_mode);
+	KEEP_DEFAULT(baud_rate);
+	KEEP_DEFAULT(baud_divisor);
+	KEEP_DEFAULT(uart_baud_rate_default);
+	KEEP_DEFAULT(uart_baud_bits_module);
+	KEEP_DEFAULT(uart_baud_bits_module_default);
+	KEEP_DEFAULT(wifi_name);
+	KEEP_DEFAULT(wifi_pass);
+	KEEP_DEFAULT(wifi_ip);
+	KEEP_DEFAULT(wifi_channel);
+	KEEP_DEFAULT(wifi_mode);
+	KEEP_DEFAULT(wifi_enc);
+	KEEP_DEFAULT(wifi_pci_en);
+	KEEP_DEFAULT(wifi_reconn_interval);
+	KEEP_DEFAULT(wifi_reconn_repeat);
+	KEEP_DEFAULT(wifi_listen_interval);
+	KEEP_DEFAULT(wifi_scan_mode);
+	KEEP_DEFAULT(wifi_jap_timeout);
+	KEEP_DEFAULT(wifi_pmf);
+	KEEP_DEFAULT(wifi_autoconn);
+	KEEP_DEFAULT(wifi_ap_proto);
+	KEEP_DEFAULT(wifi_sta_proto);
+	KEEP_DEFAULT(country_policy);
+	KEEP_DEFAULT(country_code);
+	KEEP_DEFAULT(country_start_ch);
+	KEEP_DEFAULT(country_count);
+	KEEP_DEFAULT(soft_ap_name);
+	KEEP_DEFAULT(soft_ap_pass);
+	KEEP_DEFAULT(soft_ap_ip);
+	KEEP_DEFAULT(soft_ap_gateway);
+	KEEP_DEFAULT(soft_ap_netmask);
+	KEEP_DEFAULT(soft_ap_channel);
+	KEEP_DEFAULT(soft_ap_encryption);
+	KEEP_DEFAULT(soft_ap_max_conn);
+	KEEP_DEFAULT(soft_ap_hidden);
+	KEEP_DEFAULT(translink_enabled);
+	KEEP_DEFAULT(translink_host);
+	KEEP_DEFAULT(translink_port);
+	KEEP_DEFAULT(station_hostname);
+	KEEP_DEFAULT(station_ip);
+	KEEP_DEFAULT(station_gateway);
+	KEEP_DEFAULT(station_netmask);
+	KEEP_DEFAULT(sntp_enabled);
+	KEEP_DEFAULT(sntp_timezone);
+	KEEP_DEFAULT(sntp_server);
+	KEEP_DEFAULT(dns_enable);
+	KEEP_DEFAULT(dns_server);
+	KEEP_DEFAULT(sysmsg_flags);
+	KEEP_DEFAULT(sysstore_mode);
+	KEEP_DEFAULT(ipv6_enabled);
+#undef KEEP_DEFAULT
+	free(def);
+	/* Factory state has no stored network, so any join ends here. */
+	esp_state.state &= ~(ESP_AP_CONNECTED | ESP_MUX | ESP_SMARTCONFIG_ACTIVE);
+	esp_state.state |= ESP_AUTOCONNECT;
+	esp_state.ip_delay_timer = 0u;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -5227,7 +5297,7 @@ static void cu_esp_config_normalize(cu_state_esp_t *st, boole verbose)
 		   (st->virtual_midi_mode > CU_ESP_VIRTUAL_MIDI_BIDIRECTIONAL))
 			st->virtual_midi_mode = CU_ESP_VIRTUAL_MIDI_BIDIRECTIONAL;
 		if(st->virtual_midi_port_name[0] == '\0')
-			cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeBox MIDI");
+			cu_esp_s8cpy(st->virtual_midi_port_name, sizeof(st->virtual_midi_port_name), "CUzeboxEX MIDI");
 		if(st->tcp_serial_host[0] == '\0')
 			cu_esp_s8cpy(st->tcp_serial_host, sizeof(st->tcp_serial_host), "127.0.0.1");
 		if(st->tcp_serial_mode > CU_ESP_TCP_SERIAL_MODE_LAN)
@@ -5493,13 +5563,13 @@ static boole cu_esp_write_config_stream(FILE *f, cu_state_esp_t const *st, boole
 	fprintf(f, "\n# Host MIDI connection to existing endpoints\n");
 	fprintf(f, "HostMidiBypass=\"%u\"\n", (unsigned int)st->host_midi_bypass);
 	fprintf(f, "HostMidiPort=\"%s\"\n", st->host_midi_port_name);
-	fprintf(f, "\n# Virtual MIDI device exported by CUzeBox\n");
+	fprintf(f, "\n# Virtual MIDI device exported by CUzeboxEX\n");
 	fprintf(f, "# VirtualMidiMode: 1=instrument (receive), 2=controller (send), 3=bidirectional\n");
 	fprintf(f, "VirtualMidiMode=\"%u\"\n", (unsigned int)st->virtual_midi_mode);
 	fprintf(f, "VirtualMidiPort=\"%s\"\n", st->virtual_midi_port_name);
 	fprintf(f, "\n# TCP serial bridge\n");
 	fprintf(f, "# TcpSerialMode: 0=client, 1=server, 2=auto (connect if a peer is listening, otherwise listen),\n");
-	fprintf(f, "#                3=internet (meet in LinkRoom on the uzenet relay), 4=lan (find another CUzeBox on the LAN)\n");
+	fprintf(f, "#                3=internet (meet in LinkRoom on the uzenet relay), 4=lan (find another CUzeboxEX on the LAN)\n");
 	fprintf(f, "TcpSerialHost=\"%s\"\n", st->tcp_serial_host);
 	fprintf(f, "TcpSerialPort=\"%u\"\n", (unsigned int)st->tcp_serial_port);
 	fprintf(f, "TcpSerialAutoReconnect=\"%u\"\n", (unsigned int)st->tcp_serial_auto_reconnect);

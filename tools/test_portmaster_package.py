@@ -27,22 +27,22 @@ def main():
         )
         with zipfile.ZipFile(archive) as package:
             names = set(package.namelist())
-            assert {"CUzeBox.sh", "CUzeBox/cuzebox", "CUzeBox/config.cfg",
+            assert {"CUzeboxEX.sh", "CUzeboxEX/cuzebox", "CUzeboxEX/config.cfg",
                     "port.json", "README-portmaster.md"} <= names
             metadata = json.loads(package.read("port.json"))
             assert all(item in names for item in metadata["items"])
-            assert package.getinfo("CUzeBox.sh").external_attr >> 16 & 0o111
+            assert package.getinfo("CUzeboxEX.sh").external_attr >> 16 & 0o111
             package.extractall(work / "installed ports")
         installed = work / "installed ports"
-        (installed / "CUzeBox/cuzebox").chmod(0o755)
-        launcher = installed / "CUzeBox.sh"
+        (installed / "CUzeboxEX/cuzebox").chmod(0o755)
+        launcher = installed / "CUzeboxEX.sh"
         subprocess.run(["bash", "-n", launcher], check=True)
         env = dict(os.environ, XDG_DATA_HOME=str(work / "xdg"),
                    TEST_LOG=str(work / "launch.log"))
         result = subprocess.run(["bash", launcher, "a rom.uze", "--test"], env=env)
         assert result.returncode == 7
         lines = (work / "launch.log").read_text().splitlines()
-        assert lines[:3] == [str(installed / "CUzeBox"), "a rom.uze", "--test"]
+        assert lines[:3] == [str(installed / "CUzeboxEX"), "a rom.uze", "--test"]
         control = work / "xdg/PortMaster"
         control.mkdir(parents=True)
         (control / "control.txt").write_text(

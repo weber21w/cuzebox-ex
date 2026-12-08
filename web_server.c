@@ -372,7 +372,7 @@ static void upload_finish(web_client_t* c,char const* query)
 	char idbuf[32],cmd[1400],reply[WEB_API_REPLY_CAP];web_upload_t* u;auint id;
 	if(!query_value(query,"id",idbuf,sizeof(idbuf))){static const unsigned char e[]="{\"ok\":0,\"error\":\"missing upload id\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}id=(auint)strtoul(idbuf,NULL,0);u=upload_find(id);
 	if(u==NULL){static const unsigned char e[]="{\"ok\":0,\"error\":\"upload not found\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}if(u->file){if(fflush(u->file)!=0){upload_clear(u,TRUE);static const unsigned char e[]="{\"ok\":0,\"error\":\"upload flush failed\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}fclose(u->file);u->file=NULL;}
-	snprintf(cmd,sizeof(cmd),"LOAD_ROM %s %s",u->run_after?"RUN":"WAIT",u->path);if(!api_command(cmd,reply,sizeof(reply))){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeBox API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);upload_clear(u,TRUE);return;}
+	snprintf(cmd,sizeof(cmd),"LOAD_ROM %s %s",u->run_after?"RUN":"WAIT",u->path);if(!api_command(cmd,reply,sizeof(reply))){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);upload_clear(u,TRUE);return;}
 	http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));upload_clear(u,(strstr(reply,"\"ok\":1")!=NULL)?FALSE:TRUE);
 }
 
@@ -398,7 +398,7 @@ static void start_memory_dump(web_client_t* c,char const* query)
 	if(strcmp(region,"SRAM")&&strcmp(region,"IO")&&strcmp(region,"FLASH")&&strcmp(region,"EEPROM")&&strcmp(region,"SPIRAM")){static const unsigned char e[]="{\"ok\":0,\"error\":\"invalid memory region\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 	if(query_value(query,"addr",abuf,sizeof(abuf))){ addr=(auint)strtoul(abuf,NULL,0); }
 	if(query_value(query,"len",lbuf,sizeof(lbuf))){ len=(auint)strtoul(lbuf,NULL,0); }
-	s=api_open_socket();if(s==WSOCK_INVALID){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeBox API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}snprintf(cmd,sizeof(cmd),"MEM_SIZE %s",region);if(!api_socket_command(s,cmd,reply,sizeof(reply))||strstr(reply,"\"ok\":1")==NULL||!json_uint(reply,"size",&size)||addr>=size){WSOCK_CLOSE(s);static const unsigned char e[]="{\"ok\":0,\"error\":\"memory range unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
+	s=api_open_socket();if(s==WSOCK_INVALID){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}snprintf(cmd,sizeof(cmd),"MEM_SIZE %s",region);if(!api_socket_command(s,cmd,reply,sizeof(reply))||strstr(reply,"\"ok\":1")==NULL||!json_uint(reply,"size",&size)||addr>=size){WSOCK_CLOSE(s);static const unsigned char e[]="{\"ok\":0,\"error\":\"memory range unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 	if(len==0U||len>(size-addr)){ len=size-addr; }
 	if(len>WEB_DUMP_MAX_BYTES){WSOCK_CLOSE(s);static const unsigned char e[]="{\"ok\":0,\"error\":\"memory dump too large\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 	if(!query_value(query,"name",name_in,sizeof(name_in))){
@@ -429,12 +429,12 @@ static void start_screenshot_download(web_client_t* c,char const* query)
 	sanitize_filename(name,sizeof(name),name_in,"screenshot.png");
 	boole bmp=strrchr(name,'.')&&!SDL_strcasecmp(strrchr(name,'.'),".bmp");
 	s=api_open_socket();
-	if(s==WSOCK_INVALID){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeBox API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
+	if(s==WSOCK_INVALID){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 	if(!api_socket_command(s,bmp?"SCREENSHOT_CAPTURE BMP":"SCREENSHOT_CAPTURE",reply,sizeof(reply))||strstr(reply,"\"ok\":1")==NULL||!json_uint(reply,"size",&size)||size==0U){WSOCK_CLOSE(s);static const unsigned char e[]="{\"ok\":0,\"error\":\"screenshot capture failed\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 	json_uint(reply,"width",&width);json_uint(reply,"height",&height);
 	{char const* p=strstr(reply,"\"capture\":{");if(p){char const* end;p+=10;end=strchr(p,'}');
 	 if(end&&(auint)(end-p+1)<sizeof(metadata)&&!memchr(p,'\r',(size_t)(end-p+1))&&!memchr(p,'\n',(size_t)(end-p+1))){memcpy(metadata,p,(size_t)(end-p+1));metadata[end-p+1]=0;}}}
-	snprintf(h,sizeof(h),"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %u\r\nContent-Disposition: attachment; filename=\"%s\"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-CUzeBox-Image-Size: %ux%u\r\nX-CUEX-Capture-Metadata: %s\r\nConnection: close\r\n\r\n",bmp?"image/bmp":"image/png",(unsigned)size,name,(unsigned)width,(unsigned)height,metadata);
+	snprintf(h,sizeof(h),"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %u\r\nContent-Disposition: attachment; filename=\"%s\"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-CUzeboxEX-Image-Size: %ux%u\r\nX-CUEX-Capture-Metadata: %s\r\nConnection: close\r\n\r\n",bmp?"image/bmp":"image/png",(unsigned)size,name,(unsigned)width,(unsigned)height,metadata);
 	queue_raw(c,h,(auint)strlen(h));
 	c->dump_sock=s;c->dump_active=TRUE;c->dump_kind=WEB_DUMP_SCREENSHOT;c->keep_open=TRUE;c->dump_addr=0U;c->dump_remaining=size;c->dump_region[0]=0;
 }
@@ -472,7 +472,7 @@ static void handle(web_client_t*c)
 	query=strchr(uri,'?');if(query){*query++=0;}
 	if(strcmp(method,"GET")==0){
 		if(strcmp(uri,"/api/events")==0){start_events(c);return;}
-		if(strcmp(uri,"/api/status")==0){char reply[512];if(api_command("GET_STATE",reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"connected\":0,\"error\":\"CUzeBox API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;}
+		if(strcmp(uri,"/api/status")==0){char reply[512];if(api_command("GET_STATE",reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"connected\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;}
 		if(strcmp(uri,"/api/memory-dump")==0){start_memory_dump(c,query);return;}
 		if(strcmp(uri,"/api/screenshot-download")==0){start_screenshot_download(c,query);return;}
 		a=asset(uri);if(a){http_reply(c,200,a->mime,a->data,a->len);return;}
@@ -489,12 +489,12 @@ static void handle(web_client_t*c)
 			k=strstr(b,"\"command\":");if(!k){static const unsigned char e[]="{\"ok\":0,\"error\":\"missing command\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
 			k=strchr(k,':');if(k)k++;while(k&&(*k==' '||*k=='\t'))k++;if(!k||*k!='\"'){static const unsigned char e[]="{\"ok\":0,\"error\":\"bad command\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}k++;
 			while(*k&&*k!='\"'&&p+1U<sizeof(cmd)){if(*k=='\\'&&k[1]){k++;if(*k=='n'||*k=='r'){cmd[p++]=0;break;}cmd[p++]=*k++;}else cmd[p++]=*k++;}cmd[p]=0;
-			if(api_command(cmd,reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeBox API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;
+			if(api_command(cmd,reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;
 		}
 	}
 	{static const unsigned char nf[]="not found";http_reply(c,404,"text/plain",nf,sizeof(nf)-1);}
 }
-/* Port selection: a second CUzeBox instance (e.g. a local link-cable pair)
+/* Port selection: a second CUzeboxEX instance (e.g. a local link-cable pair)
 ** must not share the first instance's port. On Windows SO_REUSEADDR lets two
 ** processes bind the same port, after which connections are split between
 ** them unpredictably, so it is only used on POSIX (where it merely skips
@@ -523,10 +523,10 @@ static void open_listener(void){
 	if(s==WSOCK_INVALID){web_listen_retry_ticks=WEB_LISTEN_RETRY_MS;return;}
 	web_listen_retry_ticks=0U;ws.listen_sock=s;web_bound_port=port;
 	print_info("WEB: listening on http://127.0.0.1:%u/\n",(unsigned)port);
-	if(port!=ws.port)print_info("WEB: port %u was busy (another CUzeBox instance?), using %u\n",(unsigned)ws.port,(unsigned)port);
+	if(port!=ws.port)print_info("WEB: port %u was busy (another CUzeboxEX instance?), using %u\n",(unsigned)ws.port,(unsigned)port);
 }
 static int web_thread_main(void* unused){(void)unused;while(!ws.stop_thread){web_server_tick();SDL_Delay(1);}return 0;}
-void web_server_configure(boole e,auint p,auint ap){init_once();if(p)ws.port=p;if(ap)ws.api_port=ap;if(!e){web_server_shutdown();return;}ws.enabled=TRUE;if(ws.thread==NULL){ws.stop_thread=FALSE;ws.thread=SDL_CreateThread(web_thread_main,"CUzeBox Web",NULL);if(ws.thread==NULL){ws.enabled=FALSE;}}}
+void web_server_configure(boole e,auint p,auint ap){init_once();if(p)ws.port=p;if(ap)ws.api_port=ap;if(!e){web_server_shutdown();return;}ws.enabled=TRUE;if(ws.thread==NULL){ws.stop_thread=FALSE;ws.thread=SDL_CreateThread(web_thread_main,"CUzeboxEX Web",NULL);if(ws.thread==NULL){ws.enabled=FALSE;}}}
 void web_server_set_api_port(auint ap){init_once();if(ap!=0U&&ap!=ws.api_port){ws.api_port=ap;}}
 boole web_server_is_enabled(void){init_once();return ws.enabled;} auint web_server_get_port(void){init_once();return (ws.listen_sock!=WSOCK_INVALID&&web_bound_port!=0U)?web_bound_port:ws.port;}
 void web_server_tick(void)

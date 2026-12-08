@@ -9,7 +9,7 @@ import socket
 import subprocess
 import tempfile
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 from test_screenshot_png import decode,metadata
 
 def main():
@@ -27,7 +27,7 @@ def main():
         (work/'config.cfg').write_text('ApiServer=0\nScreenshotBypassFilters=1\nScreenshotIncludeGui=0\n')
         with (out/'emulator.log').open('w') as log:
             proc=subprocess.Popen([str(args.emulator.resolve()),'--headless','--paused','--unthrottled','--api-port',str(port)],cwd=work,stdout=log,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
-            api=CUzeBoxApi(port=port)
+            api=CUzeboxEXApi(port=port)
             try:
                 api.wait_ready(15)
                 def command(text):

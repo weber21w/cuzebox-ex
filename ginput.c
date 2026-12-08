@@ -665,7 +665,9 @@ void  ginput_sendevent(SDL_Event const* ev)
    case SDL_CONTROLLER_BUTTON_B:                  ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_A, press); break;
    case SDL_CONTROLLER_BUTTON_A:                  ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_B, press); break;
    case SDL_CONTROLLER_BUTTON_BACK:               ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_SELECT, press); break;
+#ifndef HANDHELD_GUIDE_MENU
    case SDL_CONTROLLER_BUTTON_GUIDE:              ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_SELECT, press); break;
+#endif
    case SDL_CONTROLLER_BUTTON_START:              ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_START, press); break;
    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:       ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_LSH, press); break;
    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:      ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_RSH, press); break;
@@ -713,10 +715,12 @@ void  ginput_sendevent(SDL_Event const* ev)
      cu_ctr_setsnes_single(player, CU_CTR_SNES_SELECT, press);
      ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_SELECT, press);
      break;
+#ifndef HANDHELD_GUIDE_MENU
     case SDL_CONTROLLER_BUTTON_GUIDE:
      cu_ctr_setsnes_single(player, CU_CTR_SNES_SELECT, press);
      ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_SELECT, press);
      break;
+#endif
     case SDL_CONTROLLER_BUTTON_START:
      cu_ctr_setsnes_single(player, CU_CTR_SNES_START, press);
      ginput_host_set_controller_button(host_slot, CU_CTR_SNES_M_START, press);
@@ -840,7 +844,9 @@ boole ginput_host_get_controller_buttons_ex(auint index, auint* buttons, ginput_
   SDL_GameController* pad = ginput_gamectr[index];
   auint mask = 0U;
   for (auint i = 0U; i < 12U; ++i){ if (SDL_GameControllerGetButton(pad, source[i])){ mask |= 1U << i; } }
+#ifndef HANDHELD_GUIDE_MENU
   if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE)){ mask |= CU_CTR_SNES_M_SELECT; }
+#endif
   sint16 x = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
   sint16 y = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
   sint32 threshold = (sint32)((options.deadzone ? options.deadzone : 50U) * 32768U / 100U);
@@ -864,6 +870,14 @@ boole ginput_host_get_controller_buttons_ex(auint index, auint* buttons, ginput_
  return FALSE;
 #endif
 }
+
+#ifdef HANDHELD_GUIDE_MENU
+boole ginput_host_get_controller_guide(auint index)
+{
+ if ((index >= GINPUT_MAX_CONTROLLERS) || (ginput_gamectr[index] == NULL)){ return FALSE; }
+ return SDL_GameControllerGetButton(ginput_gamectr[index], SDL_CONTROLLER_BUTTON_GUIDE) != 0U;
+}
+#endif
 
 boole ginput_host_get_controller_axis(auint index, auint axis, sint32* value)
 {

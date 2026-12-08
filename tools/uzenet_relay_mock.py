@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Minimal uzenet relay (UZRL v1) for local testing of CUzeBox netplay / link.
+"""Minimal uzenet relay (UZRL v1) for local testing of CUzeboxEX netplay / link.
 
-Implements the subset CUzeBox uses: CREATE/JOIN rooms by code, PEER_INFO with
+Implements the subset CUzeboxEX uses: CREATE/JOIN rooms by code, PEER_INFO with
 each side's public endpoint, RELAY_DATA forwarding, HEARTBEAT, LEAVE and
 PUNCH_OK. It is NOT the production server; it exists so the internet link can
 be exercised without reaching uzenet.us.

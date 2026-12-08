@@ -2,7 +2,7 @@
 # PortMaster integration adapted from Dan MacDonald's cuzebox-ex fork.
 # Also works directly without PortMaster (including an optional ROM argument).
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)" || exit 1
-APP_DIR="$SCRIPT_DIR/CUzeBox"
+APP_DIR="$SCRIPT_DIR/CUzeboxEX"
 BIN="$APP_DIR/cuzebox"
 
 if [ ! -x "$BIN" ]; then

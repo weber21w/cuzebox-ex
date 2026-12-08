@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 from test_uzenet_room import port
 
 
@@ -27,7 +27,7 @@ def main():
                     cwd=work, env=dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 processes.append(process)
-                api = CUzeBoxApi(port=api_port)
+                api = CUzeboxEXApi(port=api_port)
                 clients.append(api)
                 api.wait_ready(20)
                 assert api.command("ESP_STATUS")["baud_rate"] == baud
