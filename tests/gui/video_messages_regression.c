@@ -9,7 +9,7 @@
 static uint32 screen[640U*228U];
 static int record_case(boole omit,char const* name)
 {
- uint8 audio[262];auint frame,x,y;FILE* file;guicore_pixfmt_t fmt;
+ uint8 audio[786];auint frame,x,y;FILE* file;guicore_pixfmt_t fmt;
  uint32 const* pixels;
  mainui_set_video_dump_omit_messages(omit);avconv_set_filename(name);avconv_set_autoinc(FALSE);
  mainui_set_video_dump_active(TRUE);
@@ -36,7 +36,7 @@ static int record_case(boole omit,char const* name)
   /* GUI events can change the option between render and encode. The pending
    * frame must retain its original policy and its audio/video frame count. */
   if(!frame)mainui_set_video_dump_omit_messages(!omit);
-  avconv_push(audio,262U);
+  avconv_push(audio,frame==0U?262U:frame==1U?786U:0U);
   if(!frame)mainui_set_video_dump_omit_messages(omit);
   CHECK(avconv_is_initialized()&&avconv_ok,"FFmpeg recording initialized");
   CHECK(avconv_afrac==((frame+1U)*8008U)%10000U,"every frame advances audio timing equally in both modes");

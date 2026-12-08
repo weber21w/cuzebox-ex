@@ -25,6 +25,7 @@
 static UnSession un_session;
 static UnTrigger un_trigger;
 static uint8_t un_tx[UN_ENCODED_MAX], un_tx_used, un_tx_pos;
+static uint8_t un_rx_pending[UN_BODY_MAX], un_rx_pending_n;
 static uint8_t un_rx[1024];
 static unsigned un_rx_head, un_rx_count;
 static bool un_exiting, un_ack_low, un_io_failed, un_raw_output;
@@ -72,11 +73,11 @@ void cu_uzenet_reset(void)
  memset(&un_session,0,sizeof(un_session));
  memset(&un_trigger,0,sizeof(un_trigger));
  uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
- un_capture=un_ticket_pending=false;un_control_used=0;
+ un_capture=un_ticket_pending=false;un_control_used=0;un_cancelling=0;un_cancel_at=0;
  memset(un_control,0,sizeof(un_control));
  un_inject_count=un_inject_pos=0;un_peer_query=0;
  un_peer_query_at=un_direct_at=0;
- un_tx_used=un_tx_pos=0;un_rx_head=un_rx_count=0;
+ un_tx_used=un_tx_pos=un_rx_pending_n=0;un_rx_head=un_rx_count=0;
  un_exiting=un_ack_low=un_io_failed=un_raw_output=false;
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
@@ -91,6 +92,29 @@ static void un_flush_reply(void)
  un_tx_pos+=(uint8_t)n;
  if(un_tx_pos==un_tx_used)un_tx_pos=un_tx_used=0;
 }
+static bool un_full_duplex(void)
+{
+ return un_endpoint.snapshot_stream || un_endpoint.input_duplex;
+}
+static void un_receive_byte(uint8_t byte)
+{
+ if(!un_full_duplex()){un_exiting=un_session_byte(&un_session,byte)!=0;return;}
+ uint8_t n=un_receive(&un_session.rx,byte);
+ if(!n)return;
+ if(un_session.rx.data[0]==UN_SNAPSHOT_WRITE){
+  ue_snapshot_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
+ }
+ if(un_session.rx.data[0]==UN_INPUT_WRITE){
+  ue_input_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
+ }
+ if(un_session.rx.data[0]==UN_TIMED_WRITE){
+  ue_timed_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
+ }
+ /* One complete control request may wait behind an encoded reply. Stop RX
+  * until it can dispatch; stream uploads cannot overtake that request. */
+ if(un_tx_used){memcpy(un_rx_pending,un_session.rx.data,n);un_rx_pending_n=n;}
+ else un_exiting=un_session_dispatch(&un_session,n)!=0;
+}
 static void un_exit(void)
 {
  uint8_t bytes[UN_DEFERRED_BYTES];
@@ -98,7 +122,7 @@ static void un_exit(void)
  un_net_close();
  while(un_deferred_pop(&un_session,&bytes[count]))count++;
  un_session.active=0;un_session_rx_reset(&un_session);
- un_exiting=un_ack_low=un_entry_pending=false;
+ un_exiting=un_ack_low=un_entry_pending=false;un_rx_pending_n=0;
  memset(&un_trigger,0,sizeof(un_trigger));
  if(count)un_raw_write(bytes,count);
 }
@@ -142,18 +166,24 @@ void cu_uzenet_tick(auint cycle)
   if(un_session.active){
    if(un_ack_low && un_ms-un_ack_at>=UN_PA7_ACK_MS+1){un_ack_low=false;un_ack_at=un_ms;}
    un_flush_reply();
+   if(!un_tx_used && un_rx_pending_n){
+    memcpy(un_session.rx.data,un_rx_pending,un_rx_pending_n);
+    un_exiting=un_session_dispatch(&un_session,un_rx_pending_n)!=0;
+    un_rx_pending_n=0;un_flush_reply();
+   }
    if(!un_tx_used && un_ms-un_last_rx>250)un_session_rx_reset(&un_session);
    unsigned budget=64;
-   while(!un_ack_low && !un_tx_used && !un_exiting && !un_io_failed && un_rx_count && budget--){
+   while(!un_ack_low && (!un_tx_used || un_full_duplex()) && !un_rx_pending_n &&
+         !un_exiting && !un_io_failed && un_rx_count && budget--){
     uint8_t byte=un_rx[un_rx_head++];un_rx_head%=sizeof(un_rx);un_rx_count--;
-    un_last_rx=un_ms;un_exiting=un_session_byte(&un_session,byte)!=0;
+    un_last_rx=un_ms;un_receive_byte(byte);
     un_flush_reply();
    }
    if(un_exiting && !un_tx_used && !un_io_failed && un_output_empty() && !un_line_high())un_exit();
   }
   un_net_poll();
   if(un_session.active && !un_ack_low && !un_exiting && !un_io_failed &&
-     !un_tx_used && !un_session.rx.count && !un_rx_count){
+     !un_tx_used && !un_rx_pending_n && !un_session.rx.count && !un_rx_count){
    if(!ue_service(&un_endpoint,&un_game,&un_client,un_ms))ug_push(&un_game,&un_client);
    un_flush_reply();
   }

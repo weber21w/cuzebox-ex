@@ -20,6 +20,56 @@ static unsigned receive(void)
  }
  fail(0xe0);return 0;
 }
+#ifdef STREAM_PROBE
+static void put32(uint8_t *p,uint32_t v){for(uint8_t i=0;i<4;i++){p[i]=v;v>>=8;}}
+static uint32_t get32(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+static void stream_game(uint8_t tag)
+{
+ uint8_t enable[]={++tag,40,1};un_send(0x30,enable,sizeof enable);
+ if(receive()!=3 || rx.data[0]!=0xb1 || rx.data[1]!=tag || rx.data[2]!=0x80)fail(0xef);
+ for(uint16_t frame=0;frame<600;frame++){
+  uint8_t upload[10]={0};put32(upload,frame);put32(upload+4,frame);
+  upload[8]=1;upload[9]=(uint8_t)(frame*13+1);un_send(UN_INPUT_WRITE,upload,sizeof upload);
+  for(unsigned tries=0;;tries++){
+   unsigned n=receive();
+   if(n<11 || rx.data[0]!=UN_INPUT_FRAME || (rx.data[1]&0x10) || n!=11+rx.data[10])fail(0xf0);
+   uint32_t accepted=get32(rx.data+2),first=get32(rx.data+6);
+   if(accepted>frame+1UL || first>frame || rx.data[10]>8)fail(0xf1);
+   if(first<=frame && frame<first+rx.data[10]){
+    if(accepted!=frame+1UL || rx.data[11+frame-first]!=upload[9])fail(0xf2);
+    break;
+   }
+   if(tries==100)fail(0xf3);
+  }
+  *(volatile uint16_t *)0x804=frame+1;
+ }
+ uint8_t final[9]={0};put32(final,600);put32(final+4,600);un_send(UN_INPUT_WRITE,final,sizeof final);
+ for(unsigned tries=0;;tries++){
+  unsigned n=receive();
+  if(n<11 || rx.data[0]!=UN_INPUT_FRAME || (rx.data[1]&0x10))fail(0xf4);
+  if(get32(rx.data+2)==600 && get32(rx.data+6)==600){if(rx.data[10])fail(0xf5);break;}
+  if(tries==100)fail(0xf6);
+ }
+ /* The harness waits for both exact final receipts before allowing either
+  * peer to close, so teardown cannot invalidate the other's final check. */
+ RESULT=7;
+ while(!(*(volatile uint8_t *)0x808)){
+  if(UCSR0A&(1<<RXC0))(void)un_receive(&rx,UDR0);
+ }
+ for(unsigned tries=0;;tries++){
+  un_send(UN_CANCEL,0,0);
+  unsigned n;
+  do{n=receive();}while(rx.data[0]==UN_INPUT_FRAME);
+  if(n!=2 || rx.data[0]!=UN_CANCEL_REPLY || rx.data[1]>1)fail(0xf7);
+  if(rx.data[1]==1)break;
+  if(tries==100)fail(0xf8);
+  _delay_ms(20);
+ }
+ un_send(UN_EXIT,0,0);
+ if(receive()!=1 || rx.data[0]!=0x83)fail(0xf9);
+ _delay_ms(10);RESULT=0x80;for(;;){}
+}
+#endif
 int main(void)
 {
  RESULT=1;
@@ -35,6 +85,8 @@ int main(void)
   _delay_ms(1);
  }
 #ifdef NETWORK_PROBE
+ /* Tell the harness startup/reset and UART draining have finished. */
+ RESULT=0x10;
  /* The harness releases both cartridges after saved TLS is connected. */
  while(!(*(volatile uint8_t *)0x807)){
   while(UCSR0A&(1<<RXC0))(void)UDR0;
@@ -67,6 +119,9 @@ int main(void)
   uint8_t poll[]={++tag,2};un_send(0x30,poll,2);
  }
  RESULT=6;
+#ifdef STREAM_PROBE
+ stream_game(tag);
+#endif
  for(unsigned frame=0;frame<32;frame++){
   for(unsigned tries=0;;tries++){
    uint8_t exchange[]={++tag,3,(uint8_t)(frame+1)};

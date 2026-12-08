@@ -60,7 +60,7 @@ a v3/v4-capable reader; choosing Full Debug does not downgrade the format.
 | 60 | 2 × u8 | Multitap presence for P1 and P2 |
 | 62 | 2 bytes | Reserved, zero |
 | 64 | 8 × u8 | Slot types, P1 slots 0–3 then P2 slots 0–3: 0=none, 1=pad, 2=Super Mouse, 3=keyboard |
-| 72 | u32 | v3/v4: emulator behavior identifier (`0x20261015` in the default build); v1/v2: zero |
+| 72 | u32 | v3/v4: emulator behavior identifier (`0x20261122` XOR the compiled hardware-feature mask shifted by 24); v1/v2: zero |
 | 76 | u32 | v3/v4: fingerprint schema 1; v1/v2: zero |
 | 80 | 24 bytes | Reserved, zero |
 
@@ -78,6 +78,11 @@ restoring state. The optional [AVR hardware models](avr-hardware-options.md)
 use distinct identifiers for each compiled flag combination. Maintainers must
 bump the base `CAPTURE_BEHAVIOR_ID` in `capture.h` when
 core semantics change; it is independent of native layout and is not a Git SHA.
+The 2026-11-22 Timer1 `SBI`/`CBI` correction updates that base identifier:
+bit instructions preserve unrelated pending flags. Older v3/v4 movies and
+identified diagnostic checkpoints are rejected before restoring machine state.
+Native save-state layout is unchanged; old v1/v2 movies do not carry this
+semantic guard and may need to be recorded again.
 The CRC implementation now uses a 16-entry nibble table with identical results.
 
 ## STAT

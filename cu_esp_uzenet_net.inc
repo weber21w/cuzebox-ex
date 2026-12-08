@@ -1,4 +1,4 @@
-/* Host adaptation of custom-firmware/firmware/un_net.inc (2026-10-20).
+/* Host adaptation of custom-firmware/firmware/un_net.inc.
  * Room tickets, UDP scheduling and exit fencing follow that adapter.
  * Host sockets, OpenSSL and a local profile file replace ESP platform APIs.
  */
@@ -46,6 +46,8 @@ static uint8_t un_control[68],un_control_used;
 static bool un_capture,un_ticket_pending;
 static uint8_t un_peer_query;
 static uint32_t un_peer_query_at,un_direct_at;
+static uint8_t un_cancelling;
+static uint32_t un_cancel_at;
 
 static void un_net_send(const uint8_t *packet,const uint8_t address[6]) {
     struct sockaddr_in endpoint={0};endpoint.sin_family=AF_INET;
@@ -88,6 +90,7 @@ static void un_net_disconnect(void) {
     (void)un_power_end();
 }
 static void un_net_close(void) {
+    un_cancelling=0;
     /* The TLS CLOSE acknowledgement fences all ticket bytes, even if EXIT
      * happens halfway through a ticket. Keep filtering until that fence. */
     if(un_capture && un_transparent){un_inject[0]=UR_CLOSE;un_inject_pos=0;un_inject_count=1;}
@@ -96,7 +99,21 @@ static void un_net_close(void) {
         if(ur_seal(packet,un_client.key,0,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0))
             un_net_send(packet,un_client.endpoint);
     }
-    un_net_disconnect();uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
+    un_net_disconnect();uc_restart(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
+}
+static uint8_t un_cancel_step(uint32_t now) {
+    un_discard_ready_beacons(&un_session);
+    if(un_cancelling==1 && !un_inject_count){un_net_close();un_endpoint.cancelling=1;un_cancelling=2;}
+    if(un_cancelling==2 && !un_capture && !un_ticket_pending && !un_control_used &&
+       !un_inject_count && un_transparent && un_power_end())un_cancelling=3;
+    if(un_cancelling<3 && (un_io_failed || now-un_cancel_at>=3000)){
+        uc_note_failure(&un_client,5,UE_SESSION_TIMEOUT,0);un_cancelling=4;
+    }
+    return un_cancelling==3?1:un_cancelling==4?2:0;
+}
+uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now) {
+    (void)c;if(begin){un_cancelling=1;un_cancel_at=now;}
+    return un_cancel_step(now);
 }
 uint8_t un_session_can_exit(void) {return un_inject_count==0 && un_power_end();}
 static bool un_net_emit(uint8_t byte) {
@@ -142,10 +159,14 @@ uint8_t ue_start(const uint8_t p[19],uint32_t now) {
     if(!un_random(&nonce))return UE_BACKEND;
     if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
     if(!un_power_begin()){uc_reset(&un_client);return UE_BACKEND;}
-    ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
+    un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
     un_capture=un_ticket_pending=true;un_peer_query_at=now;un_peer_query=0;return 0;
 }
 uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
+    if(type==UN_CANCEL && !n){ue_cancel_control(&un_endpoint,&un_game,&un_client,un_now());return 1;}
+    if(type==UN_SNAPSHOT_WRITE){ue_snapshot_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
+    if(type==UN_INPUT_WRITE){ue_input_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
+    if(type==UN_TIMED_WRITE){ue_timed_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type!=UE_REQUEST)return 0;
     ue_command(&un_endpoint,&un_game,&un_client,p,n,un_now());return 1;
 }
@@ -166,6 +187,9 @@ static void un_net_poll(void) {
          * still in flight must remain filtered until its close fence/reset. */
         if(!un_ticket_pending && !un_control_used)un_capture=false;
     }
+    /* Hardware AT/TCP callbacks run independently of the firmware worker.
+     * This adapter services that transport above before waiting for CLOSE. */
+    if(un_cancelling){if(un_cancelling<3)(void)un_cancel_step(un_now());return;}
     if(un_client.state>=UC_BINDING && un_client.state<=UC_READY && un_socket==ESP_INVALID_SOCKET){
         un_socket=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
         if(un_socket==ESP_INVALID_SOCKET){uc_fail(&un_client,13);return;}
@@ -192,7 +216,7 @@ static void un_net_poll(void) {
         }
     }
     ue_tick(&un_endpoint,&un_client,now);
-    ug_recover(&un_game,&un_client);
+    if(!un_endpoint.input_duplex)ug_recover(&un_game,&un_client);
     if(uc_next(&un_client,now,packet) && un_socket!=ESP_INVALID_SOCKET){
         for(unsigned i=0;i<4;i++)if(ud_input(&un_client,i,packet,now,direct,address))un_net_send(direct,address);
         un_net_send(packet,un_client.endpoint);

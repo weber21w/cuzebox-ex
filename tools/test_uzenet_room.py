@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Two actual AVR cartridges through a temporary local Room TLS/UDP server.
 
-Usage: test_uzenet_room.py EMULATOR UZENET_SOURCE_ROOT
+Usage: test_uzenet_room.py EMULATOR UZENET_SOURCE_ROOT [--stream]
+The emulator must be built with FLAG_OPENSSL=1.
 The source root supplies the Room/identity server; it is read only.
 """
 import os
@@ -19,8 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(*args):
-    subprocess.run([str(a) for a in args], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    result = subprocess.run([str(a) for a in args],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors="replace"))
 
 
 def port():
@@ -38,10 +41,15 @@ def cert(work, name):
 
 def main():
     exe, source = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    stream = sys.argv[3:] == ['--stream']
+    if sys.argv[3:] and not stream:
+        raise SystemExit('Only --stream is supported after the two paths')
     with tempfile.TemporaryDirectory(prefix="cuzebox-room-") as tmp:
         work = Path(tmp)
         crt, key = cert(work, "localhost")
         relay_port = port()
+        # New Room versions share the native audit writer with Identity.
+        audit = source/"uzenet-audit/native.c"
         run("cc", "-std=gnu11", "-O2", "-pthread",
             f"-DPORT={relay_port}", f"-DUDP_PORT={relay_port}",
             "-DUZENET_TEST_IDENTITY_UID=1", "-DUZENET_TEST_IDENTITY_PERMISSIONS=96",
@@ -50,8 +58,10 @@ def main():
             f'-DROOM_STATUS_PATH="{work / "room-status.json"}"',
             source/"uzenet-room/uzenet-room-server.c",
             source/"uzenet-identity/uzenet-identity-client.c",
+            *([audit] if audit.is_file() else []),
             "-lssl", "-lcrypto", "-o", work/"room")
         run("avr-gcc", "-mmcu=atmega644", "-DF_CPU=28636363UL", "-DNETWORK_PROBE=1",
+            *(['-DSTREAM_PROBE=1'] if stream else []),
             "-Os", "-I"+str(ROOT/"third_party/uzenet/include"),
             ROOT/"tests/uzenet/avr_probe.c", ROOT/"third_party/uzenet/src/un_wire.c",
             "-o", work/"probe.elf")
@@ -95,14 +105,16 @@ def main():
                     env=dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
                     stdout=log, stderr=log))
                 api = CUzeBoxApi(port=api_port); apis.append(api); api.wait_ready(20)
-            deadline = time.monotonic()+20
+            deadline = time.monotonic()+30
             seen = set()
             while time.monotonic()<deadline:
                 states = [api.command("ESP_STATUS") for api in apis]
                 key = tuple((s["links"][0]["state"],s["links"][0]["error"]) for s in states)
                 if key not in seen:
                     print("TLS states:", key, flush=True); seen.add(key)
-                if all(s["links"][0]["open"] and s["cip_mode"] == 1 for s in states):
+                phases = [api.command("READ_MEM SRAM 0x800 1")["values"][0] for api in apis]
+                if phases == [0x10, 0x10] and all(
+                        s["links"][0]["open"] and s["cip_mode"] == 1 for s in states):
                     break
                 time.sleep(.05)
             else:
@@ -110,10 +122,19 @@ def main():
             for api in apis:
                 api.command("WRITE_MEM SRAM 0x807 1")
             deadline = time.monotonic()+90
+            released = False
             while time.monotonic()<deadline:
                 values = [api.command("READ_MEM SRAM 0x800 1")["values"][0] for api in apis]
+                if stream and values == [7, 7] and not released:
+                    counts = [api.command('READ_MEM SRAM 0x804 2')['values'] for api in apis]
+                    assert all(v == [600 & 255, 600 >> 8] for v in counts), counts
+                    for api in apis:
+                        api.command('WRITE_MEM SRAM 0x808 1')
+                    released = True
                 if values == [128, 128]:
-                    print("PASS: two AVR cartridges, Room TLS, authenticated UDP, 32 exchanges")
+                    assert not stream or released
+                    print('PASS: two AVR cartridges, Room TLS, authenticated UDP, ' +
+                          ('600 streaming frames each, final consumption, CANCEL fence and EXIT' if stream else '32 exchanges'))
                     break
                 if any(v >= 0xe0 for v in values):
                     raise AssertionError(f"Cartridge failures: {values}; "+
