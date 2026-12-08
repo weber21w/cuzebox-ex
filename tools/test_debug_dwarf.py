@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host regression for CUzeBox AVR DWARF variable/type evaluation."""
+"""Host regression for CUzeboxEX AVR DWARF variable/type evaluation."""
 from __future__ import annotations
 import os, pathlib, shutil, struct, subprocess, tempfile
 ROOT=pathlib.Path(__file__).resolve().parent.parent

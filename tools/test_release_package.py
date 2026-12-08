@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse,json,os,subprocess,sys,tempfile,zipfile
 from test_screenshot_png import decode
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 import socket
 
 p=argparse.ArgumentParser(description=__doc__)
@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='cuex-package-test-') as temporary:
     with socket.socket() as probe:probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
     with (root/'run.log').open('w') as log:
         proc=subprocess.Popen([*command,'--data-dir',str(data),'--headless','--paused','--api-port',str(port)],cwd=launch,env=env,stdout=log,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
-        api=CUzeBoxApi(port=port)
+        api=CUzeboxEXApi(port=port)
         try:
             api.wait_ready(20)
             print('Package smoke: API ready', flush=True)

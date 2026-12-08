@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -26,7 +26,7 @@ def main():
         process = subprocess.Popen([str(executable), "--headless", "--paused", "--api-port", str(port)],
                                    cwd=directory, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        client = CUzeBoxApi(port=port)
+        client = CUzeboxEXApi(port=port)
         try:
             client.wait_ready(15)
             def command(text):

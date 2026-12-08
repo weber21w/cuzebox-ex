@@ -1,6 +1,6 @@
 # Writable SD regression tests
 
-`run.sh` builds headless tests for CUzeBox's host filesystem and virtual FAT16 SD implementation.
+`run.sh` builds headless tests for CUzeboxEX's host filesystem and virtual FAT16 SD implementation.
 
 Coverage includes:
 

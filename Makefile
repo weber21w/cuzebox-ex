@@ -194,7 +194,7 @@ show-build-config:
 
 WEB_ASSET_SOURCES := tools/web_debugger/index.html tools/web_debugger/controls.html tools/web_debugger/debugger.html tools/web_debugger/sd.html tools/web_debugger/audio.html tools/web_debugger/serial.html tools/web_debugger/network.html tools/web_debugger/common.css tools/web_debugger/common.js tools/web_assets_to_c.py
 # web_assets.h is checked in just like bootloader_builtin.h.  Do not attach its
-# generator to the normal dependency graph: some long-standing Windows CUzeBox
+# generator to the normal dependency graph: some long-standing Windows CUzeboxEX
 # build environments do not provide a usable `python3` command, and extracting
 # an archive over an existing tree can also make the source timestamps newer
 # than the generated header.  Regenerate it only when intentionally changing
@@ -338,7 +338,7 @@ $(OBD):
 	mkdir -p "$(OBD)"
 
 # bootloader_builtin.h is deliberately checked in.  Do not regenerate it as an
-# implicit prerequisite of a normal build: CUzeBox's long-standing Windows
+# implicit prerequisite of a normal build: CUzeboxEX's long-standing Windows
 # build environment does not necessarily provide a usable `python3` command.
 # Maintainers can explicitly refresh/verify it with the targets below.
 .PHONY: regen-bootloader check-bootloader

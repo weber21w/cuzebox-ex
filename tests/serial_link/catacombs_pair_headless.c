@@ -169,7 +169,7 @@ int main(int argc,char **argv){
   if(argc<4){fprintf(stderr,"usage: %s rom.hex server|client port\n",argv[0]);return 2;}
   int is_server=!strcmp(argv[2],"server"); cable_fd=open_cable(argv[2],(unsigned)strtoul(argv[3],NULL,10)); if(cable_fd<0)return 2;
   if(!load_hex(argv[1])) return 2;
-  cu_state_esp_t *e=cu_esp_get_state(); memset(e,0,sizeof(*e)); e->serial_route=CU_ESP_SERIAL_TCP_SERIAL; e->uart_profile=CU_UART_PROFILE_FAST; /* Match the normal CUzeBox default; raw endpoints still use hardware buffering. */
+  cu_state_esp_t *e=cu_esp_get_state(); memset(e,0,sizeof(*e)); e->serial_route=CU_ESP_SERIAL_TCP_SERIAL; e->uart_profile=CU_UART_PROFILE_FAST; /* Match the normal CUzeboxEX default; raw endpoints still use hardware buffering. */
   cu_avr_autofuse(FALSE); cu_ctr_reset(); cu_avr_reset();
   cu_esp_serial_trace_set_enabled(TRUE);
   unsigned rows; uint32_t cyc; unsigned last_state=255,last_phase=255; int success=0;

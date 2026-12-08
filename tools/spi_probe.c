@@ -1,4 +1,4 @@
-/* AVR-level regression: exercise real IN/OUT register dispatch in CUzeBox. */
+/* AVR-level regression: exercise real IN/OUT register dispatch in CUzeboxEX. */
 #include <avr/io.h>
 #include <util/delay_basic.h>
 volatile unsigned char probe_result;

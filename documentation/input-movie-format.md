@@ -1,7 +1,7 @@
 # CZINPUT v1-v4 binary format
 
 All movie-container integers are unsigned little endian, independent of C struct
-packing. New files use `.cic` (CUzeboxex Input Capture). Existing CZINPUT files
+packing. New files use `.cic` (CUzeboxEX Input Capture). Existing CZINPUT files
 named `.cap` are also accepted; renaming them does not change the format. Raw legacy captures
 have no CZINPUT signature and are rejected.
 

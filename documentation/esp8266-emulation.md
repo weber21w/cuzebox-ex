@@ -2,7 +2,7 @@
 
 For UNTool flashing and recovery, see [ESP8266 ROM loader and virtual flash](esp-rom-loader.md).
 
-The ESP8266 emulation layer is one of the most important parts of CUzeBox for networked Uzebox development.
+The ESP8266 emulation layer is one of the most important parts of CUzeboxEX for networked Uzebox development.
 
 It serves two jobs at once:
 
@@ -30,7 +30,7 @@ response fixes and the portable UzeNet protocol implementation apply with
 either timing setting. The standard Timer1 and GPIO models are documented in
 [AVR hardware build options](avr-hardware-options.md).
 
-In CUzeBox, "ESP8266 emulation" means the virtual module available through the `ESP MODULE` serial route.
+In CUzeboxEX, "ESP8266 emulation" means the virtual module available through the `ESP MODULE` serial route.
 
 It does **not** mean every serial backend in the emulator. The other routes:
 
@@ -450,9 +450,9 @@ The most useful follow-up additions would be:
 
 ## Firmware compatibility personalities
 
-CUzeBox can expose two ESP8266 AT-command personalities from **Devices -> ESP Firmware**:
+CUzeboxEX can expose two ESP8266 AT-command personalities from **Devices -> ESP Firmware**:
 
-- `NONOS AT 1.7 LEGACY` preserves compatibility with software written against the older CUzeBox/NONOS behavior.
+- `NONOS AT 1.7 LEGACY` preserves compatibility with software written against the older CUzeboxEX/NONOS behavior.
 - `ESP-AT 2.3.0.0` is the default for new configurations and targets the current Espressif ESP8266 ESP-AT command surface.
 
 The 2.3 personality is not just a different `AT+GMR` string. It enables the modern command syntax and state model, including five simultaneous link IDs (`0` through `4`), passive receive commands, extended Wi-Fi state, modern SSL controls, IPv6-aware TCP/UDP operation, persistent transparent links, and the stock ESP8266 MQTT command family.
@@ -466,7 +466,7 @@ tests and current network validation limits.
 
 ### TLS
 
-CUzeBox's ESP-AT TLS transport is backed by the host OpenSSL implementation. The 2.3 AT layer exposes ESP-style SNI, Common Name verification, ALPN, PSK configuration, and `CIPSSLCCIPHER`; ESP/mbedTLS cipher IDs are translated to OpenSSL selections rather than exposing host-specific cipher names over the emulated UART.
+CUzeboxEX's ESP-AT TLS transport is backed by the host OpenSSL implementation. The 2.3 AT layer exposes ESP-style SNI, Common Name verification, ALPN, PSK configuration, and `CIPSSLCCIPHER`; ESP/mbedTLS cipher IDs are translated to OpenSSL selections rather than exposing host-specific cipher names over the emulated UART.
 
 ### MQTT
 
@@ -483,7 +483,7 @@ When `AT+CIPV6=1` is enabled, TCP and UDP links can use IPv6 addresses. IPv6 pee
 
 ### Savestate compatibility
 
-The five-link ESP state is larger than the historical four-link raw state structure. New savestates preserve all five links normally. When CUzeBox loads an older savestate containing the historical 132,512-byte ESP block, the rest of the machine state is restored while incompatible volatile ESP socket/UART state is reset instead of misinterpreting the old structure.
+The five-link ESP state is larger than the historical four-link raw state structure. New savestates preserve all five links normally. When CUzeboxEX loads an older savestate containing the historical 132,512-byte ESP block, the rest of the machine state is restored while incompatible volatile ESP socket/UART state is reset instead of misinterpreting the old structure.
 
 ## ESP-AT regression tests
 

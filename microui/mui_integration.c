@@ -2893,8 +2893,10 @@ static void mui_refresh_visibility(void)
 	mui_state.bar_pinned = mui_any_window_open();
 	if (mui_state.bar_pinned){
 		mui_state.bar_visible = TRUE;
+#ifndef TARGET_RGB30 /* Handhelds have no pointer to hover with. */
 	}else if (mui_state.mouse_inside && (mui_state.mouse_y >= 0) && (mui_state.mouse_y <= MUI_BAR_REVEAL_Y)){
 		mui_state.bar_visible = TRUE;
+#endif
 	}else{
 		mui_state.bar_visible = FALSE;
 	}
@@ -2906,6 +2908,10 @@ static void mui_gamepad_open_default(mu_Context* ctx)
 	mui_window_open(ctx, MUI_WIN_GAME);
 	mui_state.bar_visible = TRUE;
 	mui_state.bar_pinned = TRUE;
+#ifdef TARGET_RGB30
+	/* SDL can report a pointer at 0,0; do not start the pad cursor in that corner. */
+	mui_state.mouse_inside = FALSE;
+#endif
 	if ((!mui_state.mouse_inside) || (mui_state.mouse_x < 0) || (mui_state.mouse_y < 0)){
 		mui_state.mouse_x = 64;
 		mui_state.mouse_y = MUI_BAR_HEIGHT + 56;
@@ -2915,6 +2921,8 @@ static void mui_gamepad_open_default(mu_Context* ctx)
 static void mui_gamepad_release(void)
 {
 	ginput_host_set_gui_capture(FALSE, 0U);
+	/* A pad cursor left near the top must not hold the bar open. */
+	if (mui_state.gamepad_cursor_active){ mui_state.mouse_inside = FALSE; }
 	mui_state.gamepad_cursor_active = FALSE;
 	mui_state.gamepad_prev_buttons = 0U;
 	mui_state.gamepad_menu_chord_latch = FALSE;
@@ -5044,6 +5052,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
                     mainui_set_interlace_mode(choice==0U?0U:choice==1U?1U:choice==2U?3U:2U);
                 }
             }
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0); /* the choice above leaves two columns */
 			state = mainui_get_tv_sync_pll() ? 1 : 0;
 			if (mu_checkbox(ctx, "TV SYNC PLL", &state)){
 				mainui_set_tv_sync_pll(state ? TRUE : FALSE);
@@ -5065,9 +5074,11 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			}
 			if (RENDER_PATH_IS_CLASSIC(render_path)){
-				mu_label(ctx, "CLASSIC MODE USES THE LEGACY FILTERED PRESENTATION PATH.");
+				mu_label(ctx, "CLASSIC MODE USES THE LEGACY");
+				mu_label(ctx, "FILTERED PRESENTATION PATH.");
 			}else if (render_path == RENDER_PATH_POTATO){
-				mu_label(ctx, "POTATO DISABLES FILTERS AND FRAME MERGE FOR SPEED.");
+				mu_label(ctx, "POTATO DISABLES FILTERS");
+				mu_label(ctx, "AND FRAME MERGE FOR SPEED.");
 			}else{
 #ifdef ENABLE_DISPLAY_FILTERS
 				pre_filter_mode = mainui_get_filter_pre_mode();
@@ -8553,6 +8564,25 @@ static void mui_build_tools_window(mu_Context* ctx)
 	if (mu_button(ctx, "SHORTCUTS")){
 		mui_shortcuts_begin(); mui_window_open(ctx, MUI_WIN_SHORTCUTS); mui_state.show_tools = FALSE;
 	}
+#ifdef HANDHELD_PLAYER_MENU
+	/* Player-only handheld: no memory editors, capture tools or local browser. */
+	if (mu_button_ex(ctx, "VIEW CHEATS", 0, 0)){
+		mui_window_open(ctx, MUI_WIN_VIEW_CHEATS);
+		mui_state.show_tools = FALSE;
+	}
+	if (mu_button_ex(ctx, "SEARCH CHEATS", 0, 0)){
+		mui_window_open(ctx, MUI_WIN_SEARCH_CHEATS);
+		mui_state.show_tools = FALSE;
+	}
+	/* The API lives in a second, slower program that the launcher picks. */
+	if (mu_button_ex(ctx, mainui_get_api_server_enable() ? "API SERVER: ON" : "API SERVER: OFF", 0, 0)){
+		mainui_set_api_server_enable(!mainui_get_api_server_enable());
+		snprintf(mui_tools_status, sizeof(mui_tools_status), "RESTART TO APPLY");
+	}
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
+	mu_label(ctx, mui_tools_status);
+	mui_window_end(ctx, MUI_WIN_TOOLS);
+#else
 	{
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		if (mu_button_ex(ctx, "1. SCREENSHOT", 0, 0)){
@@ -8643,6 +8673,7 @@ static void mui_build_tools_window(mu_Context* ctx)
 		mu_label(ctx, mui_tools_status);
 		mui_window_end(ctx, MUI_WIN_TOOLS);
 	}
+#endif
 }
 
 static void mui_build_quick_window(mu_Context* ctx)

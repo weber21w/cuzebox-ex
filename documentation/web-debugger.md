@@ -1,6 +1,6 @@
 # Web debugger and diagnostics
 
-CUzeBox uses a localhost browser UI for the full development debugger and the
+CUzeboxEX uses a localhost browser UI for the full development debugger and the
 larger serial/network diagnostic views. This replaces the space-constrained
 MicroUI debugger surfaces as the normal interface.
 
@@ -9,10 +9,10 @@ MicroUI debugger surfaces as the normal interface.
 The browser does **not** have a private path into emulator state:
 
 ```text
-Browser -> embedded localhost web server -> CUzeBox API -> emulator/debugger core
+Browser -> embedded localhost web server -> CUzeboxEX API -> emulator/debugger core
 ```
 
-The web server is compiled into CUzeBox and runs on its own thread, but it still
+The web server is compiled into CUzeboxEX and runs on its own thread, but it still
 uses ordinary localhost API connections for emulator state and control. CPU
 state, memory, run control, serial state, ESP state and netplay state are all
 obtained through `api_server.c`. New diagnostics should be added to the API
@@ -33,16 +33,16 @@ http://localhost:24681/serial    UART/serial configuration and trace
 http://localhost:24681/network   ESP/Wi-Fi/socket and netplay diagnostics
 ```
 
-When `ENABLE_API_SERVER`/`ENABLE_DEBUGGER` are built in, CUzeBox's MicroUI
+When `ENABLE_API_SERVER`/`ENABLE_DEBUGGER` are built in, CUzeboxEX's MicroUI
 Tools menu uses these pages instead of opening the old large debugger windows.
 The serial backend-details control likewise links to `/serial`.
 
-When the API server is enabled, CUzeBox starts the embedded web server itself;
+When the API server is enabled, CUzeboxEX starts the embedded web server itself;
 no Python process is required. `make web-debugger`, `make web-debugger-no-browser`,
 `make web-tools`, `make web-controls`, `make web-sd`, `make web-audio`, `make web-serial`, and `make web-network` remain available for
 standalone frontend development.
 
-The CUzeBox API defaults to `127.0.0.1:24680`; the embedded web server defaults
+The CUzeboxEX API defaults to `127.0.0.1:24680`; the embedded web server defaults
 to `127.0.0.1:24681`. Both are localhost-only by default. If those ports are
 already taken (for example by the other instance of a link-cable pair), the
 second instance uses 24682/24683, then 24684/24685, and so on; the console and
@@ -51,8 +51,8 @@ the on-screen message show the ports actually used.
 The embedded bridge keeps one persistent connection to the API for page
 commands (plus one per open page for the live event stream), so browsing the
 tools no longer produces a stream of API CLIENT CONNECTED/DISCONNECTED
-messages. The page header shows "API connected" as long as CUzeBox answers;
-a command that CUzeBox answers with an error (for example a feature not built
+messages. The page header shows "API connected" as long as CUzeboxEX answers;
+a command that CUzeboxEX answers with an error (for example a feature not built
 in) is reported in the console but does not mark the API as disconnected.
 
 ## Controls and browser file transfer
@@ -119,7 +119,7 @@ The debugger page includes:
   that completed Step Into/Over/Out operation
 - raw API console
 
-Use **Auto ELF** to load the `.elf` beside the active ROM. CUzeBox parses its
+Use **Auto ELF** to load the `.elf` beside the active ROM. CUzeboxEX parses its
 DWARF 2-4 line table; the HTTP bridge does not invoke `addr2line` or inspect
 emulator state itself.
 
@@ -303,7 +303,7 @@ breakpoints share one `audio_debug_active` gate at the `OCR2A` write path.
 With `FLAG_AUDIO_TRACE=0`, that gate, ring and event handler preprocess out
 entirely.
 
-This is final-DAC attribution, not logical mixer-channel attribution. CUzeBox
+This is final-DAC attribution, not logical mixer-channel attribution. CUzeboxEX
 observes the kernel's final PWM sample generically; individual channel envelope,
 HOLD/SLIDE or oscillator attribution requires kernel-aware symbol/state decoding
 and is intentionally not guessed by the generic audio debugger.
@@ -445,7 +445,7 @@ python3 tools/sd_stress_runner.py --frames 600 \
 
 `--threshold` performs a binary search for the largest passing value and assumes
 that increasing the selected latency is monotonically harder for the ROM.
-Without `--expect-mem`, a case passes only when CUzeBox completes the requested
+Without `--expect-mem`, a case passes only when CUzeboxEX completes the requested
 frame budget without an early debugger stop. `--trace` additionally clears and
 arms SD protocol history for each case and records response/token/busy maxima in
 CSV/JSON results. `--conformance` implies `--trace` and additionally fails a

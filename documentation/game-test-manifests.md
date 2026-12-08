@@ -1,6 +1,6 @@
 # Declarative game tests
 
-`tools/run_game_test.py` runs a JSON manifest against a private, headless CUzeBox
+`tools/run_game_test.py` runs a JSON manifest against a private, headless CUzeboxEX
 process. It uses only Python's standard library and the existing logical marker
 API. No new emulator hooks are enabled during normal gameplay.
 

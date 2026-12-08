@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host regression for opt-in CUzeBox audio oscilloscope capture."""
+"""Host regression for opt-in CUzeboxEX audio oscilloscope capture."""
 from __future__ import annotations
 import os,pathlib,shutil,subprocess,tempfile
 ROOT=pathlib.Path(__file__).resolve().parent.parent

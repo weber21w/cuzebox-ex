@@ -196,14 +196,14 @@ static void source_path_resolve(char* out, size_t cap, char const* candidate)
 	snprintf(out, cap, "%s", (candidate != NULL) ? candidate : "");
 	if (file_exists(out)){ return; }
 
-	/* WSL path in DWARF, native Windows CUzeBox.  Trying this form is harmless
+	/* WSL path in DWARF, native Windows CUzeboxEX.  Trying this form is harmless
 	** on other hosts because it is only selected if the translated file exists. */
 	if ((candidate != NULL) && (strncmp(candidate, "/mnt/", 5U) == 0) && isalpha((unsigned char)candidate[5]) && (candidate[6] == '/')){
 		snprintf(alt, sizeof(alt), "%c:/%s", (char)toupper((unsigned char)candidate[5]), candidate + 7);
 		if (file_exists(alt)){ snprintf(out, cap, "%s", alt); return; }
 	}
 
-	/* Native Windows path embedded by a Windows toolchain, CUzeBox running in
+	/* Native Windows path embedded by a Windows toolchain, CUzeboxEX running in
 	** WSL. */
 	if ((candidate != NULL) && isalpha((unsigned char)candidate[0]) && (candidate[1] == ':') && ((candidate[2] == '\\') || (candidate[2] == '/'))){
 		snprintf(alt, sizeof(alt), "/mnt/%c/%s", (char)tolower((unsigned char)candidate[0]), candidate + 3);

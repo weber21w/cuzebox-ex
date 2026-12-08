@@ -307,7 +307,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	f = fopen(tmp_path, "w");
 	if (f == NULL){ return FALSE; }
 
-	fprintf(f, "# CUzeBox user config\n");
+	fprintf(f, "# CUzeboxEX user config\n");
 	fprintf(f, "# Missing entries fall back to built-in defaults.\n");
 	fprintf(f, "# Booleans accept 0/1, false/true, off/on, or no/yes.\n\n");
 

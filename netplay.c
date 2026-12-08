@@ -1357,11 +1357,12 @@ static uint32 netplay_now_ms(void)
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 	return (uint32)GetTickCount();
 #else
-	struct timeval tv;
-	if (gettimeofday(&tv, NULL) != 0){
+	/* Monotonic: a wall clock step backwards looks like a peer timeout. */
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0){
 		return 0U;
 	}
-	return (uint32)(((uint32)tv.tv_sec * 1000U) + (uint32)(tv.tv_usec / 1000));
+	return (uint32)(((uint32)ts.tv_sec * 1000U) + (uint32)(ts.tv_nsec / 1000000));
 #endif
 }
 

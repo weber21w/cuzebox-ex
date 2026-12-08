@@ -907,10 +907,12 @@ static void main_cfg_capture_runtime(void)
 	}
 	strncpy(main_cfg.remote_roms_host, remote_roms_get_host(), APPCFG_PATH_MAX - 1U);
 	main_cfg.remote_roms_host[APPCFG_PATH_MAX - 1U] = 0;
+#ifdef ENABLE_API_SERVER /* Other builds keep the saved choice. */
 	if (!main_headless && !main_cli_api_port){
 		main_cfg.api_server = api_server_is_enabled();
 		main_cfg.api_server_port = api_server_get_port();
 	}
+#endif
 #ifdef ENABLE_VCAP
 	strncpy(main_cfg.video_dump_file, avconv_get_filename(), APPCFG_PATH_MAX - 1U);
 	main_cfg.video_dump_file[APPCFG_PATH_MAX - 1U] = 0;
@@ -1462,6 +1464,14 @@ static void main_netplay_sync_reset_start_state(void)
 		mainui_debug_nav_clear();
 #endif
 	}
+	/* Games seed their random numbers from the watchdog at boot. Loading picks
+	** that seed with the host's own rand(), which peers cannot agree on. */
+	cu_avr_get_state()->wd_seed = main_rom_head.crc32;
+	/* A reset keeps RAM contents, which are whatever each peer ran before. */
+	memset(cu_avr_get_state()->sram, 0, sizeof(cu_avr_get_state()->sram));
+	if (cu_spir_get_state()->ram != NULL){
+		memset(cu_spir_get_state()->ram, 0, cu_spir_get_state()->alloc_bytes);
+	}
 	print_message("Netplay: synchronized reset to ROM start.\n");
 }
 
@@ -1698,8 +1708,13 @@ static boole main_netplay_prepare_live_frame(void)
 			if (pad >= ROLLBACK_MAX_PLAYERS){
 				pad = i;
 			}
-			local_buttons = raw_buttons[pad];
-			rollback_submit_local_input(target_frame, i, local_buttons);
+			/* While stalled this runs again for a frame whose input was already
+			** sent and maybe played by the peer, so the first value must stand. */
+			boole predicted = FALSE;
+			if ((!rollback_get_buttons(target_frame, i, &local_buttons, &predicted)) || predicted){
+				local_buttons = raw_buttons[pad];
+				rollback_submit_local_input(target_frame, i, local_buttons);
+			}
 			(void)netplay_send_input(target_frame, i, local_buttons);
 		}else if ((main_np_remote_mask & bit) == 0U){
 			rollback_submit_local_input(main_np_frame, i, 0U);
@@ -2072,7 +2087,11 @@ boole mainui_get_resident_bootloader_enable(void)
 
 boole mainui_get_api_server_enable(void)
 {
+#ifdef ENABLE_API_SERVER
 	return api_server_is_enabled();
+#else
+	return main_cfg.api_server; /* Saved choice; a launcher may act on it. */
+#endif
 }
 
 void mainui_set_api_server_enable(boole enable)
@@ -2087,7 +2106,9 @@ void mainui_set_api_server_enable(boole enable)
 	web_server_configure(enable, WEB_SERVER_DEFAULT_PORT, main_cfg.api_server_port);
 	main_cfg_mark_dirty();
 #else
-	(void)enable;
+	if (main_cfg.api_server == enable){ return; }
+	main_cfg.api_server = enable;
+	main_cfg_mark_dirty();
 #endif
 }
 
@@ -3729,11 +3750,11 @@ void mainui_config_defaults_now(void)
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 	mainui_set_host_serial_device_name("COM3");
 	mainui_set_host_midi_port_name("");
-	mainui_set_virtual_midi_port_name("CUzeBox MIDI");
+	mainui_set_virtual_midi_port_name("CUzeboxEX MIDI");
 #else
 	mainui_set_host_serial_device_name("/dev/ttyUSB0");
-	mainui_set_host_midi_port_name("CUzeBox MIDI");
-	mainui_set_virtual_midi_port_name("CUzeBox MIDI");
+	mainui_set_host_midi_port_name("CUzeboxEX MIDI");
+	mainui_set_virtual_midi_port_name("CUzeboxEX MIDI");
 #endif
 	mainui_set_tcp_serial_host("127.0.0.1");
 	mainui_set_tcp_serial_port(12001U);
@@ -4476,7 +4497,7 @@ static boole mainui_debug_symbols_save_text_file(char const* path)
 	if ((path == NULL) || (path[0] == 0)){ return FALSE; }
 	f = fopen(path, "w");
 	if (f == NULL){ return FALSE; }
-	fprintf(f, "# CUzeBox debugger symbol cache\n");
+	fprintf(f, "# CUzeboxEX debugger symbol cache\n");
 	for (i = 0U; i < main_dbg_symbol_count; i++){
 		fprintf(f, "%s %04X %s\n",
 		        (main_dbg_symbols[i].kind == MAIN_DBG_SYMBOL_KIND_PROG) ? "prog" : "data",
@@ -7160,7 +7181,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 		cheats_set_current_path(main_cheatfile);
 	}
 	main_cfg_set_rom_browse_from_file(path);
-	strncpy(main_loaded_rom_path, path, sizeof(main_loaded_rom_path) - 1U);
+	if (path != main_loaded_rom_path) strncpy(main_loaded_rom_path, path, sizeof(main_loaded_rom_path) - 1U);
 	main_loaded_rom_path[sizeof(main_loaded_rom_path) - 1U] = 0;
 	main_frame_counter = 0U;
 	api_server_notify_rom_loaded();
@@ -7331,6 +7352,18 @@ static void main_shortcut_pad_tick(void)
  for (auint slot = 0; slot < GINPUT_MAX_CONTROLLERS; ++slot){
   auint buttons = 0U, suppress = 0U;
   (void)ginput_host_get_controller_buttons(slot, &buttons);
+#ifdef HANDHELD_GUIDE_MENU
+  {
+   static boole guide_held[GINPUT_MAX_CONTROLLERS];
+   boole guide = ginput_host_get_controller_guide(slot);
+   if (guide && !guide_held[slot] && !blocked && mainui_get_gui_gamepad_enable() &&
+       !(dispatched & ((uint32)1U << SHORTCUT_GUI))){
+    dispatched |= (uint32)1U << SHORTCUT_GUI;
+    main_shortcut_execute(SHORTCUT_GUI, slot);
+   }
+   guide_held[slot] = guide;
+  }
+#endif
   if (blocked){ main_shortcut_held[slot] = 0xFFFFFFFFU; ginput_set_controller_shortcut_mask(slot, 0U); continue; }
   int action = shortcuts_pad_action(bindings, slot, buttons, &main_shortcut_held[slot], &suppress);
   ginput_set_controller_shortcut_mask(slot, suppress);
@@ -7563,6 +7596,20 @@ static void main_loop(void)
  /* Process events */
 
  while (!main_headless && SDL_PollEvent(&sdlevent) != 0){
+#if defined(HANDHELD_VOLUME_DOWN) && defined(HANDHELD_VOLUME_UP)
+  /* Handheld volume keys arrive as raw buttons outside the pad mapping. */
+  if (sdlevent.type == SDL_JOYBUTTONDOWN &&
+      (sdlevent.jbutton.button == HANDHELD_VOLUME_DOWN || sdlevent.jbutton.button == HANDHELD_VOLUME_UP)){
+   auint volume = mainui_get_audio_master_volume();
+   char text[24];
+   if (sdlevent.jbutton.button == HANDHELD_VOLUME_UP){ volume += 10U; }
+   else{ volume = (volume > 10U) ? (volume - 10U) : 0U; }
+   mainui_set_audio_master_volume(volume);
+   snprintf(text, sizeof(text), "VOLUME %u%%", (unsigned)mainui_get_audio_master_volume());
+   main_system_message(text);
+   continue;
+  }
+#endif
 #ifdef ENABLE_MICROUI
   boole gui_consumed = (mui_handle_event(&sdlevent) != 0);
   if (!gui_consumed && main_shortcut_key(&sdlevent)){ continue; }

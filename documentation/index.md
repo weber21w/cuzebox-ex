@@ -1,4 +1,4 @@
-# CUzeBox documentation
+# CUzeboxEX documentation
 
 This directory is the editable source for project documentation.
 

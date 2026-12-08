@@ -1,9 +1,9 @@
 {
     "version": 1,
-    "name": "CUzeBox",
+    "name": "CUzeboxEX",
     "items": [
-        "CUzeBox.sh",
-        "CUzeBox/"
+        "CUzeboxEX.sh",
+        "CUzeboxEX/"
     ],
     "items_opt": null,
     "attr": {

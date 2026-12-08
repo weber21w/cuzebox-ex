@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize one or two CUzeBox TCP Serial diagnostic CSV logs."""
+"""Summarize one or two CUzeboxEX TCP Serial diagnostic CSV logs."""
 
 from __future__ import annotations
 
@@ -216,7 +216,7 @@ def paired_summary(logs: Iterable[LogData]) -> str:
     if abs(a_tx - b_rx) > 16 or abs(b_tx - a_rx) > 16:
         conclusions.append("Socket send/receive totals differ materially; the logs may end at different times or bytes were still queued in the OS TCP stack.")
     if int(a.last["max_gap_ms"]) > 50 or int(b.last["max_gap_ms"]) > 50:
-        conclusions.append("At least one CUzeBox instance left the TCP Serial route unserviced for over 50 ms; this can produce visible lockstep waves.")
+        conclusions.append("At least one CUzeboxEX instance left the TCP Serial route unserviced for over 50 ms; this can produce visible lockstep waves.")
     if int(a.last["state"]) != 2 or int(b.last["state"]) != 2:
         conclusions.append("At least one socket left CONNECTED; inspect the final STATE/RECV_ZERO/SEND_ERROR/RECV_ERROR rows.")
     if not conclusions:
@@ -227,7 +227,7 @@ def paired_summary(logs: Iterable[LogData]) -> str:
     lines.extend(
         [
             "  Interpretation guide:",
-            "    AVR TX grows but socket TX stops: CUzeBox backend send path stalled.",
+            "    AVR TX grows but socket TX stops: CUzeboxEX backend send path stalled.",
             "    Socket RX grows but AVR RX stops: emulated UART delivery stalled.",
             "    Both socket TX and RX stop with a STATE/RECV_ZERO/error event: TCP connection closed.",
             "    Both socket TX and RX stop without a state/error event while SERVICE_GAP rows appear: emulator scheduling/service stall.",

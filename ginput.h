@@ -109,6 +109,10 @@ char const* ginput_get_controller_name(auint index);
 /* Raw host input snapshots for virtual-device binding */
 boole ginput_host_get_controller_buttons(auint index, auint* buttons);
 boole ginput_host_get_controller_axis(auint index, auint axis, sint32* value);
+#ifdef HANDHELD_GUIDE_MENU
+/* TRUE while the handheld's dedicated menu button is down. */
+boole ginput_host_get_controller_guide(auint index);
+#endif
 auint ginput_host_get_controller_slot_from_instance(SDL_JoystickID jid);
 void  ginput_host_set_gui_capture(boole enable, auint index);
 boole ginput_host_get_gui_capture(auint* index);

@@ -1114,6 +1114,7 @@ void	cu_esp_at_debug(sint8 *cmd_buf);
 /* ------------------------------------------------------------------------- */
 
 void	cu_esp_reset_factory(void);
+void	cu_esp_restore_flash(void);
 void	cu_esp_save_translink(void);
 void	cu_esp_save_uart(void);
 void	cu_esp_save_station_mac(void);
@@ -1268,7 +1269,7 @@ void	cu_esp_set_tcp_serial_mode(auint mode);
 #define CU_ESP_TCP_SERIAL_MODE_AUTO   2U
 /* INTERNET: meet in a room on the uzenet relay (no port forwarding). */
 #define CU_ESP_TCP_SERIAL_MODE_INTERNET 3U
-/* LAN: find another CUzeBox on the local network and pair automatically. */
+/* LAN: find another CUzeboxEX on the local network and pair automatically. */
 #define CU_ESP_TCP_SERIAL_MODE_LAN    4U
 
 

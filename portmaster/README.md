@@ -8,7 +8,7 @@ helpers for the common Ubuntu 22.04 WSL -> PortMaster / RG40XX H workflow.
 ## Scripts
 
 - `install-wsl-jammy-prereqs.sh`
-	- sets up Ubuntu 22.04 WSL for CUzeBox PortMaster cross-builds
+	- sets up Ubuntu 22.04 WSL for CUzeboxEX PortMaster cross-builds
 	- adds `arm64`
 	- rewrites `/etc/apt/sources.list` to use normal amd64 Ubuntu archives plus
 	  `ports.ubuntu.com` for `arm64`
@@ -20,7 +20,7 @@ helpers for the common Ubuntu 22.04 WSL -> PortMaster / RG40XX H workflow.
 	- shows Ubuntu release info
 	- shows foreign architectures
 	- shows `apt-cache policy` for the key `arm64` packages
-	- runs the CUzeBox PortMaster doctor
+	- runs the CUzeboxEX PortMaster doctor
 
 - `doctor-rg40xxh.sh`
 	- runs `make portmaster-rg40xxh-doctor` with the expected cross pkg-config environment

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import zlib
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -104,7 +104,7 @@ def main():
                     str(api_port), str(work/"probe.uze")], cwd=instance,
                     env=dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
                     stdout=log, stderr=log))
-                api = CUzeBoxApi(port=api_port); apis.append(api); api.wait_ready(20)
+                api = CUzeboxEXApi(port=api_port); apis.append(api); api.wait_ready(20)
             deadline = time.monotonic()+30
             seen = set()
             while time.monotonic()<deadline:

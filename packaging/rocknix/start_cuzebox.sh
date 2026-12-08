@@ -13,7 +13,7 @@ if [[ -n "${1:-}" ]]; then
     [[ -f "$1" ]] || { echo "ROM not found: $1" >&2; exit 1; }
     rom=$(readlink -f -- "$1")
 fi
-[[ -x "$binary" ]] || { echo "CUzeBox executable missing: $binary" >&2; exit 1; }
+[[ -x "$binary" ]] || { echo "CUzeboxEX executable missing: $binary" >&2; exit 1; }
 mkdir -p "$config_dir"
 if [[ ! -f "$config_dir/config.cfg" ]]; then
     cp "$defaults" "$config_dir/config.cfg"

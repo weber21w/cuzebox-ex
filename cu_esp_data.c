@@ -9,7 +9,7 @@ const char start_up_string[] =
 	"ready\r\n";
 
 const char at_gmr_string[] =
-	"AT Version:CUzeBox ESP8266 AT Driver 1.7\r\n"
+	"AT Version:CUzeboxEX ESP8266 AT Driver 1.7\r\n"
 	"SDK version: ESP8266 SDK 1.2.0\r\n"
 	"uzebox.org\r\n"
 	"Build:1.0\r\n";

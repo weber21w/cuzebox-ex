@@ -5,7 +5,7 @@ import sys
 from typing import Any, Dict
 
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 
 def print_json(obj: Dict[str, Any]) -> None:
@@ -13,7 +13,7 @@ def print_json(obj: Dict[str, Any]) -> None:
 
 
 def main() -> int:
-	parser = argparse.ArgumentParser(description="CUzeBox API test runner")
+	parser = argparse.ArgumentParser(description="CUzeboxEX API test runner")
 	parser.add_argument("--host", default="127.0.0.1")
 	parser.add_argument("--port", type=int, default=24680)
 	parser.add_argument("--timeout", type=float, default=5.0)
@@ -87,7 +87,7 @@ def main() -> int:
 	sub.add_parser("help")
 
 	args = parser.parse_args()
-	api = CUzeBoxApi(args.host, args.port, args.timeout)
+	api = CUzeboxEXApi(args.host, args.port, args.timeout)
 
 	try:
 		if args.cmd == "wait-ready":

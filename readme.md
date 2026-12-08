@@ -1,6 +1,6 @@
-# CUzeboxEx
+# CUzeboxEX
 
-CUzeboxEx extends CUzeBox, an Uzebox emulator written in C, with gameplay tools,
+CUzeboxEX extends CUzeBox, an Uzebox emulator written in C, with gameplay tools,
 peripheral emulation, networking, and a development debugger. Native builds use
 SDL2 and support Linux, Windows through MinGW, and macOS. An Emscripten target
 is also available with a reduced feature set.

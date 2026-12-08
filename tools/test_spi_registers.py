@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise CUzeBox's actual SPI register helpers, without an SDL window."""
+"""Exercise CUzeboxEX's actual SPI register helpers, without an SDL window."""
 from pathlib import Path
 import subprocess
 import tempfile

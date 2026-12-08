@@ -1,6 +1,6 @@
 # Video Filters
 
-This page covers CUzeBox's host-side display filter pipeline: what each stage does, when it is active, and how the modes relate to the render path.
+This page covers CUzeboxEX's host-side display filter pipeline: what each stage does, when it is active, and how the modes relate to the render path.
 
 ## Quick start
 
@@ -65,7 +65,7 @@ CONFIG SAVE
 `EMU_STATUS` returns `tv_sync_pll`, `tv_sync_recovery`, and `tv_sync_strength`; set it to `0` to return to the normal display.
 Save, Reload, Defaults, and normal-exit persistence follow the other preferences.
 
-Normally CUzeBox aligns each row directly to the cartridge's sync edge. With
+Normally CUzeboxEX aligns each row directly to the cartridge's sync edge. With
 this option enabled, a small fixed-point phase/frequency loop follows actual
 PB0 falling edges. A sudden timing change can skew the picture horizontally
 until the loop settles. Normal 1,820-clock lines and 910-clock vertical-sync

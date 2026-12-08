@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""CUzeBox localhost web debugger.
+"""CUzeboxEX localhost web debugger.
 
 This program is intentionally only a frontend/transport bridge.  It never reads
 or modifies emulator state directly: every debugger operation is sent through
-the normal CUzeBox localhost API.
+the normal CUzeboxEX localhost API.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict
 
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 
 ROOT = pathlib.Path(__file__).resolve().parent / "web_debugger"
@@ -35,7 +35,7 @@ UPLOAD_MAX = 512 * 1024 * 1024
 
 class ApiBridge:
     def __init__(self, host: str, port: int, timeout: float) -> None:
-        self.api = CUzeBoxApi(host, port, timeout)
+        self.api = CUzeboxEXApi(host, port, timeout)
         self.lock = threading.Lock()
         self.hello: Dict[str, Any] = {}
 
@@ -87,7 +87,7 @@ class ApiBridge:
                     # afterward and replaying it is not useful.
                     if command.upper() == "QUIT" or attempt != 0:
                         break
-            return {"ok": 0, "error": f"CUzeBox API unavailable: {last_error}"}
+            return {"ok": 0, "error": f"CUzeboxEX API unavailable: {last_error}"}
 
     def close(self) -> None:
         with self.lock:
@@ -117,7 +117,7 @@ class DebuggerHTTPServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CUzeBoxWebDebugger/0.1"
+    server_version = "CUzeboxEXWebDebugger/0.1"
 
     @property
     def bridge(self) -> ApiBridge:
@@ -194,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
         if not info.get("ok") or int(info.get("size", 0)) <= 0:
             self._json({"ok": 0, "error": "screenshot capture failed"}, HTTPStatus.BAD_REQUEST); return
         size = int(info["size"]); width = int(info.get("width", 0)); height = int(info.get("height", 0))
-        self.send_response(HTTPStatus.OK); self.send_header("Content-Type", "image/bmp" if bmp else "image/png"); self.send_header("Content-Length", str(size)); self.send_header("Content-Disposition", f'attachment; filename="{name}"'); self.send_header("Cache-Control", "no-store"); self.send_header("X-CUzeBox-Image-Size", f"{width}x{height}"); self.send_header("X-CUEX-Capture-Metadata", json.dumps(info.get("capture", {}), separators=(",", ":"))); self.end_headers()
+        self.send_response(HTTPStatus.OK); self.send_header("Content-Type", "image/bmp" if bmp else "image/png"); self.send_header("Content-Length", str(size)); self.send_header("Content-Disposition", f'attachment; filename="{name}"'); self.send_header("Cache-Control", "no-store"); self.send_header("X-CUzeboxEX-Image-Size", f"{width}x{height}"); self.send_header("X-CUEX-Capture-Metadata", json.dumps(info.get("capture", {}), separators=(",", ":"))); self.end_headers()
         try:
             off = 0
             while off < size:
@@ -306,10 +306,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Serve the CUzeBox debugger UI and proxy it through the existing CUzeBox API"
+        description="Serve the CUzeboxEX debugger UI and proxy it through the existing CUzeboxEX API"
     )
-    parser.add_argument("--api-host", default="127.0.0.1", help="CUzeBox API host (default: 127.0.0.1)")
-    parser.add_argument("--api-port", type=int, default=24680, help="CUzeBox API port (default: 24680)")
+    parser.add_argument("--api-host", default="127.0.0.1", help="CUzeboxEX API host (default: 127.0.0.1)")
+    parser.add_argument("--api-port", type=int, default=24680, help="CUzeboxEX API port (default: 24680)")
     parser.add_argument("--listen", default="127.0.0.1", help="HTTP listen address (default: localhost only)")
     parser.add_argument("--port", type=int, default=24681, help="HTTP port (default: 24681)")
     parser.add_argument("--timeout", type=float, default=5.0, help="API command timeout in seconds")
@@ -328,9 +328,9 @@ def main() -> int:
     initial_path = "" if args.page == "home" else args.page
     url = f"http://{args.listen}:{args.port}/{initial_path}"
 
-    print(f"CUzeBox web tools: {url}")
-    print(f"CUzeBox API backend: {args.api_host}:{args.api_port}")
-    print("All emulator/debugger state is accessed through the CUzeBox API.")
+    print(f"CUzeboxEX web tools: {url}")
+    print(f"CUzeboxEX API backend: {args.api_host}:{args.api_port}")
+    print("All emulator/debugger state is accessed through the CUzeboxEX API.")
     if args.listen not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: the web debugger is listening beyond localhost.")
 

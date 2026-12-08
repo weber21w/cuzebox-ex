@@ -33,7 +33,7 @@ required_header = [
 for item in required_header:
     assert item in hdr, f"missing public diagnostic field/API: {item}"
 
-# Local presets must connect regardless of which CUzeBox instance is started
+# Local presets must connect regardless of which CUzeboxEX instance is started
 # first. The game protocol still rejects a fresh stream after a gameplay loss.
 server = ui.split('static void mui_apply_tcp_serial_local_server(void)', 1)[1].split('static void mui_apply_tcp_serial_local_client(void)', 1)[0]
 client = ui.split('static void mui_apply_tcp_serial_local_client(void)', 1)[1].split('static char const* mui_esp_wifi_mode_name', 1)[0]

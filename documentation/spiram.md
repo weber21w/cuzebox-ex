@@ -1,10 +1,10 @@
 # SPI RAM
 
-This page describes how CUzeBox models external SPI RAM, how the size policy is selected, and what to check when a program expects more external RAM than the emulator currently exposes.
+This page describes how CUzeboxEX models external SPI RAM, how the size policy is selected, and what to check when a program expects more external RAM than the emulator currently exposes.
 
-## What SPI RAM means in CUzeBox
+## What SPI RAM means in CUzeboxEX
 
-CUzeBox includes a model of the external SPI RAM device used by several Uzebox projects for:
+CUzeboxEX includes a model of the external SPI RAM device used by several Uzebox projects for:
 
 - frame buffers and tile caches
 - streamed audio or video data

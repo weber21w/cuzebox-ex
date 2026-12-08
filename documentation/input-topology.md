@@ -1,6 +1,6 @@
 # Input topology and virtual devices
 
-This page documents the newer input architecture in CUzeBox: optional UzeTap topology per port, slot-based virtual devices, selected-slot UzeBus traffic, and the netplay rules that keep this deterministic.
+This page documents the newer input architecture in CUzeboxEX: optional UzeTap topology per port, slot-based virtual devices, selected-slot UzeBus traffic, and the netplay rules that keep this deterministic.
 
 ## High-level model
 
@@ -214,7 +214,7 @@ SENSE` enabled.
 
 ## Netplay and UzeTap
 
-For netplay, CUzeBox treats UzeTap control as decoded frame events rather than as raw LATCH/CLOCK/DATA signaling. Tap slot selection and one-shot probe requests are scheduled to deterministic frame boundaries, just like keyboard byte injection. This prevents slot state or probe visibility from diverging between peers due to packet arrival timing.
+For netplay, CUzeboxEX treats UzeTap control as decoded frame events rather than as raw LATCH/CLOCK/DATA signaling. Tap slot selection and one-shot probe requests are scheduled to deterministic frame boundaries, just like keyboard byte injection. This prevents slot state or probe visibility from diverging between peers due to packet arrival timing.
 
 
 ## Topology matching
@@ -226,7 +226,7 @@ Netplay now requires both peers to agree on the effective input topology used fo
 - slot-to-virtual-device assignment
 - virtual-device emulation type/options/packet defaults
 
-Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeBox will reject the session as an input-topology mismatch.
+Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeboxEX will reject the session as an input-topology mismatch.
 
 
 ## Low16 remap
@@ -236,12 +236,12 @@ Virtual devices now support per-binding low16 remap. For digital bindings, each 
 
 ## Input Trace Window
 
-CUzeBox now includes an **INPUT TRACE** tool window. It records per-frame packet snapshots for all emulated seats plus applied decoded device events such as tap select/probe and keyboard byte visibility. This is intended for debugging topology, rollback timing, and keyboard/tap behavior without reading raw controller line traffic. The trace window now also supports basic **filtering** (frames/tap/keyboard, P1/P2) and **export** of either the filtered view or the full captured buffer to text files.
+CUzeboxEX now includes an **INPUT TRACE** tool window. It records per-frame packet snapshots for all emulated seats plus applied decoded device events such as tap select/probe and keyboard byte visibility. This is intended for debugging topology, rollback timing, and keyboard/tap behavior without reading raw controller line traffic. The trace window now also supports basic **filtering** (frames/tap/keyboard, P1/P2) and **export** of either the filtered view or the full captured buffer to text files.
 
 
 ## Save states and rollback checkpoints
 
-CUzeBox save states now carry an input-state extension block in addition to the CPU / SPI RAM / SD / VFAT / ESP core state. The extension restores the runtime state that can affect deterministic input behavior, including:
+CUzeboxEX save states now carry an input-state extension block in addition to the CPU / SPI RAM / SD / VFAT / ESP core state. The extension restores the runtime state that can affect deterministic input behavior, including:
 
 - UzeTap presence, active slot, probe-pending flag, timeout activity, and slot-to-vdev assignment
 - controller latched shift state, packet overrides, and selected-slot UzeBus session state
@@ -272,7 +272,7 @@ The DEVICES window now includes quick topology presets for common setups such as
 
 ## Per-ROM input profiles
 
-CUzeBox can now save and reload a **ROM-specific input profile** keyed to the current ROM name and CRC.
+CUzeboxEX can now save and reload a **ROM-specific input profile** keyed to the current ROM name and CRC.
 
 These profiles capture the live input topology subset:
 - tap present / active slot / slot assignment

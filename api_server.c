@@ -5044,7 +5044,7 @@ static void api_try_open_listener(void)
 #endif
 	{
 		/* Try the configured port first, then the next instance pair
-		** (port+2, port+4, ...) so a second CUzeBox, e.g. the other half of a
+		** (port+2, port+4, ...) so a second CUzeboxEX, e.g. the other half of a
 		** local link-cable pair, gets its own API port instead of sharing or
 		** stealing the first one. SO_REUSEADDR is POSIX-only: on Windows it
 		** lets two processes bind the same port. */
@@ -5086,7 +5086,7 @@ static void api_try_open_listener(void)
 	api_state.retry_at_ms = 0U;
 	print_message("API: listening on 127.0.0.1:%u\n", (unsigned)api_state.bound_port);
 	if (api_state.bound_port != api_state.port){
-		print_message("API: port %u was busy (another CUzeBox instance?), using %u\n", (unsigned)api_state.port, (unsigned)api_state.bound_port);
+		print_message("API: port %u was busy (another CUzeboxEX instance?), using %u\n", (unsigned)api_state.port, (unsigned)api_state.bound_port);
 	}
 	mainui_system_message("API SERVER LISTENING: 127.0.0.1:%u", (unsigned)api_state.bound_port);
 }
@@ -5120,7 +5120,7 @@ static void api_accept_clients(void)
 		api_state.clients[slot].subscriptions = 0U;
 		{
 			char hello[160];
-			snprintf(hello, sizeof(hello), "{\"ok\":1,\"hello\":\"CUzeBox API\",\"port\":%u,\"client\":%u,\"max_clients\":%u}",
+			snprintf(hello, sizeof(hello), "{\"ok\":1,\"hello\":\"CUzeboxEX API\",\"port\":%u,\"client\":%u,\"max_clients\":%u}",
 				(unsigned)api_active_port(), (unsigned)slot, (unsigned)API_MAX_CLIENTS);
 			api_queue_json_to(&api_state.clients[slot], hello);
 		}

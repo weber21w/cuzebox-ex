@@ -130,7 +130,7 @@ GO=
 # file may also be present on your system as part of some other application
 # (for example gnome-games uses ~/.config/gnome-games/gamecontrollerdb.txt,
 # the code won't recognize "~" though). You may provide that location here to
-# "leech" that config, so CUzeBox's controller mappings update when you update
+# "leech" that config, so CUzeboxEX's controller mappings update when you update
 # that application.
 #
 PATH_GAMECONTROLLERDB=
@@ -201,7 +201,7 @@ FLAG_GUI_VKEYBOARD_DEFAULT=0
 #
 # Default PortMaster / handheld packaging name.
 #
-PORTMASTER_NAME=CUzeBox
+PORTMASTER_NAME=CUzeboxEX
 PORTMASTER_DIR=cuzebox
 #
 # Build debugger support (UI + breakpoints + inspector). Disable for

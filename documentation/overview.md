@@ -1,6 +1,6 @@
 # Overview
 
-CUzeBox is an emulator and development environment oriented toward Uzebox software, hardware-adjacent workflows, and development tooling.
+CUzeboxEX is an emulator and development environment oriented toward Uzebox software, hardware-adjacent workflows, and development tooling.
 
 This documentation set is organized around the parts of the project that matter most during active development:
 
@@ -35,7 +35,7 @@ See [SPI RAM](spiram.md).
 
 ## Display filters
 
-CUzeBox includes a staged host-side filter pipeline for analog-style prefilters, scaling filters, and CRT-style post effects.
+CUzeboxEX includes a staged host-side filter pipeline for analog-style prefilters, scaling filters, and CRT-style post effects.
 
 See [Video Filters](video-filters.md).
 
@@ -47,7 +47,7 @@ See [Sound Options](sound.md).
 
 ## Cheats
 
-CUzeBox also includes a simple per-ROM cheat system for SRAM patching and testing workflows.
+CUzeboxEX also includes a simple per-ROM cheat system for SRAM patching and testing workflows.
 
 See [Cheats](cheats.md).
 

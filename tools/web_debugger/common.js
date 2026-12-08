@@ -2,11 +2,11 @@ const $=id=>document.getElementById(id);const hex=(v,n=4)=>'0x'+Number(v??0).toS
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function api(command){const r=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command})});return await r.json()}
 function setConn(ok,text){const d=$('dot'),c=$('connection');if(d)d.className='dot'+(ok?' ok':'');if(c)c.textContent=text}
-/* Connection indicator: only a failure to reach CUzeBox counts as
-   "disconnected". A command that CUzeBox answered with ok:0 (unsupported
+/* Connection indicator: only a failure to reach CUzeboxEX counts as
+   "disconnected". A command that CUzeboxEX answered with ok:0 (unsupported
    feature, bad argument, nothing to report) still proves the link is up, so it
    must not flip the indicator; the error is reported to the caller/console. */
-const CUZEBOX_LINK_ERRORS=['CUzeBox API unavailable','event API unavailable'];
+const CUZEBOX_LINK_ERRORS=['CUzeboxEX API unavailable','event API unavailable'];
 function apiLinkDown(r){return !r||(!r.ok&&CUZEBOX_LINK_ERRORS.includes(r.error))}
 let cuzeboxLinkFailures=0,cuzeboxLinkEverUp=false,cuzeboxApiPort=null;
 function noteLink(up,text){if(up){cuzeboxLinkFailures=0;cuzeboxLinkEverUp=true;setConn(true,'API connected');const c=$('connection');if(c&&cuzeboxApiPort)c.title=`CUzeboxEX API port ${cuzeboxApiPort}`;return}

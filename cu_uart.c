@@ -1,5 +1,5 @@
 /*
- *  CUzeBox UART module (AVR-facing UART boundary)
+ *  CUzeboxEX UART module (AVR-facing UART boundary)
  */
 
 #include "cu_esp_uzenet.h"

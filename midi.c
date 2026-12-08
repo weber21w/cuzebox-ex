@@ -204,7 +204,7 @@ static char const* cu_virtual_midi_mode_base_name(void)
 {
 	if(((char const *)esp_state.virtual_midi_port_name)[0] != '\0')
 		return (char const *)esp_state.virtual_midi_port_name;
-	return "CUzeBox MIDI";
+	return "CUzeboxEX MIDI";
 }
 
 static char const* cu_virtual_midi_mode_name(auint mode)
@@ -720,7 +720,7 @@ static void cu_midi_win_make_virtual_names(cu_midi_runtime_t *rt)
 	base = cu_virtual_midi_mode_base_name();
 	strncpy(rt->virtual_pub_name, base, sizeof(rt->virtual_pub_name) - 1u);
 	rt->virtual_pub_name[sizeof(rt->virtual_pub_name) - 1u] = '\0';
-	snprintf(rt->virtual_dev_name, sizeof(rt->virtual_dev_name), "%s (CUzeBox)", base);
+	snprintf(rt->virtual_dev_name, sizeof(rt->virtual_dev_name), "%s (CUzeboxEX)", base);
 	rt->virtual_dev_name[sizeof(rt->virtual_dev_name) - 1u] = '\0';
 }
 
@@ -1296,7 +1296,7 @@ sint32 cu_esp_host_midi_start(void)
 #elif defined(__linux__)
 	{
 		char const *base_name = ((char const *)esp_state.host_midi_port_name)[0] ?
-			(char const *)esp_state.host_midi_port_name : "CUzeBox MIDI";
+			(char const *)esp_state.host_midi_port_name : "CUzeboxEX MIDI";
 		if(snd_seq_open(&rt->seq, "default", SND_SEQ_OPEN_DUPLEX, 0) < 0){
 			print_error("ESP Host MIDI ALSA open failed\n");
 			esp_state.host_midi_enabled = 0u;
@@ -1345,7 +1345,7 @@ sint32 cu_esp_host_midi_start(void)
 		CFStringRef cf_out;
 		CFStringRef cf_in;
 		char const *wanted = ((char const *)esp_state.host_midi_port_name)[0] ?
-			(char const *)esp_state.host_midi_port_name : "CUzeBox MIDI";
+			(char const *)esp_state.host_midi_port_name : "CUzeboxEX MIDI";
 		strncpy(base_name, wanted, sizeof(base_name) - 1u);
 		base_name[sizeof(base_name) - 1u] = '\0';
 		snprintf(out_name, sizeof(out_name), "%s Out", base_name);
@@ -1401,7 +1401,7 @@ sint32 cu_esp_host_midi_start(void)
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 			"default Windows MIDI endpoint";
 #else
-			"CUzeBox MIDI";
+			"CUzeboxEX MIDI";
 #endif
 		print_message("ESP Host MIDI initialized [%s]\n", active_name);
 	}

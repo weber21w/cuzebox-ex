@@ -4,7 +4,7 @@ The existing test_release_package.py separately tests headless recording.
 """
 from pathlib import Path
 import hashlib,os,socket,subprocess,sys,tempfile,zipfile
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 from test_screenshot_png import decode
 
 if sys.platform!='darwin':raise SystemExit('This test requires macOS and its WindowServer.')
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='cuex-macos-gui-') as tmp:
     log_path=root/'gui.log'
     with log_path.open('w') as log:
         process=subprocess.Popen([str(exe),'--data-dir',str(data),'--paused','--api-port',str(port)],cwd=caller,env=env,stdout=log,stderr=subprocess.STDOUT)
-        api=CUzeBoxApi(port=port)
+        api=CUzeboxEXApi(port=port)
         try:
             api.wait_ready(30)
             def request(cmd):

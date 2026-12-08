@@ -3,7 +3,7 @@ Usage: python3 tools/test_runtime_paths.py /path/to/cuzebox
 """
 from pathlib import Path
 import json,os,shutil,socket,subprocess,sys,tempfile
-from cuzebox_api import CUzeBoxApi
+from cuzebox_api import CUzeboxEXApi
 
 exe=Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix='cuex-paths-') as tmp:
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix='cuex-paths-') as tmp:
     with socket.socket() as probe:probe.bind(('127.0.0.1',0));port=probe.getsockname()[1]
     with (root/'emulator.log').open('w') as log:
         process=subprocess.Popen([str(exe),'--data-dir','../user data','--resource-dir','../assets','--headless','--paused','--api-port',str(port),'game files/GAME.HEX'],cwd=launch,stdout=log,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
-        api=CUzeBoxApi(port=port)
+        api=CUzeboxEXApi(port=port)
         try:
             api.wait_ready(15)
             state=api.command('EMU_STATUS');assert state['ok'],state

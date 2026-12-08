@@ -35,7 +35,7 @@ class FakeAPI(threading.Thread):
    threading.Thread(target=self.client,args=(c,),daemon=True).start()
  def client(self,c):
   try:
-   c.sendall(b'{"ok":1,"hello":"CUzeBox API"}\n');f=c.makefile('rb')
+   c.sendall(b'{"ok":1,"hello":"CUzeboxEX API"}\n');f=c.makefile('rb')
    for raw in f:
     cmd=raw.decode().strip()
     if cmd.startswith('SUBSCRIBE'):
