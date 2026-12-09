@@ -26,6 +26,7 @@
 */
 
 
+#include <time.h>
 #include "types.h"
 #include "configfile.h"
 #include "diagnostics.h"
