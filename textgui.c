@@ -141,6 +141,11 @@ typedef struct{
 }textgui_hist_t;
 static textgui_hist_t textgui_hist[TEXTGUI_HIST_MAX];
 static auint          textgui_hist_next = 1U;
+
+/* Alerts that came while a menu was open, shown once it closes. */
+#define TEXTGUI_ALERT_PENDING_MAX 4U
+static char           textgui_alert_pending[TEXTGUI_ALERT_PENDING_MAX][TEXTGUI_HIST_STR_MAX];
+static auint          textgui_alert_pending_count = 0U;
 static auint textgui_logcount = 0U;
 static boole textgui_log_enabled = TRUE;
 static auint textgui_log_level = CU_LOG_INFO;
@@ -578,7 +583,20 @@ void textgui_log_add_timed(char const* msg, auint ttl_frames)
 void textgui_log_add_alert(char const* msg)
 {
  boole shown = FALSE;
- if (textgui_log_level >= CU_LOG_ERROR){ shown = textgui_log_add_timed_raw(msg, TEXTGUI_LOG_DEF_TTL * 2U); }
+ if ((msg == NULL) || (textgui_log_level < CU_LOG_ERROR)){ textgui_hist_add(msg, FALSE); return; }
+ shown = textgui_log_add_timed_raw(msg, TEXTGUI_LOG_DEF_TTL * 2U);
+#ifdef ENABLE_MICROUI
+ if ((!shown) && textgui_log_enabled && mui_is_open()){
+  if (textgui_alert_pending_count == TEXTGUI_ALERT_PENDING_MAX){
+   memmove(textgui_alert_pending[0], textgui_alert_pending[1], sizeof(textgui_alert_pending[0]) * (TEXTGUI_ALERT_PENDING_MAX - 1U));
+   textgui_alert_pending_count--;
+  }
+  strncpy(textgui_alert_pending[textgui_alert_pending_count], msg, TEXTGUI_HIST_STR_MAX - 1U);
+  textgui_alert_pending[textgui_alert_pending_count][TEXTGUI_HIST_STR_MAX - 1U] = 0;
+  textgui_alert_pending_count++;
+  shown = TRUE; /* Once the menu closes */
+ }
+#endif
  textgui_hist_add(msg, shown);
 }
 
@@ -605,6 +623,13 @@ static void textgui_log_draw(boole noovr)
 #ifdef ENABLE_MICROUI
  if (mui_is_open()){ return; }
 #endif
+	if (textgui_alert_pending_count != 0U){
+		auint i;
+		for (i = 0U; i < textgui_alert_pending_count; i++){
+			(void)textgui_log_add_timed_raw(textgui_alert_pending[i], TEXTGUI_LOG_DEF_TTL * 2U);
+		}
+		textgui_alert_pending_count = 0U;
+	}
 
 	if (noovr){
 		return;

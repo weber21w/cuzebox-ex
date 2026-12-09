@@ -148,6 +148,8 @@ static boole mainui_input_profile_save_current(void);
 static void main_serial_profile_load(void);
 static boole mainui_input_profile_load_current(void);
 static void main_system_message(char const* fmt, ...);
+/* A message the player must see: shown at verbosity Errors too, as on handhelds. */
+static void main_system_alert(char const* fmt, ...);
 static void main_system_error(char const* fmt, ...);
 static boole main_cheat_entry_equal(cheat_entry_t const* a, cheat_entry_t const* b);
 static char const* main_cheat_entry_title(cheat_entry_t const* ent, char* buf, auint size);
@@ -381,11 +383,7 @@ static void main_np_hash_compare(auint slot)
 	secs = l->frame / 60U;
 	print_info("Netplay: the players' games differ at frame %u (%08X here, %08X there)\n",
 			(unsigned)l->frame, (unsigned)l->hash, (unsigned)p->hash);
-	{
-		char msg[64];
-		snprintf(msg, sizeof(msg), "NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
-		textgui_log_add_alert(msg);
-	}
+	main_system_alert("NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
 }
 
 /* Sends each fingerprint once its frame's inputs are all known. */
@@ -1635,12 +1633,8 @@ static void main_netplay_sd_notice(void)
 	auint n = cu_vfat_share_hidden(name, sizeof(name));
 	if (n == 0U){ return; }
 	print_info("Netplay: %u SD card file(s) the other player does not have are hidden (%s).\n", (unsigned)n, name);
-	{
-		char msg[128];
-		if (n == 1U){ snprintf(msg, sizeof(msg), "SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
-		else{         snprintf(msg, sizeof(msg), "%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
-		textgui_log_add_alert(msg);
-	}
+	if (n == 1U){ main_system_alert("SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
+	else{         main_system_alert("%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
 }
 
 static void main_netplay_apply_start_state(void)
@@ -1756,7 +1750,7 @@ static void main_netplay_session_begin(netplay_status_t const* st)
 	print_message("Netplay: gameplay input sync active (local mask %08X, peer mask %08X).\n",
 			(unsigned)main_np_local_mask,
 			(unsigned)main_np_remote_mask);
-	main_system_message("NETPLAY SESSION STARTED");
+	main_system_alert("NETPLAY SESSION STARTED");
 	main_netplay_sd_notice();
 }
 
@@ -1775,7 +1769,7 @@ static void main_netplay_sync_runtime_state(void)
 		}
 	}else if (main_np_session_active){
 		print_message("Netplay: gameplay input sync stopped.\n");
-		main_system_message("NETPLAY SESSION STOPPED");
+		main_system_alert("NETPLAY SESSION STOPPED");
 		cu_vfat_share_set(FALSE, NULL); /* From the next reset on */
 		main_netplay_runtime_reset();
 	}
@@ -6982,7 +6976,7 @@ boole main_load_rom_from_memory(uint8 const *data, uint32 size, char const *name
 	mainui_debug_profile_status_set("Debugger profile pending.");
 #endif
 	print_message("Netplay ROM sync loaded %s from memory.\n", (name != NULL) ? name : main_rom_name);
-	main_system_message("ROM SYNC LOADED: %s", (name != NULL) ? name : main_rom_name);
+	main_system_alert("ROM SYNC LOADED: %s", (name != NULL) ? name : main_rom_name);
 	return TRUE;
 }
 
@@ -7022,6 +7016,16 @@ static void main_system_message(char const* fmt, ...)
 	va_start(ap, fmt);
 	main_system_message_v(fmt, ap);
 	va_end(ap);
+}
+
+static void main_system_alert(char const* fmt, ...)
+{
+	char buf[128];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	textgui_log_add_alert(buf);
 }
 
 void mainui_system_message(char const* fmt, ...)
