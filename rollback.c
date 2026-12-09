@@ -380,6 +380,20 @@ boole rollback_get_device_events(auint frame, rollback_device_event_t *out_event
 	return (count != 0U);
 }
 
+boole rollback_inputs_final_before(auint frame)
+{
+	auint i;
+	if (rollback_state.pending_correction && (rollback_state.pending_correction_frame < frame)){
+		return FALSE;
+	}
+	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
+		if (rollback_state.confirmed_next[i] < frame){
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 boole rollback_has_pending_correction(void)
 {
 	return rollback_state.pending_correction;

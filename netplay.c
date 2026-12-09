@@ -150,6 +150,13 @@ boole netplay_send_input(auint frame, auint player, auint buttons)
 	return FALSE;
 }
 
+boole netplay_send_state_hash(auint frame, uint32 hash)
+{
+	(void)frame;
+	(void)hash;
+	return FALSE;
+}
+
 boole netplay_send_device_event(auint frame, rollback_device_event_t const *ev)
 {
 	(void)frame;
@@ -532,7 +539,7 @@ typedef struct{
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	10U
+#define NETPLAY_VERSION	11U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -556,6 +563,7 @@ typedef struct{
 
 #define NETPLAY_TYPE_START_STATE	20U
 #define NETPLAY_TYPE_START_ACK	21U
+#define NETPLAY_TYPE_STATE_HASH	22U
 
 #define NETPLAY_PKT_FLAG_ROM_PRESENT	0x01U
 #define NETPLAY_PKT_FLAG_ROM_SENDABLE	0x02U
@@ -3175,6 +3183,13 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct socka
 		case NETPLAY_TYPE_START_ACK:
 			netplay_handle_start_ack(pkt);
 			break;
+		case NETPLAY_TYPE_STATE_HASH:
+			if ((!netplay_state.session_started) ||
+			    ((netplay_state.peer_session != 0U) && (session != netplay_state.peer_session))){
+				break;
+			}
+			main_netplay_peer_state_hash((auint)ntohl(pkt->frame), ntohl(pkt->buttons));
+			break;
 		case NETPLAY_TYPE_ROM_ERROR:
 			netplay_state.start_pending = FALSE;
 			netplay_set_error(pkt->rom_name[0] ? pkt->rom_name : "peer ROM sync error");
@@ -4161,6 +4176,14 @@ void netplay_poll(void)
 			}
 		}
 	}
+}
+
+boole netplay_send_state_hash(auint frame, uint32 hash)
+{
+	if ((!netplay_state.enabled) || (!netplay_state.peer_valid) || (!netplay_state.session_started)){
+		return FALSE;
+	}
+	return netplay_send_pkt(NETPLAY_TYPE_STATE_HASH, frame, 0U, (auint)hash);
 }
 
 boole netplay_send_input(auint frame, auint player, auint buttons)
