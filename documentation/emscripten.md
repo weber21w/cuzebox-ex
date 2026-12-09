@@ -59,7 +59,8 @@ and build with `FLAG_NOGAMEFILE=0`. For a filesystem-free embedded game,
 - Included: MicroUI, virtual keyboard, controllers, audio, pause/frame advance,
   save states, EEPROM/flash saves and the virtual SD filesystem.
 - Excluded: native API/web server, source debugger and traces, full ESP/AT emulation,
-  netplay, Remote ROMs, display filters and native video/input capture/replay.
+  netplay (unless built with `FLAG_WEB_NETPLAY=1`, below), Remote ROMs, display
+  filters and native video/input capture/replay.
 - Whisper console logging defaults off; override `FLAG_PRINTF_WHISPER` if needed.
 
 ## UzeNet browser integration
@@ -76,6 +77,35 @@ and authenticated WebSocket-to-Room relay, such as the integration in
 functions and Module callbacks in `browser_endpoint.c` and `browser_uart.inc`
 to that relay. Browser networking cannot use native UDP hole punching.
 Wi-Fi provisioning and flashing remain native features.
+
+## Emulator lobby netplay
+
+`make TSYS=emscripten FLAG_WEB_NETPLAY=1` adds rollback netplay for the
+emulator lobby page (`uzenet-site/emu_lobby` in
+[UzeNet](https://github.com/weber21w/uzenet-main)), so a browser player can play
+native CUzeboxEX players. Emscripten sends the emulator's UDP socket over a
+WebSocket; the page points `Module.websocket.url` at the relay's WebSocket
+gateway (`uzenet-relay-ws`), which forwards each message as one UDP datagram to
+uzenet-relay. In this build:
+
+- play goes through the relay only (no direct UDP hole punching);
+- ROMs are not sent or received, so both players load the same game;
+- **Browse Games** is unavailable; the page lists the lobby instead.
+
+The page calls these exports with `Module.ccall`: `netplay_web_host(lobby,
+title)`, `netplay_web_join(lobby, code)`, `netplay_web_set_name(name)`,
+`netplay_web_ready(0|1)`, `netplay_web_start()`, `netplay_web_leave()` and
+`netplay_web_status()` (a JSON string). The lobby name only has to resolve,
+because every packet goes to the gateway URL.
+
+Players must run the same version, so build it with the `VER_NAME` of the native
+release it should play, for example `VER_NAME=v2026.12.09`.
+
+Tested with a native host on Linux and the browser build in the emulator lobby
+page, through a local relay and gateway: the browser joined from the list, both
+sides readied and the match ran in step. Its speed in a visible browser tab has
+not been measured yet; a hidden or background tab runs too slowly to hold a
+match (the other player waits on it).
 
 The bundled Bootloader 5.0.13 includes the SD/chainload fixes used by the browser
 build. Its matching source is in `third_party/bootloader5`; root `Bootloader.hex`

@@ -381,7 +381,14 @@ CFLAGS+= -DTARGET_EMSCRIPTEN --use-port=sdl2
 LINKB+= --use-port=sdl2 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=1048576 -sENVIRONMENT=web
 LINKB+= -sNO_EXIT_RUNTIME=1 -lidbfs.js --shell-file packaging/web/shell.html --pre-js packaging/web/pre.js
 LINKB+= -sEXPORTED_RUNTIME_METHODS=FS,ccall
-LINKB+= -sEXPORTED_FUNCTIONS=_main,_mainui_load_rom_file,_mainui_get_current_rom_name,_mainui_debug_is_paused,_mainui_debug_set_paused,_mainui_debug_step_frame,_main_web_save,_main_web_frame_count,_main_web_speed_state,_mainui_get_audio_source_freq_hz
+# FLAG_WEB_NETPLAY=1 builds rollback netplay for the emulator lobby page: UDP
+# goes over Emscripten's WebSocket socket layer to uzenet-relay-ws, relay only.
+FLAG_WEB_NETPLAY?=0
+WEB_EXPORTS=_main,_mainui_load_rom_file,_mainui_get_current_rom_name,_mainui_debug_is_paused,_mainui_debug_set_paused,_mainui_debug_step_frame,_main_web_save,_main_web_frame_count,_main_web_speed_state,_mainui_get_audio_source_freq_hz
+ifneq ($(FLAG_WEB_NETPLAY),0)
+WEB_EXPORTS:=$(WEB_EXPORTS),_netplay_web_host,_netplay_web_join,_netplay_web_set_name,_netplay_web_ready,_netplay_web_start,_netplay_web_leave,_netplay_web_status
+endif
+LINKB+= -sEXPORTED_FUNCTIONS=$(WEB_EXPORTS)
 ENABLE_VCAP=0
 ENABLE_ICAP=0
 ENABLE_IREP=0
@@ -396,7 +403,7 @@ ENABLE_SD_FAULT=0
 ENABLE_SD_REPLAY=0
 ENABLE_AUDIO_TRACE=0
 ENABLE_API_SERVER=0
-ENABLE_NETPLAY=0
+ENABLE_NETPLAY=$(FLAG_WEB_NETPLAY)
 ENABLE_ESP=0
 ENABLE_ESP_SOFTAP=0
 ENABLE_REMOTE_ROMS=0

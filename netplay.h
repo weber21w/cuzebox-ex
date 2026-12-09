@@ -47,6 +47,11 @@ enum{
 #define NETPLAY_RELAY_ROOM_CODE_LEN	8U
 #define NETPLAY_RELAY_GAME_TITLE_LEN	48U
 #define NETPLAY_RELAY_BROWSE_MAX	8U
+/* Emulator matchmaking lobby: a relay server listing matches by game and version. */
+#define NETPLAY_LOBBY_SERVER_DEFAULT	"uzenet.us"
+#define NETPLAY_LOBBY_PORT_DEFAULT	43810U
+#define NETPLAY_LOBBY_LIST_MAX	10U
+#define NETPLAY_EMU_VERSION_LEN	31U
 #define NETPLAY_IFACE_MAX		32U
 #define NETPLAY_IFACE_VALUE_LEN	64U
 #define NETPLAY_IFACE_LABEL_LEN	128U
@@ -59,6 +64,11 @@ typedef struct{
 	char	game_title[NETPLAY_RELAY_GAME_TITLE_LEN + 1U];
 	auint	member_count;
 	boole	is_public;
+	/* Lobby matches only: */
+	uint32	rom_crc;
+	char	emu_version[NETPLAY_EMU_VERSION_LEN + 1U];
+	auint	age_s;
+	boole	in_progress;
 } netplay_relay_room_entry_t;
 
 typedef struct{
@@ -190,6 +200,8 @@ typedef struct{
 	char	network_interface[NETPLAY_IFACE_VALUE_LEN];
 	char	local_name[NETPLAY_LOBBY_NAME_LEN + 1U];
 	char	local_pad_labels[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U];
+	/* Preferred lobby server, "host" or "host:port" ("[v6addr]:port"). */
+	char	lobby_server[NETPLAY_RELAY_HOST_LEN + 1U];
 } netplay_config_t;
 
 void	netplay_init(void);
@@ -208,6 +220,13 @@ boole	netplay_open_server(auint local_port);
 boole	netplay_open_relay_host(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title);
 boole	netplay_open_relay_join(char const *relay_host, auint relay_port, char const *room_code, auint local_port);
 boole	netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, char *status, auint status_size);
+/* Splits "host", "host:port", "[v6]:port" or a bare IPv6 address. */
+boole	netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port);
+/* Emulator lobby: matches for this version (and rom_crc unless 0), oldest first. */
+boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+/* Hosts the loaded game as a lobby match (public) or a code-only room on the lobby server. */
+boole	netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title);
+boole	netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port);
 auint	netplay_refresh_interfaces(void);
 auint	netplay_get_interface_count(void);
 char const*	netplay_get_interface_label(auint idx);

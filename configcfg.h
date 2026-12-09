@@ -112,6 +112,7 @@ typedef struct{
 	char netplay_pad_labels[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U];
 	auint netplay_relay_port;
 	char  netplay_relay_host[APPCFG_PATH_MAX];
+	char  netplay_lobby_server[APPCFG_PATH_MAX];
 	char  netplay_network_interface[APPCFG_PATH_MAX];
 	char  remote_roms_host[APPCFG_PATH_MAX];
 	char  video_dump_file[APPCFG_PATH_MAX];

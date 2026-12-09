@@ -198,7 +198,7 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("BROWSE GAMES",   show_online_games,      8,   MUI_BAR_HEIGHT + 18, 620, 360, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY",        show_netplay,        262,   MUI_BAR_HEIGHT + 12, 300, 190, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("NETPLAY START",  show_netplay_start,   8,     MUI_BAR_HEIGHT + 18, 584, 318, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
-	MUI_WINDOW_DESC("NETPLAY SETTINGS",show_netplay_settings,160,  MUI_BAR_HEIGHT + 18, 520, 412, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
+	MUI_WINDOW_DESC("NETPLAY SETTINGS",show_netplay_settings,160,  MUI_BAR_HEIGHT + 18, 520, 440, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY STATUS", show_netplay_status,   8,    MUI_BAR_HEIGHT + 12, 620, 420, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("QUIT NETPLAY",show_netplay_disconnect,208, MUI_BAR_HEIGHT + 52, 220, 116, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("LOBBY",          show_lobby,           8,     MUI_BAR_HEIGHT + 12, 620, 470, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
@@ -393,8 +393,11 @@ static auint mui_np_iface_choice = 0U;
 static char  mui_np_iface_labels[1U + NETPLAY_IFACE_MAX][NETPLAY_IFACE_LABEL_LEN];
 static char const* mui_np_iface_name_ptrs[1U + NETPLAY_IFACE_MAX];
 static auint mui_np_iface_count = 1U;
-static netplay_relay_room_entry_t mui_online_rooms[NETPLAY_RELAY_BROWSE_MAX];
+static char  mui_np_lobby_server[NETPLAY_RELAY_HOST_LEN + 1U] = NETPLAY_LOBBY_SERVER_DEFAULT;
+static int   mui_online_this_game = 1;
+static netplay_relay_room_entry_t mui_online_rooms[NETPLAY_LOBBY_LIST_MAX];
 static auint mui_online_room_count = 0U;
+static auint mui_online_room_total = 0U;
 static char  mui_online_room_status[256] = "";
 static char  mui_lobby_chat_input[80] = "";
 static char  mui_lobby_status[256] = "";
@@ -2678,6 +2681,7 @@ static void mui_sync_netplay_buffers(void)
 	}
 	memcpy(mui_np_name, cfg.local_name, sizeof(mui_np_name));
 	memcpy(mui_np_pad_labels, cfg.local_pad_labels, sizeof(mui_np_pad_labels));
+	snprintf(mui_np_lobby_server, sizeof(mui_np_lobby_server), "%s", cfg.lobby_server[0] ? cfg.lobby_server : NETPLAY_LOBBY_SERVER_DEFAULT);
 	mui_np_refresh_interfaces();
 	mui_np_send_rom = cfg.rom_send_enabled ? 1 : 0;
 	mui_np_recv_rom = cfg.rom_receive_enabled ? 1 : 0;
@@ -2733,6 +2737,11 @@ static void mui_apply_netplay_config(void)
 	}
 	memcpy(cfg.local_name, mui_np_name, sizeof(cfg.local_name));
 	memcpy(cfg.local_pad_labels, mui_np_pad_labels, sizeof(cfg.local_pad_labels));
+	/* Only once the settings window has loaded the saved server into the
+	 * textbox; before that the textbox still holds the built-in default. */
+	if (mui_np_synced){
+		snprintf(cfg.lobby_server, sizeof(cfg.lobby_server), "%s", mui_np_lobby_server[0] ? mui_np_lobby_server : NETPLAY_LOBBY_SERVER_DEFAULT);
+	}
 	netplay_set_config(&cfg);
 	mainui_set_netplay_rollback_window(mui_parse_u32_field(mui_np_rb_window, mainui_get_netplay_rollback_window(), 255U));
 	mainui_set_netplay_input_delay(mui_parse_u32_field(mui_np_input_delay, mainui_get_netplay_input_delay(), 8U));
@@ -4284,33 +4293,42 @@ static boole mui_online_has_loaded_rom(void)
 	return ((name != NULL) && (strcmp(name, "(no ROM loaded)") != 0));
 }
 
+/* Simple Netplay matches players through the preferred lobby server. */
+static char const* mui_np_lobby(void)
+{
+	static netplay_config_t cfg;
+	if (mui_np_synced && (mui_np_lobby_server[0] != 0)){
+		return mui_np_lobby_server;
+	}
+	netplay_get_config(&cfg);
+	return cfg.lobby_server[0] ? cfg.lobby_server : NETPLAY_LOBBY_SERVER_DEFAULT;
+}
+
 static boole mui_online_host_current_game(void)
 {
-	auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 	auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 	if (!mui_online_has_loaded_rom()){
 		snprintf(mui_np_status, sizeof(mui_np_status), "LOAD OR RUN A GAME FIRST");
 		return FALSE;
 	}
 	mui_apply_netplay_config();
-	if (netplay_open_relay_host(mui_np_relay_host, relay_port, local_port, mui_np_room_code[0] ? mui_np_room_code : NULL, mui_np_public_room ? TRUE : FALSE, mainui_get_current_rom_name())){
-		snprintf(mui_np_status, sizeof(mui_np_status), mui_np_public_room ? "CREATING PUBLIC ROOM FOR %s" : "CREATING PRIVATE ROOM FOR %s", mainui_get_current_rom_name());
+	if (netplay_lobby_host_match(mui_np_lobby(), local_port, mui_np_public_room ? TRUE : FALSE, mainui_get_current_rom_name())){
+		snprintf(mui_np_status, sizeof(mui_np_status), mui_np_public_room ? "OPENING LOBBY MATCH FOR %s" : "CREATING PRIVATE ROOM FOR %s", mainui_get_current_rom_name());
 		return TRUE;
 	}
-	snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO CREATE RELAY ROOM");
+	snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO REACH LOBBY %s", mui_np_lobby());
 	return FALSE;
 }
 
 static boole mui_online_join_room(void)
 {
-	auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 	auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 	mui_apply_netplay_config();
 	if (mui_np_room_code[0] == 0){
 		snprintf(mui_np_status, sizeof(mui_np_status), "ENTER A ROOM CODE FIRST");
 		return FALSE;
 	}
-	if (netplay_open_relay_join(mui_np_relay_host, relay_port, mui_np_room_code, local_port)){
+	if (netplay_lobby_join_match(mui_np_lobby(), mui_np_room_code, local_port)){
 		snprintf(mui_np_status, sizeof(mui_np_status), "JOINING ROOM %s", mui_np_room_code);
 		return TRUE;
 	}
@@ -4320,16 +4338,15 @@ static boole mui_online_join_room(void)
 
 static void mui_online_refresh_public_rooms(void)
 {
-	auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
+	uint32 rom_crc = 0U;
+	if (mui_online_this_game && mui_online_has_loaded_rom()){
+		netplay_get_local_identity(&rom_crc, NULL, NULL, NULL, NULL);
+	}
 	mui_online_room_count = 0U;
+	mui_online_room_total = 0U;
 	mui_online_room_status[0] = 0;
-	if (netplay_relay_fetch_public_rooms(mui_np_relay_host, relay_port, mui_online_rooms, NETPLAY_RELAY_BROWSE_MAX, &mui_online_room_count, mui_online_room_status, sizeof(mui_online_room_status))){
-		if (mui_online_room_count != 0U){
-			snprintf(mui_np_status, sizeof(mui_np_status), "FOUND %u PUBLIC GAME%s", (unsigned)mui_online_room_count, (mui_online_room_count == 1U) ? "" : "S");
-		}else{
-			snprintf(mui_np_status, sizeof(mui_np_status), "NO PUBLIC GAMES AVAILABLE");
-		}
-	}else if (mui_online_room_status[0] != 0){
+	(void)netplay_lobby_fetch_matches(mui_np_lobby(), rom_crc, mui_online_rooms, NETPLAY_LOBBY_LIST_MAX, &mui_online_room_count, &mui_online_room_total, mui_online_room_status, sizeof(mui_online_room_status));
+	if (mui_online_room_status[0] != 0){
 		snprintf(mui_np_status, sizeof(mui_np_status), "%s", mui_online_room_status);
 	}
 }
@@ -4340,35 +4357,48 @@ static void mui_build_online_games_window(mu_Context* ctx)
 	{
 #ifdef ENABLE_NETPLAY
 		char line[160];
-		mu_layout_row(ctx, 2, (int[]){ mui_button_width("REFRESH"), -1 }, 24);
+		int state = mui_online_this_game;
+		mu_layout_row(ctx, 3, (int[]){ mui_button_width("REFRESH"), mui_checkbox_width("THIS GAME ONLY"), -1 }, 24);
 		if (mu_button(ctx, "REFRESH")){
+			mui_online_refresh_public_rooms();
+		}
+		if (mu_checkbox(ctx, "THIS GAME ONLY", &state)){
+			mui_online_this_game = state ? 1 : 0;
 			mui_online_refresh_public_rooms();
 		}
 		mu_label(ctx, "");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "PUBLIC ROOMS. PRIVATE ROOMS REQUIRE A CODE.");
+		snprintf(line, sizeof(line), "LOBBY %s - PLAYERS ON CUEX %s", mui_np_lobby(), VER_NAME);
+		mu_label(ctx, line);
 		if (mui_online_room_status[0] != 0){
 			mu_label(ctx, mui_online_room_status);
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
 		mu_begin_panel(ctx, "online_games_list");
 		for (auint i = 0U; i < mui_online_room_count; ++i){
-				mu_layout_row(ctx, 4, (int[]){ 230, 90, 90, mui_button_width("JOIN") }, 24);
+				auint age = mui_online_rooms[i].age_s;
+				mu_layout_row(ctx, 4, (int[]){ 250, 130, 110, mui_button_width("JOIN") }, 24);
 				snprintf(line, sizeof(line), "%s", mui_online_rooms[i].game_title[0] ? mui_online_rooms[i].game_title : "UNKNOWN GAME");
 				mu_label(ctx, line);
 				snprintf(line, sizeof(line), "HOST %s", mui_online_rooms[i].host_name[0] ? mui_online_rooms[i].host_name : "PLAYER");
 				mu_label(ctx, line);
-				snprintf(line, sizeof(line), "ROOM %s", mui_online_rooms[i].room_code);
+				if (age < 60U){
+					snprintf(line, sizeof(line), "WAITING %us", (unsigned)age);
+				}else{
+					snprintf(line, sizeof(line), "WAITING %um", (unsigned)(age / 60U));
+				}
 				mu_label(ctx, line);
+				mu_push_id(ctx, &i, (int)sizeof(i));
 				if (mu_button(ctx, "JOIN")){
 					strncpy(mui_np_room_code, mui_online_rooms[i].room_code, sizeof(mui_np_room_code) - 1U);
 					mui_np_room_code[sizeof(mui_np_room_code) - 1U] = 0;
 					(void)mui_online_join_room();
 				}
+				mu_pop_id(ctx);
 			}
 		if (mui_online_room_count == 0U){
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "NO PUBLIC GAMES LISTED.");
+			mu_label(ctx, "NO MATCHES WAITING. HOST GAME TO OPEN ONE.");
 		}
 		mu_end_panel(ctx);
 #else
@@ -4442,7 +4472,10 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		if (mu_checkbox(ctx, "PUBLIC ROOM", &state)){
 			mui_np_public_room = state ? 1 : 0;
 		}
-		mu_label(ctx, mui_np_public_room ? "LISTED IN BROWSE GAMES" : "HIDDEN - JOIN BY CODE ONLY");
+		mu_label(ctx, mui_np_public_room ? "LISTED IN THE LOBBY (BROWSE GAMES)" : "HIDDEN - JOIN BY CODE ONLY");
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		snprintf(buf, sizeof(buf), "LOBBY SERVER %s (NETPLAY SETTINGS)", mui_np_lobby());
+		mu_label(ctx, buf);
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (!has_rom){
@@ -7249,6 +7282,18 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 		if (mu_button(ctx, "REFRESH IFACES")){
 			mui_np_refresh_interfaces();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Refreshed network interface list");
+		}
+
+		mu_layout_row(ctx, 3, (int[]){ 116, 244, mui_button_width("DEFAULT") }, 24);
+		mu_label(ctx, "LOBBY SERVER");
+		if (mu_textbox(ctx, mui_np_lobby_server, (int)sizeof(mui_np_lobby_server)) & MU_RES_SUBMIT){
+			mui_apply_netplay_config();
+			snprintf(mui_np_status, sizeof(mui_np_status), "Lobby server %s", mui_np_lobby_server);
+		}
+		if (mu_button(ctx, "DEFAULT")){
+			snprintf(mui_np_lobby_server, sizeof(mui_np_lobby_server), "%s", NETPLAY_LOBBY_SERVER_DEFAULT);
+			mui_apply_netplay_config();
+			snprintf(mui_np_status, sizeof(mui_np_status), "Lobby server %s", mui_np_lobby_server);
 		}
 
 		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("Rollback", -1) + 8, 64, mui_button_width("-1"), mui_button_width("+1"), mui_button_width("+4"), -1 }, 24);

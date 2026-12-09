@@ -13,7 +13,7 @@ under `_obj_/preferences-run`; the repository's `config.cfg` is untouched.
 
 Coverage:
 
-- All 80 fields in `app_config_t` save and reload with nondefault values,
+- All 81 fields in `app_config_t` save and reload with nondefault values,
   including every GUI color, recent ROM, virtual device, binding, and multitap
   slot. String fixtures include spaces, equals signs and hash characters.
 - All audio preferences survive GUI Save/Reload. Frequency scaling remains

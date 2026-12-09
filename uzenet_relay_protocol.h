@@ -11,6 +11,8 @@
 #define UZRL_ADDRLEN_MAX 16
 #define UZRL_GAME_TITLE_LEN 48
 #define UZRL_ROOM_LIST_MAX 8
+#define UZRL_EMU_VERSION_LEN 32
+#define UZRL_LOBBY_LIST_MAX 10
 
 #pragma pack(push, 1)
 typedef struct {
@@ -32,7 +34,16 @@ enum {
 	UZRL_FLAG_ALLOW_RELAY  = 0x02,
 	UZRL_FLAG_ROOM_OWNER   = 0x04,
 	UZRL_FLAG_PEER_IPV6    = 0x08,
-	UZRL_FLAG_PUBLIC_ROOM  = 0x10
+	UZRL_FLAG_PUBLIC_ROOM  = 0x10,
+	/* Room is an emulator matchmaking lobby match (see LOBBY_LIST_REQ). */
+	UZRL_FLAG_EMU_LOBBY    = 0x20,
+	/* Lobby list entry: a guest has joined and the match is being played. */
+	UZRL_FLAG_IN_PROGRESS  = 0x40
+};
+
+/* uzrl_lobby_list_req_t.flags */
+enum {
+	UZRL_LOBBY_LIST_INCLUDE_FULL = 0x01
 };
 
 enum {
@@ -42,6 +53,7 @@ enum {
 	UZRLT_LEAVE             = 0x13,
 	UZRLT_PUNCH_OK          = 0x14,
 	UZRLT_LIST_REQ          = 0x15,
+	UZRLT_LOBBY_LIST_REQ    = 0x16,
 	UZRLT_RELAY_DATA        = 0x20,
 	UZRLT_ROOM_CREATED      = 0x30,
 	UZRLT_ROOM_JOINED       = 0x31,
@@ -51,6 +63,7 @@ enum {
 	UZRLT_RELAY_FROM_PEER   = 0x35,
 	UZRLT_HEARTBEAT_ACK     = 0x36,
 	UZRLT_ROOM_LIST         = 0x37,
+	UZRLT_LOBBY_LIST        = 0x38,
 	UZRLT_ERROR             = 0x3F
 };
 
@@ -64,7 +77,8 @@ enum {
 	UZRL_ERR_APP_MISMATCH       = 6,
 	UZRL_ERR_NO_ROOM            = 7,
 	UZRL_ERR_NO_PEER            = 8,
-	UZRL_ERR_INTERNAL           = 9
+	UZRL_ERR_INTERNAL           = 9,
+	UZRL_ERR_VERSION_MISMATCH   = 10
 };
 
 enum {
@@ -91,6 +105,56 @@ typedef struct {
 	uint8_t reserved2[3];
 	char game_title[UZRL_GAME_TITLE_LEN];
 } uzrl_room_req_v2_t;
+#pragma pack(pop)
+
+/*
+ * v3 adds the emulator version name (for CUzeboxEX, its VER_NAME such as
+ * "v2026.12.09.2"). Netplay only works between identical versions, so the
+ * relay refuses a JOIN whose version differs from the host's, and the lobby
+ * list can be filtered by it. Sent with CREATE_REQ and JOIN_REQ; older relays
+ * read only the prefix they know. Setting UZRL_FLAG_EMU_LOBBY in room_flags
+ * lists the room in the emulator lobby.
+ */
+#pragma pack(push, 1)
+typedef struct {
+	uzrl_room_req_v2_t v2;
+	char emu_version[UZRL_EMU_VERSION_LEN];
+} uzrl_room_req_v3_t;
+#pragma pack(pop)
+
+/* LOBBY_LIST_REQ: app_id 0 and an empty version match anything. */
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t app_id_be;
+	uint16_t offset_be;
+	uint8_t limit;
+	uint8_t flags;
+	char emu_version[UZRL_EMU_VERSION_LEN];
+} uzrl_lobby_list_req_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	char room_code[UZRL_ROOM_CODE_LEN];
+	char host_name[UZRL_NAME_LEN];
+	char game_title[UZRL_GAME_TITLE_LEN];
+	uint32_t app_id_be;
+	char emu_version[UZRL_EMU_VERSION_LEN];
+	uint16_t age_s_be;
+	uint8_t member_count;
+	uint8_t flags;
+} uzrl_lobby_entry_t;
+#pragma pack(pop)
+
+/* LOBBY_LIST: total = matching rooms; entries cover [offset, offset + count). */
+#pragma pack(push, 1)
+typedef struct {
+	uint16_t total_be;
+	uint16_t offset_be;
+	uint8_t count;
+	uint8_t reserved[3];
+	uzrl_lobby_entry_t entries[UZRL_LOBBY_LIST_MAX];
+} uzrl_lobby_list_resp_t;
 #pragma pack(pop)
 
 #pragma pack(push, 1)

@@ -205,6 +205,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->netplay_rom_max_size = 4U * 1024U * 1024U;
 	cfg->netplay_relay_port = 43810U;
 	appcfg_copy_str(cfg->netplay_relay_host, APPCFG_PATH_MAX, "uzenet.us");
+	appcfg_copy_str(cfg->netplay_lobby_server, APPCFG_PATH_MAX, "uzenet.us");
 	appcfg_copy_str(cfg->netplay_network_interface, APPCFG_PATH_MAX, "");
 	appcfg_copy_str(cfg->remote_roms_host, APPCFG_PATH_MAX, "uzenet.us");
 	appcfg_copy_str(cfg->video_dump_file, APPCFG_PATH_MAX, "video/CAPTURE001.MP4");
@@ -416,6 +417,8 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "NetplayRelayHost=%s\n", cfg->netplay_relay_host);
 	fprintf(f, "NetplayNetworkInterface=%s\n", cfg->netplay_network_interface);
 	fprintf(f, "NetplayRelayPort=%u\n", (unsigned)cfg->netplay_relay_port);
+	fprintf(f, "# NetplayLobbyServer: emulator matchmaking lobby, host or host:port (default port 43810)\n");
+	fprintf(f, "NetplayLobbyServer=%s\n", cfg->netplay_lobby_server);
 	fprintf(f, "RemoteRomsHost=%s\n", cfg->remote_roms_host);
 	fprintf(f, "VideoDumpFile=%s\n", cfg->video_dump_file);
 	fprintf(f, "VideoDumpAutoInc=%u\n", (unsigned)(cfg->video_dump_autoinc ? 1U : 0U));
@@ -702,6 +705,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			appcfg_copy_str(cfg->netplay_network_interface, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "NetplayRelayPort") == 0){
 			cfg->netplay_relay_port = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "NetplayLobbyServer") == 0){
+			appcfg_copy_str(cfg->netplay_lobby_server, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "RemoteRomsHost") == 0){
 			appcfg_copy_str(cfg->remote_roms_host, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "VideoDumpFile") == 0){
@@ -906,6 +911,7 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if (cfg->gui_gamepad_speed_pct > 200U){ cfg->gui_gamepad_speed_pct = 200U; }
 	if (cfg->netplay_relay_port == 0U){ cfg->netplay_relay_port = 43810U; }
 	if (cfg->netplay_relay_host[0] == 0){ appcfg_copy_str(cfg->netplay_relay_host, APPCFG_PATH_MAX, "uzenet.us"); }
+	if (cfg->netplay_lobby_server[0] == 0){ appcfg_copy_str(cfg->netplay_lobby_server, APPCFG_PATH_MAX, "uzenet.us"); }
 	if (cfg->remote_roms_host[0] == 0){ appcfg_copy_str(cfg->remote_roms_host, APPCFG_PATH_MAX, "uzenet.us"); }
 	if (cfg->screenshot_path[0] == 0){ appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, "screenshots"); }
 	if(cfg->screenshot_x_width<1U||cfg->screenshot_x_width>2880U)cfg->screenshot_x_width=1440U;

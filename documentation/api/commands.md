@@ -597,6 +597,43 @@ Queues a short scripted input sequence.
 
 Useful for menus, deterministic title-screen navigation, and simple gameplay checks.
 
+## Netplay
+
+### `NETPLAY_STATUS`
+
+Connection, lobby and session state as JSON, including `room_code` (the relay
+room) and `peer_name`.
+
+### `NETPLAY_LOBBY SERVER [HOST[:PORT]]`
+
+Shows or sets the lobby server (saved as `NetplayLobbyServer`, default
+`uzenet.us`). The reply includes this build's `version` (its `VER_NAME`), which
+other players must match.
+
+```text
+{"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.09"}
+```
+
+### `NETPLAY_LOBBY LIST [ALL]`
+
+Lists matches waiting for a player on this version, of the loaded ROM unless
+`ALL` is given. Waits up to 1.5 seconds for the lobby.
+
+```text
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.09","rom_crc":"69B24B1D","age_s":4}]}
+```
+
+### `NETPLAY_LOBBY HOST [PRIVATE]` / `NETPLAY_LOBBY JOIN <CODE>`
+
+Hosts a match of the loaded ROM (listed unless `PRIVATE`) or joins one by room
+code. Both return at once; follow progress with `NETPLAY_STATUS`.
+
+### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`
+
+Sets this side ready, starts the match (host, once both are ready; otherwise
+`{"ok":0,"error":"cannot start yet"}`), or leaves it.
+`tools/test_netplay_lobby.py` uses these to play a match between two emulators.
+
 ## Output and capture
 
 ### `SCREENSHOT [path]`

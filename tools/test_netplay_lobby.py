@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Two headless emulators matched through an emulator lobby server.
+
+Starts a lobby (uzenet-relay from github.com/weber21w/uzenet-main, or
+tools/uzenet_relay_mock.py is NOT enough: it has no lobby) on loopback unless
+--lobby names a running one, then:
+
+  A: NETPLAY_LOBBY HOST            opens a match for the loaded ROM
+  B: NETPLAY_LOBBY LIST            finds A's match (same game and version)
+  B: NETPLAY_LOBBY JOIN <code>     joins through the relay
+  both READY, A START, both run the match for a few seconds.
+
+    python3 tools/test_netplay_lobby.py --emulator ./cuzebox --rom GAME.uze \\
+        --relay ../uzenet-main/uzenet-relay/uzenet-relay
+"""
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def free_port(kind):
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class Emu:
+    def __init__(self, name, args, workdir):
+        self.name = name
+        self.dir = os.path.join(workdir, name)
+        os.makedirs(self.dir)
+        rom = os.path.join(self.dir, os.path.basename(args.rom))
+        shutil.copy(args.rom, rom)
+        self.port = free_port(socket.SOCK_STREAM)
+        self.log = open(os.path.join(self.dir, "emu.log"), "w")
+        self.proc = subprocess.Popen([os.path.abspath(args.emulator), "--headless", "--api-port", str(self.port),
+                                      "--config", os.path.join(self.dir, "config.cfg"), rom],
+                                     cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT)
+        deadline = time.time() + 20
+        while True:
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+                break
+            except OSError:
+                if time.time() > deadline or self.proc.poll() is not None:
+                    raise RuntimeError("%s: API did not start, see %s" % (name, self.log.name))
+                time.sleep(0.2)
+        self.rx = b""
+        assert "hello" in self.read()  # greeting
+
+    def cmd(self, line):
+        self.sock.sendall(line.encode() + b"\n")
+        return self.read()
+
+    def read(self):
+        while b"\n" not in self.rx:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("%s: API closed" % self.name)
+            self.rx += chunk
+        reply, self.rx = self.rx.split(b"\n", 1)
+        return json.loads(reply)
+
+    def status(self):
+        return self.cmd("NETPLAY_STATUS")
+
+    def wait(self, what, pred, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = self.status()
+            if pred(st):
+                return st
+            time.sleep(0.25)
+        raise AssertionError("%s: timed out waiting for %s; last status %s" % (self.name, what, json.dumps(st)))
+
+    def close(self):
+        try:
+            self.cmd("NETPLAY_LOBBY LEAVE")
+        except Exception:
+            pass
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.log.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--emulator", default="./cuzebox")
+    ap.add_argument("--rom", required=True)
+    ap.add_argument("--relay", help="uzenet-relay binary to run on loopback")
+    ap.add_argument("--lobby", help="use this running lobby server (host:port) instead")
+    ap.add_argument("--seconds", type=float, default=5.0, help="how long to play the match")
+    ap.add_argument("--keep", action="store_true", help="keep the work folder")
+    args = ap.parse_args()
+    if not args.relay and not args.lobby:
+        ap.error("give --relay or --lobby")
+
+    work = tempfile.mkdtemp(prefix="cuex-lobby-")
+    relay = None
+    emus = []
+    try:
+        if args.relay:
+            port = free_port(socket.SOCK_DGRAM)
+            relay_log = open(os.path.join(work, "relay.log"), "w")
+            relay = subprocess.Popen([args.relay, "--bind", "127.0.0.1", "--port", str(port), "--state-dir", work],
+                                     stdout=relay_log, stderr=subprocess.STDOUT)
+            lobby = "127.0.0.1:%d" % port
+        else:
+            lobby = args.lobby
+        a = Emu("host", args, work)
+        emus.append(a)
+        b = Emu("guest", args, work)
+        emus.append(b)
+        for e in emus:
+            r = e.cmd("NETPLAY_LOBBY SERVER " + lobby)
+            assert r.get("ok") and r.get("lobby_server") == lobby, r
+        version = r["version"]
+        print("lobby %s, version %s" % (lobby, version))
+
+        assert a.cmd("NETPLAY_LOBBY HOST")["ok"]
+        code = a.wait("room code", lambda s: s["relay_ready"] and s["room_code"])["room_code"]
+        print("host opened match", code)
+
+        listing = b.cmd("NETPLAY_LOBBY LIST")
+        print("guest sees", json.dumps(listing))
+        assert listing["ok"], listing
+        match = [m for m in listing["matches"] if m["code"] == code]
+        assert match, "host's match is not listed for the guest"
+        assert match[0]["version"] == version, match
+
+        assert b.cmd("NETPLAY_LOBBY JOIN " + code)["ok"]
+        for e in emus:
+            st = e.wait("connection", lambda s: s["connected"] and s["compat_ok"])
+            print("%s connected: relay=%s direct=%s peer=%s ping=%s" % (e.name, st["relay_mode"], st["direct_established"],
+                                                                         st["peer_name"], st["ping_ms"]))
+        # The match is in progress, so it leaves the waiting list.
+        assert not [m for m in b.cmd("NETPLAY_LOBBY LIST")["matches"] if m["code"] == code]
+
+        for e in emus:
+            assert e.cmd("NETPLAY_LOBBY READY 1")["ok"]
+        deadline = time.time() + 15
+        while not a.cmd("NETPLAY_LOBBY START")["ok"]:
+            if time.time() > deadline:
+                raise AssertionError("host could not start: %s" % json.dumps(a.status()))
+            time.sleep(0.5)
+        for e in emus:
+            e.wait("session start", lambda s: s["session_started"] and s["runtime"]["active"])
+        start = {e.name: e.status()["runtime"]["frame"] for e in emus}
+        time.sleep(args.seconds)
+        for e in emus:
+            st = e.status()
+            frames = st["runtime"]["frame"] - start[e.name]
+            print("%s played %d frames, ping %s ms, notice '%s'" % (e.name, frames, st["ping_ms"], st["notice"]))
+            assert st["connected"] and st["session_started"], st
+            assert frames > args.seconds * 30, "%s barely advanced" % e.name
+            assert "SYNC" not in st["notice"].upper(), st["notice"]
+        print("PASS")
+        return 0
+    finally:
+        for e in emus:
+            e.close()
+        if relay:
+            relay.terminate()
+            relay.wait()
+        if args.keep:
+            print("work folder", work)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
