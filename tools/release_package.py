@@ -120,7 +120,12 @@ def windows_dependencies(executables,dest,search,objdump):
     system=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32'
     while pending:
         binary=Path(pending.pop())
-        for name in re.findall(r'DLL Name:\s*(\S+)',output([objdump,'-p',binary])):
+        names=re.findall(r'DLL Name:\s*(\S+)',output([objdump,'-p',binary]))
+        # sdl2-compat loads SDL3 at run time; its import table does not name it.
+        if binary.name.lower()=='sdl2.dll':
+            data=binary.read_bytes()
+            if b'SDL3.dll' in data or 'SDL3.dll'.encode('utf-16-le') in data:names.append('SDL3.dll')
+        for name in names:
             key=name.lower()
             if key in seen:continue
             seen.add(key)
