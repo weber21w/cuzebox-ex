@@ -68,6 +68,19 @@ Typical fields include:
 
 Returns the current frame number.
 
+### `MESSAGES [SINCE_SEQ]`
+
+Returns the last 32 system messages, numbered in order, whether or not they
+were shown on screen (`shown` is 0 when messages are off, the verbosity hides
+them, or a menu is open). Pass the reply's `next` back as `SINCE_SEQ` to get
+only newer ones:
+
+```
+{"ok":1,"next":13,"messages":[{"seq":12,"shown":1,"text":"NETPLAY SESSION STARTED"}]}
+```
+
+The web server offers the same as `GET /api/messages?since=N`.
+
 ## ROM control
 
 ### `LOAD_ROM WAIT <path>`

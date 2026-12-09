@@ -381,7 +381,11 @@ static void main_np_hash_compare(auint slot)
 	secs = l->frame / 60U;
 	print_info("Netplay: the players' games differ at frame %u (%08X here, %08X there)\n",
 			(unsigned)l->frame, (unsigned)l->hash, (unsigned)p->hash);
-	main_system_message("NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+	{
+		char msg[64];
+		snprintf(msg, sizeof(msg), "NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+		textgui_log_add_alert(msg);
+	}
 }
 
 /* Sends each fingerprint once its frame's inputs are all known. */
@@ -1631,8 +1635,12 @@ static void main_netplay_sd_notice(void)
 	auint n = cu_vfat_share_hidden(name, sizeof(name));
 	if (n == 0U){ return; }
 	print_info("Netplay: %u SD card file(s) the other player does not have are hidden (%s).\n", (unsigned)n, name);
-	if (n == 1U){ main_system_message("SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
-	else{         main_system_message("%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
+	{
+		char msg[128];
+		if (n == 1U){ snprintf(msg, sizeof(msg), "SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
+		else{         snprintf(msg, sizeof(msg), "%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
+		textgui_log_add_alert(msg);
+	}
 }
 
 static void main_netplay_apply_start_state(void)

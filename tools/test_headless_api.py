@@ -37,6 +37,9 @@ def main():
             assert boot["stream_valid"] and boot["stream"][:3] == [0xEB, 0x3C, 0x90], boot
             assert boot["fs"]["role"] == "BOOT", boot
             assert command("EMU_STATUS")["tv_sync_pll"] == 0
+            messages = command("MESSAGES")
+            assert messages["next"] >= 1 and isinstance(messages["messages"], list), messages
+            assert command("MESSAGES %d" % messages["next"])["messages"] == [], messages
             assert command("EMU_STATUS")["video_dump_omit_messages"] == 1
             command("EMU_SET video_dump_omit_messages 0")
             assert command("EMU_STATUS")["video_dump_omit_messages"] == 0

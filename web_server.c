@@ -473,6 +473,7 @@ static void handle(web_client_t*c)
 	if(strcmp(method,"GET")==0){
 		if(strcmp(uri,"/api/events")==0){start_events(c);return;}
 		if(strcmp(uri,"/api/status")==0){char reply[512];if(api_command("GET_STATE",reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"connected\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;}
+		if(strcmp(uri,"/api/messages")==0){char since[16],cmd[32];static char reply[WEB_API_REPLY_CAP];if(!query_value(query,"since",since,sizeof(since)))since[0]=0;snprintf(cmd,sizeof(cmd),"MESSAGES %lu",strtoul(since,NULL,10));if(api_command(cmd,reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;}
 		if(strcmp(uri,"/api/memory-dump")==0){start_memory_dump(c,query);return;}
 		if(strcmp(uri,"/api/screenshot-download")==0){start_screenshot_download(c,query);return;}
 		a=asset(uri);if(a){http_reply(c,200,a->mime,a->data,a->len);return;}
