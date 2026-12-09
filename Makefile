@@ -268,6 +268,11 @@ rgb30:
 	$(MAKE) TARGET_RGB30=1 all
 rgb30-package:
 	$(MAKE) TARGET_RGB30=1 PORTMASTER_OUT_ZIP=cuzebox-rgb30-portmaster.zip package-portmaster
+# Device and firmware packages: packaging/handheld/PROFILE.
+.PHONY: handheld-package
+PROFILE?=rg40xx-stock
+handheld-package:
+	sh tools/build_handheld.sh "$(PROFILE)"
 rgb30-doctor:
 	$(MAKE) TARGET_RGB30=1 PORTMASTER_DIAG=1 _portmaster-doctor-inner
 

@@ -40,6 +40,17 @@ Important notes:
 - Use **Simple Netplay** first.
 - Use **Manual Online** only when you specifically need direct UDP host/join or want to inspect the transport setup in more detail.
 
+## What is synchronized at match start
+
+When the host starts the match it sends the guest its EEPROM contents, a random
+seed, and its SPI RAM size, resident bootloader and SD timing settings. Both
+sides then reset with cleared RAM. The match starts once the guest has all of it.
+
+The guest plays on the host's EEPROM without writing it to disk, so the guest's
+own save file is unchanged. Files on the virtual SD card are not sent: games that
+read the card should be started from folders with the same files on both sides,
+since even unrelated files change how long a game takes to find its own.
+
 ## Main ways to connect
 
 ### 1. Relay room

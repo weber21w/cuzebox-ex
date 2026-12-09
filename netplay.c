@@ -127,6 +127,7 @@ boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 }
 
 void netplay_disconnect(void){}
+void netplay_resend_inputs(void){}
 void netplay_poll(void){}
 
 boole netplay_send_input(auint frame, auint player, auint buttons)
@@ -391,6 +392,9 @@ typedef struct{
 	char	rom_name[64];
 } netplay_cfg_t;
 
+#define NETPLAY_START_CHUNK	((auint)sizeof(((netplay_pkt_t*)0)->rom_name))
+#define NETPLAY_START_CHUNKS	(NETPLAY_START_STATE_SIZE / NETPLAY_START_CHUNK)
+
 typedef struct{
 	boole	initialized;
 	boole	enabled;
@@ -485,18 +489,33 @@ typedef struct{
 	boole	relay_room_public;
 	char	relay_game_title[NETPLAY_RELAY_GAME_TITLE_LEN + 1U];
 #define NETPLAY_DEVICE_HISTORY_SEND	8U
-	netplay_input_hist_t	local_input_hist[ROLLBACK_MAX_PLAYERS][4U];
+#define NETPLAY_INPUT_HISTORY_KEEP	64U
+	netplay_input_hist_t	local_input_hist[ROLLBACK_MAX_PLAYERS][NETPLAY_INPUT_HISTORY_KEEP];
+	auint	resend_cursor;
+	uint32	resend_ms;
 	auint	local_input_hist_head[ROLLBACK_MAX_PLAYERS];
 	netplay_dev_hist_t	local_dev_hist[NETPLAY_DEVICE_HISTORY_SEND];
 	auint	local_dev_hist_head;
 	auint	last_dev_hist_send_frame;
+	/* Start state: offered by the host, acknowledged by the guest, then started. */
+	uint32	start_id;
+	uint32	start_hash;
+	boole	start_pending;   /* Host: waiting for the guest's acknowledgement */
+	boole	start_confirmed; /* Host: the guest is playing */
+	boole	start_complete;  /* Guest: start_id is loaded */
+	boole	start_refused;   /* Guest: start_id cannot be loaded */
+	uint32	start_begin_ms;
+	uint32	start_send_ms;
+	auint	start_cursor;
+	uint8	start_blob[NETPLAY_START_STATE_SIZE];
+	boole	start_have[NETPLAY_START_CHUNKS];
 	char	chat_lines[NETPLAY_LOBBY_CHAT_LINES][NETPLAY_LOBBY_CHAT_LINE_CHARS];
 	auint	chat_head;
 	auint	chat_count;
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	7U
+#define NETPLAY_VERSION	8U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -518,6 +537,9 @@ typedef struct{
 #define NETPLAY_TYPE_DEVICE_EVENT	18U
 #define NETPLAY_TYPE_DEVICE_EVENT_HISTORY	19U
 
+#define NETPLAY_TYPE_START_STATE	20U
+#define NETPLAY_TYPE_START_ACK	21U
+
 #define NETPLAY_PKT_FLAG_ROM_PRESENT	0x01U
 #define NETPLAY_PKT_FLAG_ROM_SENDABLE	0x02U
 
@@ -536,6 +558,11 @@ typedef struct{
 #define NETPLAY_RELAY_SETUP_TIMEOUT_MS	10000U
 #define NETPLAY_RELAY_PUNCH_RETRY_MS	250U
 #define NETPLAY_INPUT_HISTORY_SEND	4U
+#define NETPLAY_RESEND_MS	10U
+#define NETPLAY_START_RETRY_MS	10U
+#define NETPLAY_START_CHUNKS_PER_SEND	4U
+#define NETPLAY_START_RESEND_MS	100U
+#define NETPLAY_START_TIMEOUT_MS	10000U
 #define NETPLAY_INPUT_HISTORY_MAX	((auint)(sizeof(((netplay_pkt_t*)0)->rom_name) / sizeof(netplay_input_hist_pkt_t)))
 #define NETPLAY_DEVICE_HISTORY_MAX	((auint)(sizeof(((netplay_pkt_t*)0)->rom_name) / sizeof(netplay_dev_hist_pkt_t)))
 #define NETPLAY_UZRL_PEER_INFO_LEGACY_SIZE	28U
@@ -543,6 +570,7 @@ typedef struct{
 static netplay_cfg_t   netplay_cfg = { FALSE, 0U, 0U, 0U, (NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP), 1U, 2U, FALSE, FALSE, 0x00000001UL, NETPLAY_ROM_SYNC_MISMATCH, TRUE, TRUE, 0U, (4U * 1024U * 1024U), 43810U, TRUE, TRUE, "uzenet.us", "", "", { "", "", "", "" } };
 static netplay_state_t netplay_state;
 static void netplay_init_pkt(netplay_pkt_t *pkt, uint8 type);
+static void netplay_send_rom_error(char const *reason);
 static boole netplay_send_raw(netplay_pkt_t const *pkt);
 static boole netplay_send_chat_pkt(char const *text);
 static boole netplay_send_lobby_labels_pkt(void);
@@ -898,12 +926,12 @@ static void netplay_record_local_input(auint player, auint frame, auint buttons)
 	if (player >= ROLLBACK_MAX_PLAYERS){
 		return;
 	}
-	head = netplay_state.local_input_hist_head[player] % NETPLAY_INPUT_HISTORY_SEND;
+	head = netplay_state.local_input_hist_head[player] % NETPLAY_INPUT_HISTORY_KEEP;
 	slot = &(netplay_state.local_input_hist[player][head]);
 	slot->valid = TRUE;
 	slot->frame = (uint32)frame;
 	slot->buttons = (uint32)buttons;
-	netplay_state.local_input_hist_head[player] = (head + 1U) % NETPLAY_INPUT_HISTORY_SEND;
+	netplay_state.local_input_hist_head[player] = (head + 1U) % NETPLAY_INPUT_HISTORY_KEEP;
 }
 
 static void netplay_record_local_device_event(auint frame, rollback_device_event_t const *ev)
@@ -935,8 +963,8 @@ static auint netplay_pack_local_input_history(auint player, auint frame, netplay
 		return 0U;
 	}
 	memset(hist, 0, sizeof(hist));
-	for (n = 0U; n < NETPLAY_INPUT_HISTORY_SEND; n++){
-		auint idx = (netplay_state.local_input_hist_head[player] + NETPLAY_INPUT_HISTORY_SEND - 1U - n) % NETPLAY_INPUT_HISTORY_SEND;
+	for (n = 0U; n < NETPLAY_INPUT_HISTORY_KEEP; n++){
+		auint idx = (netplay_state.local_input_hist_head[player] + NETPLAY_INPUT_HISTORY_KEEP - 1U - n) % NETPLAY_INPUT_HISTORY_KEEP;
 		netplay_input_hist_t const *src = &(netplay_state.local_input_hist[player][idx]);
 		if (!src->valid){
 			continue;
@@ -944,7 +972,7 @@ static auint netplay_pack_local_input_history(auint player, auint frame, netplay
 		if (src->frame >= (uint32)frame){
 			continue;
 		}
-		if (count >= NETPLAY_INPUT_HISTORY_MAX){
+		if (count >= NETPLAY_INPUT_HISTORY_SEND){
 			break;
 		}
 		hist[count].frame = htonl(src->frame);
@@ -2351,12 +2379,105 @@ static boole netplay_send_session_start(void)
 	netplay_pkt_t pkt;
 	netplay_init_pkt(&pkt, NETPLAY_TYPE_SESSION_START);
 	pkt.result = 1U;
-	if (netplay_send_raw(&pkt)){
-		netplay_state.session_started = TRUE;
-		print_message("Netplay: session start granted.\n");
-		return TRUE;
+	pkt.buttons = htonl(netplay_state.start_id);
+	return netplay_send_raw(&pkt);
+}
+
+static uint32 netplay_start_hash(uint8 const *data)
+{
+	uint32 h = 2166136261UL;
+	auint i;
+	for (i = 0U; i < NETPLAY_START_STATE_SIZE; i++){
+		h = (h ^ data[i]) * 16777619UL;
 	}
-	return FALSE;
+	return h;
+}
+
+static void netplay_start_service(uint32 now)
+{
+	netplay_pkt_t pkt;
+	auint n;
+
+	if (netplay_state.mode != NETPLAY_MODE_SERVER){ return; }
+	if (netplay_state.start_pending){
+		if (!netplay_state.lobby_local_ready || !netplay_state.lobby_peer_ready || !netplay_lobby_seat_map_valid()){
+			netplay_state.start_pending = FALSE;
+			netplay_set_error("match start cancelled");
+			return;
+		}
+		if (netplay_ms_delta(now, netplay_state.start_begin_ms) >= NETPLAY_START_TIMEOUT_MS){
+			netplay_state.start_pending = FALSE;
+			netplay_set_error("peer did not accept match start");
+			return;
+		}
+		if (netplay_ms_delta(now, netplay_state.start_send_ms) < NETPLAY_START_RETRY_MS){ return; }
+		netplay_state.start_send_ms = now;
+		for (n = 0U; n < NETPLAY_START_CHUNKS_PER_SEND; n++){
+			netplay_init_pkt(&pkt, NETPLAY_TYPE_START_STATE);
+			pkt.frame = htonl((uint32)netplay_state.start_cursor);
+			pkt.buttons = htonl(netplay_state.start_id);
+			pkt.aux0 = htonl(netplay_state.start_hash);
+			memcpy(pkt.rom_name, &(netplay_state.start_blob[netplay_state.start_cursor * NETPLAY_START_CHUNK]), NETPLAY_START_CHUNK);
+			(void)netplay_send_raw(&pkt);
+			netplay_state.start_cursor = (netplay_state.start_cursor + 1U) % NETPLAY_START_CHUNKS;
+		}
+	}else if (netplay_state.session_started && !netplay_state.start_confirmed){
+		if (netplay_ms_delta(now, netplay_state.start_send_ms) < NETPLAY_START_RESEND_MS){ return; }
+		netplay_state.start_send_ms = now;
+		(void)netplay_send_session_start();
+	}
+}
+
+static void netplay_handle_start_state(netplay_pkt_t const *pkt)
+{
+	uint32 id = ntohl(pkt->buttons);
+	uint32 hash = ntohl(pkt->aux0);
+	uint32 index = ntohl(pkt->frame);
+	char const *reason;
+	auint i;
+
+	if ((netplay_state.mode != NETPLAY_MODE_CLIENT) || netplay_state.session_started ||
+	    (id == 0U) || (index >= NETPLAY_START_CHUNKS)){ return; }
+	if (id != netplay_state.start_id){
+		netplay_state.start_id = id;
+		netplay_state.start_hash = hash;
+		netplay_state.start_complete = FALSE;
+		netplay_state.start_refused = FALSE;
+		memset(netplay_state.start_have, 0, sizeof(netplay_state.start_have));
+	}
+	if (netplay_state.start_refused){ return; }
+	if (!netplay_state.start_complete){
+		memcpy(&(netplay_state.start_blob[index * NETPLAY_START_CHUNK]), pkt->rom_name, NETPLAY_START_CHUNK);
+		netplay_state.start_have[index] = TRUE;
+		for (i = 0U; i < NETPLAY_START_CHUNKS; i++){
+			if (!netplay_state.start_have[i]){ return; }
+		}
+		if (netplay_start_hash(netplay_state.start_blob) != netplay_state.start_hash){
+			memset(netplay_state.start_have, 0, sizeof(netplay_state.start_have));
+			return;
+		}
+		reason = main_netplay_start_state_load(netplay_state.start_blob);
+		if (reason != NULL){
+			netplay_state.start_refused = TRUE;
+			netplay_set_error(reason);
+			netplay_send_rom_error(reason);
+			return;
+		}
+		netplay_state.start_complete = TRUE;
+	}
+	(void)netplay_send_pkt(NETPLAY_TYPE_START_ACK, 0U, 0U, (auint)netplay_state.start_id);
+}
+
+static void netplay_handle_start_ack(netplay_pkt_t const *pkt)
+{
+	if ((netplay_state.mode != NETPLAY_MODE_SERVER) || !netplay_state.start_pending ||
+	    (ntohl(pkt->buttons) != netplay_state.start_id)){ return; }
+	if (!netplay_send_session_start()){ return; } /* Another acknowledgement follows. */
+	netplay_state.start_pending = FALSE;
+	netplay_state.start_confirmed = FALSE;
+	netplay_state.start_send_ms = netplay_now_ms();
+	netplay_state.session_started = TRUE;
+	print_message("Netplay: session start granted.\n");
 }
 
 static boole netplay_peer_matches(struct sockaddr const *from, socklen_t from_len)
@@ -2749,8 +2870,10 @@ static void netplay_handle_rom_ready(netplay_pkt_t const *pkt)
 	}
 }
 
-static void netplay_handle_session_start(void)
+static void netplay_handle_session_start(netplay_pkt_t const *pkt)
 {
+	if ((netplay_state.mode != NETPLAY_MODE_CLIENT) || !netplay_state.start_complete ||
+	    (ntohl(pkt->buttons) != netplay_state.start_id)){ return; }
 	netplay_state.local_ready = TRUE;
 	netplay_state.peer_ready = TRUE;
 	if (!netplay_state.session_started){
@@ -2962,6 +3085,7 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, struct sockaddr const *
 			if ((netplay_state.peer_session != 0U) && (session != netplay_state.peer_session)){
 				break;
 			}
+			netplay_state.start_confirmed = TRUE;
 			frame = (auint)ntohl(pkt->frame);
 			buttons = (auint)ntohl(pkt->buttons);
 			(void)rollback_queue_remote_input(frame, (auint)pkt->player, buttons);
@@ -2980,9 +3104,16 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, struct sockaddr const *
 			netplay_handle_rom_ready(pkt);
 			break;
 		case NETPLAY_TYPE_SESSION_START:
-			netplay_handle_session_start();
+			netplay_handle_session_start(pkt);
+			break;
+		case NETPLAY_TYPE_START_STATE:
+			netplay_handle_start_state(pkt);
+			break;
+		case NETPLAY_TYPE_START_ACK:
+			netplay_handle_start_ack(pkt);
 			break;
 		case NETPLAY_TYPE_ROM_ERROR:
+			netplay_state.start_pending = FALSE;
 			netplay_set_error(pkt->rom_name[0] ? pkt->rom_name : "peer ROM sync error");
 			break;
 		case NETPLAY_TYPE_LOBBY_STATE:
@@ -3253,6 +3384,12 @@ void netplay_reset(void)
 	netplay_state.local_ready = FALSE;
 	netplay_state.peer_ready = FALSE;
 	netplay_state.session_started = FALSE;
+	netplay_state.start_id = 0U;
+	netplay_state.start_pending = FALSE;
+	netplay_state.start_confirmed = FALSE;
+	netplay_state.start_complete = FALSE;
+	netplay_state.start_refused = FALSE;
+	netplay_state.resend_cursor = 0U;
 	netplay_state.rom_request_sent = FALSE;
 	netplay_state.rom_transfer_needed = FALSE;
 	netplay_state.peer_session = 0U;
@@ -3948,6 +4085,7 @@ void netplay_poll(void)
 		(void)netplay_send_caps();
 	}
 	if (netplay_state.hello_acked && netplay_state.peer_valid){
+		netplay_start_service(now);
 		if (((!netplay_state.lobby_labels_sent) || netplay_state.lobby_labels_dirty) && ((netplay_state.last_labels_send_ms == 0U) || (netplay_ms_delta(now, netplay_state.last_labels_send_ms) >= NETPLAY_LABEL_SEND_MS))){
 			(void)netplay_send_lobby_labels_pkt();
 		}
@@ -3980,6 +4118,30 @@ boole netplay_send_input(auint frame, auint player, auint buttons)
 	}
 	netplay_record_local_input(player, frame, buttons);
 	return netplay_send_pkt(NETPLAY_TYPE_INPUT, frame, player, buttons);
+}
+
+void netplay_resend_inputs(void)
+{
+	auint player;
+	auint back;
+
+	if ((!netplay_state.enabled) || (!netplay_state.session_started)){
+		return;
+	}
+	if (netplay_ms_delta(netplay_now_ms(), netplay_state.resend_ms) < NETPLAY_RESEND_MS){
+		return; /* A waiting emulator does not pace its frames. */
+	}
+	netplay_state.resend_ms = netplay_now_ms();
+	/* Each packet also carries the inputs before it, so step over those. */
+	back = (netplay_state.resend_cursor * (NETPLAY_INPUT_HISTORY_SEND + 1U)) % NETPLAY_INPUT_HISTORY_KEEP;
+	netplay_state.resend_cursor++;
+	for (player = 0U; player < ROLLBACK_MAX_PLAYERS; player++){
+		auint idx = (netplay_state.local_input_hist_head[player] + NETPLAY_INPUT_HISTORY_KEEP - 1U - back) % NETPLAY_INPUT_HISTORY_KEEP;
+		netplay_input_hist_t const *slot = &(netplay_state.local_input_hist[player][idx]);
+		if (slot->valid){
+			(void)netplay_send_pkt(NETPLAY_TYPE_INPUT, (auint)slot->frame, player, (auint)slot->buttons);
+		}
+	}
 }
 
 boole netplay_send_device_event(auint frame, rollback_device_event_t const *ev)
@@ -4298,8 +4460,25 @@ boole netplay_lobby_start_match(void)
 		netplay_set_error("seat map invalid");
 		return FALSE;
 	}
+	if (netplay_state.start_pending || netplay_state.session_started){
+		return TRUE;
+	}
 	netplay_state.peer_player_mask = netplay_lobby_peer_mask();
-	return netplay_send_session_start();
+	main_netplay_start_state_save(netplay_state.start_blob);
+	{
+		char const *reason = main_netplay_start_state_load(netplay_state.start_blob);
+		if (reason != NULL){
+			netplay_set_error(reason);
+			return FALSE;
+		}
+	}
+	netplay_state.start_hash = netplay_start_hash(netplay_state.start_blob);
+	do{ netplay_state.start_id = netplay_rand32(); }while (netplay_state.start_id == 0U);
+	netplay_state.start_pending = TRUE;
+	netplay_state.start_cursor = 0U;
+	netplay_state.start_begin_ms = netplay_now_ms();
+	netplay_state.start_send_ms = netplay_state.start_begin_ms - NETPLAY_START_RETRY_MS;
+	return TRUE;
 }
 
 boole netplay_lobby_send_chat(char const *text)

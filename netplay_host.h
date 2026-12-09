@@ -11,6 +11,13 @@ boole main_get_loaded_rom_info(uint32 *crc32, uint32 *size, char *name, auint na
 boole main_get_loaded_rom_image(uint8 **data_out, uint32 *size_out, uint32 *crc32_out, char *name, auint name_cap);
 boole main_load_rom_from_memory(uint8 const *data, uint32 size, char const *name);
 
+/* Machine state that peers must share before frame 0: the host fills it in,
+** both sides load it, and the synchronized reset applies it. Loading returns
+** NULL, or why this side cannot play with that state. */
+#define NETPLAY_START_STATE_SIZE 2112U
+void main_netplay_start_state_save(uint8 *dst);
+char const* main_netplay_start_state_load(uint8 const *src);
+
 #ifdef __cplusplus
 }
 #endif
