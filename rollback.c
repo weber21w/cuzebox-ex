@@ -394,6 +394,14 @@ boole rollback_inputs_final_before(auint frame)
 	return TRUE;
 }
 
+void rollback_force_correction(auint frame)
+{
+	if ((!rollback_state.pending_correction) || (frame < rollback_state.pending_correction_frame)){
+		rollback_state.pending_correction = TRUE;
+		rollback_state.pending_correction_frame = frame;
+	}
+}
+
 boole rollback_has_pending_correction(void)
 {
 	return rollback_state.pending_correction;

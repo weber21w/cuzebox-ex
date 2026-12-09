@@ -63,6 +63,8 @@ boole	rollback_has_pending_correction(void);
 /* Whether every player's input for every frame before this one is known,
 ** and nothing played with a guess still waits to be corrected. */
 boole	rollback_inputs_final_before(auint frame);
+/* Replays from this frame on, as if an input there had been corrected. */
+void	rollback_force_correction(auint frame);
 auint	rollback_get_pending_correction_frame(void);
 void	rollback_clear_pending_correction(void);
 

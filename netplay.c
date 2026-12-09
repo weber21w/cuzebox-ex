@@ -157,6 +157,14 @@ boole netplay_send_state_hash(auint frame, uint32 hash)
 	return FALSE;
 }
 
+void netplay_repair_request(void){}
+
+void netplay_repair_finished(boole ok, auint frame)
+{
+	(void)ok;
+	(void)frame;
+}
+
 boole netplay_send_device_event(auint frame, rollback_device_event_t const *ev)
 {
 	(void)frame;
@@ -533,13 +541,33 @@ typedef struct{
 	boole	start_have[NETPLAY_START_CHUNKS];
 	uint8	start_reply[NETPLAY_START_REPLY_SIZE];
 	netplay_pace_t	pace;
+	/* Desync repair. Host: the state being sent. Guest: the state arriving. */
+	uint8	*repair_tx;
+	auint	repair_tx_size;
+	auint	repair_tx_frame;
+	auint	repair_tx_next;
+	auint	repair_tx_count;
+	uint32	repair_tx_id;
+	uint32	repair_tx_hash;
+	boole	repair_rx_active;
+	boole	repair_rx_waiting;
+	uint32	repair_rx_id;
+	auint	repair_rx_tries;
+	uint32	repair_rx_last_ms;
+	uint8	*repair_rx;
+	auint	repair_rx_size;
+	auint	repair_rx_frame;
+	auint	repair_rx_count;
+	auint	repair_rx_got;
+	uint32	repair_rx_hash;
+	uint8	repair_rx_have[64];
 	char	chat_lines[NETPLAY_LOBBY_CHAT_LINES][NETPLAY_LOBBY_CHAT_LINE_CHARS];
 	auint	chat_head;
 	auint	chat_count;
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	11U
+#define NETPLAY_VERSION	12U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -564,6 +592,9 @@ typedef struct{
 #define NETPLAY_TYPE_START_STATE	20U
 #define NETPLAY_TYPE_START_ACK	21U
 #define NETPLAY_TYPE_STATE_HASH	22U
+#define NETPLAY_TYPE_REPAIR_REQUEST	23U
+#define NETPLAY_TYPE_REPAIR_DONE	24U
+#define NETPLAY_TYPE_REPAIR_FAIL	25U
 
 #define NETPLAY_PKT_FLAG_ROM_PRESENT	0x01U
 #define NETPLAY_PKT_FLAG_ROM_SENDABLE	0x02U
@@ -602,6 +633,7 @@ static boole netplay_send_lobby_labels_pkt(void);
 static boole netplay_send_name_override_pkt(char const *name);
 static boole netplay_send_disconnect_pkt(void);
 static void netplay_drop_connection(char const *reason);
+static void netplay_repair_reset(void);
 static void netplay_record_local_input(auint player, auint frame, auint buttons);
 static void netplay_record_local_device_event(auint frame, rollback_device_event_t const *ev);
 static auint netplay_pack_local_input_history(auint player, auint frame, netplay_pkt_t *pkt);
@@ -2508,6 +2540,7 @@ static void netplay_handle_start_ack(netplay_pkt_t const *pkt)
 	netplay_state.start_send_ms = netplay_now_ms();
 	netplay_state.session_started = TRUE;
 	memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
+	netplay_repair_reset();
 	print_message("Netplay: session start granted.\n");
 }
 
@@ -2911,6 +2944,7 @@ static void netplay_handle_session_start(netplay_pkt_t const *pkt)
 		netplay_state.session_started = TRUE;
 		netplay_state.last_notice[0] = 0;
 		memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
+		netplay_repair_reset();
 		print_message("Netplay: session started.\n");
 	}
 }
@@ -3036,6 +3070,205 @@ static void netplay_handle_pong(netplay_pkt_t const *pkt)
 		uint32 diff = (prev > sample) ? (prev - sample) : (sample - prev);
 		netplay_state.ping_smoothed_ms = ((prev * 3U) + sample) / 4U;
 		netplay_state.ping_jitter_ms = ((netplay_state.ping_jitter_ms * 3U) + diff) / 4U;
+	}
+}
+
+/* ---- Desync repair: the host sends the guest its machine state in 1 KB
+** chunks with their own packet magic, through the relay when there is one. */
+#define NETPLAY_BULK_MAGIC	0x435a424bUL	/* CZBK */
+#define NETPLAY_BULK_DATA	1024U
+#define NETPLAY_REPAIR_MAX	(64U * 8U * NETPLAY_BULK_DATA) /* repair_rx_have bits */
+#define NETPLAY_REPAIR_RETRY_MS	700U
+#define NETPLAY_REPAIR_TRIES	5U
+#define NETPLAY_REPAIR_BURST	16U
+typedef struct{
+	uint32	magic;
+	uint32	session;
+	uint32	repair_id;
+	uint32	frame;
+	uint32	total;
+	uint32	hash;
+	uint16	index;
+	uint16	count;
+} netplay_bulk_hdr_t;
+
+static uint32 netplay_repair_hash(uint8 const *p, auint n)
+{
+	uint32 h = 2166136261UL;
+	while (n != 0U){ h = (h ^ (*p++)) * 16777619UL; n--; }
+	return h;
+}
+
+static void netplay_repair_reset(void)
+{
+	free(netplay_state.repair_tx);
+	free(netplay_state.repair_rx);
+	netplay_state.repair_tx = NULL;
+	netplay_state.repair_rx = NULL;
+	netplay_state.repair_tx_next = 0U;
+	netplay_state.repair_tx_count = 0U;
+	netplay_state.repair_rx_active = FALSE;
+	netplay_state.repair_rx_waiting = FALSE;
+	netplay_state.repair_rx_tries = 0U;
+}
+
+static boole netplay_send_bytes(void const *data, auint size)
+{
+	int sent;
+	if ((!netplay_state.enabled) || (!netplay_state.peer_valid)){ return FALSE; }
+	if (netplay_state.relay_mode && (!netplay_state.relay_direct_established)){
+		return netplay_send_relay_control(UZRLT_RELAY_DATA, 0U, data, size);
+	}
+	sent = (int)sendto(netplay_state.sock, (char const*)data, (int)size, 0,
+		(struct sockaddr*)&(netplay_state.peer_addr), netplay_state.peer_addr_len);
+	return (sent == (int)size);
+}
+
+static void netplay_repair_send_request(void)
+{
+	free(netplay_state.repair_rx);
+	netplay_state.repair_rx = NULL;
+	netplay_state.repair_rx_id++;
+	netplay_state.repair_rx_tries++;
+	netplay_state.repair_rx_last_ms = netplay_now_ms();
+	(void)netplay_send_pkt(NETPLAY_TYPE_REPAIR_REQUEST, 0U, 0U, (auint)netplay_state.repair_rx_id);
+}
+
+void netplay_repair_request(void)
+{
+	if ((netplay_state.mode != NETPLAY_MODE_CLIENT) || (!netplay_state.session_started) || netplay_state.repair_rx_active){
+		return;
+	}
+	netplay_state.repair_rx_active = TRUE;
+	netplay_state.repair_rx_waiting = FALSE;
+	netplay_state.repair_rx_tries = 0U;
+	netplay_repair_send_request();
+}
+
+void netplay_repair_finished(boole ok, auint frame)
+{
+	if (!netplay_state.repair_rx_active){ return; }
+	free(netplay_state.repair_rx);
+	netplay_state.repair_rx = NULL;
+	netplay_state.repair_rx_active = FALSE;
+	netplay_state.repair_rx_waiting = FALSE;
+	(void)netplay_send_pkt(ok ? NETPLAY_TYPE_REPAIR_DONE : NETPLAY_TYPE_REPAIR_FAIL, frame, 0U, 0U);
+}
+
+static void netplay_repair_give_up(void)
+{
+	netplay_repair_finished(FALSE, 0U);
+	main_netplay_repair_event(NETPLAY_REPAIR_EVENT_FAILED, 0U);
+}
+
+/* Host: a guest asks for the state. */
+static void netplay_repair_handle_request(netplay_pkt_t const *pkt)
+{
+	uint8 *data = NULL;
+	auint size = 0U;
+	auint frame = 0U;
+	if ((netplay_state.mode != NETPLAY_MODE_SERVER) || (!netplay_state.session_started)){ return; }
+	if (!main_netplay_repair_build(&data, &size, &frame)){ return; } /* The guest asks again */
+	if ((size == 0U) || (size > NETPLAY_REPAIR_MAX)){ free(data); return; }
+	free(netplay_state.repair_tx);
+	netplay_state.repair_tx = data;
+	netplay_state.repair_tx_size = size;
+	netplay_state.repair_tx_frame = frame;
+	netplay_state.repair_tx_id = ntohl(pkt->buttons);
+	netplay_state.repair_tx_hash = netplay_repair_hash(data, size);
+	netplay_state.repair_tx_count = (size + NETPLAY_BULK_DATA - 1U) / NETPLAY_BULK_DATA;
+	netplay_state.repair_tx_next = 0U;
+}
+
+/* Host: sends a few chunks each poll, so a large state does not flood the link. */
+static void netplay_repair_send_chunks(void)
+{
+	uint8 buf[sizeof(netplay_bulk_hdr_t) + NETPLAY_BULK_DATA];
+	auint sent = 0U;
+	while ((netplay_state.repair_tx != NULL) && (netplay_state.repair_tx_next < netplay_state.repair_tx_count) &&
+	       (sent < NETPLAY_REPAIR_BURST)){
+		netplay_bulk_hdr_t hdr;
+		auint i = netplay_state.repair_tx_next;
+		auint off = i * NETPLAY_BULK_DATA;
+		auint len = netplay_state.repair_tx_size - off;
+		if (len > NETPLAY_BULK_DATA){ len = NETPLAY_BULK_DATA; }
+		hdr.magic = htonl(NETPLAY_BULK_MAGIC);
+		hdr.session = htonl(netplay_state.local_session);
+		hdr.repair_id = htonl(netplay_state.repair_tx_id);
+		hdr.frame = htonl((uint32)netplay_state.repair_tx_frame);
+		hdr.total = htonl((uint32)netplay_state.repair_tx_size);
+		hdr.hash = htonl(netplay_state.repair_tx_hash);
+		hdr.index = htons((uint16)i);
+		hdr.count = htons((uint16)netplay_state.repair_tx_count);
+		memcpy(buf, &hdr, sizeof(hdr));
+		memcpy(buf + sizeof(hdr), netplay_state.repair_tx + off, len);
+		(void)netplay_send_bytes(buf, (auint)sizeof(hdr) + len);
+		netplay_state.repair_tx_next++;
+		sent++;
+	}
+}
+
+/* Guest: a chunk of the host's state. */
+static void netplay_repair_handle_chunk(uint8 const *buf, auint len)
+{
+	netplay_bulk_hdr_t hdr;
+	auint total, count, index, off, n;
+	if (len < sizeof(hdr)){ return; }
+	memcpy(&hdr, buf, sizeof(hdr));
+	if ((!netplay_state.repair_rx_active) || netplay_state.repair_rx_waiting ||
+	    (ntohl(hdr.repair_id) != netplay_state.repair_rx_id) ||
+	    ((netplay_state.peer_session != 0U) && (ntohl(hdr.session) != netplay_state.peer_session))){
+		return;
+	}
+	total = (auint)ntohl(hdr.total);
+	count = (auint)ntohs(hdr.count);
+	index = (auint)ntohs(hdr.index);
+	if ((total == 0U) || (total > NETPLAY_REPAIR_MAX) || (count != ((total + NETPLAY_BULK_DATA - 1U) / NETPLAY_BULK_DATA)) || (index >= count)){
+		return;
+	}
+	if (netplay_state.repair_rx == NULL){
+		netplay_state.repair_rx = (uint8*)malloc(total);
+		if (netplay_state.repair_rx == NULL){ return; }
+		netplay_state.repair_rx_size = total;
+		netplay_state.repair_rx_count = count;
+		netplay_state.repair_rx_frame = (auint)ntohl(hdr.frame);
+		netplay_state.repair_rx_hash = ntohl(hdr.hash);
+		netplay_state.repair_rx_got = 0U;
+		memset(netplay_state.repair_rx_have, 0, sizeof(netplay_state.repair_rx_have));
+	}
+	if ((total != netplay_state.repair_rx_size) || (count != netplay_state.repair_rx_count)){ return; }
+	if ((netplay_state.repair_rx_have[index >> 3] & (1U << (index & 7U))) != 0U){ return; }
+	off = index * NETPLAY_BULK_DATA;
+	n = total - off;
+	if (n > NETPLAY_BULK_DATA){ n = NETPLAY_BULK_DATA; }
+	if (len != (auint)sizeof(hdr) + n){ return; }
+	memcpy(netplay_state.repair_rx + off, buf + sizeof(hdr), n);
+	netplay_state.repair_rx_have[index >> 3] |= (uint8)(1U << (index & 7U));
+	netplay_state.repair_rx_got++;
+	netplay_state.repair_rx_last_ms = netplay_now_ms();
+	if (netplay_state.repair_rx_got != count){ return; }
+	if (netplay_repair_hash(netplay_state.repair_rx, total) != netplay_state.repair_rx_hash){
+		netplay_repair_send_request();
+		return;
+	}
+	switch (main_netplay_repair_apply(netplay_state.repair_rx_frame, netplay_state.repair_rx, total)){
+		case 0U: netplay_state.repair_rx_waiting = TRUE; break; /* main finishes it */
+		case 1U:
+			if (netplay_state.repair_rx_tries >= NETPLAY_REPAIR_TRIES){ netplay_repair_give_up(); }
+			else{ netplay_repair_send_request(); }
+			break;
+		default: netplay_repair_give_up(); break;
+	}
+}
+
+/* Guest: asks again when the state does not arrive. Host: keeps sending. */
+static void netplay_repair_service(uint32 now)
+{
+	netplay_repair_send_chunks();
+	if (netplay_state.repair_rx_active && (!netplay_state.repair_rx_waiting) &&
+	    (netplay_ms_delta(now, netplay_state.repair_rx_last_ms) >= NETPLAY_REPAIR_RETRY_MS)){
+		if (netplay_state.repair_rx_tries >= NETPLAY_REPAIR_TRIES){ netplay_repair_give_up(); }
+		else{ netplay_repair_send_request(); }
 	}
 }
 
@@ -3182,6 +3415,18 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct socka
 			break;
 		case NETPLAY_TYPE_START_ACK:
 			netplay_handle_start_ack(pkt);
+			break;
+		case NETPLAY_TYPE_REPAIR_REQUEST:
+			netplay_repair_handle_request(pkt);
+			break;
+		case NETPLAY_TYPE_REPAIR_DONE:
+		case NETPLAY_TYPE_REPAIR_FAIL:
+			if ((netplay_state.mode == NETPLAY_MODE_SERVER) && netplay_state.session_started){
+				free(netplay_state.repair_tx);
+				netplay_state.repair_tx = NULL;
+				main_netplay_repair_event((pkt->type == NETPLAY_TYPE_REPAIR_DONE) ? NETPLAY_REPAIR_EVENT_DONE : NETPLAY_REPAIR_EVENT_FAILED,
+						(auint)ntohl(pkt->frame));
+			}
 			break;
 		case NETPLAY_TYPE_STATE_HASH:
 			if ((!netplay_state.session_started) ||
@@ -3384,7 +3629,9 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 			}
 			break;
 		case UZRLT_RELAY_FROM_PEER:
-			if (plen >= NETPLAY_PKT_HEAD){
+			if ((plen >= sizeof(netplay_bulk_hdr_t)) && (ntohl(((netplay_bulk_hdr_t const*)payload)->magic) == NETPLAY_BULK_MAGIC)){
+				netplay_repair_handle_chunk(payload, (auint)plen);
+			}else if (plen >= NETPLAY_PKT_HEAD){
 				netplay_handle_pkt((netplay_pkt_t const*)payload, (auint)plen, from, from_len, TRUE);
 			}
 			break;
@@ -3462,6 +3709,7 @@ void netplay_reset(void)
 	netplay_state.local_ready = FALSE;
 	netplay_state.peer_ready = FALSE;
 	netplay_state.session_started = FALSE;
+	netplay_repair_reset();
 	netplay_state.start_id = 0U;
 	netplay_state.start_pending = FALSE;
 	netplay_state.start_confirmed = FALSE;
@@ -4097,12 +4345,19 @@ void netplay_poll(void)
 		}
 		if ((got >= (int)sizeof(uzrl_header_t)) && (ntohl(((uzrl_header_t const*)buf)->magic_be) == UZRL_MAGIC_U32)){
 			netplay_handle_relay_packet(buf, (auint)got, (struct sockaddr const*)&from, from_len);
+		}else if ((got >= (int)sizeof(netplay_bulk_hdr_t)) && (ntohl(((netplay_bulk_hdr_t const*)buf)->magic) == NETPLAY_BULK_MAGIC)){
+			if ((!netplay_state.peer_valid) || netplay_peer_matches((struct sockaddr const*)&from, from_len)){
+				netplay_repair_handle_chunk(buf, (auint)got);
+			}
 		}else if (got >= (int)NETPLAY_PKT_HEAD){
 			netplay_handle_pkt((netplay_pkt_t const*)buf, (auint)got, (struct sockaddr const*)&from, from_len, FALSE);
 		}
 	}
 
 	now = netplay_now_ms();
+	if (netplay_state.session_started){
+		netplay_repair_service(now);
+	}
 	if (netplay_state.relay_mode){
 		if ((netplay_state.relay_pending_req_type != 0U) && (!netplay_state.relay_room_ready)){
 			if ((netplay_state.relay_last_req_send_ms == 0U) || (netplay_ms_delta(now, netplay_state.relay_last_req_send_ms) >= NETPLAY_RELAY_REQ_RETRY_MS)){

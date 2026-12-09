@@ -853,5 +853,100 @@ boole savestate_checkpoint_restore_at_or_before(auint frame, auint *loaded_frame
 	return TRUE;
 }
 
+#define SAVESTATE_SYNC_MAGIC 0x435a5359UL /* CZSY */
+#define SAVESTATE_SYNC_HDR   24U
+#define SAVESTATE_SYNC_CROM  65536U
+
+typedef struct{
+	auint cpu, cpu_size, spir, spir_size, spisd, spisd_size, tail, tail_size;
+} savestate_sync_parts_t;
+
+/* Where the shared parts are in a full checkpoint image. */
+static boole savestate_sync_parts(savestate_blob_t const *blob, savestate_sync_parts_t *p)
+{
+	savestate_hdr_t hdr;
+	auint pos;
+	if ((blob->data == NULL) || (blob->size < sizeof(hdr))){ return FALSE; }
+	memcpy(&hdr, blob->data, sizeof(hdr));
+	if ((hdr.magic != SAVESTATE_MAGIC) || (hdr.cpu_size <= SAVESTATE_SYNC_CROM)){ return FALSE; }
+	pos = (auint)sizeof(hdr);
+	p->cpu = pos + SAVESTATE_SYNC_CROM;
+	p->cpu_size = hdr.cpu_size - SAVESTATE_SYNC_CROM;
+	pos += hdr.cpu_size;
+	p->spir = pos;
+	p->spir_size = hdr.spir_meta_size + hdr.spir_ram_size;
+	pos += p->spir_size;
+	p->spisd = pos;
+	p->spisd_size = hdr.spisd_size;
+	pos += hdr.spisd_size + hdr.vfat_size + hdr.esp_size;
+	if (pos > blob->size){ return FALSE; }
+	p->tail = pos;
+	p->tail_size = blob->size - pos;
+	return TRUE;
+}
+
+static savestate_checkpoint_t* savestate_checkpoint_find(auint frame)
+{
+	savestate_checkpoint_t *cp = &(savestate_state.checkpoints[frame % SAVESTATE_DEFAULT_CHECKPOINTS]);
+	return (cp->valid && (cp->frame == frame)) ? cp : NULL;
+}
+
+static void savestate_put32(uint8 *p, auint v)
+{
+	p[0] = (uint8)v; p[1] = (uint8)(v >> 8); p[2] = (uint8)(v >> 16); p[3] = (uint8)(v >> 24);
+}
+
+static auint savestate_get32(uint8 const *p)
+{
+	return (auint)p[0] | ((auint)p[1] << 8) | ((auint)p[2] << 16) | ((auint)p[3] << 24);
+}
+
+boole savestate_checkpoint_sync_extract(auint frame, uint8 **data, auint *size)
+{
+	savestate_checkpoint_t const *cp = savestate_checkpoint_find(frame);
+	savestate_sync_parts_t p;
+	uint8 *d;
+	auint n;
+	if ((cp == NULL) || (data == NULL) || (size == NULL) || (!savestate_sync_parts(&(cp->blob), &p))){ return FALSE; }
+	n = SAVESTATE_SYNC_HDR + p.cpu_size + p.spir_size + p.spisd_size + p.tail_size;
+	d = (uint8*)malloc(n);
+	if (d == NULL){ return FALSE; }
+	savestate_put32(d +  0U, SAVESTATE_SYNC_MAGIC);
+	savestate_put32(d +  4U, p.cpu_size);
+	savestate_put32(d +  8U, p.spir_size);
+	savestate_put32(d + 12U, p.spisd_size);
+	savestate_put32(d + 16U, p.tail_size);
+	savestate_put32(d + 20U, 0U);
+	n = SAVESTATE_SYNC_HDR;
+	memcpy(d + n, cp->blob.data + p.cpu, p.cpu_size);     n += p.cpu_size;
+	memcpy(d + n, cp->blob.data + p.spir, p.spir_size);   n += p.spir_size;
+	memcpy(d + n, cp->blob.data + p.spisd, p.spisd_size); n += p.spisd_size;
+	memcpy(d + n, cp->blob.data + p.tail, p.tail_size);   n += p.tail_size;
+	*data = d;
+	*size = n;
+	return TRUE;
+}
+
+auint savestate_checkpoint_sync_patch(auint frame, uint8 const *data, auint size)
+{
+	savestate_checkpoint_t *cp = savestate_checkpoint_find(frame);
+	savestate_sync_parts_t p;
+	auint n;
+	if (cp == NULL){ return 1U; }
+	if ((data == NULL) || (size < SAVESTATE_SYNC_HDR) || (!savestate_sync_parts(&(cp->blob), &p)) ||
+	    (savestate_get32(data) != SAVESTATE_SYNC_MAGIC) ||
+	    (savestate_get32(data + 4U) != p.cpu_size) || (savestate_get32(data + 8U) != p.spir_size) ||
+	    (savestate_get32(data + 12U) != p.spisd_size) || (savestate_get32(data + 16U) != p.tail_size) ||
+	    (size != (SAVESTATE_SYNC_HDR + p.cpu_size + p.spir_size + p.spisd_size + p.tail_size))){
+		return 2U;
+	}
+	n = SAVESTATE_SYNC_HDR;
+	memcpy(cp->blob.data + p.cpu, data + n, p.cpu_size);     n += p.cpu_size;
+	memcpy(cp->blob.data + p.spir, data + n, p.spir_size);   n += p.spir_size;
+	memcpy(cp->blob.data + p.spisd, data + n, p.spisd_size); n += p.spisd_size;
+	memcpy(cp->blob.data + p.tail, data + n, p.tail_size);
+	return 0U;
+}
+
 boole savestate_restore_from_mem(savestate_blob_t const *blob) { return savestate_restore_impl(blob,FALSE); }
 boole savestate_restore_replay_from_mem(savestate_blob_t const *blob) { return savestate_restore_impl(blob,TRUE); }

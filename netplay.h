@@ -218,6 +218,10 @@ void	netplay_poll(void);
 
 boole	netplay_send_input(auint frame, auint player, auint buttons);
 boole	netplay_send_state_hash(auint frame, uint32 hash);
+/* Desync repair: the guest asks the host for its machine state. */
+void	netplay_repair_request(void);
+/* The guest applied the host's state (ok) or gave up; frame is its current one. */
+void	netplay_repair_finished(boole ok, auint frame);
 /* While waiting for the peer: repeats older inputs it may have missed. */
 void	netplay_resend_inputs(void);
 /* Once for each frame: milliseconds to slow down by to stay with the peer. */
