@@ -317,6 +317,16 @@ static main_np_hash_t main_np_hash_local[MAIN_NP_HASH_SLOTS];
 static main_np_hash_t main_np_hash_peer[MAIN_NP_HASH_SLOTS];
 static boole          main_np_desync_reported = FALSE;
 
+/* Desync repair: the guest replaces its machine state at a frame with the
+** host's and replays from there. A match tries it at most this often. */
+#define MAIN_NP_REPAIR_MAX 3U
+static auint          main_np_repairs = 0U;
+static boole          main_np_repair_pending = FALSE;
+static auint          main_np_repair_frame = 0U;
+static uint8         *main_np_repair_data = NULL;
+static auint          main_np_repair_size = 0U;
+static auint          main_np_hash_ignore_before = 0U; /* Host: the guest's hashes before its repair */
+
 static uint32 main_np_hash_bytes(uint32 h, uint8 const *p, auint n)
 {
 	while (n != 0U){
@@ -332,6 +342,11 @@ static void main_np_hash_reset(void)
 	memset(main_np_hash_local, 0, sizeof(main_np_hash_local));
 	memset(main_np_hash_peer, 0, sizeof(main_np_hash_peer));
 	main_np_desync_reported = FALSE;
+	main_np_repairs = 0U;
+	main_np_repair_pending = FALSE;
+	free(main_np_repair_data);
+	main_np_repair_data = NULL;
+	main_np_hash_ignore_before = 0U;
 }
 
 /* Fingerprints the machine at the start of this frame, every second. */
@@ -378,12 +393,17 @@ static void main_np_hash_compare(auint slot)
 
 	if ((!l->valid) || (!l->final) || (!p->valid) || (l->frame != p->frame)){ return; }
 	p->valid = FALSE;
-	if ((l->hash == p->hash) || main_np_desync_reported){ return; }
+	if ((l->hash == p->hash) || main_np_desync_reported || (l->frame < main_np_hash_ignore_before)){ return; }
 	main_np_desync_reported = TRUE;
 	secs = l->frame / 60U;
 	print_info("Netplay: the players' games differ at frame %u (%08X here, %08X there)\n",
 			(unsigned)l->frame, (unsigned)l->hash, (unsigned)p->hash);
-	main_system_alert("NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+	if (main_np_repairs < MAIN_NP_REPAIR_MAX){
+		main_system_alert("NETPLAY OUT OF SYNC AT %u:%02u, REPAIRING", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+		netplay_repair_request(); /* The guest asks; the host answers */
+	}else{
+		main_system_alert("NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+	}
 }
 
 /* Sends each fingerprint once its frame's inputs are all known. */
@@ -397,6 +417,90 @@ static void main_np_hash_send_final(void)
 			(void)netplay_send_state_hash(e->frame, e->hash);
 			main_np_hash_compare(i);
 		}
+	}
+}
+
+/* After a repair, hashes from the old state no longer mean anything. */
+static void main_np_hash_forget_all(void)
+{
+	memset(main_np_hash_local, 0, sizeof(main_np_hash_local));
+	memset(main_np_hash_peer, 0, sizeof(main_np_hash_peer));
+	main_np_desync_reported = FALSE;
+}
+
+/* Guest: the host's state is in the checkpoint for this frame. */
+static void main_np_repair_done(auint frame)
+{
+	main_np_repairs++;
+	main_np_repair_pending = FALSE;
+	free(main_np_repair_data);
+	main_np_repair_data = NULL;
+	main_np_hash_forget_all();
+	print_info("Netplay: repaired from the host's state at frame %u\n", (unsigned)frame);
+	main_system_alert("NETPLAY REPAIRED");
+	netplay_repair_finished(TRUE, main_np_frame);
+}
+
+static void main_np_repair_failed(void)
+{
+	main_np_repair_pending = FALSE;
+	free(main_np_repair_data);
+	main_np_repair_data = NULL;
+	main_system_alert("NETPLAY REPAIR FAILED, RESTART THE MATCH");
+	netplay_repair_finished(FALSE, main_np_frame);
+}
+
+boole main_netplay_repair_build(uint8 **data, auint *size, auint *frame)
+{
+	auint back;
+	if (!main_np_session_active){ return FALSE; }
+	/* The newest checkpoint whose inputs are all known on this side. */
+	for (back = 0U; (back < SAVESTATE_DEFAULT_CHECKPOINTS) && (back <= main_np_frame); back++){
+		auint f = main_np_frame - back;
+		if (rollback_inputs_final_before(f) && savestate_checkpoint_sync_extract(f, data, size)){
+			*frame = f;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+auint main_netplay_repair_apply(auint frame, uint8 const *data, auint size)
+{
+	auint r;
+	if (!main_np_session_active){ return 2U; }
+	if (frame >= main_np_frame){
+		/* Not played yet here: apply it when this side gets there. */
+		free(main_np_repair_data);
+		main_np_repair_data = (uint8*)malloc(size);
+		if (main_np_repair_data == NULL){ return 2U; }
+		memcpy(main_np_repair_data, data, size);
+		main_np_repair_size = size;
+		main_np_repair_frame = frame;
+		main_np_repair_pending = TRUE;
+		return 0U;
+	}
+	/* A correction before that frame would replay over the repaired state. */
+	if (rollback_has_pending_correction() && (rollback_get_pending_correction_frame() < frame)){ return 1U; }
+	r = savestate_checkpoint_sync_patch(frame, data, size);
+	if (r == 1U){ return 1U; }
+	if (r != 0U){ main_np_repair_failed(); return 0U; }
+	rollback_force_correction(frame);
+	main_np_repair_done(frame);
+	return 0U;
+}
+
+void main_netplay_repair_event(auint event, auint frame)
+{
+	if (event == NETPLAY_REPAIR_EVENT_DONE){
+		/* Host: the guest replays from the repair; its earlier hashes were of the old state. */
+		main_np_repairs++;
+		main_np_hash_forget_all();
+		main_np_hash_ignore_before = frame;
+		main_system_alert("NETPLAY REPAIRED");
+	}else if (main_np_repair_pending || (event == NETPLAY_REPAIR_EVENT_FAILED)){
+		main_np_repair_pending = FALSE;
+		main_system_alert("NETPLAY REPAIR FAILED, RESTART THE MATCH");
 	}
 }
 
@@ -1977,6 +2081,16 @@ static boole main_netplay_prepare_live_frame(void)
 	}
 
 	savestate_checkpoint_capture(main_np_frame);
+	if (main_np_repair_pending && (main_np_repair_frame <= main_np_frame)){
+		auint loaded;
+		if ((savestate_checkpoint_sync_patch(main_np_repair_frame, main_np_repair_data, main_np_repair_size) == 0U) &&
+		    ((main_np_repair_frame < main_np_frame) || savestate_checkpoint_restore_at_or_before(main_np_frame, &loaded))){
+			if (main_np_repair_frame < main_np_frame){ rollback_force_correction(main_np_repair_frame); }
+			main_np_repair_done(main_np_repair_frame);
+		}else{
+			main_np_repair_failed();
+		}
+	}
 	main_np_hash_capture(main_np_frame);
 	main_np_hash_send_final();
 	main_netplay_apply_frame_inputs(main_np_frame);

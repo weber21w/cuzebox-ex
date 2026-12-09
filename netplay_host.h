@@ -22,6 +22,15 @@ char const* main_netplay_start_state_load(uint8 const *src, boole is_host, uint8
 void main_netplay_start_state_reply(uint8 const *reply);
 /* The other player's fingerprint of the machine at the start of a frame. */
 void main_netplay_peer_state_hash(auint frame, uint32 hash);
+/* Desync repair. Host: the shared machine state at a frame whose inputs are
+** all known (data is malloc'ed). Guest: apply the host's state for that frame;
+** returns 0 when applied or waiting for that frame, 1 to ask again later, 2 to
+** give up. Events: the guest repaired at that frame, or repair failed. */
+boole main_netplay_repair_build(uint8 **data, auint *size, auint *frame);
+auint main_netplay_repair_apply(auint frame, uint8 const *data, auint size);
+#define NETPLAY_REPAIR_EVENT_DONE   1U
+#define NETPLAY_REPAIR_EVENT_FAILED 2U
+void main_netplay_repair_event(auint event, auint frame);
 
 #ifdef __cplusplus
 }

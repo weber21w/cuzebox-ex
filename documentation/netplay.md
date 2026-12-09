@@ -58,7 +58,14 @@ ends are compared.
 
 During a match the players check once a second that their games are still the
 same. If they ever differ, both are told "NETPLAY OUT OF SYNC" and about when it
-happened; restart the match to play the same game again.
+happened, and the match repairs itself: the joining player asks the host for its
+machine state at a recent frame whose inputs both sides know, loads it in place of
+its own and replays the frames since, the same way a late input is corrected.
+Both are then told "NETPLAY REPAIRED". The state sent is the CPU registers, RAM,
+EEPROM, SPI RAM and devices (about 7 KB for most games, more with SPI RAM), not the
+game ROM, which both already have, nor the SD card, which each machine keeps.
+A match repairs at most three times; after that, or if the state cannot be sent,
+both are told to restart the match.
 
 ## Main ways to connect
 
