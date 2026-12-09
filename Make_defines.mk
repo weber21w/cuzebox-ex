@@ -445,6 +445,17 @@ CHCONV?=chconv
 BINCONV?=binconv
 CC=$(CCOMP)
 CFLAGS+= -DVER_DATE=$(VER_DATE)
+# The build's version name. Netplay only joins players whose names match.
+# Release builds pass the release name; others take it from git.
+ifeq ($(VER_NAME),)
+ifneq ($(TSYS),windows_mingw)
+VER_NAME:=$(shell git describe --tags --always --dirty 2>/dev/null)
+endif
+endif
+ifeq ($(VER_NAME),)
+VER_NAME:=unknown
+endif
+CFLAGS+= -DVER_NAME="\"$(VER_NAME)\""
 ifneq ($(PATH_GAMECONTROLLERDB),)
 CFLAGS+= -DPATH_GAMECONTROLLERDB="\"$(PATH_GAMECONTROLLERDB)\""
 endif

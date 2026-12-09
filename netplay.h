@@ -4,6 +4,13 @@
 #include "types.h"
 #include "rollback.h"
 
+#ifndef VER_NAME
+#define VER_NAME "unknown"
+#endif
+
+/* Identifies this build's version name; players must have the same one. */
+uint32	netplay_build_id(void);
+
 #ifdef __cplusplus
 extern "C" {
 #endif

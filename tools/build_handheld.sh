@@ -14,14 +14,16 @@ case "$(gcc -dumpmachine 2>/dev/null || true)" in
     : "${PKG_CONFIG_LIBDIR:=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig}"; : "${PKG_CONFIG_SYSROOT_DIR:=/}"
     export PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR ;;
 esac
-# Netplay refuses peers with another VER_DATE: use the same as the other packages.
 : "${VER_DATE:=0x$(git show -s --format=%cd --date=format:%Y%m%d HEAD)}"
+# Netplay only joins players whose version names match: a release gets its name.
+[ -n "${2:-}" ] && : "${VER_NAME:=$2}"
+: "${VER_NAME:=}"
 
 OBJ=_obj_/handheld-$PROFILE
 build() { # name, C flags, make flags
  name=$1 cflags=$2; shift 2
  make -j "${JOBS:-4}" TARGET_RGB30=1 CROSS_COMPILE="$CROSS_COMPILE" OBD="$OBJ/$name" OUT="$OBJ/$name/cuzebox" \
-  VER_DATE="$VER_DATE" EXTRA_CFLAGS="$PROFILE_CFLAGS $cflags" $PROFILE_FLAGS "$@"
+  VER_DATE="$VER_DATE" VER_NAME="$VER_NAME" EXTRA_CFLAGS="$PROFILE_CFLAGS $cflags" $PROFILE_FLAGS "$@"
  "${CROSS_COMPILE}strip" "$OBJ/$name/cuzebox"
  if "${CROSS_COMPILE}readelf" --dyn-syms -W "$OBJ/$name/cuzebox" | grep -E "$PROFILE_SDL_FORBIDDEN"; then
   echo "uses SDL functions the firmware lacks" >&2; exit 1
@@ -45,4 +47,4 @@ chmod 755 "$STAGE/CUzeboxEX.sh" "$APP/cuzebox" "$APP/cuzebox-api"; sh -n "$STAGE
 NAME=CUEX-$VERSION-$PROFILE
 rm -f "dist/$NAME.zip"; (cd "$STAGE" && zip -qr - CUzeboxEX.sh CUzeboxEX) > "dist/$NAME.zip"
 (cd dist && sha256sum "$NAME.zip" > "$NAME-SHA256SUMS.txt")
-echo "dist/$NAME.zip (VER_DATE $VER_DATE)"
+echo "dist/$NAME.zip (VER_NAME ${VER_NAME:-from git})"

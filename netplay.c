@@ -5,6 +5,16 @@
 #include "netplay_pace.h"
 #include "mainui.h"
 
+uint32 netplay_build_id(void)
+{
+	char const *s = VER_NAME;
+	uint32 h = 2166136261UL;
+	while (*s != 0){
+		h = (h ^ (uint8)(*s++)) * 16777619UL;
+	}
+	return h;
+}
+
 #if !defined(ENABLE_NETPLAY)
 
 #include <string.h>
@@ -309,8 +319,14 @@ static char const* netplay_inet_ntop_compat(int af, void const *src, char *dst, 
 #define netplay_inet_ntop_compat inet_ntop
 #endif
 
+/* The version fields come first, so a different version can still be named. */
 typedef struct{
 	uint32	magic;
+	uint8	version;
+	uint8	type;
+	uint8	player;
+	uint8	flags;
+	char	build_name[32];
 	uint32	session;
 	uint32	frame;
 	uint32	buttons;
@@ -322,15 +338,12 @@ typedef struct{
 	uint32	aux0;
 	uint16	max_players;
 	uint16	aux1;
-	uint8	version;
-	uint8	type;
-	uint8	player;
-	uint8	flags;
 	uint8	sync_mode;
 	uint8	result;
 	uint16	transfer_port;
 	char	rom_name[64];
 } netplay_pkt_t;
+#define NETPLAY_PKT_HEAD	(4U + 4U + 32U)
 
 typedef struct{
 	uint32	frame;
@@ -519,7 +532,7 @@ typedef struct{
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	9U
+#define NETPLAY_VERSION	10U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -2087,10 +2100,6 @@ static boole netplay_check_compat(netplay_pkt_t const *pkt)
 	uint32 local_mask;
 	uint32 active_mask;
 
-	if ((netplay_cfg.build_id != 0U) && (build_id != 0U) && (build_id != netplay_cfg.build_id)){
-		netplay_set_incompat("build ID mismatch");
-		return FALSE;
-	}
 	if (feature_flags != netplay_cfg.feature_flags){
 		netplay_set_incompat("feature flags mismatch");
 		return FALSE;
@@ -2159,6 +2168,7 @@ static void netplay_init_pkt(netplay_pkt_t *pkt, uint8 type)
 	pkt->aux0 = htonl(netplay_cfg.local_player_mask);
 	pkt->max_players = htons((uint16)netplay_cfg.max_players);
 	pkt->version = NETPLAY_VERSION;
+	strncpy(pkt->build_name, VER_NAME, sizeof(pkt->build_name) - 1U);
 	pkt->type = type;
 	pkt->player = (uint8)netplay_primary_player_from_mask(netplay_cfg.local_player_mask, netplay_cfg.max_players);
 	pkt->flags = flags;
@@ -3021,7 +3031,30 @@ static void netplay_handle_pong(netplay_pkt_t const *pkt)
 	}
 }
 
-static void netplay_handle_pkt(netplay_pkt_t const *pkt, struct sockaddr const *from, socklen_t from_len, boole via_relay)
+/* Tells the player which version the other player has. */
+static void netplay_version_mismatch(netplay_pkt_t const *pkt)
+{
+	char peer[sizeof(pkt->build_name)];
+	char msg[128];
+	auint i;
+
+	for (i = 0U; i < (sizeof(peer) - 1U); i++){
+		char c = pkt->build_name[i];
+		if (c == 0){ break; }
+		peer[i] = ((c < 32) || (c > 126)) ? '?' : c;
+	}
+	peer[i] = 0;
+	if (peer[0] == 0){
+		snprintf(msg, sizeof(msg), "other player has an unknown version, you have %.31s; both need the same version", VER_NAME);
+	}else if (strncmp(peer, VER_NAME, sizeof(peer) - 1U) != 0){
+		snprintf(msg, sizeof(msg), "other player has %s, you have %.31s; both need the same version", peer, VER_NAME);
+	}else{
+		snprintf(msg, sizeof(msg), "other player's %s is built differently; both need the same build", peer);
+	}
+	netplay_set_incompat(msg);
+}
+
+static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct sockaddr const *from, socklen_t from_len, boole via_relay)
 {
 	uint32 seq;
 	uint32 session;
@@ -3031,8 +3064,23 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, struct sockaddr const *
 	if (ntohl(pkt->magic) != NETPLAY_MAGIC){
 		return;
 	}
-	if (pkt->version != NETPLAY_VERSION){
-		netplay_set_incompat("protocol version mismatch");
+	if ((pkt->version != NETPLAY_VERSION) || (len != (auint)sizeof(netplay_pkt_t)) ||
+	    (strncmp(pkt->build_name, VER_NAME, sizeof(pkt->build_name) - 1U) != 0)){
+		netplay_version_mismatch(pkt);
+		if (netplay_state.mode == NETPLAY_MODE_CLIENT){
+			/* Stop trying: waiting would only replace the message with a timeout. */
+			netplay_drop_connection(netplay_state.compat_reason);
+		}else if ((pkt->type == NETPLAY_TYPE_HELLO) && (!netplay_state.connected)){
+			/* Answer, so the joining player learns both versions too, and keep
+			 * waiting for a player with this version. */
+			if (!via_relay){
+				netplay_store_peer(from, from_len);
+			}
+			(void)netplay_send_pkt(NETPLAY_TYPE_HELLO_ACK, 0U, 0U, 0U);
+			if (!via_relay){
+				netplay_state.peer_valid = FALSE;
+			}
+		}
 		return;
 	}
 	if (!via_relay){
@@ -3321,8 +3369,8 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 			}
 			break;
 		case UZRLT_RELAY_FROM_PEER:
-			if (plen == sizeof(netplay_pkt_t)){
-				netplay_handle_pkt((netplay_pkt_t const*)payload, from, from_len, TRUE);
+			if (plen >= NETPLAY_PKT_HEAD){
+				netplay_handle_pkt((netplay_pkt_t const*)payload, (auint)plen, from, from_len, TRUE);
 			}
 			break;
 		case UZRLT_PEER_LEFT:
@@ -4034,8 +4082,8 @@ void netplay_poll(void)
 		}
 		if ((got >= (int)sizeof(uzrl_header_t)) && (ntohl(((uzrl_header_t const*)buf)->magic_be) == UZRL_MAGIC_U32)){
 			netplay_handle_relay_packet(buf, (auint)got, (struct sockaddr const*)&from, from_len);
-		}else if (got == (int)sizeof(netplay_pkt_t)){
-			netplay_handle_pkt((netplay_pkt_t const*)buf, (struct sockaddr const*)&from, from_len, FALSE);
+		}else if (got >= (int)NETPLAY_PKT_HEAD){
+			netplay_handle_pkt((netplay_pkt_t const*)buf, (auint)got, (struct sockaddr const*)&from, from_len, FALSE);
 		}
 	}
 
