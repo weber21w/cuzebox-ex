@@ -42,11 +42,19 @@ int main(void)
 		if (!run(f)){ break; }
 	}
 	CHECK(f == 17U);
+	/* Desync checks only use frames whose earlier inputs are all known. */
+	CHECK(rollback_inputs_final_before(5U));
+	CHECK(!rollback_inputs_final_before(6U));
 	rollback_clear_pending_correction();
 	(void)rollback_submit_remote_input(5U, 1U, 2U, NULL, NULL);
 	CHECK(rollback_has_pending_correction());
 	CHECK(rollback_get_pending_correction_frame() == 5U);
+	CHECK(rollback_inputs_final_before(5U));
+	CHECK(!rollback_inputs_final_before(6U)); /* Frame 5 was played with a guess */
 	CHECK(run(17U));
+	rollback_clear_pending_correction();
+	CHECK(rollback_inputs_final_before(18U));
+	CHECK(!rollback_inputs_final_before(19U));
 
 	/* A confirmed input never changes, and old repeats are ignored. */
 	rollback_clear_pending_correction();

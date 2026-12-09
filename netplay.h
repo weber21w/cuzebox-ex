@@ -217,6 +217,7 @@ void	netplay_disconnect(void);
 void	netplay_poll(void);
 
 boole	netplay_send_input(auint frame, auint player, auint buttons);
+boole	netplay_send_state_hash(auint frame, uint32 hash);
 /* While waiting for the peer: repeats older inputs it may have missed. */
 void	netplay_resend_inputs(void);
 /* Once for each frame: milliseconds to slow down by to stay with the peer. */

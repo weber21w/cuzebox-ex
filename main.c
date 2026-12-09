@@ -301,6 +301,119 @@ static boole             main_np_last_stalled = FALSE;
 static boole             main_np_last_resim = FALSE;
 static auint             main_np_frame = 0U;
 
+/* Desync check: once a second both players fingerprint the machine at the
+** start of a frame whose inputs are all known, and compare fingerprints. */
+#define MAIN_NP_HASH_EVERY 60U
+#define MAIN_NP_HASH_SLOTS 8U
+typedef struct{
+	boole	valid;
+	boole	final;  /* Inputs before the frame are all known: the hash is the real one */
+	auint	frame;
+	uint32	hash;
+} main_np_hash_t;
+static main_np_hash_t main_np_hash_local[MAIN_NP_HASH_SLOTS];
+static main_np_hash_t main_np_hash_peer[MAIN_NP_HASH_SLOTS];
+static boole          main_np_desync_reported = FALSE;
+
+static uint32 main_np_hash_bytes(uint32 h, uint8 const *p, auint n)
+{
+	while (n != 0U){
+		h = (h ^ (*p)) * 16777619UL;
+		p++;
+		n--;
+	}
+	return h;
+}
+
+static void main_np_hash_reset(void)
+{
+	memset(main_np_hash_local, 0, sizeof(main_np_hash_local));
+	memset(main_np_hash_peer, 0, sizeof(main_np_hash_peer));
+	main_np_desync_reported = FALSE;
+}
+
+/* Fingerprints the machine at the start of this frame, every second. */
+static void main_np_hash_capture(auint frame)
+{
+	main_np_hash_t *e;
+	cu_state_cpu_t const *st;
+	uint8 regs[8];
+	uint32 h;
+
+	if ((frame == 0U) || ((frame % MAIN_NP_HASH_EVERY) != 0U)){ return; }
+	e = &main_np_hash_local[(frame / MAIN_NP_HASH_EVERY) % MAIN_NP_HASH_SLOTS];
+	if (e->valid && e->final && (e->frame == frame)){ return; } /* Replaying known inputs */
+	st = cu_avr_get_state();
+	h = main_np_hash_bytes(2166136261UL, st->sram, sizeof(st->sram));
+	h = main_np_hash_bytes(h, st->eepr, sizeof(st->eepr));
+	h = main_np_hash_bytes(h, st->iors, sizeof(st->iors));
+	regs[0] = (uint8)(st->pc);    regs[1] = (uint8)(st->pc >> 8);
+	regs[2] = (uint8)(st->pc >> 16); regs[3] = (uint8)(st->pc >> 24);
+	regs[4] = (uint8)(st->cycle); regs[5] = (uint8)(st->cycle >> 8);
+	regs[6] = (uint8)(st->cycle >> 16); regs[7] = (uint8)(st->cycle >> 24);
+	e->valid = TRUE;
+	e->final = FALSE;
+	e->frame = frame;
+	e->hash = main_np_hash_bytes(h, regs, sizeof(regs));
+}
+
+/* A rewind to this frame replays everything after it: those hashes are stale. */
+static void main_np_hash_forget_from(auint frame)
+{
+	auint i;
+	for (i = 0U; i < MAIN_NP_HASH_SLOTS; i++){
+		if (main_np_hash_local[i].valid && (!main_np_hash_local[i].final) && (main_np_hash_local[i].frame >= frame)){
+			main_np_hash_local[i].valid = FALSE;
+		}
+	}
+}
+
+static void main_np_hash_compare(auint slot)
+{
+	main_np_hash_t const *l = &main_np_hash_local[slot];
+	main_np_hash_t *p = &main_np_hash_peer[slot];
+	auint secs;
+
+	if ((!l->valid) || (!l->final) || (!p->valid) || (l->frame != p->frame)){ return; }
+	p->valid = FALSE;
+	if ((l->hash == p->hash) || main_np_desync_reported){ return; }
+	main_np_desync_reported = TRUE;
+	secs = l->frame / 60U;
+	print_info("Netplay: the players' games differ at frame %u (%08X here, %08X there)\n",
+			(unsigned)l->frame, (unsigned)l->hash, (unsigned)p->hash);
+	{
+		char msg[64];
+		snprintf(msg, sizeof(msg), "NETPLAY OUT OF SYNC AT %u:%02u, RESTART THE MATCH", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+		textgui_log_add_alert(msg);
+	}
+}
+
+/* Sends each fingerprint once its frame's inputs are all known. */
+static void main_np_hash_send_final(void)
+{
+	auint i;
+	for (i = 0U; i < MAIN_NP_HASH_SLOTS; i++){
+		main_np_hash_t *e = &main_np_hash_local[i];
+		if (e->valid && (!e->final) && rollback_inputs_final_before(e->frame)){
+			e->final = TRUE;
+			(void)netplay_send_state_hash(e->frame, e->hash);
+			main_np_hash_compare(i);
+		}
+	}
+}
+
+void main_netplay_peer_state_hash(auint frame, uint32 hash)
+{
+	auint slot;
+	if ((!main_np_session_active) || (frame == 0U) || ((frame % MAIN_NP_HASH_EVERY) != 0U)){ return; }
+	slot = (frame / MAIN_NP_HASH_EVERY) % MAIN_NP_HASH_SLOTS;
+	main_np_hash_peer[slot].valid = TRUE;
+	main_np_hash_peer[slot].final = TRUE;
+	main_np_hash_peer[slot].frame = frame;
+	main_np_hash_peer[slot].hash = hash;
+	main_np_hash_compare(slot);
+}
+
 static void main_netplay_map_logical_player(auint logical_player, auint *port, auint *slot);
 
 static void main_input_trace_pushf(char const* fmt, ...)
@@ -1433,6 +1546,7 @@ static void main_netplay_runtime_reset(void)
 	auint i;
 	rollback_reset();
 	savestate_checkpoint_clear();
+	main_np_hash_reset();
 	main_np_session_active = FALSE;
 	main_np_last_predicted = FALSE;
 	main_np_last_stalled = FALSE;
@@ -1521,8 +1635,12 @@ static void main_netplay_sd_notice(void)
 	auint n = cu_vfat_share_hidden(name, sizeof(name));
 	if (n == 0U){ return; }
 	print_info("Netplay: %u SD card file(s) the other player does not have are hidden (%s).\n", (unsigned)n, name);
-	if (n == 1U){ main_system_message("SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
-	else{         main_system_message("%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
+	{
+		char msg[128];
+		if (n == 1U){ snprintf(msg, sizeof(msg), "SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
+		else{         snprintf(msg, sizeof(msg), "%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
+		textgui_log_add_alert(msg);
+	}
 }
 
 static void main_netplay_apply_start_state(void)
@@ -1764,6 +1882,7 @@ static void main_netplay_resim_to_current(void)
 	rollback_clear_pending_correction();
 	main_np_last_resim = TRUE;
 	main_np_resim_from = loaded_frame;
+	main_np_hash_forget_from(loaded_frame);
 	main_np_resim_to = main_np_frame;
 	main_netplay_audio_resync();
 	print_message("Netplay: rollback correction, resim %u..%u.\n",
@@ -1779,6 +1898,7 @@ static void main_netplay_resim_to_current(void)
 			break;
 		}
 		savestate_checkpoint_capture(frame);
+		main_np_hash_capture(frame);
 		main_netplay_apply_frame_inputs(frame);
 		if (!main_netplay_cheats_blocked()){ cheats_apply(); }
 		(void)frame_run(TRUE, FALSE);
@@ -1863,6 +1983,8 @@ static boole main_netplay_prepare_live_frame(void)
 	}
 
 	savestate_checkpoint_capture(main_np_frame);
+	main_np_hash_capture(main_np_frame);
+	main_np_hash_send_final();
 	main_netplay_apply_frame_inputs(main_np_frame);
 	return TRUE;
 }

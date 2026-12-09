@@ -60,6 +60,9 @@ boole	rollback_get_buttons(auint frame, auint player, auint *buttons, boole *pre
 boole	rollback_get_device_events(auint frame, rollback_device_event_t *out_events, auint max_events, auint *out_count);
 
 boole	rollback_has_pending_correction(void);
+/* Whether every player's input for every frame before this one is known,
+** and nothing played with a guess still waits to be corrected. */
+boole	rollback_inputs_final_before(auint frame);
 auint	rollback_get_pending_correction_frame(void);
 void	rollback_clear_pending_correction(void);
 

@@ -20,6 +20,8 @@ boole main_load_rom_from_memory(uint8 const *data, uint32 size, char const *name
 void main_netplay_start_state_save(uint8 *dst);
 char const* main_netplay_start_state_load(uint8 const *src, boole is_host, uint8 *reply);
 void main_netplay_start_state_reply(uint8 const *reply);
+/* The other player's fingerprint of the machine at the start of a frame. */
+void main_netplay_peer_state_hash(auint frame, uint32 hash);
 
 #ifdef __cplusplus
 }

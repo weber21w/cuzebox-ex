@@ -133,6 +133,14 @@ typedef struct{
 }textgui_logmsg_t;
 
 static textgui_logmsg_t textgui_logmsgs[TEXTGUI_LOG_MAX];
+
+typedef struct{
+	auint	seq;
+	boole	shown;
+	char	text[TEXTGUI_HIST_STR_MAX];
+}textgui_hist_t;
+static textgui_hist_t textgui_hist[TEXTGUI_HIST_MAX];
+static auint          textgui_hist_next = 1U;
 static auint textgui_logcount = 0U;
 static boole textgui_log_enabled = TRUE;
 static auint textgui_log_level = CU_LOG_INFO;
@@ -478,18 +486,53 @@ static void textgui_log_push_line(uint8 const* line, auint ttl_frames)
 }
 
 
-static void textgui_log_add_timed_raw(char const* msg, auint ttl_frames)
+static void textgui_hist_add(char const* msg, boole shown)
+{
+	textgui_hist_t* e;
+	auint i;
+	if (msg == NULL){ return; }
+	e = &(textgui_hist[textgui_hist_next % TEXTGUI_HIST_MAX]);
+	e->seq = textgui_hist_next;
+	e->shown = shown;
+	for (i = 0U; (msg[i] != 0) && (i < (TEXTGUI_HIST_STR_MAX - 1U)); i++){
+		e->text[i] = ((unsigned char)msg[i] < 32U) ? ' ' : msg[i];
+	}
+	e->text[i] = 0;
+	textgui_hist_next++;
+	if (textgui_hist_next == 0U){ textgui_hist_next = 1U; }
+}
+
+
+auint textgui_log_history_next(void)
+{
+	return textgui_hist_next;
+}
+
+
+boole textgui_log_history_get(auint seq, char* text, auint cap, boole* shown)
+{
+	textgui_hist_t const* e = &(textgui_hist[seq % TEXTGUI_HIST_MAX]);
+	if ((seq == 0U) || (e->seq != seq) || (text == NULL) || (cap == 0U)){ return FALSE; }
+	strncpy(text, e->text, cap - 1U);
+	text[cap - 1U] = 0;
+	if (shown != NULL){ *shown = e->shown; }
+	return TRUE;
+}
+
+
+/* Returns whether the message went on screen. */
+static boole textgui_log_add_timed_raw(char const* msg, auint ttl_frames)
 {
 	uint8 line[TEXTGUI_LOG_STR_MAX + 1U];
 	auint li;
 	char c;
 #ifdef ENABLE_MICROUI
  /* GUI tools report their own status. Do not replay menu-time notices later. */
- if (mui_is_open()){ return; }
+ if (mui_is_open()){ return FALSE; }
 #endif
 
 	if ((msg == NULL) || (!textgui_log_enabled)){
-		return;
+		return FALSE;
 	}
 
 	li = 0U;
@@ -521,12 +564,22 @@ static void textgui_log_add_timed_raw(char const* msg, auint ttl_frames)
 		li ++;
 		msg ++;
 	}
+	return TRUE;
 }
 
 
 void textgui_log_add_timed(char const* msg, auint ttl_frames)
 {
- if (textgui_log_level >= CU_LOG_INFO){ textgui_log_add_timed_raw(msg, ttl_frames); }
+ boole shown = FALSE;
+ if (textgui_log_level >= CU_LOG_INFO){ shown = textgui_log_add_timed_raw(msg, ttl_frames); }
+ textgui_hist_add(msg, shown);
+}
+
+void textgui_log_add_alert(char const* msg)
+{
+ boole shown = FALSE;
+ if (textgui_log_level >= CU_LOG_ERROR){ shown = textgui_log_add_timed_raw(msg, TEXTGUI_LOG_DEF_TTL * 2U); }
+ textgui_hist_add(msg, shown);
 }
 
 void textgui_log_add(char const* msg)

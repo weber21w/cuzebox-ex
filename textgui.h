@@ -81,6 +81,21 @@ void textgui_log_add(char const* msg);
 void textgui_log_add_timed(char const* msg, auint ttl_frames);
 
 /*
+** Adds a warning the player must see: shown unless verbosity is Off, so also
+** at the Errors level that handhelds use.
+*/
+void textgui_log_add_alert(char const* msg);
+
+/*
+** Recent system messages, kept for the API whether they were shown or not.
+** Each has a sequence number; history_next() is the number the next one gets.
+*/
+#define TEXTGUI_HIST_MAX     32U
+#define TEXTGUI_HIST_STR_MAX 128U
+auint textgui_log_history_next(void);
+boole textgui_log_history_get(auint seq, char* text, auint cap, boole* shown);
+
+/*
 ** Enables or disables transient on-screen system messages. Disabling clears
 ** any currently queued overlay messages.
 */

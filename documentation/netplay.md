@@ -56,6 +56,10 @@ Files are not sent: a message names one that only you have, and the game may nee
 it on both sides. Of files over 64 KB, other than the game, only the size and the
 ends are compared.
 
+During a match the players check once a second that their games are still the
+same. If they ever differ, both are told "NETPLAY OUT OF SYNC" and about when it
+happened; restart the match to play the same game again.
+
 ## Main ways to connect
 
 ### 1. Relay room
