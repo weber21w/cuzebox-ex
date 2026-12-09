@@ -28,3 +28,9 @@ cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
   "$ROOT/tests/sd_write/growth_import_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" \
   -o "$TMP/growth_import_regression"
 "$TMP/growth_import_regression"
+
+cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
+  -I"$TMP/include" -I"$ROOT" \
+  "$ROOT/tests/sd_write/shared_card_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" \
+  -o "$TMP/shared_card_regression"
+"$TMP/shared_card_regression"
