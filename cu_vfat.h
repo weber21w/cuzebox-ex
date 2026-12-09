@@ -68,6 +68,23 @@ void  cu_vfat_reset(void);
 ** (default), and tells whether the current card lacks any because of this.
 */
 void  cu_vfat_set_subfolders(boole enable);
+
+/*
+** Same card for both netplay players: only the files which both have, in the
+** same order. The host scans its folder for a list of file ids, the guest finds
+** which of these it has (a bit for each), and the host accepts that. After
+** that cu_vfat_share_set() makes resets build that card; game is the loaded
+** game's 8.3 name on it. cu_vfat_share_hidden() counts the files left off, but
+** not emulator files and other games, and gives the first one's name.
+*/
+#define CU_VFAT_SHARE_MAX 256U
+#define CU_VFAT_SHARE_ID  8U
+auint cu_vfat_share_scan(uint8* ids);
+void  cu_vfat_share_match(uint8 const* ids, auint count, uint8* bits);
+void  cu_vfat_share_accept(uint8 const* bits);
+void  cu_vfat_share_set(boole enable, uint8 const* game);
+auint cu_vfat_share_hidden(char* name, auint len);
+void  cu_vfat_tofat(char const* name, uint8* dest);
 boole cu_vfat_subfolders_hidden(void);
 
 

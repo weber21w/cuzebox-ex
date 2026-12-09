@@ -1466,6 +1466,14 @@ static uint32 main_netplay_get_u32(uint8 const *src)
 /* Start state: EEPROM, then random seed, SPI RAM banks, resident bootloader
 ** and the SD timing model as big-endian words. */
 #define MAIN_NP_START_WORDS 2048U
+/* SD card: file count, the game's name on the card, then the files' ids */
+#define MAIN_NP_START_SD    2112U
+#if (MAIN_NP_START_SD + 16U + (CU_VFAT_SHARE_MAX * CU_VFAT_SHARE_ID)) > NETPLAY_START_STATE_SIZE
+#error "NETPLAY_START_STATE_SIZE is too small"
+#endif
+#if (CU_VFAT_SHARE_MAX / 8U) != NETPLAY_START_REPLY_SIZE
+#error "NETPLAY_START_REPLY_SIZE must match CU_VFAT_SHARE_MAX"
+#endif
 
 void main_netplay_start_state_save(uint8 *dst)
 {
@@ -1486,15 +1494,35 @@ void main_netplay_start_state_save(uint8 *dst)
 	memset(dst, 0, NETPLAY_START_STATE_SIZE);
 	memcpy(dst, cu_avr_get_state()->eepr, 2048U);
 	for (i = 0U; i < 11U; i++){ main_netplay_put_u32(dst + MAIN_NP_START_WORDS + (i * 4U), words[i]); }
+	main_netplay_put_u32(dst + MAIN_NP_START_SD, (uint32)cu_vfat_share_scan(dst + MAIN_NP_START_SD + 16U));
+	cu_vfat_tofat(filesys_getleaf(), dst + MAIN_NP_START_SD + 4U);
 }
 
-char const* main_netplay_start_state_load(uint8 const *src)
+char const* main_netplay_start_state_load(uint8 const *src, boole is_host, uint8 *reply)
 {
 	uint32 banks = main_netplay_get_u32(src + MAIN_NP_START_WORDS + 4U);
+	uint32 files = main_netplay_get_u32(src + MAIN_NP_START_SD);
 	if ((banks > (MAX_SPI_RAM_SIZE / 65536U)) || ((banks & (banks - 1U)) != 0U)){ return "unsupported SPI RAM size"; }
+	if (files > CU_VFAT_SHARE_MAX){ return "invalid SD card list"; }
+	if (!is_host){ cu_vfat_share_match(src + MAIN_NP_START_SD + 16U, (auint)files, reply); }
 	memcpy(main_np_start_state, src, sizeof(main_np_start_state));
 	main_np_start_valid = TRUE;
 	return NULL;
+}
+
+void main_netplay_start_state_reply(uint8 const *reply)
+{
+	cu_vfat_share_accept(reply);
+}
+
+static void main_netplay_sd_notice(void)
+{
+	char name[64];
+	auint n = cu_vfat_share_hidden(name, sizeof(name));
+	if (n == 0U){ return; }
+	print_info("Netplay: %u SD card file(s) the other player does not have are hidden (%s).\n", (unsigned)n, name);
+	if (n == 1U){ main_system_message("SD FILE ONLY YOU HAVE IS HIDDEN: %s", name); }
+	else{         main_system_message("%u SD FILES ONLY YOU HAVE ARE HIDDEN: %s...", (unsigned)n, name); }
 }
 
 static void main_netplay_apply_start_state(void)
@@ -1517,6 +1545,8 @@ static void main_netplay_apply_start_state(void)
 
 static void main_netplay_sync_reset_start_state(boole is_host)
 {
+	/* The reset below builds the same SD card on both sides. */
+	if (main_np_start_valid){ cu_vfat_share_set(TRUE, &(main_np_start_state[MAIN_NP_START_SD + 4U])); }
 	if (main_loaded_rom_path[0] != 0){
 		/* Load with the host's bootloader choice, keeping the saved one. */
 		boole resident = main_cfg.resident_bootloader_enable;
@@ -1609,6 +1639,7 @@ static void main_netplay_session_begin(netplay_status_t const* st)
 			(unsigned)main_np_local_mask,
 			(unsigned)main_np_remote_mask);
 	main_system_message("NETPLAY SESSION STARTED");
+	main_netplay_sd_notice();
 }
 
 static void main_netplay_sync_runtime_state(void)
@@ -1627,6 +1658,7 @@ static void main_netplay_sync_runtime_state(void)
 	}else if (main_np_session_active){
 		print_message("Netplay: gameplay input sync stopped.\n");
 		main_system_message("NETPLAY SESSION STOPPED");
+		cu_vfat_share_set(FALSE, NULL); /* From the next reset on */
 		main_netplay_runtime_reset();
 	}
 }
@@ -7590,6 +7622,9 @@ static void main_loop(void)
  if (main_headless){ fdrop = FALSE; }
 
  main_tdrift = drift;
+ if (main_np_session_active && (!main_np_last_stalled)){
+  main_tdrift += netplay_pace(main_np_frame); /* Wait for a peer who is behind */
+ }
  main_ptick  = ctick;
  main_fdrop  = fdtmp;
  main_frc   ++;

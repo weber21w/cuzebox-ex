@@ -14,9 +14,12 @@ boole main_load_rom_from_memory(uint8 const *data, uint32 size, char const *name
 /* Machine state that peers must share before frame 0: the host fills it in,
 ** both sides load it, and the synchronized reset applies it. Loading returns
 ** NULL, or why this side cannot play with that state. */
-#define NETPLAY_START_STATE_SIZE 2112U
+#define NETPLAY_START_STATE_SIZE 4224U
+/* The guest's reply: which of the host's SD card files it has too. */
+#define NETPLAY_START_REPLY_SIZE 32U
 void main_netplay_start_state_save(uint8 *dst);
-char const* main_netplay_start_state_load(uint8 const *src);
+char const* main_netplay_start_state_load(uint8 const *src, boole is_host, uint8 *reply);
+void main_netplay_start_state_reply(uint8 const *reply);
 
 #ifdef __cplusplus
 }

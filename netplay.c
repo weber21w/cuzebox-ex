@@ -2,6 +2,7 @@
 
 #include "rollback.h"
 #include "netplay_host.h"
+#include "netplay_pace.h"
 #include "mainui.h"
 
 #if !defined(ENABLE_NETPLAY)
@@ -128,6 +129,7 @@ boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 
 void netplay_disconnect(void){}
 void netplay_resend_inputs(void){}
+auint netplay_pace(auint frame){ (void)frame; return 0U; }
 void netplay_poll(void){}
 
 boole netplay_send_input(auint frame, auint player, auint buttons)
@@ -509,13 +511,15 @@ typedef struct{
 	auint	start_cursor;
 	uint8	start_blob[NETPLAY_START_STATE_SIZE];
 	boole	start_have[NETPLAY_START_CHUNKS];
+	uint8	start_reply[NETPLAY_START_REPLY_SIZE];
+	netplay_pace_t	pace;
 	char	chat_lines[NETPLAY_LOBBY_CHAT_LINES][NETPLAY_LOBBY_CHAT_LINE_CHARS];
 	auint	chat_head;
 	auint	chat_count;
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	8U
+#define NETPLAY_VERSION	9U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -2318,6 +2322,7 @@ static boole netplay_send_pkt(uint8 type, auint frame, auint player, auint butto
 	pkt.buttons = htonl((uint32)buttons);
 	if (type == NETPLAY_TYPE_INPUT){
 		pkt.player = (uint8)player;
+		pkt.aux0 = htonl(netplay_pace_word(&(netplay_state.pace)));
 		(void)netplay_pack_local_input_history(player, frame, &pkt);
 	}
 	ok = netplay_send_raw(&pkt);
@@ -2456,7 +2461,7 @@ static void netplay_handle_start_state(netplay_pkt_t const *pkt)
 			memset(netplay_state.start_have, 0, sizeof(netplay_state.start_have));
 			return;
 		}
-		reason = main_netplay_start_state_load(netplay_state.start_blob);
+		reason = main_netplay_start_state_load(netplay_state.start_blob, FALSE, netplay_state.start_reply);
 		if (reason != NULL){
 			netplay_state.start_refused = TRUE;
 			netplay_set_error(reason);
@@ -2465,7 +2470,13 @@ static void netplay_handle_start_state(netplay_pkt_t const *pkt)
 		}
 		netplay_state.start_complete = TRUE;
 	}
-	(void)netplay_send_pkt(NETPLAY_TYPE_START_ACK, 0U, 0U, (auint)netplay_state.start_id);
+	{
+		netplay_pkt_t ack;
+		netplay_init_pkt(&ack, NETPLAY_TYPE_START_ACK);
+		ack.buttons = htonl(netplay_state.start_id);
+		memcpy(ack.rom_name, netplay_state.start_reply, NETPLAY_START_REPLY_SIZE);
+		(void)netplay_send_raw(&ack);
+	}
 }
 
 static void netplay_handle_start_ack(netplay_pkt_t const *pkt)
@@ -2473,10 +2484,12 @@ static void netplay_handle_start_ack(netplay_pkt_t const *pkt)
 	if ((netplay_state.mode != NETPLAY_MODE_SERVER) || !netplay_state.start_pending ||
 	    (ntohl(pkt->buttons) != netplay_state.start_id)){ return; }
 	if (!netplay_send_session_start()){ return; } /* Another acknowledgement follows. */
+	main_netplay_start_state_reply((uint8 const*)pkt->rom_name);
 	netplay_state.start_pending = FALSE;
 	netplay_state.start_confirmed = FALSE;
 	netplay_state.start_send_ms = netplay_now_ms();
 	netplay_state.session_started = TRUE;
+	memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
 	print_message("Netplay: session start granted.\n");
 }
 
@@ -2879,6 +2892,7 @@ static void netplay_handle_session_start(netplay_pkt_t const *pkt)
 	if (!netplay_state.session_started){
 		netplay_state.session_started = TRUE;
 		netplay_state.last_notice[0] = 0;
+		memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
 		print_message("Netplay: session started.\n");
 	}
 }
@@ -3086,6 +3100,7 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, struct sockaddr const *
 				break;
 			}
 			netplay_state.start_confirmed = TRUE;
+			netplay_pace_receive(&(netplay_state.pace), ntohl(pkt->aux0), netplay_now_ms());
 			frame = (auint)ntohl(pkt->frame);
 			buttons = (auint)ntohl(pkt->buttons);
 			(void)rollback_queue_remote_input(frame, (auint)pkt->player, buttons);
@@ -4120,6 +4135,12 @@ boole netplay_send_input(auint frame, auint player, auint buttons)
 	return netplay_send_pkt(NETPLAY_TYPE_INPUT, frame, player, buttons);
 }
 
+auint netplay_pace(auint frame)
+{
+	if ((!netplay_state.enabled) || (!netplay_state.session_started)){ return 0U; }
+	return netplay_pace_step(&(netplay_state.pace), frame, netplay_now_ms(), netplay_state.ping_smoothed_ms);
+}
+
 void netplay_resend_inputs(void)
 {
 	auint player;
@@ -4466,7 +4487,7 @@ boole netplay_lobby_start_match(void)
 	netplay_state.peer_player_mask = netplay_lobby_peer_mask();
 	main_netplay_start_state_save(netplay_state.start_blob);
 	{
-		char const *reason = main_netplay_start_state_load(netplay_state.start_blob);
+		char const *reason = main_netplay_start_state_load(netplay_state.start_blob, TRUE, NULL);
 		if (reason != NULL){
 			netplay_set_error(reason);
 			return FALSE;

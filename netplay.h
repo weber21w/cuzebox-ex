@@ -212,6 +212,8 @@ void	netplay_poll(void);
 boole	netplay_send_input(auint frame, auint player, auint buttons);
 /* While waiting for the peer: repeats older inputs it may have missed. */
 void	netplay_resend_inputs(void);
+/* Once for each frame: milliseconds to slow down by to stay with the peer. */
+auint	netplay_pace(auint frame);
 boole	netplay_send_device_event(auint frame, rollback_device_event_t const *ev);
 boole	netplay_is_connected(void);
 void	netplay_get_status(netplay_status_t *status);

@@ -589,6 +589,52 @@ static void vfat_sync_dir_sector(char const* parent_path, auint parent_cluster, 
  }
 }
 
+/* Files of the folder, for a card shared by netplay players */
+typedef struct{
+ char* path;
+ uint8 id[CU_VFAT_SHARE_ID];
+ boole keep;
+} vfat_share_t;
+
+static vfat_share_t vfat_share[CU_VFAT_SHARE_MAX];
+static auint vfat_share_count;
+static boole vfat_share_on;
+static uint8 vfat_share_game[11];
+
+static char vfat_upper(char c){ return ((c >= 'a') && (c <= 'z')) ? (char)(c - 'a' + 'A') : c; }
+
+/* Name order which does not depend on the host's file system */
+static int vfat_name_cmp(char const* a, char const* b)
+{
+ while ((*a != 0) && (vfat_upper(*a) == vfat_upper(*b))){ a++; b++; }
+ return (int)(uint8)vfat_upper(*a) - (int)(uint8)vfat_upper(*b);
+}
+
+static int vfat_share_cmp(void const* a, void const* b)
+{
+ vfat_import_ent_t const* x = (vfat_import_ent_t const*)a;
+ vfat_import_ent_t const* y = (vfat_import_ent_t const*)b;
+ int r;
+ if ((x->isdir != FALSE) != (y->isdir != FALSE)){ return (x->isdir != FALSE) ? 1 : -1; }
+ r = vfat_name_cmp(x->name, y->name);
+ return (r != 0) ? r : strcmp(x->name, y->name);
+}
+
+static boole vfat_share_has(char const* rel, char const* name, boole isdir)
+{
+ char path[VFAT_PATH_MAX];
+ size_t len;
+ auint i;
+ if (!vfat_path_join(path, sizeof(path), rel, name)){ return FALSE; }
+ len = strlen(path);
+ for (i = 0U; i < vfat_share_count; ++i){
+  char const* p = vfat_share[i].path;
+  if ((!vfat_share[i].keep) || (strncmp(p, path, len) != 0)){ continue; }
+  if (p[len] == (isdir ? '/' : 0)){ return TRUE; }
+ }
+ return FALSE;
+}
+
 static boole vfat_import_collect(char const* rel, vfat_import_ent_t** out, auint* count, auint limit)
 {
  vfat_import_ent_t* a = NULL;
@@ -601,6 +647,7 @@ static boole vfat_import_collect(char const* rel, vfat_import_ent_t** out, auint
   /* Dot names (.git, .cache...) have no valid 8.3 form */
   if (name[0] == '.'){ continue; }
   if (isdir && (!vfat_subfolders)){ vfat_hidden = TRUE; continue; }
+  if (vfat_share_on && (!vfat_share_has(rel, name, isdir))){ continue; }
   if (n >= limit){ vfat_build_omitted++; continue; }
   if (n == cap){
    auint nc = (cap == 0U) ? 16U : cap * 2U;
@@ -611,7 +658,161 @@ static boole vfat_import_collect(char const* rel, vfat_import_ent_t** out, auint
   strncpy(a[n].name, name, CU_VFAT_HNAME_SIZE-1U); a[n].name[CU_VFAT_HNAME_SIZE-1U]=0;
   a[n].size = sz; a[n].isdir = isdir; a[n].first = FALSE; a[n].order = n; n++;
  }
+ if (vfat_share_on && (n != 0U)){
+  auint i;
+  qsort(a, n, sizeof(*a), vfat_share_cmp);
+  for (i = 0U; i < n; ++i){ a[i].order = i; }
+ }
  *out = a; *count = n; return TRUE;
+}
+
+/* Emulator files, which are not the game's and may change at any time */
+static boole vfat_share_own(char const* name)
+{
+ static char const* const own[] = { "config.cfg", "eeprom.bin", "coderom.bin", "log.txt", "log-previous.txt" };
+ auint i;
+ for (i = 0U; i < (sizeof(own) / sizeof(own[0])); ++i){
+  if (vfat_name_cmp(name, own[i]) == 0){ return TRUE; }
+ }
+ return FALSE;
+}
+
+static uint64_t vfat_share_hash(uint64_t h, uint8 const* data, auint len)
+{
+ while (len != 0U){ h = (h ^ (uint64_t)(*data)) * 1099511628211ULL; data++; len--; }
+ return h;
+}
+
+static void vfat_share_add(char const* rel, char const* name, auint size, boole game)
+{
+ vfat_share_t* e;
+ char path[VFAT_PATH_MAX];
+ uint8 buf[4096U];
+ uint64_t h = 14695981039346656037ULL;
+ auint i, pos = 0U, got;
+ if ((vfat_share_count >= CU_VFAT_SHARE_MAX) || (!vfat_path_join(path, sizeof(path), rel, name))){ return; }
+ e = &vfat_share[vfat_share_count];
+ e->path = vfat_strdup(path);
+ if (e->path == NULL){ return; }
+ e->keep = FALSE;
+ /* Players may have named the game differently. */
+ for (i = 0U; (path[i] != 0) && (!game); ++i){
+  uint8 c = (uint8)vfat_upper(path[i]);
+  h = vfat_share_hash(h, &c, 1U);
+ }
+ buf[0] = 0U; buf[1] = (uint8)(size >> 24); buf[2] = (uint8)(size >> 16); buf[3] = (uint8)(size >> 8); buf[4] = (uint8)size;
+ h = vfat_share_hash(h, buf, 5U);
+ /* Reading whole folders could take long, so of large files other than the
+ ** game, only the ends are compared. */
+ if (filesys_open(FILESYS_CH_SD, path)){
+  while (pos < size){
+   if ((size > 0x10000U) && (!game) && (pos == sizeof(buf))){
+    pos = size - sizeof(buf);
+    filesys_setpos(FILESYS_CH_SD, pos);
+   }
+   got = filesys_read(FILESYS_CH_SD, buf, sizeof(buf));
+   if (got == 0U){ break; }
+   h = vfat_share_hash(h, buf, got);
+   pos += got;
+  }
+ }
+ for (i = 0U; i < CU_VFAT_SHARE_ID; ++i){ e->id[i] = (uint8)(h >> (i * 8U)); }
+ vfat_share_count++;
+}
+
+static void vfat_share_walk(char const* rel, auint depth)
+{
+ vfat_import_ent_t* list = NULL;
+ auint count = 0U, i;
+ char child[VFAT_PATH_MAX];
+ boole root = (rel[0] == 0);
+ char const* game = filesys_getleaf();
+ if ((depth > VFAT_IMPORT_DEPTH) || (vfat_share_count >= CU_VFAT_SHARE_MAX)){ return; }
+ if (!vfat_import_collect(rel, &list, &count, 0xFFF0U)){ return; }
+ if (count != 0U){ qsort(list, count, sizeof(*list), vfat_share_cmp); }
+ for (i = 0U; root && (i < count); ++i){
+  if ((!list[i].isdir) && (VFAT_HOST_NAMECMP(list[i].name, game) == 0)){ vfat_share_add(rel, list[i].name, list[i].size, TRUE); break; }
+ }
+ for (i = 0U; i < count; ++i){
+  /* Names differing only in case can not both be on the card. */
+  if ((i != 0U) && (list[i].isdir == list[i - 1U].isdir) && (vfat_name_cmp(list[i].name, list[i - 1U].name) == 0)){ continue; }
+  if (list[i].isdir){
+   if (vfat_path_join(child, sizeof(child), rel, list[i].name)){ vfat_share_walk(child, depth + 1U); }
+  }else if (!(root && (vfat_share_own(list[i].name) || (VFAT_HOST_NAMECMP(list[i].name, game) == 0)))){
+   vfat_share_add(rel, list[i].name, list[i].size, FALSE);
+  }
+ }
+ free(list);
+}
+
+auint cu_vfat_share_scan(uint8* ids)
+{
+ auint i;
+ vfat_share_on = FALSE;
+ for (i = 0U; i < vfat_share_count; ++i){ free(vfat_share[i].path); }
+ vfat_share_count = 0U;
+ /* The running game's file is reopened when it is next needed. */
+ filesys_flush(FILESYS_CH_SD);
+ vfat_lnode = VFAT_NODE_NONE;
+ vfat_share_walk("", 0U);
+ filesys_flush(FILESYS_CH_SD);
+ for (i = 0U; (ids != NULL) && (i < vfat_share_count); ++i){ memcpy(&ids[i * CU_VFAT_SHARE_ID], vfat_share[i].id, CU_VFAT_SHARE_ID); }
+ return vfat_share_count;
+}
+
+void cu_vfat_share_match(uint8 const* ids, auint count, uint8* bits)
+{
+ auint i, k;
+ (void)cu_vfat_share_scan(NULL);
+ memset(bits, 0, CU_VFAT_SHARE_MAX / 8U);
+ for (i = 0U; (i < count) && (i < CU_VFAT_SHARE_MAX); ++i){
+  for (k = 0U; k < vfat_share_count; ++k){
+   if (memcmp(&ids[i * CU_VFAT_SHARE_ID], vfat_share[k].id, CU_VFAT_SHARE_ID) == 0){
+    vfat_share[k].keep = TRUE;
+    bits[i >> 3] |= (uint8)(1U << (i & 7U));
+   }
+  }
+ }
+}
+
+void cu_vfat_share_accept(uint8 const* bits)
+{
+ auint i;
+ for (i = 0U; i < vfat_share_count; ++i){ vfat_share[i].keep = ((bits[i >> 3] >> (i & 7U)) & 1U) ? TRUE : FALSE; }
+}
+
+void cu_vfat_share_set(boole enable, uint8 const* game)
+{
+ vfat_share_on = enable;
+ memset(vfat_share_game, 0, sizeof(vfat_share_game));
+ if (enable && (game != NULL)){ memcpy(vfat_share_game, game, sizeof(vfat_share_game)); }
+}
+
+auint cu_vfat_share_hidden(char* name, auint len)
+{
+ static char const* const quiet[] = { ".uze", ".hex", ".exe", ".dll", ".cfg", ".md", ".sh", ".log", "license", "cuzebox", "cuzebox-api", "cuex-portable", "icon.png", "readme.txt", "start-here.txt", "buildinfo.json" };
+ auint i, k, n = 0U;
+ name[0] = 0;
+ if (!vfat_share_on){ return 0U; }
+ for (i = 0U; i < vfat_share_count; ++i){
+  char const* path = vfat_share[i].path;
+  char const* dot = strrchr(path, '.');
+  boole skip = (strncmp(path, "themes/", 7U) == 0) || (strncmp(path, "cheats/", 7U) == 0) || (strncmp(path, "licenses/", 9U) == 0);
+  if (vfat_share[i].keep){ continue; }
+  for (k = 0U; k < (sizeof(quiet) / sizeof(quiet[0])); ++k){
+   if ((vfat_name_cmp(path, quiet[k]) == 0) || ((quiet[k][0] == '.') && (dot != NULL) && (vfat_name_cmp(dot, quiet[k]) == 0))){ skip = TRUE; }
+  }
+  if (skip && (VFAT_HOST_NAMECMP(path, filesys_getleaf()) != 0)){ continue; }
+  if (n == 0U){ strncpy(name, path, len - 1U); name[len - 1U] = 0; }
+  n++;
+ }
+ return n;
+}
+
+void cu_vfat_tofat(char const* name, uint8* dest)
+{
+ vfat_tofat(name, dest);
+ if (name[0] == 0){ dest[0] = 0U; }
 }
 
 static auint vfat_import_clusters(auint size)
@@ -646,7 +847,7 @@ static void vfat_import_sort(vfat_import_ent_t* list, auint count, auint slots, 
 {
  uint64_t need = 0U;
  auint i;
- if (count < 2U){ return; }
+ if (count == 0U){ return; }
  for (i = 0U; i < count; ++i){
   if (list[i].isdir){ continue; }
   need += vfat_import_clusters(list[i].size);
@@ -766,6 +967,7 @@ void cu_vfat_reset(void)
     if (start == 0U){ vfat_build_omitted++; continue; }
    }
    vfat_make_entry(ent, list[i].name, list[i].isdir, start, list[i].size);
+   if (vfat_share_on && list[i].first && (vfat_share_game[0] != 0U)){ memcpy(ent, vfat_share_game, sizeof(vfat_share_game)); }
    memcpy(&vfat_state.sys[VFAT_ROOT_BASE + slot * 32U], ent, 32U);
    strncpy(vfat_state.hnames[slot], list[i].name, CU_VFAT_HNAME_SIZE-1U); vfat_state.hnames[slot][CU_VFAT_HNAME_SIZE-1U]=0;
    (void)vfat_node_add(VFAT_ROOT_SECTOR + (slot >> 4), slot & 15U, 0U, start, ent[11], list[i].name);

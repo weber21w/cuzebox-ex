@@ -47,9 +47,13 @@ seed, and its SPI RAM size, resident bootloader and SD timing settings. Both
 sides then reset with cleared RAM. The match starts once the guest has all of it.
 
 The guest plays on the host's EEPROM without writing it to disk, so the guest's
-own save file is unchanged. Files on the virtual SD card are not sent: games that
-read the card should be started from folders with the same files on both sides,
-since even unrelated files change how long a game takes to find its own.
+own save file is unchanged.
+
+During a match the virtual SD card holds only the files that both players have,
+in the same order, so different folders do not make the game run differently.
+Files are not sent: a message names one that only you have, and the game may need
+it on both sides. Of files over 64 KB, other than the game, only the size and the
+ends are compared.
 
 ## Main ways to connect
 
