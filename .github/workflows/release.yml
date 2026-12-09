@@ -128,8 +128,13 @@ jobs:
     uses: ./.github/workflows/macos.yml
     with:
       version: ${{ inputs.version || github.ref_name }}
+  # GitHub sometimes has no Mac free for a long time. The release is made
+  # without the macOS packages then; "Re-run failed jobs" adds them later.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.rg40xx.result == 'success'
     needs: [linux, windows, macos, rg40xx]
     runs-on: ubuntu-22.04
     permissions:
@@ -140,10 +145,25 @@ jobs:
         with:
           path: downloads
           pattern: cuex-*
-      - name: Create draft release with checked packages
+      - name: Create the draft release, or add packages missing from it
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          MACOS: ${{ needs.macos.result }}
         run: |
           python3 tools/collect_release_artifacts.py downloads release-assets
-          gh release create "$TAG" release-assets/* --verify-tag --draft --title "CUEX $TAG" --notes-file packaging/release/RELEASE-NOTES.md
+          notes=packaging/release/RELEASE-NOTES.md
+          if [ "$MACOS" != success ]; then
+            cp "$notes" "$RUNNER_TEMP/notes.md"; notes=$RUNNER_TEMP/notes.md
+            printf '\nThe macOS packages are not built yet and will be added to this release.\n' >> "$notes"
+            echo "::warning::macOS packages missing ($MACOS); re-run the failed jobs to add them"
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            have=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for f in release-assets/*; do
+              echo "$have" | grep -qxF "$(basename "$f")" || gh release upload "$TAG" "$f"
+            done
+            gh release edit "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" release-assets/* --verify-tag --draft --title "CUEX $TAG" --notes-file "$notes"
+          fi
