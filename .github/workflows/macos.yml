@@ -37,6 +37,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       VERSION: ${{ inputs.version || 'preview' }}
+      VER_NAME: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies

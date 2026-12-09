@@ -10,6 +10,9 @@ on:
     tags: ['v*']
 permissions:
   contents: read
+env:
+  # The builds' version name; netplay only joins players whose names match.
+  VER_NAME: ${{ inputs.version || github.ref_name }}
 jobs:
   linux:
     runs-on: ubuntu-22.04

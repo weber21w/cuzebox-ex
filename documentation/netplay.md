@@ -39,6 +39,7 @@ Important notes:
 
 - Use **Simple Netplay** first.
 - Use **Manual Online** only when you specifically need direct UDP host/join or want to inspect the transport setup in more detail.
+- Both players need the same CUEX version. If they differ, both are told which version each has, such as `v2026.12.09`. Builds made from source without a release name use their git version.
 
 ## What is synchronized at match start
 

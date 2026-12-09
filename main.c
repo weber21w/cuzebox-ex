@@ -6765,7 +6765,7 @@ static void main_apply_loaded_uzerom(cu_ufile_header_t const* ufhead)
 
 	netplay_get_local_identity(&np_rom, &np_build, &np_features, &np_player, &np_max);
 	if (np_features == 0U){ np_features = (uint32)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP); }
-	netplay_set_local_identity(main_rom_head.crc32, (uint32)VER_DATE, np_features, np_player, np_max);
+	netplay_set_local_identity(main_rom_head.crc32, netplay_build_id(), np_features, np_player, np_max);
 	main_serial_profile_load();
 	main_apply_rom_peripheral_policy(TRUE, ufhead);
 }
@@ -7290,7 +7290,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
   main_apply_rom_peripheral_policy(FALSE, NULL);
 		netplay_get_local_identity(&np_rom, &np_build, &np_features, &np_player, &np_max);
 		if (np_features == 0U){ np_features = (uint32)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP); }
-		netplay_set_local_identity(0U, (uint32)VER_DATE, np_features, np_player, np_max);
+		netplay_set_local_identity(0U, netplay_build_id(), np_features, np_player, np_max);
 	}
 	main_build_cheatfile_path(path);
 	cheats_reset();
@@ -8042,7 +8042,7 @@ int main (int argc, char** argv)
 	main_loaded_rom_path[0] = 0;
 
  print_unf(main_title);
- print_message(" %08X\n", VER_DATE);
+ print_message(" %s (%08X)\n", VER_NAME, VER_DATE);
  print_message("Data folder: %s\n", runtime_paths.data);
 
  if(!appcfg_load_or_create(&main_cfg, main_cfgfile) && main_cfg_explicit){
@@ -8182,7 +8182,7 @@ int main (int argc, char** argv)
   auint  np_max;
   netplay_get_local_identity(&np_rom, &np_build, &np_features, &np_player, &np_max);
   if (np_features == 0U){ np_features = (uint32)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP); }
-  netplay_set_local_identity(0U, (uint32)VER_DATE, np_features, np_player, np_max);
+  netplay_set_local_identity(0U, netplay_build_id(), np_features, np_player, np_max);
   strncpy(main_rom_name, "Built-in Bootloader", sizeof(main_rom_name) - 1U);
   main_rom_name[sizeof(main_rom_name) - 1U] = 0;
   main_loaded_rom_path[0] = 0;
@@ -8202,7 +8202,7 @@ int main (int argc, char** argv)
   auint  np_max;
   netplay_get_local_identity(&np_rom, &np_build, &np_features, &np_player, &np_max);
   if (np_features == 0U){ np_features = (uint32)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP); }
-  netplay_set_local_identity(0U, (uint32)VER_DATE, np_features, np_player, np_max);
+  netplay_set_local_identity(0U, netplay_build_id(), np_features, np_player, np_max);
   strncpy(main_rom_name, main_path_basename(&(startup_game[0])), sizeof(main_rom_name) - 1U);
   main_rom_name[sizeof(main_rom_name) - 1U] = 0;
   strncpy(main_loaded_rom_path, &(startup_game[0]), sizeof(main_loaded_rom_path) - 1U);
