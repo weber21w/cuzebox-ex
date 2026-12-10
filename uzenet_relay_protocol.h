@@ -14,6 +14,8 @@
 #define UZRL_EMU_VERSION_LEN 32
 #define UZRL_LOBBY_NOTE_LEN 32
 #define UZRL_LOBBY_LIST_MAX 8
+#define UZRL_CHAT_TEXT_LEN 120
+#define UZRL_CHAT_LIST_MAX 8
 
 #pragma pack(push, 1)
 typedef struct {
@@ -55,6 +57,7 @@ enum {
 	UZRLT_PUNCH_OK          = 0x14,
 	UZRLT_LIST_REQ          = 0x15,
 	UZRLT_LOBBY_LIST_REQ    = 0x16,
+	UZRLT_LOBBY_CHAT_REQ    = 0x17,
 	UZRLT_RELAY_DATA        = 0x20,
 	UZRLT_ROOM_CREATED      = 0x30,
 	UZRLT_ROOM_JOINED       = 0x31,
@@ -65,6 +68,7 @@ enum {
 	UZRLT_HEARTBEAT_ACK     = 0x36,
 	UZRLT_ROOM_LIST         = 0x37,
 	UZRLT_LOBBY_LIST        = 0x38,
+	UZRLT_LOBBY_CHAT        = 0x39,
 	UZRLT_ERROR             = 0x3F
 };
 
@@ -81,7 +85,11 @@ enum {
 	UZRL_ERR_INTERNAL           = 9,
 	UZRL_ERR_VERSION_MISMATCH   = 10,
 	/* This address already hosts the most rooms the relay allows. */
-	UZRL_ERR_TOO_MANY_ROOMS     = 11
+	UZRL_ERR_TOO_MANY_ROOMS     = 11,
+	/* Lobby chat: too many messages from this address; try again shortly. */
+	UZRL_ERR_CHAT_LIMIT         = 12,
+	/* Lobby chat is turned off on this relay. */
+	UZRL_ERR_CHAT_OFF           = 13
 };
 
 enum {
@@ -167,6 +175,43 @@ typedef struct {
 	uint8_t reserved[3];
 	uzrl_lobby_entry_t entries[UZRL_LOBBY_LIST_MAX];
 } uzrl_lobby_list_resp_t;
+#pragma pack(pop)
+
+/*
+ * Lobby chat: one public channel per relay, for everyone in the emulator
+ * lobby. LOBBY_CHAT_REQ fetches the messages after after_id and, when text
+ * is not empty, first posts text under name. The relay answers LOBBY_CHAT,
+ * or ERROR CHAT_LIMIT / CHAT_OFF for a post it refuses. after_id 0 (or one
+ * from before a relay restart) fetches the newest messages; otherwise the
+ * oldest after after_id come first, so a client asks again while
+ * latest_id is past the last entry it got. Messages are kept in memory
+ * for an hour at most.
+ */
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t after_id_be;
+	char name[UZRL_NAME_LEN];
+	char text[UZRL_CHAT_TEXT_LEN];
+} uzrl_lobby_chat_req_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t id_be;
+	uint16_t age_s_be;
+	uint8_t reserved[2];
+	char name[UZRL_NAME_LEN];
+	char text[UZRL_CHAT_TEXT_LEN];
+} uzrl_chat_entry_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t latest_id_be;
+	uint8_t count;
+	uint8_t reserved[3];
+	uzrl_chat_entry_t entries[UZRL_CHAT_LIST_MAX];
+} uzrl_lobby_chat_resp_t;
 #pragma pack(pop)
 
 #pragma pack(push, 1)

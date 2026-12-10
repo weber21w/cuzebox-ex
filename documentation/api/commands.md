@@ -647,6 +647,20 @@ that opens it, or an error when no match is open.
 {"ok":1,"code":"HZ7JSC","link":"https://uzenet.us/emu_lobby/?code=HZ7JSC"}
 ```
 
+### `NETPLAY_LOBBY CHAT <TEXT>` / `NETPLAY_LOBBY CHATLOG [AFTER_ID]`
+
+The lobby chat, one public channel on the lobby server that the Browse games
+window and the lobby page also show. `CHAT` says the rest of the line (up to
+119 printable characters) under the netplay name; `CHATLOG` only reads. Both
+return up to 8 messages, oldest first: after `AFTER_ID`, or the newest ones
+when it is left out or `0`. While `latest` is past the last `id` returned, ask
+again from that id. Posting too fast gives `"ok":0` and a status asking to
+wait. The server keeps messages in memory for up to an hour.
+
+```text
+{"ok":1,"latest":12,"status":"","messages":[{"id":12,"age_s":0,"name":"Player","text":"anyone up for a match?"}]}
+```
+
 ### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`
 
 Sets this side ready, starts the match (host, once both are ready; otherwise

@@ -53,6 +53,10 @@ enum{
 #define NETPLAY_LOBBY_LIST_MAX	8U
 #define NETPLAY_EMU_VERSION_LEN	31U
 #define NETPLAY_LOBBY_NOTE_LEN	31U
+/* Lobby chat: one public channel on the lobby server. */
+#define NETPLAY_CHAT_NAME_LEN	15U
+#define NETPLAY_CHAT_TEXT_LEN	119U
+#define NETPLAY_CHAT_PAGE	8U
 #define NETPLAY_IFACE_MAX		32U
 #define NETPLAY_IFACE_VALUE_LEN	64U
 #define NETPLAY_IFACE_LABEL_LEN	128U
@@ -72,6 +76,13 @@ typedef struct{
 	boole	in_progress;
 	char	note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 } netplay_relay_room_entry_t;
+
+typedef struct{
+	uint32	id;
+	auint	age_s;
+	char	name[NETPLAY_CHAT_NAME_LEN + 1U];
+	char	text[NETPLAY_CHAT_TEXT_LEN + 1U];
+} netplay_chat_msg_t;
 
 typedef struct{
 	char	value[NETPLAY_IFACE_VALUE_LEN];
@@ -226,6 +237,10 @@ boole	netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 boole	netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port);
 /* Emulator lobby: matches for this version (and rom_crc unless 0), oldest first. */
 boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+/* Lobby chat: posts text (when not NULL or empty) under the netplay name, then
+** returns the messages after after_id (0: the newest), oldest first, and the
+** newest id. Ask again from the last id while it is below *out_latest. */
+boole	netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size);
 /* Hosts the loaded game as a lobby match (public) or a code-only room on the lobby server. */
 boole	netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title);
 boole	netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port);

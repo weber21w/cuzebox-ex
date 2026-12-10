@@ -3449,6 +3449,8 @@ static void api_handle_netplay_status(void)
  * NETPLAY_LOBBY NOTE [TEXT]            show or set the note listed with matches you host
  * NETPLAY_LOBBY HOST [PRIVATE]         open a match for the loaded game
  * NETPLAY_LOBBY INVITE                 room code and lobby page link of the open match
+ * NETPLAY_LOBBY CHAT <TEXT>            say something in the lobby chat
+ * NETPLAY_LOBBY CHATLOG [AFTER_ID]     lobby chat messages after AFTER_ID (default: the newest)
  * NETPLAY_LOBBY JOIN <CODE>            join a match by room code
  * NETPLAY_LOBBY READY [0|1]            lobby ready flag
  * NETPLAY_LOBBY START                  host: start the match once both are ready
@@ -3520,6 +3522,39 @@ static void api_handle_netplay_lobby(char* rest)
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"note\":\"");
 		api_json_escape_append(buf, sizeof(buf), &pos, netplay_get_lobby_note());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if ((strcasecmp(sub, "CHAT") == 0) || (strcasecmp(sub, "CHATLOG") == 0)){
+		netplay_chat_msg_t msgs[NETPLAY_CHAT_PAGE];
+		char text[NETPLAY_CHAT_TEXT_LEN + 1U];
+		char status[128];
+		auint count = 0U;
+		uint32 latest = 0U;
+		uint32 after = 0U;
+		boole ok;
+		text[0] = 0;
+		if (strcasecmp(sub, "CHAT") == 0){
+			/* The message is the rest of the line. */
+			if (arg == NULL){
+				api_reply_error("usage: NETPLAY_LOBBY CHAT <text>");
+				return;
+			}
+			snprintf(text, sizeof(text), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+		}else if (arg != NULL){
+			after = (uint32)strtoul(arg, NULL, 10);
+		}
+		ok = netplay_lobby_chat(cfg.lobby_server, after, text, msgs, NETPLAY_CHAT_PAGE, &count, &latest, status, sizeof(status));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"latest\":%u,\"status\":\"", ok ? 1U : 0U, (unsigned)latest);
+		api_json_escape_append(buf, sizeof(buf), &pos, status);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"messages\":[");
+		for (auint i = 0U; i < count; ++i){
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s{\"id\":%u,\"age_s\":%u,\"name\":\"", i ? "," : "",
+				(unsigned)msgs[i].id, (unsigned)msgs[i].age_s);
+			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].name);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"text\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].text);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
 		api_queue_json(buf);
 	}else if (strcasecmp(sub, "INVITE") == 0){
 		netplay_status_t st;

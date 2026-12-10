@@ -222,6 +222,22 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 	return netplay_relay_fetch_public_rooms(lobby_server, 0U, entries, max_entries, out_count, status, status_size);
 }
 
+boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	(void)lobby_server;
+	(void)after_id;
+	(void)text;
+	(void)msgs;
+	(void)max_msgs;
+	if (out_count != NULL){ *out_count = 0U; }
+	if (out_latest != NULL){ *out_latest = 0U; }
+	if ((status != NULL) && (status_size != 0U)){
+		strncpy(status, "Netplay disabled at build time", status_size - 1U);
+		status[status_size - 1U] = 0;
+	}
+	return FALSE;
+}
+
 boole netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title)
 {
 	(void)lobby_server;
@@ -4476,6 +4492,116 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 			}else{
 				NETPLAY_STATUS("NO MATCHES WAITING ON %s", host);
 			}
+			return TRUE;
+		}
+	}
+	NETPLAY_CLOSESOCK(sock);
+	NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", host);
+	return FALSE;
+}
+
+boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	SOCKET sock;
+	int family;
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_lobby_chat_resp_t) + 64U];
+	uzrl_header_t hdr;
+	uzrl_lobby_chat_req_t req;
+	uint32 deadline;
+	if (out_count != NULL) *out_count = 0U;
+	if (out_latest != NULL) *out_latest = 0U;
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	/* The browser cannot wait here for the reply; its page has the chat. */
+	(void)lobby_server; (void)after_id; (void)text; (void)msgs; (void)max_msgs;
+	(void)host; (void)port; (void)addr; (void)addr_len; (void)sock; (void)family;
+	(void)buf; (void)hdr; (void)req; (void)deadline;
+	NETPLAY_STATUS("CHAT ON THE LOBBY PAGE");
+	return FALSE;
+#endif
+	if (!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		NETPLAY_STATUS("INVALID LOBBY SERVER");
+		return FALSE;
+	}
+	if (!netplay_resolve_peer(host, port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &addr, &addr_len)){
+		NETPLAY_STATUS("UNABLE TO RESOLVE LOBBY %s", host);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)&addr)->sa_family;
+	sock = socket(family, SOCK_DGRAM, 0);
+	if ((sock == INVALID_SOCKET) || !netplay_prepare_socket_common(sock) || !netplay_bind_local_udp(sock, family, 0U, netplay_cfg.network_interface)){
+		if (sock != INVALID_SOCKET) NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("UNABLE TO OPEN UDP SOCKET");
+		return FALSE;
+	}
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic_be = htonl(UZRL_MAGIC_U32);
+	hdr.version = UZRL_VERSION;
+	hdr.type = UZRLT_LOBBY_CHAT_REQ;
+	hdr.header_len = (uint8)sizeof(hdr);
+	hdr.payload_len_be = htons((uint16)sizeof(req));
+	memset(&req, 0, sizeof(req));
+	req.after_id_be = htonl(after_id);
+	strncpy(req.name, netplay_cfg.local_name, sizeof(req.name) - 1U);
+	if (text != NULL) strncpy(req.text, text, sizeof(req.text) - 1U);
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), &req, sizeof(req));
+	if (sendto(sock, (char const*)buf, (int)(sizeof(hdr) + sizeof(req)), 0, (struct sockaddr*)&addr, addr_len) != (int)(sizeof(hdr) + sizeof(req))){
+		NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("FAILED TO REACH LOBBY %s", host);
+		return FALSE;
+	}
+	deadline = netplay_now_ms() + 1500U;
+	for (;;){
+		fd_set rfds;
+		struct timeval tv;
+		int got;
+		uint16 plen;
+		sint32 left = (sint32)(deadline - netplay_now_ms());
+		if (left <= 0) break;
+		FD_ZERO(&rfds);
+		FD_SET(sock, &rfds);
+		tv.tv_sec = left / 1000;
+		tv.tv_usec = (left % 1000) * 1000;
+		if (select((int)(sock + 1), &rfds, NULL, NULL, &tv) <= 0) break;
+		got = (int)recvfrom(sock, (char*)buf, (int)sizeof(buf), 0, NULL, NULL);
+		if (got < (int)sizeof(hdr)) continue;
+		memcpy(&hdr, buf, sizeof(hdr));
+		plen = ntohs(hdr.payload_len_be);
+		if ((ntohl(hdr.magic_be) != UZRL_MAGIC_U32) || (hdr.header_len != sizeof(hdr)) || ((auint)got < (auint)(sizeof(hdr) + plen))) continue;
+		if (hdr.type == UZRLT_ERROR){
+			uint16 code = 0U;
+			if (plen >= 2U){ memcpy(&code, buf + sizeof(hdr), 2U); code = ntohs(code); }
+			NETPLAY_CLOSESOCK(sock);
+			if (code == UZRL_ERR_CHAT_LIMIT) NETPLAY_STATUS("SENDING TOO FAST, WAIT A FEW SECONDS");
+			else if (code == UZRL_ERR_CHAT_OFF) NETPLAY_STATUS("CHAT IS OFF ON %s", host);
+			else NETPLAY_STATUS("NO LOBBY CHAT ON %s", host);
+			return FALSE;
+		}
+		if ((hdr.type == UZRLT_LOBBY_CHAT) && (plen >= offsetof(uzrl_lobby_chat_resp_t, entries))){
+			uzrl_lobby_chat_resp_t resp;
+			auint count;
+			memset(&resp, 0, sizeof(resp));
+			memcpy(&resp, buf + sizeof(hdr), (plen < sizeof(resp)) ? plen : sizeof(resp));
+			count = resp.count;
+			if (count > (plen - offsetof(uzrl_lobby_chat_resp_t, entries)) / sizeof(uzrl_chat_entry_t)) count = (auint)((plen - offsetof(uzrl_lobby_chat_resp_t, entries)) / sizeof(uzrl_chat_entry_t));
+			if (count > max_msgs) count = max_msgs;
+			for (auint i = 0U; i < count; ++i){
+				uzrl_chat_entry_t const *e = &resp.entries[i];
+				netplay_chat_msg_t *o = &msgs[i];
+				memset(o, 0, sizeof(*o));
+				o->id = ntohl(e->id_be);
+				o->age_s = ntohs(e->age_s_be);
+				memcpy(o->name, e->name, NETPLAY_CHAT_NAME_LEN);
+				memcpy(o->text, e->text, NETPLAY_CHAT_TEXT_LEN);
+			}
+			NETPLAY_CLOSESOCK(sock);
+			if (out_count != NULL) *out_count = count;
+			if (out_latest != NULL) *out_latest = ntohl(resp.latest_id_be);
 			return TRUE;
 		}
 	}

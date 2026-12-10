@@ -66,9 +66,15 @@ playing on each version and, where the server installs it, lets a browser player
 host or join with the browser build (relay only, see
 [emscripten.md](emscripten.md#emulator-lobby-netplay)).
 
+**Browse Games** also has the lobby chat, shared with the lobby page: type in
+the box under it and press Enter or **SAY**. Messages go out under your netplay
+name; the server keeps only the last ones, for up to an hour. Since each update
+waits for the server, the window updates the chat by itself (every 10 seconds)
+only while no match is being played; **REFRESH** updates it at any time.
+
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the
-lobby through the API: `NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|JOIN|READY|START|LEAVE`
+lobby through the API: `NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|JOIN|READY|START|LEAVE`
 (see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
 match between two local emulators that way.
 

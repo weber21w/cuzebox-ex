@@ -5,6 +5,7 @@ Starts a lobby (uzenet-relay from github.com/weber21w/uzenet-main, or
 tools/uzenet_relay_mock.py is NOT enough: it has no lobby) on loopback unless
 --lobby names a running one, then:
 
+  A: NETPLAY_LOBBY CHAT <text>     B reads it with NETPLAY_LOBBY CHATLOG
   A: NETPLAY_LOBBY HOST            opens a match for the loaded ROM
   B: NETPLAY_LOBBY LIST            finds A's match (same game and version)
   B: NETPLAY_LOBBY JOIN <code>     joins through the relay
@@ -131,6 +132,14 @@ def main():
             assert r.get("ok") and r.get("lobby_server") == lobby, r
         version = r["version"]
         print("lobby %s, version %s" % (lobby, version))
+
+        # Lobby chat: what one says, the other reads, under the sender's name.
+        said = a.cmd("NETPLAY_LOBBY CHAT anyone up for a match?")
+        assert said["ok"] and said["messages"][-1]["text"] == "anyone up for a match?", said
+        log = b.cmd("NETPLAY_LOBBY CHATLOG %d" % (said["latest"] - 1))
+        assert log["ok"] and [(m["name"], m["text"]) for m in log["messages"]] == \
+            [(a.player, "anyone up for a match?")], log
+        print("chat: %s said %r" % (a.player, log["messages"][0]["text"]))
 
         assert a.cmd("NETPLAY_LOBBY NOTE best of 3")["note"] == "best of 3"
         assert a.cmd("NETPLAY_LOBBY HOST")["ok"]
