@@ -41,6 +41,10 @@ class Emu:
         shutil.copy(args.rom, rom)
         self.port = free_port(socket.SOCK_STREAM)
         self.log = open(os.path.join(self.dir, "emu.log"), "w")
+        # Each player's name, which the other side should show.
+        self.player = name.capitalize() + "Player"
+        with open(os.path.join(self.dir, "config.cfg"), "w") as f:
+            f.write("NetplayName=%s\n" % self.player)
         self.proc = subprocess.Popen([os.path.abspath(args.emulator), "--headless", "--api-port", str(self.port),
                                       "--config", os.path.join(self.dir, "config.cfg"), rom],
                                      cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT)
@@ -151,6 +155,9 @@ def main():
             st = e.wait("connection", lambda s: s["connected"] and s["compat_ok"])
             print("%s connected: relay=%s direct=%s peer=%s ping=%s" % (e.name, st["relay_mode"], st["direct_established"],
                                                                          st["peer_name"], st["ping_ms"]))
+        # Each side learns the other's name.
+        for e, other in ((a, b), (b, a)):
+            e.wait("the other player's name", lambda s: s["peer_name"] == other.player)
         # The match is in progress, so it leaves the waiting list.
         assert not [m for m in b.cmd("NETPLAY_LOBBY LIST")["matches"] if m["code"] == code]
 

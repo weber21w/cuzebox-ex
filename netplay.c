@@ -1500,37 +1500,54 @@ static void netplay_default_local_labels(void)
 	}
 }
 
+/* The name and pad labels travel in 12-byte fields in the packet's 64-byte
+** text: the name and the first four pad labels fit. (All of them used to be
+** required, so nothing was sent and peers never saw each other's names.) */
+static auint netplay_label_fields_fitting(size_t size)
+{
+	auint n = (auint)(size / NETPLAY_LABEL_FIELD_SIZE);
+	return (n < NETPLAY_LABEL_FIELD_COUNT) ? n : NETPLAY_LABEL_FIELD_COUNT;
+}
+
 static void netplay_pack_label_fields(char *dst, size_t dsz)
 {
 	auint i;
+	auint n;
 	if ((dst == NULL) || (dsz == 0U)){
 		return;
 	}
 	memset(dst, 0, dsz);
-	if (dsz < (NETPLAY_LABEL_FIELD_COUNT * NETPLAY_LABEL_FIELD_SIZE)){
+	n = netplay_label_fields_fitting(dsz);
+	if (n == 0U){
 		return;
 	}
 	memcpy(dst, netplay_cfg.local_name, strnlen(netplay_cfg.local_name, NETPLAY_LABEL_FIELD_SIZE));
-	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
+	for (i = 0U; (i + 1U) < n; i++){
 		memcpy(dst + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE),
 		       netplay_cfg.local_pad_labels[i],
 		       strnlen(netplay_cfg.local_pad_labels[i], NETPLAY_LABEL_FIELD_SIZE));
 	}
 }
 
-static void netplay_unpack_label_fields(char const *src, char *name_dst, char pad_dst[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U])
+static void netplay_unpack_label_fields(char const *src, size_t ssz, char *name_dst, char pad_dst[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U])
 {
 	auint i;
+	auint n;
 	if (src == NULL){
 		return;
 	}
-	if (name_dst != NULL){
+	n = netplay_label_fields_fitting(ssz);
+	if ((name_dst != NULL) && (n > 0U)){
 		memcpy(name_dst, src, NETPLAY_LABEL_FIELD_SIZE);
 		name_dst[NETPLAY_LOBBY_NAME_LEN] = 0;
 	}
 	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
-		memcpy(pad_dst[i], src + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE), NETPLAY_LABEL_FIELD_SIZE);
-		pad_dst[i][NETPLAY_LOBBY_PAD_LABEL_LEN] = 0;
+		if ((i + 1U) < n){
+			memcpy(pad_dst[i], src + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE), NETPLAY_LABEL_FIELD_SIZE);
+			pad_dst[i][NETPLAY_LOBBY_PAD_LABEL_LEN] = 0;
+		}else{
+			pad_dst[i][0] = 0;
+		}
 	}
 }
 
@@ -3181,7 +3198,7 @@ static void netplay_handle_lobby_labels(netplay_pkt_t const *pkt)
 		}
 		return;
 	}
-	netplay_unpack_label_fields(pkt->rom_name, netplay_state.peer_name, netplay_state.peer_pad_labels);
+	netplay_unpack_label_fields(pkt->rom_name, sizeof(pkt->rom_name), netplay_state.peer_name, netplay_state.peer_pad_labels);
 	if (netplay_state.mode == NETPLAY_MODE_SERVER){
 		char forced_name[NETPLAY_LOBBY_NAME_LEN + 1U];
 		netplay_make_unique_name(forced_name, sizeof(forced_name), netplay_state.peer_name, netplay_cfg.local_name, NULL);
@@ -5251,6 +5268,8 @@ EMSCRIPTEN_KEEPALIVE char const *netplay_web_status(void)
 	netplay_web_json_str(&pos, st.relay_room_code);
 	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"peer_name\":");
 	netplay_web_json_str(&pos, st.peer_name);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"local_name\":");
+	netplay_web_json_str(&pos, st.local_name);
 	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"notice\":");
 	netplay_web_json_str(&pos, (st.compat_reason[0] != 0) ? st.compat_reason : st.notice);
 	if (pos + 2U < sizeof(netplay_web_status_buf)){
