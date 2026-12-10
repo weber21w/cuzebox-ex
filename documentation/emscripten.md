@@ -93,19 +93,24 @@ uzenet-relay. In this build:
 - **Browse Games** is unavailable; the page lists the lobby instead.
 
 The page calls these exports with `Module.ccall`: `netplay_web_host(lobby,
-title)`, `netplay_web_join(lobby, code)`, `netplay_web_set_name(name)`,
+title, note)`, `netplay_web_join(lobby, code)`, `netplay_web_set_name(name)`,
 `netplay_web_ready(0|1)`, `netplay_web_start()`, `netplay_web_leave()` and
 `netplay_web_status()` (a JSON string). The lobby name only has to resolve,
 because every packet goes to the gateway URL.
 
 Players must run the same version, so build it with the `VER_NAME` of the native
-release it should play, for example `VER_NAME=v2026.12.09`.
+release it should play, for example `VER_NAME=v2026.12.09`. Each release does
+this itself: the `web` job of `.github/workflows/release.yml` publishes
+`CUEX-<tag>-emu-lobby-web.zip` (`cuzebox.js`, `cuzebox.wasm` and
+`emulator.json`), which UzeNet's `install-browser-emulator.sh --tag <tag>`
+installs next to the lobby page.
 
-Tested with a native host on Linux and the browser build in the emulator lobby
-page, through a local relay and gateway: the browser joined from the list, both
-sides readied and the match ran in step. Its speed in a visible browser tab has
-not been measured yet; a hidden or background tab runs too slowly to hold a
-match (the other player waits on it).
+UzeNet's `uzenet-relay/tests/test_browser_match.js` plays a whole match between
+a headless native host and this build in headless Chrome, through the relay,
+the gateway and the lobby page. On a desktop PC (Linux, software rendering)
+both sides ran at 59.7-60 frames per second over 30 seconds, with 10-20 ms
+ping on loopback. A hidden or background tab runs too slowly to hold a match
+(the other player waits on it), so the page asks players to keep it visible.
 
 The bundled Bootloader 5.0.13 includes the SD/chainload fixes used by the browser
 build. Its matching source is in `third_party/bootloader5`; root `Bootloader.hex`

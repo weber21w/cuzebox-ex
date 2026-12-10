@@ -3446,7 +3446,9 @@ static void api_handle_netplay_status(void)
 /*
  * NETPLAY_LOBBY SERVER [HOST[:PORT]]   show or set the preferred lobby server
  * NETPLAY_LOBBY LIST [ALL]             matches for this version (and loaded game)
+ * NETPLAY_LOBBY NOTE [TEXT]            show or set the note listed with matches you host
  * NETPLAY_LOBBY HOST [PRIVATE]         open a match for the loaded game
+ * NETPLAY_LOBBY INVITE                 room code and lobby page link of the open match
  * NETPLAY_LOBBY JOIN <CODE>            join a match by room code
  * NETPLAY_LOBBY READY [0|1]            lobby ready flag
  * NETPLAY_LOBBY START                  host: start the match once both are ready
@@ -3500,10 +3502,38 @@ static void api_handle_netplay_lobby(char* rest)
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].game_title);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"version\":\"");
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].emu_version);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"note\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].note);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u}",
 				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s);
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "NOTE") == 0){
+		if (arg != NULL){
+			/* The note is the rest of the line; "-" clears it. */
+			char note[NETPLAY_LOBBY_NOTE_LEN + 1U];
+			if (strcmp(arg, "-") == 0) note[0] = 0;
+			else snprintf(note, sizeof(note), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+			netplay_set_lobby_note(note);
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"note\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_get_lobby_note());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "INVITE") == 0){
+		netplay_status_t st;
+		char link[NETPLAY_RELAY_HOST_LEN + 64U];
+		netplay_get_status(&st);
+		if (!st.relay_room_ready || !netplay_lobby_invite_link(cfg.lobby_server, st.relay_room_code, link, sizeof(link))){
+			api_reply_error("no open lobby match");
+			return;
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"code\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, st.relay_room_code);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"link\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, link);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		api_queue_json(buf);
 	}else if (strcasecmp(sub, "HOST") == 0){
 		boole is_public = ((arg == NULL) || (strcasecmp(arg, "PRIVATE") != 0)) ? TRUE : FALSE;
@@ -3527,7 +3557,7 @@ static void api_handle_netplay_lobby(char* rest)
 		netplay_disconnect();
 		api_queue_json("{\"ok\":1}");
 	}else{
-		api_reply_error("usage: NETPLAY_LOBBY SERVER|LIST|HOST|JOIN|READY|START|LEAVE");
+		api_reply_error("usage: NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|JOIN|READY|START|LEAVE");
 	}
 }
 #endif

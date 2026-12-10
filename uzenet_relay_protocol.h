@@ -12,7 +12,8 @@
 #define UZRL_GAME_TITLE_LEN 48
 #define UZRL_ROOM_LIST_MAX 8
 #define UZRL_EMU_VERSION_LEN 32
-#define UZRL_LOBBY_LIST_MAX 10
+#define UZRL_LOBBY_NOTE_LEN 32
+#define UZRL_LOBBY_LIST_MAX 8
 
 #pragma pack(push, 1)
 typedef struct {
@@ -78,7 +79,9 @@ enum {
 	UZRL_ERR_NO_ROOM            = 7,
 	UZRL_ERR_NO_PEER            = 8,
 	UZRL_ERR_INTERNAL           = 9,
-	UZRL_ERR_VERSION_MISMATCH   = 10
+	UZRL_ERR_VERSION_MISMATCH   = 10,
+	/* This address already hosts the most rooms the relay allows. */
+	UZRL_ERR_TOO_MANY_ROOMS     = 11
 };
 
 enum {
@@ -122,6 +125,14 @@ typedef struct {
 } uzrl_room_req_v3_t;
 #pragma pack(pop)
 
+/* v4 adds the host's short lobby note ("best of 3", "beginners welcome"). */
+#pragma pack(push, 1)
+typedef struct {
+	uzrl_room_req_v3_t v3;
+	char note[UZRL_LOBBY_NOTE_LEN];
+} uzrl_room_req_v4_t;
+#pragma pack(pop)
+
 /* LOBBY_LIST_REQ: app_id 0 and an empty version match anything. */
 #pragma pack(push, 1)
 typedef struct {
@@ -143,6 +154,7 @@ typedef struct {
 	uint16_t age_s_be;
 	uint8_t member_count;
 	uint8_t flags;
+	char note[UZRL_LOBBY_NOTE_LEN];
 } uzrl_lobby_entry_t;
 #pragma pack(pop)
 

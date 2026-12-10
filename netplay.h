@@ -50,8 +50,9 @@ enum{
 /* Emulator matchmaking lobby: a relay server listing matches by game and version. */
 #define NETPLAY_LOBBY_SERVER_DEFAULT	"uzenet.us"
 #define NETPLAY_LOBBY_PORT_DEFAULT	43810U
-#define NETPLAY_LOBBY_LIST_MAX	10U
+#define NETPLAY_LOBBY_LIST_MAX	8U
 #define NETPLAY_EMU_VERSION_LEN	31U
+#define NETPLAY_LOBBY_NOTE_LEN	31U
 #define NETPLAY_IFACE_MAX		32U
 #define NETPLAY_IFACE_VALUE_LEN	64U
 #define NETPLAY_IFACE_LABEL_LEN	128U
@@ -69,6 +70,7 @@ typedef struct{
 	char	emu_version[NETPLAY_EMU_VERSION_LEN + 1U];
 	auint	age_s;
 	boole	in_progress;
+	char	note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 } netplay_relay_room_entry_t;
 
 typedef struct{
@@ -227,6 +229,11 @@ boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 /* Hosts the loaded game as a lobby match (public) or a code-only room on the lobby server. */
 boole	netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title);
 boole	netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port);
+/* Short note shown with the next match this emulator hosts ("best of 3"). */
+void	netplay_set_lobby_note(char const *note);
+char const*	netplay_get_lobby_note(void);
+/* The lobby page link that opens room_code: https://<lobby host>/emu_lobby/?code=CODE */
+boole	netplay_lobby_invite_link(char const *lobby_server, char const *room_code, char *out, auint out_size);
 auint	netplay_refresh_interfaces(void);
 auint	netplay_get_interface_count(void);
 char const*	netplay_get_interface_label(auint idx);

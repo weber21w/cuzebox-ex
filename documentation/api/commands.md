@@ -620,13 +620,32 @@ Lists matches waiting for a player on this version, of the loaded ROM unless
 `ALL` is given. Waits up to 1.5 seconds for the lobby.
 
 ```text
-{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.09","rom_crc":"69B24B1D","age_s":4}]}
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.09","note":"best of 3","rom_crc":"69B24B1D","age_s":4}]}
+```
+
+### `NETPLAY_LOBBY NOTE [TEXT]`
+
+Shows or sets the note listed with the matches this emulator hosts from then
+on (up to 31 printable characters; the rest of the line is the note, `-`
+clears it).
+
+```text
+{"ok":1,"note":"best of 3"}
 ```
 
 ### `NETPLAY_LOBBY HOST [PRIVATE]` / `NETPLAY_LOBBY JOIN <CODE>`
 
 Hosts a match of the loaded ROM (listed unless `PRIVATE`) or joins one by room
 code. Both return at once; follow progress with `NETPLAY_STATUS`.
+
+### `NETPLAY_LOBBY INVITE`
+
+Once the hosted match has its room code, returns it and the lobby page link
+that opens it, or an error when no match is open.
+
+```text
+{"ok":1,"code":"HZ7JSC","link":"https://uzenet.us/emu_lobby/?code=HZ7JSC"}
+```
 
 ### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`
 

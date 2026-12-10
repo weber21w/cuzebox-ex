@@ -128,9 +128,15 @@ def main():
         version = r["version"]
         print("lobby %s, version %s" % (lobby, version))
 
+        assert a.cmd("NETPLAY_LOBBY NOTE best of 3")["note"] == "best of 3"
         assert a.cmd("NETPLAY_LOBBY HOST")["ok"]
         code = a.wait("room code", lambda s: s["relay_ready"] and s["room_code"])["room_code"]
         print("host opened match", code)
+        invite = a.cmd("NETPLAY_LOBBY INVITE")
+        assert invite.get("ok") and invite["code"] == code, invite
+        # The lobby page is on the lobby host's website, without the UDP port.
+        assert invite["link"] == "https://%s/emu_lobby/?code=%s" % (lobby.rsplit(":", 1)[0], code), invite
+        print("invite link", invite["link"])
 
         listing = b.cmd("NETPLAY_LOBBY LIST")
         print("guest sees", json.dumps(listing))
@@ -138,6 +144,7 @@ def main():
         match = [m for m in listing["matches"] if m["code"] == code]
         assert match, "host's match is not listed for the guest"
         assert match[0]["version"] == version, match
+        assert match[0]["note"] == "best of 3", match
 
         assert b.cmd("NETPLAY_LOBBY JOIN " + code)["ok"]
         for e in emus:

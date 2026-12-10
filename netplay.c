@@ -57,6 +57,44 @@ boole netplay_parse_server(char const *spec, auint default_port, char *host, aui
 	return TRUE;
 }
 
+static char netplay_lobby_note[NETPLAY_LOBBY_NOTE_LEN + 1U];
+
+void netplay_set_lobby_note(char const *note)
+{
+	auint o = 0U;
+	if (note != NULL){
+		while ((*note == ' ') || (*note == '\t')){ note++; }
+		for (; (*note != 0) && (o < NETPLAY_LOBBY_NOTE_LEN); note++){
+			unsigned char c = (unsigned char)*note;
+			netplay_lobby_note[o++] = ((c >= 32U) && (c < 127U)) ? (char)c : ' ';
+		}
+	}
+	while ((o > 0U) && (netplay_lobby_note[o - 1U] == ' ')){ o--; }
+	netplay_lobby_note[o] = 0;
+}
+
+char const* netplay_get_lobby_note(void)
+{
+	return netplay_lobby_note;
+}
+
+boole netplay_lobby_invite_link(char const *lobby_server, char const *room_code, char *out, auint out_size)
+{
+	/* The lobby page is the lobby server's website, whatever UDP port it uses. */
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port;
+	int n;
+	if ((out == NULL) || (out_size == 0U)){ return FALSE; }
+	out[0] = 0;
+	if ((room_code == NULL) || (room_code[0] == 0) ||
+		!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		return FALSE;
+	}
+	n = snprintf(out, out_size, (strchr(host, ':') != NULL) ? "https://[%s]/emu_lobby/?code=%s" : "https://%s/emu_lobby/?code=%s", host, room_code);
+	if ((n < 0) || ((auint)n >= out_size)){ out[0] = 0; return FALSE; }
+	return TRUE;
+}
+
 #if !defined(ENABLE_NETPLAY)
 
 static netplay_config_t netplay_cfg_stub = {
@@ -2377,6 +2415,14 @@ static boole netplay_send_relay_request(uint8 type, char const *room_code)
 		}
 		strncpy(req3.emu_version, VER_NAME, sizeof(req3.emu_version) - 1U);
 		req3.emu_version[sizeof(req3.emu_version) - 1U] = 0;
+		if ((type == UZRLT_CREATE_REQ) && netplay_state.relay_lobby_match){
+			/* v4 adds the note shown with the match in the lobby. */
+			uzrl_room_req_v4_t req4;
+			memset(&req4, 0, sizeof(req4));
+			req4.v3 = req3;
+			strncpy(req4.note, netplay_lobby_note, sizeof(req4.note) - 1U);
+			return netplay_send_relay_control(type, 0U, &req4, sizeof(req4));
+		}
 		return netplay_send_relay_control(type, 0U, &req3, sizeof(req3));
 	}
 }
@@ -4402,6 +4448,8 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 				o->member_count = e->member_count;
 				o->is_public = ((e->flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
 				o->in_progress = ((e->flags & UZRL_FLAG_IN_PROGRESS) != 0U) ? TRUE : FALSE;
+				memcpy(o->note, e->note, NETPLAY_LOBBY_NOTE_LEN);
+				o->note[NETPLAY_LOBBY_NOTE_LEN] = 0;
 			}
 			NETPLAY_CLOSESOCK(sock);
 			if (out_count != NULL) *out_count = count;
@@ -5152,8 +5200,9 @@ static void netplay_web_json_str(auint *pos, char const *s)
 	out[*pos] = 0;
 }
 
-EMSCRIPTEN_KEEPALIVE int netplay_web_host(char const *lobby_server, char const *game_title)
+EMSCRIPTEN_KEEPALIVE int netplay_web_host(char const *lobby_server, char const *game_title, char const *note)
 {
+	netplay_set_lobby_note(note);
 	return netplay_lobby_host_match(lobby_server, 0U, TRUE, game_title) ? 1 : 0;
 }
 

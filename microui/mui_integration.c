@@ -389,6 +389,7 @@ static int   mui_np_sync_mode = NETPLAY_ROM_SYNC_MISMATCH;
 static char const* const mui_np_sync_mode_names[4] = { "OFF", "MISSING", "MISMATCH", "ALWAYS" };
 static char  mui_np_status[256] = "";
 static int   mui_np_public_room = 1;
+static char  mui_np_note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 static auint mui_np_iface_choice = 0U;
 static char  mui_np_iface_labels[1U + NETPLAY_IFACE_MAX][NETPLAY_IFACE_LABEL_LEN];
 static char const* mui_np_iface_name_ptrs[1U + NETPLAY_IFACE_MAX];
@@ -4312,6 +4313,7 @@ static boole mui_online_host_current_game(void)
 		return FALSE;
 	}
 	mui_apply_netplay_config();
+	netplay_set_lobby_note(mui_np_note);
 	if (netplay_lobby_host_match(mui_np_lobby(), local_port, mui_np_public_room ? TRUE : FALSE, mainui_get_current_rom_name())){
 		snprintf(mui_np_status, sizeof(mui_np_status), mui_np_public_room ? "OPENING LOBBY MATCH FOR %s" : "CREATING PRIVATE ROOM FOR %s", mainui_get_current_rom_name());
 		return TRUE;
@@ -4395,6 +4397,13 @@ static void mui_build_online_games_window(mu_Context* ctx)
 					(void)mui_online_join_room();
 				}
 				mu_pop_id(ctx);
+				if (mui_online_rooms[i].note[0] != 0){
+					/* The host's note, under its match. */
+					mu_layout_row(ctx, 2, (int[]){ 16, -1 }, 0);
+					mu_label(ctx, "");
+					snprintf(line, sizeof(line), "\"%s\"", mui_online_rooms[i].note);
+					mu_label(ctx, line);
+				}
 			}
 		if (mui_online_room_count == 0U){
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
@@ -4473,6 +4482,13 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mui_np_public_room = state ? 1 : 0;
 		}
 		mu_label(ctx, mui_np_public_room ? "LISTED IN THE LOBBY (BROWSE GAMES)" : "HIDDEN - JOIN BY CODE ONLY");
+		if (mui_np_public_room){
+			/* Shown with the match in the lobby list and on the lobby page. */
+			mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NOTE", -1) + 8, 260, -1 }, 24);
+			mu_label(ctx, "NOTE");
+			mu_textbox(ctx, mui_np_note, (int)sizeof(mui_np_note));
+			mu_label(ctx, "E.G. BEST OF 3");
+		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(buf, sizeof(buf), "LOBBY SERVER %s (NETPLAY SETTINGS)", mui_np_lobby());
 		mu_label(ctx, buf);
@@ -4482,8 +4498,22 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mu_label(ctx, "HOST GAME REQUIRES A LOADED ROM.");
 		}
 		if (st.relay_mode && st.relay_room_code[0] != 0){
+			char link[NETPLAY_RELAY_HOST_LEN + 64U];
+			boole can_invite = (st.lobby_is_host && !st.session_started &&
+				netplay_lobby_invite_link(mui_np_lobby(), st.relay_room_code, link, sizeof(link))) ? TRUE : FALSE;
+			mu_layout_row(ctx, 2, (int[]){ 160, can_invite ? mui_button_width("COPY INVITE LINK") : -1 }, 24);
 			snprintf(buf, sizeof(buf), "ROOM CODE %s", st.relay_room_code);
 			mu_label(ctx, buf);
+			if (can_invite && mu_button(ctx, "COPY INVITE LINK")){
+				/* A friend opens it in a browser: the lobby page shows the
+				 * match, how to join from CUzeboxEX and browser play. */
+				if (SDL_SetClipboardText(link) == 0){
+					snprintf(mui_np_status, sizeof(mui_np_status), "COPIED %s", link);
+				}else{
+					snprintf(mui_np_status, sizeof(mui_np_status), "INVITE LINK %s", link);
+				}
+			}
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		}
 		if (st.connected){
 			mui_np_format_transport(buf, sizeof(buf), &st);

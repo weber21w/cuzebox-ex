@@ -52,15 +52,23 @@ The lobby only matches players who can actually play together:
 - Joining a match hosted by another CUEX version is refused with
   `VERSION MISMATCH: HOST HAS <version>`.
 - A match leaves the list once a guest joins.
+- A public match can carry a short **Note** ("best of 3", "beginners
+  welcome"), shown under it in **Browse Games** and on the lobby page.
+
+While a hosted match waits, **COPY INVITE LINK** next to its room code copies
+`https://<lobby server>/emu_lobby/?code=<ROOM CODE>` to the clipboard. A friend
+who opens it sees the match picked out on the lobby page, with how to join it
+from CUzeboxEX or in the browser.
 
 The same lobby is shown at `https://uzenet.us/emu_lobby/`, which lists the
-waiting matches with their room codes and, where the server installs it, lets a
-browser player host or join with the browser build (relay only, see
+waiting matches with their room codes and notes, counts the players waiting and
+playing on each version and, where the server installs it, lets a browser player
+host or join with the browser build (relay only, see
 [emscripten.md](emscripten.md#emulator-lobby-netplay)).
 
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the
-lobby through the API: `NETPLAY_LOBBY SERVER|LIST|HOST|JOIN|READY|START|LEAVE`
+lobby through the API: `NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|JOIN|READY|START|LEAVE`
 (see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
 match between two local emulators that way.
 
