@@ -14,6 +14,12 @@ boole mui_is_open(void);
 boole mui_wants_mouse(void);
 boole mui_wants_keyboard(void);
 void  mui_open_rom_load_window(void);
+/* Opens or closes a window by title (API: GUI OPEN BROWSE_GAMES); FALSE for an unknown one. */
+boole mui_api_window(char const* name, boole open);
+/* GUI SHOT: saves the next frame as drawn (GUI included when INCLUDE_GUI is
+** set); the result is the saved file's path, empty until then. */
+void  mui_api_shot_request(void);
+char const* mui_api_shot_result(void);
 void  mui_toggle_gui_shortcut(auint controller);
 boole mui_shortcuts_capture_active(void);
 boole mui_get_style_snapshot(mu_Style* out);

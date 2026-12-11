@@ -35,6 +35,9 @@
 #include "netplay.h"
 #include "textgui.h"
 #endif
+#ifdef ENABLE_MICROUI
+#include "microui/mui_integration.h"
+#endif
 
 extern Uint32 SDL_GetTicks(void);
 
@@ -3477,6 +3480,8 @@ static void api_handle_netplay_lobby(char* rest)
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"lobby_server\":\"");
 		api_json_escape_append(buf, sizeof(buf), &pos, cfg.lobby_server);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"name\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, cfg.local_name);
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"version\":\"");
 		api_json_escape_append(buf, sizeof(buf), &pos, VER_NAME);
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
@@ -3523,7 +3528,20 @@ static void api_handle_netplay_lobby(char* rest)
 		api_json_escape_append(buf, sizeof(buf), &pos, netplay_get_lobby_note());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		api_queue_json(buf);
-	}else if ((strcasecmp(sub, "CHAT") == 0) || (strcasecmp(sub, "CHATLOG") == 0)){
+	}else if (strcasecmp(sub, "NAME") == 0){
+		/* The netplay name, shown to other players and in the chat. */
+		if (arg == NULL){
+			api_reply_error("usage: NETPLAY_LOBBY NAME <name>");
+			return;
+		}
+		snprintf(cfg.local_name, sizeof(cfg.local_name), "%s", arg);
+		netplay_set_config(&cfg);
+		mainui_touch_config();
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"name\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, cfg.local_name);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if ((strcasecmp(sub, "CHAT") == 0) || (strcasecmp(sub, "CHATLOG") == 0) || (strcasecmp(sub, "ASK") == 0)){
 		netplay_chat_msg_t msgs[NETPLAY_CHAT_PAGE];
 		char text[NETPLAY_CHAT_TEXT_LEN + 1U];
 		char status[128];
@@ -3539,6 +3557,14 @@ static void api_handle_netplay_lobby(char* rest)
 				return;
 			}
 			snprintf(text, sizeof(text), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+		}else if (strcasecmp(sub, "ASK") == 0){
+			/* Looking for a match: the title given, else the loaded game's. */
+			if (arg != NULL){
+				snprintf(text, sizeof(text), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+			}else{
+				snprintf(text, sizeof(text), "%s", mainui_get_current_rom_name());
+			}
+			netplay_lobby_chat_next_is_ask();
 		}else if (arg != NULL){
 			after = (uint32)strtoul(arg, NULL, 10);
 		}
@@ -3556,7 +3582,7 @@ static void api_handle_netplay_lobby(char* rest)
 				pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"match\":1,\"code\":\"");
 				api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].room_code);
 			}
-			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"%s}", msgs[i].wanted ? ",\"wanted\":1" : "");
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
 		api_queue_json(buf);
@@ -5188,6 +5214,42 @@ static void api_process_command(char* line)
 		api_handle_video_beam(rest);
 	}else if (!api_stricmp(cmd, "INPUT_MOVIE")){
 		api_handle_input_movie(rest);
+	}else if (!api_stricmp(cmd, "GUI")){
+		/* GUI OPEN|CLOSE <window>: e.g. GUI OPEN BROWSE_GAMES. GUI SHOT saves the
+		 * next frame as drawn (with the GUI when SCREENSHOT_SETTINGS INCLUDE_GUI
+		 * is 1); GUI SHOT_STATUS gives its path once saved. For tests. */
+		char op[16] = "";
+		char win[64] = "";
+		int n = (rest != NULL) ? sscanf(rest, "%15s %63s", op, win) : 0;
+#ifdef ENABLE_MICROUI
+		if ((n >= 1) && !api_stricmp(op, "SHOT")){
+			mui_api_shot_request();
+			api_queue_json("{\"ok\":1}");
+			return;
+		}
+		if ((n >= 1) && !api_stricmp(op, "SHOT_STATUS")){
+			char sbuf[600];
+			auint spos = 0U;
+			spos += (auint)snprintf(sbuf + spos, sizeof(sbuf) - spos, "{\"ok\":1,\"path\":\"");
+			api_json_escape_append(sbuf, sizeof(sbuf), &spos, mui_api_shot_result());
+			spos += (auint)snprintf(sbuf + spos, sizeof(sbuf) - spos, "\"}");
+			api_queue_json(sbuf);
+			return;
+		}
+#endif
+		if ((n != 2) || (api_stricmp(op, "OPEN") && api_stricmp(op, "CLOSE"))){
+			api_reply_error("usage: GUI OPEN|CLOSE <window title, '_' for spaces> | GUI SHOT | GUI SHOT_STATUS");
+			return;
+		}
+#ifdef ENABLE_MICROUI
+		if (!mui_api_window(win, api_stricmp(op, "OPEN") ? FALSE : TRUE)){
+			api_reply_error("unknown window");
+			return;
+		}
+		api_queue_json("{\"ok\":1}");
+#else
+		api_reply_error("this build has no GUI");
+#endif
 	}else if ((strcmp(cmd, "SCREENSHOT") == 0) || (strcmp(cmd, "screenshot") == 0)){
 		api_handle_screenshot(rest);
 	}else if ((strcmp(cmd, "PAUSE") == 0) || (strcmp(cmd, "pause") == 0)){

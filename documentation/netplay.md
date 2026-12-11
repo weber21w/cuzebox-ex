@@ -71,11 +71,24 @@ the box under it and press Enter or **SAY**. Messages go out under your netplay
 name; the server keeps only the last ones, for up to an hour. While the window
 is open the chat updates every few seconds in the background, also during a
 match. When someone opens a public match, the server says so in the chat
-("Lee is hosting Megatris - best of 3 - room ABC123") with a **JOIN** button.
+("Lee is hosting Megatris - best of 3 - room ABC123") with a **JOIN** button,
+or why this emulator cannot join it (being played, another game loaded, or not
+listed for this version).
+
+**LOOKING FOR A MATCH** asks for the loaded game ("Lee wants to play
+Megatris", once a minute). Players who have that game loaded see **HOST IT**
+under the request, and the chat line above tells you when someone hosts it.
+Once Browse Games has been opened (or you asked), the emulator keeps checking
+every 15 seconds with the window closed, while a game is loaded and no match
+is running, and says on screen when someone hosts or asks for the loaded game.
+
+The server refuses a name someone else used in the lobby in the last hour
+("SOMEONE ELSE USES THE NAME ..., PICK ANOTHER"), and messages with words it
+blocks.
 
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the
-lobby through the API: `NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|JOIN|READY|START|LEAVE`
+lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|JOIN|READY|START|LEAVE`
 (see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
 match between two local emulators that way.
 

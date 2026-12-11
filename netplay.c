@@ -4530,7 +4530,13 @@ static struct{
 	socklen_t addr_len;
 	boole	pending;
 	uint32	sent_ms;
-} netplay_chat_io = { INVALID_SOCKET, "", "", { 0 }, 0, FALSE, 0U };
+	boole	ask_next;	/* the next post is a game request */
+} netplay_chat_io = { INVALID_SOCKET, "", "", { 0 }, 0, FALSE, 0U, FALSE };
+
+void netplay_lobby_chat_next_is_ask(void)
+{
+	netplay_chat_io.ask_next = TRUE;
+}
 
 #ifndef TARGET_EMSCRIPTEN
 static boole netplay_chat_open(char const *lobby_server, char *status, auint status_size)
@@ -4579,6 +4585,11 @@ static boole netplay_chat_send_req(uint32 after_id, char const *text, char *stat
 	req.after_id_be = htonl(after_id);
 	strncpy(req.name, netplay_cfg.local_name, sizeof(req.name) - 1U);
 	if (text != NULL) strncpy(req.text, text, sizeof(req.text) - 1U);
+	if ((text != NULL) && (text[0] != 0) && netplay_chat_io.ask_next){
+		req.flags = UZRL_CHAT_FLAG_WANTED;
+		req.text[UZRL_GAME_TITLE_LEN - 1U] = 0;
+		netplay_chat_io.ask_next = FALSE;
+	}
 	memcpy(buf, &hdr, sizeof(hdr));
 	memcpy(buf + sizeof(hdr), &req, sizeof(req));
 	if (sendto(netplay_chat_io.sock, (char const*)buf, (int)sizeof(buf), 0, (struct sockaddr*)&netplay_chat_io.addr, netplay_chat_io.addr_len) != (int)sizeof(buf)){
@@ -4632,6 +4643,8 @@ static int netplay_chat_read(uint32 wait_ms, netplay_chat_msg_t *msgs, auint max
 			if (plen >= 2U){ memcpy(&code, buf + sizeof(hdr), 2U); code = ntohs(code); }
 			if (code == UZRL_ERR_CHAT_LIMIT) NETPLAY_STATUS("SENDING TOO FAST, WAIT A FEW SECONDS");
 			else if (code == UZRL_ERR_CHAT_OFF) NETPLAY_STATUS("CHAT IS OFF ON %s", netplay_chat_io.host);
+			else if (code == UZRL_ERR_NAME_TAKEN) NETPLAY_STATUS("SOMEONE ELSE USES THE NAME %s, PICK ANOTHER", netplay_cfg.local_name);
+			else if (code == UZRL_ERR_CHAT_REFUSED) NETPLAY_STATUS("THE SERVER REFUSED THAT MESSAGE");
 			else NETPLAY_STATUS("NO LOBBY CHAT ON %s", netplay_chat_io.host);
 			return -1;
 		}
@@ -4655,6 +4668,7 @@ static int netplay_chat_read(uint32 wait_ms, netplay_chat_msg_t *msgs, auint max
 					o->match = TRUE;
 					netplay_chat_match_code(o);
 				}
+				if ((e->flags & UZRL_CHAT_FLAG_WANTED) != 0U) o->wanted = TRUE;
 			}
 			if (out_count != NULL) *out_count = count;
 			if (out_latest != NULL) *out_latest = ntohl(resp.latest_id_be);

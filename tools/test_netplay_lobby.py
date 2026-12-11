@@ -6,7 +6,9 @@ tools/uzenet_relay_mock.py is NOT enough: it has no lobby) on loopback unless
 --lobby names a running one, then:
 
   A: NETPLAY_LOBBY CHAT <text>     B reads it with NETPLAY_LOBBY CHATLOG
-  A: NETPLAY_LOBBY HOST            opens a match for the loaded ROM
+  A: NETPLAY_LOBBY HOST            opens a match for the loaded ROM (announced in the chat)
+  B: NETPLAY_LOBBY ASK             "wants to play <game>"; a second ask within a minute is refused
+  B: (with --gui-shot) GUI OPEN BROWSE_GAMES and a screenshot of it
   B: NETPLAY_LOBBY LIST            finds A's match (same game and version)
   B: NETPLAY_LOBBY JOIN <code>     joins through the relay
   both READY, A START, both run the match for a few seconds.
@@ -18,6 +20,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,7 +37,7 @@ def free_port(kind):
 
 
 class Emu:
-    def __init__(self, name, args, workdir):
+    def __init__(self, name, args, workdir, gui=False):
         self.name = name
         self.dir = os.path.join(workdir, name)
         os.makedirs(self.dir)
@@ -46,9 +49,15 @@ class Emu:
         self.player = name.capitalize() + "Player"
         with open(os.path.join(self.dir, "config.cfg"), "w") as f:
             f.write("NetplayName=%s\n" % self.player)
-        self.proc = subprocess.Popen([os.path.abspath(args.emulator), "--headless", "--api-port", str(self.port),
-                                      "--config", os.path.join(self.dir, "config.cfg"), rom],
-                                     cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT)
+        # --headless has no GUI; for a GUI screenshot run with a window, on a
+        # virtual X display (xvfb-run) when there is one, and no sound.
+        env = dict(os.environ, SDL_AUDIODRIVER="dummy") if gui else None
+        wrap = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24"] if gui and shutil.which("xvfb-run") else []
+        self.wrapped = bool(wrap)
+        self.proc = subprocess.Popen(wrap +[os.path.abspath(args.emulator)] + ([] if gui else ["--headless"]) +
+                                     ["--api-port", str(self.port), "--config", os.path.join(self.dir, "config.cfg"), rom],
+                                     cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=bool(wrap))   # close() stops xvfb-run and the emulator
         deadline = time.time() + 20
         while True:
             try:
@@ -91,11 +100,19 @@ class Emu:
             self.cmd("NETPLAY_LOBBY LEAVE")
         except Exception:
             pass
-        self.proc.terminate()
+        if self.wrapped:
+            os.killpg(self.proc.pid, signal.SIGTERM)   # xvfb-run, Xvfb and the emulator
+        else:
+            self.proc.terminate()
         try:
             self.proc.wait(5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        if self.wrapped:
+            try:   # Xvfb can outlive xvfb-run
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         self.log.close()
 
 
@@ -107,6 +124,7 @@ def main():
     ap.add_argument("--lobby", help="use this running lobby server (host:port) instead")
     ap.add_argument("--seconds", type=float, default=5.0, help="how long to play the match")
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
+    ap.add_argument("--gui-shot", metavar="FILE.png", help="save the guest's Browse games window (with chat) here")
     args = ap.parse_args()
     if not args.relay and not args.lobby:
         ap.error("give --relay or --lobby")
@@ -125,7 +143,7 @@ def main():
             lobby = args.lobby
         a = Emu("host", args, work)
         emus.append(a)
-        b = Emu("guest", args, work)
+        b = Emu("guest", args, work, gui=bool(args.gui_shot))
         emus.append(b)
         for e in emus:
             r = e.cmd("NETPLAY_LOBBY SERVER " + lobby)
@@ -150,6 +168,30 @@ def main():
         assert posts and posts[-1]["code"] == code and posts[-1]["name"] == a.player \
             and posts[-1]["text"].endswith("best of 3 - room " + code), posts
         print("chat: %s %s" % (posts[-1]["name"], posts[-1]["text"]))
+        # Looking for a match: the guest asks for the loaded game; once a minute.
+        asked = b.cmd("NETPLAY_LOBBY ASK")
+        assert asked["ok"], asked
+        wanted = [m for m in a.cmd("NETPLAY_LOBBY CHATLOG")["messages"] if m.get("wanted")]
+        assert wanted and wanted[-1]["name"] == b.player and wanted[-1]["text"].startswith("wants to play "), wanted
+        print("chat: %s %s" % (wanted[-1]["name"], wanted[-1]["text"]))
+        again = b.cmd("NETPLAY_LOBBY ASK")
+        assert not again["ok"] and "TOO FAST" in again["status"], again
+        # (Both emulators share 127.0.0.1, which the relay counts as one player,
+        # so taken names are tested in uzenet-relay's own tests.)
+        if args.gui_shot:
+            # The Browse games window with the chat, by eye.
+            assert b.cmd("SCREENSHOT_SETTINGS SET INCLUDE_GUI 1").get("ok") is not False
+            opened = b.cmd("GUI OPEN BROWSE_GAMES")
+            assert opened.get("ok"), opened
+            time.sleep(4)   # the window fetches the list and the chat over a few frames
+            assert b.cmd("GUI SHOT")["ok"]
+            deadline = time.time() + 10
+            while not b.cmd("GUI SHOT_STATUS")["path"]:
+                assert time.time() < deadline, "the GUI screenshot was not saved"
+                time.sleep(0.2)
+            shutil.copy(os.path.join(b.dir, b.cmd("GUI SHOT_STATUS")["path"]), args.gui_shot)
+            b.cmd("GUI CLOSE BROWSE_GAMES")
+            print("Browse games window saved to", args.gui_shot)
         invite = a.cmd("NETPLAY_LOBBY INVITE")
         assert invite.get("ok") and invite["code"] == code, invite
         # The lobby page is on the lobby host's website, without the UDP port.

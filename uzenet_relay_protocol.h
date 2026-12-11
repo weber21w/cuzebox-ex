@@ -58,6 +58,10 @@ enum {
 	UZRLT_LIST_REQ          = 0x15,
 	UZRLT_LOBBY_LIST_REQ    = 0x16,
 	UZRLT_LOBBY_CHAT_REQ    = 0x17,
+	/* From a WebSocket gateway only: the browser behind this UDP port. */
+	UZRLT_GATEWAY_CLIENT    = 0x18,
+	/* Chat moderation, with the relay's admin token. */
+	UZRLT_CHAT_ADMIN_REQ    = 0x19,
 	UZRLT_RELAY_DATA        = 0x20,
 	UZRLT_ROOM_CREATED      = 0x30,
 	UZRLT_ROOM_JOINED       = 0x31,
@@ -69,6 +73,7 @@ enum {
 	UZRLT_ROOM_LIST         = 0x37,
 	UZRLT_LOBBY_LIST        = 0x38,
 	UZRLT_LOBBY_CHAT        = 0x39,
+	UZRLT_CHAT_ADMIN        = 0x3A,
 	UZRLT_ERROR             = 0x3F
 };
 
@@ -89,7 +94,12 @@ enum {
 	/* Lobby chat: too many messages from this address; try again shortly. */
 	UZRL_ERR_CHAT_LIMIT         = 12,
 	/* Lobby chat is turned off on this relay. */
-	UZRL_ERR_CHAT_OFF           = 13
+	UZRL_ERR_CHAT_OFF           = 13,
+	/* Lobby chat: the message was refused (a blocked word, or the sender is
+	 * blocked for a while). */
+	UZRL_ERR_CHAT_REFUSED       = 14,
+	/* Lobby chat: another player in the lobby is using this name. */
+	UZRL_ERR_NAME_TAKEN         = 15
 };
 
 enum {
@@ -191,15 +201,66 @@ typedef struct {
  * opens, flagged UZRL_CHAT_FLAG_MATCH: name is the host's name and text reads
  * "is hosting <title>[ - <note>] - room <CODE>", the room code always last,
  * so a client can offer to join it.
+ *
+ * A request with flags UZRL_CHAT_FLAG_WANTED asks for a game instead: text is
+ * the game's title and the relay posts "wants to play <title>" under name,
+ * flagged UZRL_CHAT_FLAG_WANTED, so players who have that game can host it.
+ * (Requests without the flags byte, 140 bytes, are ordinary messages.)
+ *
+ * Names: a post under a name that another player (another address) used in
+ * the lobby in the last hour, in the chat or as a match host, gets ERROR
+ * NAME_TAKEN. "Player" may be used by anyone.
  */
 #define UZRL_CHAT_FLAG_MATCH 0x01
+#define UZRL_CHAT_FLAG_WANTED 0x02
 
 #pragma pack(push, 1)
 typedef struct {
 	uint32_t after_id_be;
 	char name[UZRL_NAME_LEN];
 	char text[UZRL_CHAT_TEXT_LEN];
+	uint8_t flags;          /* 0, or UZRL_CHAT_FLAG_WANTED */
+	uint8_t reserved[3];
 } uzrl_lobby_chat_req_t;
+#pragma pack(pop)
+
+/*
+ * GATEWAY_CLIENT: a WebSocket gateway (an address given with --gateway) sends
+ * this first from each browser's UDP socket, with the browser's own address,
+ * so that chat limits, names and blocks apply per player, not per gateway.
+ * Ignored from anywhere else; no reply.
+ */
+#pragma pack(push, 1)
+typedef struct {
+	char ip[48];
+} uzrl_gateway_client_t;
+#pragma pack(pop)
+
+/*
+ * CHAT_ADMIN_REQ: moderation, only with the token from the relay's
+ * --admin-token-file (uzenet-relay-admin.py sends these). The relay answers
+ * CHAT_ADMIN with a text report, or ERROR CHAT_REFUSED for a wrong token.
+ *   LIST   the newest messages with their senders' addresses
+ *   HIDE   stop serving message id
+ *   BLOCK  refuse posts from the sender of message id for minutes, and hide
+ *          that sender's messages
+ *   UNBLOCK lift every block
+ */
+enum {
+	UZRL_CHAT_ADMIN_LIST    = 1,
+	UZRL_CHAT_ADMIN_HIDE    = 2,
+	UZRL_CHAT_ADMIN_BLOCK   = 3,
+	UZRL_CHAT_ADMIN_UNBLOCK = 4
+};
+
+#pragma pack(push, 1)
+typedef struct {
+	char token[64];
+	uint8_t op;
+	uint8_t reserved[3];
+	uint32_t id_be;
+	uint32_t minutes_be;
+} uzrl_chat_admin_req_t;
 #pragma pack(pop)
 
 #pragma pack(push, 1)

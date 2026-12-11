@@ -656,11 +656,34 @@ return up to 8 messages, oldest first: after `AFTER_ID`, or the newest ones
 when it is left out or `0`. While `latest` is past the last `id` returned, ask
 again from that id. Posting too fast gives `"ok":0` and a status asking to
 wait. The server keeps messages in memory for up to an hour. Its own lines
-announcing a new public match have `"match":1` and the room `code` to join.
+announcing a new public match have `"match":1` and the room `code` to join;
+requests for a game have `"wanted":1`. A name another player used in the lobby
+in the last hour, or a word the server blocks, gives `"ok":0` with the reason
+in `status`.
 
 ```text
 {"ok":1,"latest":13,"status":"","messages":[{"id":12,"age_s":5,"name":"Player","text":"anyone up for a match?"},{"id":13,"age_s":0,"name":"Lee","text":"is hosting Barbarian - best of 3 - room HZ7JSC","match":1,"code":"HZ7JSC"}]}
 ```
+
+### `NETPLAY_LOBBY ASK [TITLE]`
+
+Looking for a match: posts a request for a game, the loaded one unless
+`TITLE` is given, which the server shows as "<name> wants to play <title>".
+At most once a minute; replies as `CHAT` does.
+
+### `NETPLAY_LOBBY NAME <NAME>`
+
+Sets the netplay name, shown to the other player and in the chat.
+
+### `GUI OPEN|CLOSE <WINDOW>` / `GUI SHOT` / `GUI SHOT_STATUS`
+
+Opens or closes a GUI window by its title, `_` for spaces (`GUI OPEN
+BROWSE_GAMES`), for tests and screenshots. `GUI SHOT` saves the next frame as
+drawn to the screenshot folder, with the GUI when `SCREENSHOT_SETTINGS SET
+INCLUDE_GUI 1`; `GUI SHOT_STATUS` returns `{"ok":1,"path":"..."}` once it is
+saved (empty before). Needs a build with the GUI and a window: not with
+`--headless` (`tools/test_netplay_lobby.py --gui-shot` runs one under
+`xvfb-run`).
 
 ### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`
 
