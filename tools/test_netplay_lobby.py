@@ -5,18 +5,24 @@ Starts a lobby (uzenet-relay from github.com/weber21w/uzenet-main, or
 tools/uzenet_relay_mock.py is NOT enough: it has no lobby) on loopback unless
 --lobby names a running one, then:
 
+B starts with no game loaded. A small HTTP server here stands in for the lobby
+site's game library (/api/roms) and offers A's ROM.
+
+  B: NETPLAY_LOBBY QUICK           nobody is waiting and no game is loaded: it says so
   A: NETPLAY_LOBBY CHAT <text>     B reads it with NETPLAY_LOBBY CHATLOG
-  A: NETPLAY_LOBBY HOST            opens a match for the loaded ROM (announced in the chat)
-  B: NETPLAY_LOBBY ASK             "wants to play <game>"; a second ask within a minute is refused
-  B: (with --gui-shot) GUI OPEN BROWSE_GAMES and a screenshot of it
-  B: NETPLAY_LOBBY LIST            finds A's match (same game and version)
-  B: NETPLAY_LOBBY JOIN <code>     joins through the relay
+  A: NETPLAY_LOBBY QUICK           nobody is waiting: opens a match for the loaded ROM (announced in the chat)
+  B: NETPLAY_LOBBY ASK <game>      "wants to play <game>"; a second ask within a minute is refused
+  B: (with --gui-shot) GUI OPEN BROWSE_GAMES and a screenshot of it; A's PLAY_ONLINE too
+  B: NETPLAY_LOBBY LIST            finds A's match (same version)
+  B: NETPLAY_LOBBY QUICK           gets A's game from the library, checks and loads it, joins
   both READY, A START, both run the match for a few seconds.
 
     python3 tools/test_netplay_lobby.py --emulator ./cuzebox --rom GAME.uze \\
         --relay ../uzenet-main/uzenet-relay/uzenet-relay
 """
 import argparse
+import hashlib
+import http.server
 import json
 import os
 import shutil
@@ -25,7 +31,67 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zlib
+
+
+def other_build(blob):
+    """The same .uze with one program byte changed and its header CRC fixed:
+    another build of the game, which the lobby must not pair with the host's.
+    None when the header's CRC is not the usual CRC-32."""
+    n = int.from_bytes(blob[8:12], "little")
+    prog = bytearray(blob[512:512 + n])
+    if n == 0 or zlib.crc32(bytes(prog)) != int.from_bytes(blob[334:338], "little"):
+        return None
+    prog[-1] ^= 0xFF
+    out = bytearray(blob)
+    out[512:512 + n] = prog
+    out[334:338] = zlib.crc32(bytes(prog)).to_bytes(4, "little")
+    return bytes(out)
+
+
+class Library(http.server.ThreadingHTTPServer):
+    """The lobby site's game library (/api/roms) with one game, A's ROM."""
+
+    def __init__(self, rom_path):
+        with open(rom_path, "rb") as f:
+            self.blob = f.read()
+        self.file_name = os.path.basename(rom_path)
+        self.title = ""          # set once the lobby shows the game's title
+        self.downloads = 0
+        super().__init__(("127.0.0.1", 0), LibraryHandler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.server_address[1]
+
+
+class LibraryHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        lib = self.server
+        if self.path == "/api/roms":
+            # As the site sends it, with quotes and keys inside a description.
+            body = json.dumps({"format": "UZENET-OFFICIAL-ROM-SET", "format_version": 3, "roms": [
+                {"id": 4, "room_rom_id": "OTHERGAM", "title": "Some other game", "description": 'not {"id": 9, "title": "x"}',
+                 "file_name": "OTHER.UZE", "file_size": 3, "sha256": "0" * 64},
+                {"id": 7, "room_rom_id": "TESTGAME", "build": 1, "title": lib.title, "description": "the host's game",
+                 "file_name": lib.file_name, "file_size": len(lib.blob), "sha256": hashlib.sha256(lib.blob).hexdigest()},
+            ]}).encode()
+        elif self.path == "/api/roms/7/download":
+            body = lib.blob
+            lib.downloads += 1
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
 
 
 def free_port(kind):
@@ -37,12 +103,13 @@ def free_port(kind):
 
 
 class Emu:
-    def __init__(self, name, args, workdir, gui=False):
+    def __init__(self, name, args, workdir, gui=False, with_rom=True):
         self.name = name
         self.dir = os.path.join(workdir, name)
         os.makedirs(self.dir)
         rom = os.path.join(self.dir, os.path.basename(args.rom))
-        shutil.copy(args.rom, rom)
+        if with_rom:
+            shutil.copy(args.rom, rom)
         self.port = free_port(socket.SOCK_STREAM)
         self.log = open(os.path.join(self.dir, "emu.log"), "w")
         # Each player's name, which the other side should show.
@@ -55,7 +122,8 @@ class Emu:
         wrap = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24"] if gui and shutil.which("xvfb-run") else []
         self.wrapped = bool(wrap)
         self.proc = subprocess.Popen(wrap +[os.path.abspath(args.emulator)] + ([] if gui else ["--headless"]) +
-                                     ["--api-port", str(self.port), "--config", os.path.join(self.dir, "config.cfg"), rom],
+                                     ["--api-port", str(self.port), "--config", os.path.join(self.dir, "config.cfg")] +
+                                     ([rom] if with_rom else []),
                                      cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT, env=env,
                                      start_new_session=bool(wrap))   # close() stops xvfb-run and the emulator
         deadline = time.time() + 20
@@ -124,7 +192,7 @@ def main():
     ap.add_argument("--lobby", help="use this running lobby server (host:port) instead")
     ap.add_argument("--seconds", type=float, default=5.0, help="how long to play the match")
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
-    ap.add_argument("--gui-shot", metavar="FILE.png", help="save the guest's Browse games window (with chat) here")
+    ap.add_argument("--gui-shot", metavar="FILE.png", help="save the guest's Browse games window (with chat) here, and the host's Play online window as FILE_host.png")
     args = ap.parse_args()
     if not args.relay and not args.lobby:
         ap.error("give --relay or --lobby")
@@ -141,15 +209,24 @@ def main():
             lobby = "127.0.0.1:%d" % port
         else:
             lobby = args.lobby
-        a = Emu("host", args, work)
+        library = Library(args.rom)
+        a = Emu("host", args, work, gui=bool(args.gui_shot))
         emus.append(a)
-        b = Emu("guest", args, work, gui=bool(args.gui_shot))
+        b = Emu("guest", args, work, gui=bool(args.gui_shot), with_rom=False)
         emus.append(b)
         for e in emus:
             r = e.cmd("NETPLAY_LOBBY SERVER " + lobby)
             assert r.get("ok") and r.get("lobby_server") == lobby, r
         version = r["version"]
         print("lobby %s, version %s" % (lobby, version))
+        # Games come from https://<lobby host> unless set; here, the stand-in library.
+        assert b.cmd("NETPLAY_LOBBY LIBRARY")["library"] == "https://127.0.0.1"
+        lib = b.cmd("NETPLAY_LOBBY LIBRARY " + library.url)
+        assert lib["ok"] and lib["available"] == 1 and lib["library"] == library.url, lib
+        # Quick match with nobody waiting and no game to host.
+        q = b.cmd("NETPLAY_LOBBY QUICK")
+        assert not q["ok"] and q["state"] == "failed" and "NOBODY IS WAITING" in q["status"], q
+        print("quick match, nobody waiting:", q["status"])
 
         # Lobby chat: what one says, the other reads, under the sender's name.
         said = a.cmd("NETPLAY_LOBBY CHAT anyone up for a match?")
@@ -160,7 +237,10 @@ def main():
         print("chat: %s said %r" % (a.player, log["messages"][0]["text"]))
 
         assert a.cmd("NETPLAY_LOBBY NOTE best of 3")["note"] == "best of 3"
-        assert a.cmd("NETPLAY_LOBBY HOST")["ok"]
+        # Quick match with nobody waiting: the host's loaded game goes up for the next player.
+        q = a.cmd("NETPLAY_LOBBY QUICK")
+        assert q["ok"] and q["state"] == "hosting", q
+        print("quick match on the host:", q["status"])
         code = a.wait("room code", lambda s: s["relay_ready"] and s["room_code"])["room_code"]
         print("host opened match", code)
         # The lobby announces it in the chat, with the code to join.
@@ -168,30 +248,37 @@ def main():
         assert posts and posts[-1]["code"] == code and posts[-1]["name"] == a.player \
             and posts[-1]["text"].endswith("best of 3 - room " + code), posts
         print("chat: %s %s" % (posts[-1]["name"], posts[-1]["text"]))
-        # Looking for a match: the guest asks for the loaded game; once a minute.
-        asked = b.cmd("NETPLAY_LOBBY ASK")
+        # The library knows the game by the title the lobby shows.
+        library.title = posts[-1]["text"][len("is hosting "):].split(" - ")[0]
+        # Looking for a match: the guest asks for the host's game; once a minute.
+        asked = b.cmd("NETPLAY_LOBBY ASK " + library.title)
         assert asked["ok"], asked
         wanted = [m for m in a.cmd("NETPLAY_LOBBY CHATLOG")["messages"] if m.get("wanted")]
         assert wanted and wanted[-1]["name"] == b.player and wanted[-1]["text"].startswith("wants to play "), wanted
         print("chat: %s %s" % (wanted[-1]["name"], wanted[-1]["text"]))
-        again = b.cmd("NETPLAY_LOBBY ASK")
+        again = b.cmd("NETPLAY_LOBBY ASK " + library.title)
         assert not again["ok"] and "TOO FAST" in again["status"], again
         # (Both emulators share 127.0.0.1, which the relay counts as one player,
         # so taken names are tested in uzenet-relay's own tests.)
         if args.gui_shot:
-            # The Browse games window with the chat, by eye.
-            assert b.cmd("SCREENSHOT_SETTINGS SET INCLUDE_GUI 1").get("ok") is not False
-            opened = b.cmd("GUI OPEN BROWSE_GAMES")
-            assert opened.get("ok"), opened
-            time.sleep(4)   # the window fetches the list and the chat over a few frames
-            assert b.cmd("GUI SHOT")["ok"]
-            deadline = time.time() + 10
-            while not b.cmd("GUI SHOT_STATUS")["path"]:
-                assert time.time() < deadline, "the GUI screenshot was not saved"
-                time.sleep(0.2)
-            shutil.copy(os.path.join(b.dir, b.cmd("GUI SHOT_STATUS")["path"]), args.gui_shot)
-            b.cmd("GUI CLOSE BROWSE_GAMES")
-            print("Browse games window saved to", args.gui_shot)
+            # By eye: the guest's Browse games window with the chat, and the
+            # host's Play online window while its quick match is hosting.
+            def shot(e, window, path):
+                assert e.cmd("SCREENSHOT_SETTINGS SET INCLUDE_GUI 1").get("ok") is not False
+                opened = e.cmd("GUI OPEN " + window)
+                assert opened.get("ok"), opened
+                time.sleep(4)   # the window fetches the list and the chat over a few frames
+                assert e.cmd("GUI SHOT")["ok"]
+                deadline = time.time() + 10
+                while not e.cmd("GUI SHOT_STATUS")["path"]:
+                    assert time.time() < deadline, "the GUI screenshot was not saved"
+                    time.sleep(0.2)
+                shutil.copy(os.path.join(e.dir, e.cmd("GUI SHOT_STATUS")["path"]), path)
+                e.cmd("GUI CLOSE " + window)
+                print(window.replace("_", " ").capitalize(), "window saved to", path)
+            shot(b, "BROWSE_GAMES", args.gui_shot)
+            stem, ext = os.path.splitext(args.gui_shot)
+            shot(a, "PLAY_ONLINE", stem + "_host" + ext)
         invite = a.cmd("NETPLAY_LOBBY INVITE")
         assert invite.get("ok") and invite["code"] == code, invite
         # The lobby page is on the lobby host's website, without the UDP port.
@@ -206,7 +293,38 @@ def main():
         assert match[0]["version"] == version, match
         assert match[0]["note"] == "best of 3", match
 
-        assert b.cmd("NETPLAY_LOBBY JOIN " + code)["ok"]
+        def quick(e):
+            q = e.cmd("NETPLAY_LOBBY QUICK")
+            assert q["ok"] and q["state"] in ("busy", "joined"), q
+            print("quick match on the %s: %s" % (e.name, q["status"]))
+            deadline = time.time() + 30
+            while q["state"] == "busy":
+                assert time.time() < deadline, "the quick match did not finish: %s" % json.dumps(q)
+                time.sleep(0.25)
+                q = e.cmd("NETPLAY_LOBBY QUICK_STATUS")
+            print("quick match on the %s: %s" % (e.name, q["status"]))
+            return q
+
+        # The library has another build of the game than the host: refused.
+        original = library.blob
+        changed = other_build(original)
+        if changed:
+            library.blob = changed
+            q = quick(b)
+            assert q["state"] == "failed" and "ANOTHER BUILD" in q["status"], q
+            assert not b.status()["enabled"], "joined with another build"
+            library.blob = original
+        else:
+            print("(skipped the other-build check: this ROM's header CRC is not CRC-32)")
+        # Quick match on the guest: the waiting match is another game than the
+        # one loaded, so it comes from the library, checked, then the guest joins.
+        q = quick(b)
+        assert q["state"] == "joined" and q["code"] == code, q
+        assert os.path.basename(os.path.dirname(q["rom"])) == "uzenet-library", q
+        with open(os.path.join(b.dir, q["rom"]) if not os.path.isabs(q["rom"]) else q["rom"], "rb") as f:
+            assert f.read() == library.blob, "the downloaded game differs from the library's"
+        assert library.downloads == (2 if changed else 1), library.downloads
+        print("guest got %s from the library: %s" % (library.title, q["rom"]))
         for e in emus:
             st = e.wait("connection", lambda s: s["connected"] and s["compat_ok"])
             print("%s connected: relay=%s direct=%s peer=%s ping=%s" % (e.name, st["relay_mode"], st["direct_established"],
@@ -243,6 +361,8 @@ def main():
         if relay:
             relay.terminate()
             relay.wait()
+        if "library" in locals():
+            library.shutdown()
         if args.keep:
             print("work folder", work)
         else:

@@ -82,13 +82,29 @@ Once Browse Games has been opened (or you asked), the emulator keeps checking
 every 15 seconds with the window closed, while a game is loaded and no match
 is running, and says on screen when someone hosts or asks for the loaded game.
 
+**QUICK MATCH** (in Play Online and Browse Games) plays anyone: it joins the
+match that has waited longest on your CUEX version, whatever the game. When
+nobody is waiting and a game is loaded, it hosts that game for the next player
+instead.
+
+When a match is of a game you do not have loaded, **GET GAME & JOIN** (in
+Browse Games and on the chat's match lines) and QUICK MATCH get it from the
+game library of the lobby server's website (`https://uzenet.us` for the
+default lobby): the game is saved to `<rom folder>/uzenet-library/`, checked
+against the library's size and SHA-256, loaded, and checked against the host's
+ROM CRC before joining, so another build of the game is refused
+(`THE LIBRARY HAS ANOTHER BUILD OF ...`). A game already downloaded is reused.
+This needs the site's public game downloads setting on (it is on at
+uzenet.us) and a native build; the browser build loads games from the page
+instead. A game not in the library still needs your own copy.
+
 The server refuses a name someone else used in the lobby in the last hour
 ("SOMEONE ELSE USES THE NAME ..., PICK ANOTHER"), and messages with words it
 blocks.
 
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the
-lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|JOIN|READY|START|LEAVE`
+lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|LIBRARY|JOIN|READY|START|LEAVE`
 (see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
 match between two local emulators that way.
 

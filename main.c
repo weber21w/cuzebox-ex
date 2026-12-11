@@ -78,6 +78,7 @@
 #include "screenshot_png.h"
 #include "screenshot_options.h"
 #include "netplay.h"
+#include "netplay_quick.h"
 #include "netplay_host.h"
 #include "eepdump.h"
 #include "romdump.h"
@@ -7801,6 +7802,7 @@ static void main_loop(void)
   netplay_poll();
  }
 #endif
+ netplay_quick_tick();
  main_netplay_sync_runtime_state();
  main_acceleration_tick(ctick);
  drift = main_tdrift;
