@@ -30,6 +30,7 @@
 #include "../cu_vdev.h"
 #ifdef ENABLE_NETPLAY
 #include "../netplay.h"
+#include "../netplay_quick.h"
 #include "../rollback.h"
 #endif
 
@@ -194,7 +195,7 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("MIDI PORTS",     show_config_midi_ports,204,  MUI_BAR_HEIGHT + 48, 360, 260, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("VIEW CHEATS",    show_cheats,           8,    MUI_BAR_HEIGHT + 6,  520, 364, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("SEARCH CHEATS",  show_tool_cheatsearch, 72,   MUI_BAR_HEIGHT + 16, 500, 472, MU_OPT_NORESIZE,                 MUI_WCLASS_TOOL),
-	MUI_WINDOW_DESC("PLAY ONLINE",    show_play_online,       8,   MUI_BAR_HEIGHT + 18, 520, 336, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
+	MUI_WINDOW_DESC("PLAY ONLINE",    show_play_online,       8,   MUI_BAR_HEIGHT + 18, 520, 372, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("BROWSE GAMES",   show_online_games,      8,   MUI_BAR_HEIGHT + 18, 620, 360, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY",        show_netplay,        262,   MUI_BAR_HEIGHT + 12, 300, 190, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("NETPLAY START",  show_netplay_start,   8,     MUI_BAR_HEIGHT + 18, 584, 318, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
@@ -4302,7 +4303,8 @@ static void mui_build_cfg_file_dialog(mu_Context* ctx)
 static boole mui_online_has_loaded_rom(void)
 {
 	char const* name = mainui_get_current_rom_name();
-	return ((name != NULL) && (strcmp(name, "(no ROM loaded)") != 0));
+	/* Not the built-in bootloader the emulator runs without a game. */
+	return ((name != NULL) && (strcmp(name, "(no ROM loaded)") != 0) && (strcmp(name, "Built-in Bootloader") != 0));
 }
 
 /* Simple Netplay matches players through the preferred lobby server. */
@@ -4347,6 +4349,35 @@ static boole mui_online_join_room(void)
 	}
 	snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO JOIN ROOM %s", mui_np_room_code);
 	return FALSE;
+}
+
+/* QUICK MATCH (code NULL), or GET GAME & JOIN on one match: see netplay_quick.h. */
+static void mui_quick_match(char const *code)
+{
+	mui_apply_netplay_config();   /* the name typed here */
+	(void)netplay_quick_start(mui_np_lobby(), code);
+	snprintf(mui_np_status, sizeof(mui_np_status), "%s", netplay_quick_status());
+}
+
+/* The quick match's progress while it runs, and its outcome for 20 s. */
+static boole mui_quick_status_shown(void)
+{
+	int s = netplay_quick_state();
+	return ((s == NETPLAY_QUICK_BUSY) || ((s != NETPLAY_QUICK_IDLE) && (netplay_quick_age_s() < 20U))) ? TRUE : FALSE;
+}
+
+static void mui_quick_status_line(mu_Context* ctx)
+{
+	if (!mui_quick_status_shown()) return;
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	mu_text(ctx, netplay_quick_status());   /* wraps: some say what to do next */
+}
+
+/* A match of a game other than the loaded one (or with none loaded): the
+ * quick match gets it from the library when this build can. */
+static boole mui_online_needs_game(netplay_relay_room_entry_t const *e, uint32 loaded_crc)
+{
+	return ((e->rom_crc != 0U) && (e->rom_crc != loaded_crc)) ? TRUE : FALSE;
 }
 
 static void mui_online_refresh_public_rooms(void)
@@ -4552,28 +4583,38 @@ static void mui_build_online_games_window(mu_Context* ctx)
 		if (mui_online_refresh_due){
 			mui_online_refresh_due = FALSE;
 			mui_online_refresh_public_rooms();
+			netplay_quick_clear();   /* a match was announced: "nobody is waiting" no longer holds */
 		}
-		mu_layout_row(ctx, 3, (int[]){ mui_button_width("REFRESH"), mui_checkbox_width("THIS GAME ONLY"), -1 }, 24);
+		mu_layout_row(ctx, 4, (int[]){ mui_button_width("REFRESH"), mui_checkbox_width("THIS GAME ONLY"), mui_button_width("QUICK MATCH"), -1 }, 24);
 		if (mu_button(ctx, "REFRESH")){
 			mui_online_refresh_public_rooms();
+			netplay_quick_clear();
 			mui_chat_next_ms = (uint32)SDL_GetTicks();   /* chat too, on the next frame */
 		}
 		if (mu_checkbox(ctx, "THIS GAME ONLY", &state)){
 			mui_online_this_game = state ? 1 : 0;
 			mui_online_refresh_public_rooms();
 		}
+		/* Any game: the longest waiting match, its game from the library if needed. */
+		if (mu_button(ctx, "QUICK MATCH")){
+			mui_quick_match(NULL);
+		}
 		mu_label(ctx, "");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(line, sizeof(line), "LOBBY %s - PLAYERS ON CUEX %s", mui_np_lobby(), VER_NAME);
 		mu_label(ctx, line);
-		if (mui_online_room_status[0] != 0){
+		if (mui_quick_status_shown()){
+			mui_quick_status_line(ctx);   /* in place of the list's status */
+		}else if (mui_online_room_status[0] != 0){
 			mu_label(ctx, mui_online_room_status);
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, -170);
 		mu_begin_panel(ctx, "online_games_list");
 		for (auint i = 0U; i < mui_online_room_count; ++i){
 				auint age = mui_online_rooms[i].age_s;
-				mu_layout_row(ctx, 4, (int[]){ 250, 130, 110, mui_button_width("JOIN") }, 24);
+				boole get_game = (netplay_quick_has_library() && mui_online_needs_game(&mui_online_rooms[i], loaded_crc)) ? TRUE : FALSE;
+				/* GET GAME & JOIN is too wide for this row: it goes on the next. */
+				mu_layout_row(ctx, 4, (int[]){ 250, 130, 110, get_game ? -1 : mui_button_width("JOIN") }, 24);
 				snprintf(line, sizeof(line), "%s", mui_online_rooms[i].game_title[0] ? mui_online_rooms[i].game_title : "UNKNOWN GAME");
 				mu_label(ctx, line);
 				snprintf(line, sizeof(line), "HOST %s", mui_online_rooms[i].host_name[0] ? mui_online_rooms[i].host_name : "PLAYER");
@@ -4585,7 +4626,12 @@ static void mui_build_online_games_window(mu_Context* ctx)
 				}
 				mu_label(ctx, line);
 				mu_push_id(ctx, &i, (int)sizeof(i));
-				if (mu_button(ctx, "JOIN")){
+				if (get_game){
+					mu_label(ctx, "");
+					mu_layout_row(ctx, 2, (int[]){ 16, mui_button_width("GET GAME & JOIN") }, 22);
+					mu_label(ctx, "");
+					if (mu_button(ctx, "GET GAME & JOIN")) mui_quick_match(mui_online_rooms[i].room_code);
+				}else if (mu_button(ctx, "JOIN")){
 					strncpy(mui_np_room_code, mui_online_rooms[i].room_code, sizeof(mui_np_room_code) - 1U);
 					mui_np_room_code[sizeof(mui_np_room_code) - 1U] = 0;
 					(void)mui_online_join_room();
@@ -4622,13 +4668,15 @@ static void mui_build_online_games_window(mu_Context* ctx)
 					 * emulator can (the list shows only matches for this version). */
 					netplay_relay_room_entry_t const *e = mui_online_listed(m->room_code);
 					char const *why = NULL;
+					boole get_game = FALSE;
 					if (e == NULL){
 						/* Not listed: started, closed, or another version (or game, with THIS GAME ONLY). */
 						if (mui_online_room_status[0] == 0) why = mui_online_this_game ? "NOT LISTED: STARTED, CLOSED, OR ANOTHER GAME OR VERSION" : "NOT LISTED: STARTED, CLOSED, OR ANOTHER VERSION";
 					}else if (e->in_progress){
 						why = "BEING PLAYED";
-					}else if ((loaded_crc != 0U) && (e->rom_crc != 0U) && (e->rom_crc != loaded_crc)){
-						why = "YOU HAVE ANOTHER GAME LOADED";
+					}else if (mui_online_needs_game(e, loaded_crc)){
+						if (netplay_quick_has_library()) get_game = TRUE;
+						else if (loaded_crc != 0U) why = "YOU HAVE ANOTHER GAME LOADED";
 					}
 					/* The text without its " - room CODE" end, which goes on the line below. */
 					{
@@ -4647,11 +4695,13 @@ static void mui_build_online_games_window(mu_Context* ctx)
 						mu_label(ctx, line);
 						mu_label(ctx, why);
 					}else{
-						mu_layout_row(ctx, 3, (int[]){ 24, mui_get_text_width(line, -1) + 16, mui_button_width("JOIN") }, 22);
+						mu_layout_row(ctx, 3, (int[]){ 24, mui_get_text_width(line, -1) + 16, mui_button_width(get_game ? "GET GAME & JOIN" : "JOIN") }, 22);
 						mu_label(ctx, "");
 						mu_label(ctx, line);
 						mu_push_id(ctx, &mui_chat_msgs[i].id, (int)sizeof(mui_chat_msgs[i].id));
-						if (mu_button(ctx, "JOIN")){
+						if (get_game){
+							if (mu_button(ctx, "GET GAME & JOIN")) mui_quick_match(m->room_code);
+						}else if (mu_button(ctx, "JOIN")){
 							snprintf(mui_np_room_code, sizeof(mui_np_room_code), "%s", m->room_code);
 							(void)mui_online_join_room();
 						}
@@ -4717,8 +4767,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		netplay_get_status(&st);
 		int state;
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "OPEN A GAME, THEN HOST IT ONLINE.");
-		mu_label(ctx, "JOINING WORKS EVEN IF NO GAME IS LOADED YET.");
+		mu_label(ctx, "JOINING NEEDS NO GAME LOADED.");
 		mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NAME", -1) + 8, 120, -1 }, 24);
 		mu_label(ctx, "NAME");
 		mu_textbox(ctx, mui_np_name, (int)sizeof(mui_np_name));
@@ -4736,24 +4785,30 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		}
 		mu_label(ctx, buf);
 
-		mu_layout_row(ctx, 4, (int[]){ mui_button_width("HOST GAME"), mui_button_width("JOIN GAME"), mui_button_width("BROWSE GAMES"), mui_button_width("LOBBY") }, 24);
+		/* Three short rows: the window is too narrow for one long one. */
+		mu_layout_row(ctx, 3, (int[]){ mui_button_width("HOST GAME"), mui_button_width("QUICK MATCH"), mui_button_width("LOBBY") }, 24);
 		if (mu_button_ex(ctx, "HOST GAME", 0, has_rom ? 0 : MU_OPT_NOINTERACT)){
 			(void)mui_online_host_current_game();
 		}
-		if (mu_button(ctx, "JOIN GAME")){
-			(void)mui_online_join_room();
-		}
-		if (mu_button(ctx, "BROWSE GAMES")){
-			mui_online_refresh_public_rooms();
-			mui_window_open(ctx, MUI_WIN_ONLINE_GAMES);
+		if (mu_button(ctx, "QUICK MATCH")){
+			mui_quick_match(NULL);
 		}
 		if (mu_button(ctx, "LOBBY")){
 			mui_window_open(ctx, MUI_WIN_LOBBY);
 		}
 
-		mu_layout_row(ctx, 4, (int[]){ mui_get_text_width("JOIN CODE", -1) + 8, 96, mui_button_width("GAME MENU"), mui_button_width("DETAILS") }, 24);
+		mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("JOIN CODE", -1) + 8, 96, mui_button_width("JOIN GAME") }, 24);
 		mu_label(ctx, "JOIN CODE");
 		mu_textbox(ctx, mui_np_room_code, (int)sizeof(mui_np_room_code));
+		if (mu_button(ctx, "JOIN GAME")){
+			(void)mui_online_join_room();
+		}
+
+		mu_layout_row(ctx, 3, (int[]){ mui_button_width("BROWSE GAMES"), mui_button_width("GAME MENU"), mui_button_width("DETAILS") }, 24);
+		if (mu_button(ctx, "BROWSE GAMES")){
+			mui_online_refresh_public_rooms();
+			mui_window_open(ctx, MUI_WIN_ONLINE_GAMES);
+		}
 		if (mu_button(ctx, "GAME MENU")){
 			mui_window_open(ctx, MUI_WIN_GAME);
 		}
@@ -4762,22 +4817,23 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_NETPLAY_START);
 		}
 
-		mu_layout_row(ctx, 2, (int[]){ 160, -1 }, 24);
+		mu_layout_row(ctx, 2, (int[]){ mui_get_text_width("PUBLIC ROOM", -1) + 32, -1 }, 24);
 		state = mui_np_public_room;
 		if (mu_checkbox(ctx, "PUBLIC ROOM", &state)){
 			mui_np_public_room = state ? 1 : 0;
 		}
-		mu_label(ctx, mui_np_public_room ? "LISTED IN THE LOBBY (BROWSE GAMES)" : "HIDDEN - JOIN BY CODE ONLY");
+		mu_label(ctx, mui_np_public_room ? "LISTED IN BROWSE GAMES" : "JOIN BY CODE ONLY");
 		if (mui_np_public_room){
 			/* Shown with the match in the lobby list and on the lobby page. */
-			mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NOTE", -1) + 8, 260, -1 }, 24);
+			mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NOTE", -1) + 8, 200, -1 }, 24);
 			mu_label(ctx, "NOTE");
 			mu_textbox(ctx, mui_np_note, (int)sizeof(mui_np_note));
 			mu_label(ctx, "E.G. BEST OF 3");
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		snprintf(buf, sizeof(buf), "LOBBY SERVER %s (NETPLAY SETTINGS)", mui_np_lobby());
-		mu_label(ctx, buf);
+		snprintf(buf, sizeof(buf), "LOBBY SERVER %s", mui_np_lobby());
+		mu_text(ctx, buf);   /* a long host name wraps; NETPLAY settings change it */
+		mui_quick_status_line(ctx);
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (!has_rom){
@@ -4787,8 +4843,8 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			char link[NETPLAY_RELAY_HOST_LEN + 64U];
 			boole can_invite = (st.lobby_is_host && !st.session_started &&
 				netplay_lobby_invite_link(mui_np_lobby(), st.relay_room_code, link, sizeof(link))) ? TRUE : FALSE;
-			mu_layout_row(ctx, 2, (int[]){ 160, can_invite ? mui_button_width("COPY INVITE LINK") : -1 }, 24);
 			snprintf(buf, sizeof(buf), "ROOM CODE %s", st.relay_room_code);
+			mu_layout_row(ctx, 2, (int[]){ mui_get_text_width(buf, -1) + 12, can_invite ? mui_button_width("COPY INVITE LINK") : -1 }, 24);
 			mu_label(ctx, buf);
 			if (can_invite && mu_button(ctx, "COPY INVITE LINK")){
 				/* A friend opens it in a browser: the lobby page shows the

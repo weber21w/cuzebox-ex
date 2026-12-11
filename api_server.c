@@ -33,6 +33,7 @@
 #endif
 #ifdef ENABLE_NETPLAY
 #include "netplay.h"
+#include "netplay_quick.h"
 #include "textgui.h"
 #endif
 #ifdef ENABLE_MICROUI
@@ -3454,6 +3455,9 @@ static void api_handle_netplay_status(void)
  * NETPLAY_LOBBY INVITE                 room code and lobby page link of the open match
  * NETPLAY_LOBBY CHAT <TEXT>            say something in the lobby chat
  * NETPLAY_LOBBY CHATLOG [AFTER_ID]     lobby chat messages after AFTER_ID (default: the newest)
+ * NETPLAY_LOBBY QUICK [CODE]           quick match (any game), or join CODE getting its game
+ * NETPLAY_LOBBY QUICK_STATUS           how the quick match is going
+ * NETPLAY_LOBBY LIBRARY [URL|-]        the site games are downloaded from
  * NETPLAY_LOBBY JOIN <CODE>            join a match by room code
  * NETPLAY_LOBBY READY [0|1]            lobby ready flag
  * NETPLAY_LOBBY START                  host: start the match once both are ready
@@ -3618,11 +3622,37 @@ static void api_handle_netplay_lobby(char* rest)
 		api_queue_json("{\"ok\":1}");
 	}else if (strcasecmp(sub, "START") == 0){
 		api_queue_json(netplay_lobby_start_match() ? "{\"ok\":1}" : "{\"ok\":0,\"error\":\"cannot start yet\"}");
+	}else if ((strcasecmp(sub, "QUICK") == 0) || (strcasecmp(sub, "QUICK_STATUS") == 0)){
+		/* QUICK [CODE] starts a quick match (or joins CODE, getting its game);
+		 * QUICK_STATUS follows it: state busy, joined, hosting or failed. */
+		static char const* const names[] = { "idle", "busy", "joined", "hosting", "failed" };
+		int state;
+		boole ok = TRUE;
+		if (strcasecmp(sub, "QUICK") == 0) ok = netplay_quick_start(cfg.lobby_server, arg);
+		state = netplay_quick_state();
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"state\":\"%s\",\"status\":\"",
+			ok ? 1U : 0U, ((state >= 0) && (state <= NETPLAY_QUICK_FAILED)) ? names[state] : "idle");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_quick_status());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"code\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_quick_room());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_quick_rom_path());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "LIBRARY") == 0){
+		/* The site games come from: https://<lobby host>, or a URL given here ("-" restores that). */
+		char url[256];
+		if (arg != NULL) netplay_quick_set_library((strcmp(arg, "-") == 0) ? "" : arg);
+		netplay_quick_library(cfg.lobby_server, url, sizeof(url));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"available\":%u,\"library\":\"", netplay_quick_has_library() ? 1U : 0U);
+		api_json_escape_append(buf, sizeof(buf), &pos, url);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
 	}else if (strcasecmp(sub, "LEAVE") == 0){
 		netplay_disconnect();
 		api_queue_json("{\"ok\":1}");
 	}else{
-		api_reply_error("usage: NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|JOIN|READY|START|LEAVE");
+		api_reply_error("usage: NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|LIBRARY|JOIN|READY|START|LEAVE");
 	}
 }
 #endif

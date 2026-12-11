@@ -115,6 +115,33 @@ char const* remote_roms_get_last_rom_path(void)
 	return remote_state.last_rom_path;
 }
 
+int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size)
+{
+	(void)base_url;
+	(void)out;
+	(void)max;
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "THIS BUILD CANNOT DOWNLOAD GAMES"); }
+	return -1;
+}
+
+int remote_library_find(remote_library_rom_t const* roms, auint count, char const* title)
+{
+	(void)roms;
+	(void)count;
+	(void)title;
+	return -1;
+}
+
+boole remote_library_download(char const* base_url, remote_library_rom_t const* rom, char const* rom_dir, char* path, auint path_size, char* status, auint status_size)
+{
+	(void)base_url;
+	(void)rom;
+	(void)rom_dir;
+	if ((path != NULL) && (path_size != 0U)){ path[0] = 0; }
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "THIS BUILD CANNOT DOWNLOAD GAMES"); }
+	return FALSE;
+}
+
 #else
 
 static void remote_make_base_url(char* dst, auint cap)
@@ -834,6 +861,279 @@ char const* remote_roms_get_status(void)
 char const* remote_roms_get_last_rom_path(void)
 {
 	return remote_state.last_rom_path;
+}
+
+/* ---- The site's game library (/api/roms) ---------------------------------- */
+
+/* SHA-256 (FIPS 180-4), to check downloads against the library's hashes. */
+typedef struct{
+	uint32		h[8];
+	unsigned char	buf[64];
+	auint		used;
+	unsigned long long	bytes;
+} remote_sha256_t;
+
+static uint32 const remote_sha256_k[64] = {
+	0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+	0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+	0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+	0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+	0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+	0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+	0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+	0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+#define REMOTE_ROTR(x, n) (((x) >> (n)) | ((x) << (32U - (n))))
+
+static void remote_sha256_block(remote_sha256_t* s, unsigned char const* p)
+{
+	uint32 w[64];
+	uint32 a, b, c, d, e, f, g, h;
+	auint i;
+	for (i = 0U; i < 16U; i++){
+		w[i] = ((uint32)p[i * 4U] << 24) | ((uint32)p[i * 4U + 1U] << 16) | ((uint32)p[i * 4U + 2U] << 8) | (uint32)p[i * 4U + 3U];
+	}
+	for (i = 16U; i < 64U; i++){
+		uint32 s0 = REMOTE_ROTR(w[i - 15U], 7U) ^ REMOTE_ROTR(w[i - 15U], 18U) ^ (w[i - 15U] >> 3);
+		uint32 s1 = REMOTE_ROTR(w[i - 2U], 17U) ^ REMOTE_ROTR(w[i - 2U], 19U) ^ (w[i - 2U] >> 10);
+		w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+	}
+	a = s->h[0]; b = s->h[1]; c = s->h[2]; d = s->h[3];
+	e = s->h[4]; f = s->h[5]; g = s->h[6]; h = s->h[7];
+	for (i = 0U; i < 64U; i++){
+		uint32 t1 = h + (REMOTE_ROTR(e, 6U) ^ REMOTE_ROTR(e, 11U) ^ REMOTE_ROTR(e, 25U)) + ((e & f) ^ (~e & g)) + remote_sha256_k[i] + w[i];
+		uint32 t2 = (REMOTE_ROTR(a, 2U) ^ REMOTE_ROTR(a, 13U) ^ REMOTE_ROTR(a, 22U)) + ((a & b) ^ (a & c) ^ (b & c));
+		h = g; g = f; f = e; e = d + t1;
+		d = c; c = b; b = a; a = t1 + t2;
+	}
+	s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
+	s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+}
+
+static void remote_sha256_init(remote_sha256_t* s)
+{
+	static uint32 const iv[8] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U };
+	memcpy(s->h, iv, sizeof(iv));
+	s->used = 0U;
+	s->bytes = 0U;
+}
+
+static void remote_sha256_update(remote_sha256_t* s, unsigned char const* p, size_t n)
+{
+	s->bytes += n;
+	while (n > 0U){
+		size_t take = 64U - s->used;
+		if (take > n){ take = n; }
+		memcpy(s->buf + s->used, p, take);
+		s->used += (auint)take;
+		p += take;
+		n -= take;
+		if (s->used == 64U){
+			remote_sha256_block(s, s->buf);
+			s->used = 0U;
+		}
+	}
+}
+
+static void remote_sha256_hex(remote_sha256_t* s, char out[65])
+{
+	unsigned long long bits = s->bytes * 8U;
+	unsigned char pad = 0x80U;
+	unsigned char zero = 0U;
+	unsigned char len[8];
+	auint i;
+	remote_sha256_update(s, &pad, 1U);
+	while (s->used != 56U){ remote_sha256_update(s, &zero, 1U); }
+	for (i = 0U; i < 8U; i++){ len[i] = (unsigned char)(bits >> (56U - i * 8U)); }
+	remote_sha256_update(s, len, 8U);
+	for (i = 0U; i < 8U; i++){ snprintf(out + i * 8U, 9U, "%08x", (unsigned)s->h[i]); }
+	out[64] = 0;
+}
+
+/* The SHA-256 and size of a file, or FALSE if it cannot be read. */
+static boole remote_file_sha256(char const* path, char out[65], unsigned long long* size)
+{
+	remote_sha256_t s;
+	unsigned char buf[16384];
+	size_t got;
+	FILE* f = fopen(path, "rb");
+	if (f == NULL){ return FALSE; }
+	remote_sha256_init(&s);
+	while ((got = fread(buf, 1U, sizeof(buf), f)) > 0U){ remote_sha256_update(&s, buf, got); }
+	fclose(f);
+	if (size != NULL){ *size = s.bytes; }
+	remote_sha256_hex(&s, out);
+	return TRUE;
+}
+
+static void remote_copy_status(char* status, auint status_size, char const* fmt, ...)
+{
+	va_list ap;
+	if ((status == NULL) || (status_size == 0U)){ return; }
+	va_start(ap, fmt);
+	vsnprintf(status, status_size, fmt, ap);
+	va_end(ap);
+	status[status_size - 1U] = 0;
+}
+
+/* A string or number field of the library entry between p and end ("key":"text" or "key":123). */
+static boole remote_library_field(char const* p, char const* end, char const* key, char* out, auint cap)
+{
+	char needle[48];
+	char const* v;
+	snprintf(needle, sizeof(needle), "\"%s\":", key);
+	v = strstr(p, needle);
+	if ((v == NULL) || ((end != NULL) && (v >= end))){ return FALSE; }
+	v += strlen(needle);
+	while ((*v == ' ') || (*v == '\t') || (*v == '\r') || (*v == '\n')){ v++; }
+	if (*v == '"'){
+		return remote_json_decode_string(v, out, cap, NULL);
+	}
+	{
+		auint n = 0U;
+		while ((v[n] >= '0') && (v[n] <= '9') && (n + 1U < cap)){ out[n] = v[n]; n++; }
+		out[n] = 0;
+		return (n != 0U) ? TRUE : FALSE;
+	}
+}
+
+int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size)
+{
+	char url[512];
+	remote_mem_t mem;
+	char const* p;
+	auint count = 0U;
+	snprintf(url, sizeof(url), "%s/api/roms", (base_url != NULL) ? base_url : "https://uzenet.us");
+	url[sizeof(url) - 1U] = 0;
+	mem.data = NULL;
+	mem.size = 0U;
+	mem.cap = 0U;
+	if (!remote_http_get(&mem, url) || (mem.data == NULL)){
+		remote_mem_free(&mem);
+		remote_copy_status(status, status_size, "COULD NOT GET THE GAME LIBRARY FROM %s (IT MAY NEED SIGNING IN THERE)", (base_url != NULL) ? base_url : "");
+		return -1;
+	}
+	if (strstr(mem.data, "\"UZENET-OFFICIAL-ROM-SET\"") == NULL){
+		remote_mem_free(&mem);
+		remote_copy_status(status, status_size, "%s DID NOT SEND A GAME LIBRARY", (base_url != NULL) ? base_url : "THE SITE");
+		return -1;
+	}
+	/* Each entry starts {"id":N, ... and ends where the next one starts. Text
+	** inside the descriptions has its quotes escaped, so it never looks like a key. */
+	p = strstr(mem.data, "{\"id\":");
+	while ((p != NULL) && (count < max)){
+		char const* next = strstr(p + 6, "{\"id\":");
+		remote_library_rom_t* r = &out[count];
+		char num[24];
+		memset(r, 0, sizeof(*r));
+		if (remote_library_field(p, next, "id", num, sizeof(num))){ r->id = (auint)strtoul(num, NULL, 10); }
+		if (remote_library_field(p, next, "title", r->title, sizeof(r->title)) &&
+		    remote_library_field(p, next, "file_name", r->file_name, sizeof(r->file_name)) &&
+		    remote_library_field(p, next, "file_size", num, sizeof(num)) &&
+		    remote_library_field(p, next, "sha256", r->sha256, sizeof(r->sha256)) &&
+		    (r->id != 0U) && (strlen(r->sha256) == 64U)){
+			r->file_size = (uint32)strtoul(num, NULL, 10);
+			count++;
+		}
+		p = next;
+	}
+	remote_mem_free(&mem);
+	remote_copy_status(status, status_size, "%u GAMES IN THE LIBRARY", (unsigned)count);
+	return (int)count;
+}
+
+/* a and b alike, ignoring case and anything but letters and digits ("Mega-Tris" = "MEGATRIS"). */
+static boole remote_library_same_name(char const* a, char const* b, size_t b_len)
+{
+	size_t i = 0U;
+	size_t j = 0U;
+	boole any = FALSE;
+	for (;;){
+		while ((a[i] != 0) && !isalnum((unsigned char)a[i])){ i++; }
+		while ((j < b_len) && !isalnum((unsigned char)b[j])){ j++; }
+		if ((a[i] == 0) || (j >= b_len)){ return ((a[i] == 0) && (j >= b_len) && any) ? TRUE : FALSE; }
+		if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[j])){ return FALSE; }
+		any = TRUE;
+		i++;
+		j++;
+	}
+}
+
+int remote_library_find(remote_library_rom_t const* roms, auint count, char const* title)
+{
+	auint i;
+	if ((roms == NULL) || (title == NULL) || (title[0] == 0)){ return -1; }
+	for (i = 0U; i < count; i++){
+		if (remote_library_same_name(title, roms[i].title, strlen(roms[i].title))){ return (int)i; }
+	}
+	for (i = 0U; i < count; i++){
+		char const* dot = strrchr(roms[i].file_name, '.');
+		size_t stem = (dot != NULL) ? (size_t)(dot - roms[i].file_name) : strlen(roms[i].file_name);
+		if (remote_library_same_name(title, roms[i].file_name, stem)){ return (int)i; }
+	}
+	return -1;
+}
+
+/* A file name from the library that is safe to use as one here. */
+static boole remote_library_file_name_ok(char const* name)
+{
+	size_t i;
+	size_t n = strlen(name);
+	if ((n == 0U) || (n > 60U) || (name[0] == '.')){ return FALSE; }
+	for (i = 0U; i < n; i++){
+		unsigned char c = (unsigned char)name[i];
+		if (!isalnum(c) && (c != '.') && (c != '_') && (c != '-')){ return FALSE; }
+	}
+	return TRUE;
+}
+
+boole remote_library_download(char const* base_url, remote_library_rom_t const* rom, char const* rom_dir, char* path, auint path_size, char* status, auint status_size)
+{
+	char dir[REMOTE_ROMS_PATH_CAP];
+	char part[REMOTE_ROMS_PATH_CAP + 8U];
+	char url[512];
+	char hash[65];
+	unsigned long long size = 0U;
+	if ((rom == NULL) || (path == NULL) || (path_size == 0U)){ return FALSE; }
+	path[0] = 0;
+	if (!remote_library_file_name_ok(rom->file_name)){
+		remote_copy_status(status, status_size, "THE LIBRARY'S FILE NAME FOR %s IS NOT USABLE", rom->title);
+		return FALSE;
+	}
+	remote_join_path(dir, sizeof(dir), ((rom_dir != NULL) && (rom_dir[0] != 0)) ? rom_dir : ".", REMOTE_LIBRARY_DIR);
+	if (!remote_mkdirs(dir)){
+		remote_copy_status(status, status_size, "COULD NOT CREATE %s", dir);
+		return FALSE;
+	}
+	remote_join_path(path, path_size, dir, rom->file_name);
+	/* Already here from an earlier match. */
+	if (remote_file_sha256(path, hash, &size) && (size == rom->file_size) && (strcmp(hash, rom->sha256) == 0)){
+		remote_copy_status(status, status_size, "%s IS ALREADY DOWNLOADED", rom->title);
+		return TRUE;
+	}
+	snprintf(part, sizeof(part), "%s.part", path);
+	snprintf(url, sizeof(url), "%s/api/roms/%u/download", (base_url != NULL) ? base_url : "https://uzenet.us", (unsigned)rom->id);
+	url[sizeof(url) - 1U] = 0;
+	remove(part);
+	if (!remote_http_download(url, part)){
+		remove(part);
+		remote_copy_status(status, status_size, "COULD NOT DOWNLOAD %s", rom->title);
+		return FALSE;
+	}
+	if (!remote_file_sha256(part, hash, &size) || (size != rom->file_size) || (strcmp(hash, rom->sha256) != 0)){
+		remove(part);
+		remote_copy_status(status, status_size, "THE DOWNLOAD OF %s FAILED ITS CHECK", rom->title);
+		return FALSE;
+	}
+	remove(path);
+	if (rename(part, path) != 0){
+		remove(part);
+		remote_copy_status(status, status_size, "COULD NOT SAVE %s", path);
+		return FALSE;
+	}
+	remote_copy_status(status, status_size, "DOWNLOADED %s", rom->title);
+	return TRUE;
 }
 
 #endif
