@@ -18,13 +18,20 @@ the site does. E is a third emulator with another build of the same game
   B: NETPLAY_LOBBY ASK <game>      "wants to play <game>"; a second ask within a minute is refused
   B: (with --gui-shot) GUI OPEN BROWSE_GAMES and a screenshot of it; A's PLAY_ONLINE too
   B: NETPLAY_LOBBY LIST            finds A's match (same version)
-  B: NETPLAY_LOBBY QUICK, three times:
-     - the library has only another build, listed with its CRC: refused, nothing downloaded
-     - the same, from a site that lists no CRCs: downloaded, loaded, refused by its CRC
-     - the library has A's build: skips E's older match, downloads A's game, joins A
-  both READY, A START, both run the match for a few seconds.
+  B: NETPLAY_LOBBY QUICK           the library has A's build: skips E's older match,
+                                   downloads A's game, joins A
+  both READY, A START, both run the match for a few seconds (with --gui-shot,
+  A's log has the "joined your match" alert).
+  B: NETPLAY_LOBBY LEAVE           both are offered a rematch (QUICK_STATUS can_rematch)
+  B, then A: NETPLAY_LOBBY REMATCH A reopens the room unlisted, B rejoins, they play again.
   L (no game loaded, its own copy of E's build in its ROM folder): QUICK joins
   E's match with that copy, skipping A's match (being played), nothing downloaded.
+  C1, C2 host a custom build that no library has. Two players without a game:
+  - W (relay only, as in a browser; --emulator2 if given): the library lists
+    another build without its CRC: downloaded, refused by its CRC, and W plays
+    C1's copy, sent over the match connection; they play.
+  - N: the library lists another build with its CRC: nothing downloaded, N
+    plays C2's copy, which is not saved to disk.
 
     python3 tools/test_netplay_lobby.py --emulator ./cuzebox --rom GAME.uze \\
         --relay ../uzenet-main/uzenet-relay/uzenet-relay
@@ -123,7 +130,7 @@ def free_port(kind):
 
 
 class Emu:
-    def __init__(self, name, args, workdir, gui=False, with_rom=True, rom_blob=None):
+    def __init__(self, name, args, workdir, gui=False, with_rom=True, rom_blob=None, emulator=None, relay_only=False):
         self.name = name
         self.dir = os.path.join(workdir, name)
         os.makedirs(self.dir)
@@ -142,9 +149,11 @@ class Emu:
         # --headless has no GUI; for a GUI screenshot run with a window, on a
         # virtual X display (xvfb-run) when there is one, and no sound.
         env = dict(os.environ, SDL_AUDIODRIVER="dummy") if gui else None
+        if relay_only:   # as a browser plays: everything through the relay
+            env = dict(env or os.environ, CZ_NETPLAY_NO_DIRECT="1")
         wrap = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24"] if gui and shutil.which("xvfb-run") else []
         self.wrapped = bool(wrap)
-        self.proc = subprocess.Popen(wrap +[os.path.abspath(args.emulator)] + ([] if gui else ["--headless"]) +
+        self.proc = subprocess.Popen(wrap +[os.path.abspath(emulator or args.emulator)] + ([] if gui else ["--headless"]) +
                                      ["--api-port", str(self.port), "--config", os.path.join(self.dir, "config.cfg")] +
                                      ([rom] if with_rom else []),
                                      cwd=self.dir, stdout=self.log, stderr=subprocess.STDOUT, env=env,
@@ -176,6 +185,11 @@ class Emu:
 
     def status(self):
         return self.cmd("NETPLAY_STATUS")
+
+    def log_text(self):
+        self.log.flush()
+        with open(self.log.name, errors="replace") as f:
+            return f.read()
 
     def wait(self, what, pred, timeout=20):
         deadline = time.time() + timeout
@@ -216,6 +230,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=5.0, help="how long to play the match")
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
     ap.add_argument("--gui-shot", metavar="FILE.png", help="save the guest's Browse games window (with chat) here, and the host's Play online window as FILE_host.png")
+    ap.add_argument("--emulator2", help="the same emulator built under another release name (VER_NAME): "
+                    "the last player uses it, to show that compatible releases pair")
     args = ap.parse_args()
     if not args.relay and not args.lobby:
         ap.error("give --relay or --lobby")
@@ -228,14 +244,16 @@ def main():
         original = f.read()
     early_build = other_build(original, 1)    # E's game
     library_build = other_build(original, 0)  # a third build, for the library
-    if early_build is None or library_build is None:
+    if early_build is None or library_build is None or other_build(original, 2) is None:
         print("this ROM's header CRC is not CRC-32, so other builds of it cannot be made")
         return 1
     try:
         if args.relay:
             port = free_port(socket.SOCK_DGRAM)
             relay_log = open(os.path.join(work, "relay.log"), "w")
-            relay = subprocess.Popen([args.relay, "--bind", "127.0.0.1", "--port", str(port), "--state-dir", work],
+            # Every emulator here is 127.0.0.1: no limit on rooms per address.
+            relay = subprocess.Popen([args.relay, "--bind", "127.0.0.1", "--port", str(port), "--state-dir", work,
+                                      "--max-rooms-per-ip", "0"],
                                      stdout=relay_log, stderr=subprocess.STDOUT)
             lobby = "127.0.0.1:%d" % port
         else:
@@ -250,7 +268,7 @@ def main():
         for e in emus + others:
             r = e.cmd("NETPLAY_LOBBY SERVER " + lobby)
             assert r.get("ok") and r.get("lobby_server") == lobby, r
-        version = r["version"]
+        version = r["netplay_version"]   # release name + compatibility key
         print("lobby %s, version %s" % (lobby, version))
         # Games come from https://<lobby host> unless set; here, the stand-in library.
         assert b.cmd("NETPLAY_LOBBY LIBRARY")["library"] == "https://127.0.0.1"
@@ -356,33 +374,14 @@ def main():
         def rom_file(e, q):
             return q["rom"] if os.path.isabs(q["rom"]) else os.path.join(e.dir, q["rom"])
 
-        # The library has only a third build, listed with its CRC: neither
-        # waiting match can use it, so nothing is downloaded.
-        library.blob = library_build
-        q = quick(b)
-        assert q["state"] == "failed" and "ANOTHER BUILD" in q["status"], q
-        assert library.downloads == 0, library.downloads
-        assert not b.status()["enabled"], "joined with another build"
-        # The same from a site that lists no CRCs: the game is fetched by its
-        # title, and its CRC, checked once loaded, refuses it.
-        library.with_crc = False
-        q = quick(b)
-        assert q["state"] == "failed" and "ANOTHER BUILD" in q["status"] and "CRC" in q["status"], q
-        assert library.downloads == 1, library.downloads
-        assert os.path.basename(os.path.dirname(q["rom"])) == "uzenet-library", q
-        with open(rom_file(b, q), "rb") as f:
-            assert f.read() == library_build, "the downloaded game differs from the library's"
-        assert not b.status()["enabled"], "joined with another build"
-        library.blob = original
-        library.with_crc = True
-        # Now the library has A's build: quick match skips E's older match (no
+        # The library has A's build: quick match skips E's older match (no
         # copy here, not in the library), gets A's game, checks it, joins.
         q = quick(b)
         assert q["state"] == "joined" and q["code"] == code, q
         assert os.path.basename(os.path.dirname(q["rom"])) == "uzenet-library", q
         with open(rom_file(b, q), "rb") as f:
             assert f.read() == original, "the downloaded game differs from the library's"
-        assert library.downloads == 2, library.downloads
+        assert library.downloads == 1, library.downloads
         print("guest got %s from the library: %s" % (library.title, q["rom"]))
         for e in emus:
             st = e.wait("connection", lambda s: s["connected"] and s["compat_ok"])
@@ -394,24 +393,57 @@ def main():
         # The match is in progress, so it leaves the waiting list.
         assert not [m for m in b.cmd("NETPLAY_LOBBY LIST")["matches"] if m["code"] == code]
 
-        for e in emus:
-            assert e.cmd("NETPLAY_LOBBY READY 1")["ok"]
-        deadline = time.time() + 15
-        while not a.cmd("NETPLAY_LOBBY START")["ok"]:
-            if time.time() > deadline:
-                raise AssertionError("host could not start: %s" % json.dumps(a.status()))
-            time.sleep(0.5)
-        for e in emus:
-            e.wait("session start", lambda s: s["session_started"] and s["runtime"]["active"])
-        start = {e.name: e.status()["runtime"]["frame"] for e in emus}
-        time.sleep(args.seconds)
-        for e in emus:
-            st = e.status()
-            frames = st["runtime"]["frame"] - start[e.name]
-            print("%s played %d frames, ping %s ms, notice '%s'" % (e.name, frames, st["ping_ms"], st["notice"]))
-            assert st["connected"] and st["session_started"], st
-            assert frames > args.seconds * 30, "%s barely advanced" % e.name
-            assert "SYNC" not in st["notice"].upper(), st["notice"]
+        def play(host, guest, seconds):
+            for e in (host, guest):
+                assert e.cmd("NETPLAY_LOBBY READY 1")["ok"]
+            deadline = time.time() + 15
+            while not host.cmd("NETPLAY_LOBBY START")["ok"]:
+                if time.time() > deadline:
+                    raise AssertionError("host could not start: %s" % json.dumps(host.status()))
+                time.sleep(0.5)
+            for e in (host, guest):
+                e.wait("session start", lambda s: s["session_started"] and s["runtime"]["active"])
+            start = {e.name: e.status()["runtime"]["frame"] for e in (host, guest)}
+            time.sleep(seconds)
+            for e in (host, guest):
+                st = e.status()
+                frames = st["runtime"]["frame"] - start[e.name]
+                print("%s played %d frames, ping %s ms, notice '%s'" % (e.name, frames, st["ping_ms"], st["notice"]))
+                assert st["connected"] and st["session_started"], st
+                assert frames > seconds * 30, "%s barely advanced" % e.name
+                assert "SYNC" not in st["notice"].upper(), st["notice"]
+
+        play(a, b, args.seconds)
+
+        # Rematch: the guest leaves; both are told the match ended and either
+        # may ask first. The host reopens the room unlisted, the guest rejoins.
+        assert b.cmd("NETPLAY_LOBBY LEAVE")["ok"]
+        for e, other in ((a, b), (b, a)):
+            r = e.wait("the match to end", lambda s: not s["connected"], timeout=20)
+            deadline = time.time() + 10
+            while not e.cmd("NETPLAY_LOBBY QUICK_STATUS")["can_rematch"]:
+                assert time.time() < deadline, "%s: no rematch offered" % e.name
+                time.sleep(0.25)
+            r = e.cmd("NETPLAY_LOBBY QUICK_STATUS")
+            assert r["opponent"] == other.player, r
+            print("%s can play %s again (%s)" % (e.name, r["opponent"], r["ended"]))
+        r = b.cmd("NETPLAY_LOBBY REMATCH")   # the guest first: it waits for the room
+        assert r["ok"] and r["state"] == "rematch", r
+        time.sleep(3)
+        r = a.cmd("NETPLAY_LOBBY REMATCH")
+        assert r["ok"] and r["state"] == "rematch" and r["code"] == code, r
+        assert not [m for m in early.cmd("NETPLAY_LOBBY LIST")["matches"] if m["code"] == code], "rematch room is listed"
+        for e in (a, b):
+            e.wait("rematch connection", lambda s: s["connected"] and s["compat_ok"] and s["room_code"] == code, timeout=30)
+        play(a, b, 2.0)
+        print("rematch played in room", code)
+
+        def host_copy_check(guest, host_emu, crc):
+            # The guest had no copy: the host sent its game over the match
+            # connection, and it is the host's exact build.
+            st = guest.wait("the host's game", lambda s: s["rom_crc"] == "%08X" % crc, timeout=60)
+            assert st["peer_rom_crc"] == "%08X" % crc, st
+            print("%s got %s's game over the connection (CRC %s)" % (guest.name, host_emu.name, st["rom_crc"]))
 
         # L has its own copy of E's build, under another name in its ROM
         # folder, and no game loaded: quick match finds the copy, skips A's
@@ -426,9 +458,61 @@ def main():
         q = quick(late)
         assert q["state"] == "joined" and q["code"] == early_code, q
         assert os.path.basename(q["rom"]) == "MYCOPY.UZE", q
-        assert library.downloads == 2, library.downloads
+        assert library.downloads == 1, library.downloads
         st = late.wait("connection", lambda s: s["connected"] and s["compat_ok"])
         print("late joined %s's match with its own copy (%s), peer %s" % (early.name, q["rom"], st["peer_name"]))
+
+        # A custom build of the game, on no server: two players host it.
+        custom_build = other_build(original, 2)
+        hosts = []
+        for name in ("custom1", "custom2"):
+            h = Emu(name, args, work, rom_blob=custom_build)
+            others.append(h)
+            assert h.cmd("NETPLAY_LOBBY SERVER " + lobby)["ok"]
+            assert h.cmd("NETPLAY_LOBBY HOST")["ok"]
+            h.code = h.wait("room code", lambda s: s["relay_ready"] and s["room_code"])["room_code"]
+            hosts.append(h)
+            time.sleep(1.1)   # listed oldest first
+        # W has no game and a library listing another build without its CRC:
+        # it downloads that by title, its CRC refuses it, and W plays the
+        # host's copy instead. Relay only, as in a browser; with --emulator2,
+        # another release name of the same emulator.
+        library.blob = library_build
+        library.with_crc = False
+        wrong = Emu("wrongbuild", args, work, with_rom=False, relay_only=True, emulator=args.emulator2)
+        others.append(wrong)
+        r = wrong.cmd("NETPLAY_LOBBY SERVER " + lobby)
+        assert r["ok"], r
+        assert wrong.cmd("NETPLAY_LOBBY LIBRARY " + library.url)["ok"]
+        if args.emulator2:
+            # Another release name, the same compatibility key: they pair.
+            theirs = r["netplay_version"]
+            assert theirs != version and theirs.split("+")[-1] == version.split("+")[-1], (theirs, version)
+            print("%s runs %s, the hosts %s" % (wrong.name, theirs, version))
+        q = quick(wrong)
+        assert q["state"] == "joined" and q["code"] == hosts[0].code and "ANOTHER BUILD" in q["status"] \
+            and "COPY" in q["status"], q
+        assert library.downloads == 2, library.downloads
+        # It loaded the library's build first, and is now on the host's.
+        assert wrong.status()["rom_crc"] in ("%08X" % header_crc(library_build), "%08X" % header_crc(custom_build))
+        wrong.wait("connection", lambda s: s["connected"] and s["compat_ok"], timeout=60)
+        host_copy_check(wrong, hosts[0], header_crc(custom_build))
+        play(hosts[0], wrong, 2.0)
+        # N has no game and the library lists another build with its CRC:
+        # nothing is downloaded, and N plays the host's copy.
+        library.with_crc = True
+        nocopy = Emu("nocopy", args, work, with_rom=False)
+        others.append(nocopy)
+        assert nocopy.cmd("NETPLAY_LOBBY SERVER " + lobby)["ok"]
+        assert nocopy.cmd("NETPLAY_LOBBY LIBRARY " + library.url)["ok"]
+        q = quick(nocopy)
+        assert q["state"] == "joined" and q["code"] == hosts[1].code and "COPY" in q["status"], q
+        assert library.downloads == 2, library.downloads
+        nocopy.wait("connection", lambda s: s["connected"] and s["compat_ok"], timeout=60)
+        host_copy_check(nocopy, hosts[1], header_crc(custom_build))
+        assert not os.path.exists(os.path.join(nocopy.dir, "roms")) or \
+            custom_build not in [open(os.path.join(dp, f), "rb").read() for dp, _, fs in os.walk(nocopy.dir) for f in fs
+                                 if f.upper().endswith(".UZE")], "the host's copy was saved"
         print("PASS")
         return 0
     finally:

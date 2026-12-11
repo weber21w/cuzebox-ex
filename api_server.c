@@ -3439,6 +3439,8 @@ static void api_handle_netplay_status(void)
 	api_json_escape_append(buf, sizeof(buf), &pos, st.relay_room_code);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"peer_name\":\"");
 	api_json_escape_append(buf, sizeof(buf), &pos, st.peer_name);
+	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"peer_rom_crc\":\"%08X",
+		(unsigned)st.rom_crc, (unsigned)st.peer_rom_crc);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
 		"\",\"runtime\":{\"active\":%u,\"predicted\":%u,\"stalled\":%u,\"resim_applied\":%u,\"frame\":%u,\"rollback_window\":%u,\"input_delay\":%u,\"resim_from\":%u,\"resim_to\":%u}}",
 		(unsigned)rt.active, (unsigned)rt.predicted_any, (unsigned)rt.stalled, (unsigned)rt.resim_applied,
@@ -3456,7 +3458,8 @@ static void api_handle_netplay_status(void)
  * NETPLAY_LOBBY CHAT <TEXT>            say something in the lobby chat
  * NETPLAY_LOBBY CHATLOG [AFTER_ID]     lobby chat messages after AFTER_ID (default: the newest)
  * NETPLAY_LOBBY QUICK [CODE]           quick match (any game), or join CODE getting its game
- * NETPLAY_LOBBY QUICK_STATUS           how the quick match is going
+ * NETPLAY_LOBBY QUICK_STATUS           how the quick match (or rematch) is going
+ * NETPLAY_LOBBY REMATCH                play the last relay opponent again
  * NETPLAY_LOBBY LIBRARY [URL|-]        the site games are downloaded from
  * NETPLAY_LOBBY JOIN <CODE>            join a match by room code
  * NETPLAY_LOBBY READY [0|1]            lobby ready flag
@@ -3488,6 +3491,8 @@ static void api_handle_netplay_lobby(char* rest)
 		api_json_escape_append(buf, sizeof(buf), &pos, cfg.local_name);
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"version\":\"");
 		api_json_escape_append(buf, sizeof(buf), &pos, VER_NAME);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"netplay_version\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_version_name());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		api_queue_json(buf);
 	}else if (strcasecmp(sub, "LIST") == 0){
@@ -3622,16 +3627,27 @@ static void api_handle_netplay_lobby(char* rest)
 		api_queue_json("{\"ok\":1}");
 	}else if (strcasecmp(sub, "START") == 0){
 		api_queue_json(netplay_lobby_start_match() ? "{\"ok\":1}" : "{\"ok\":0,\"error\":\"cannot start yet\"}");
-	}else if ((strcasecmp(sub, "QUICK") == 0) || (strcasecmp(sub, "QUICK_STATUS") == 0)){
+	}else if ((strcasecmp(sub, "QUICK") == 0) || (strcasecmp(sub, "QUICK_STATUS") == 0) || (strcasecmp(sub, "REMATCH") == 0)){
 		/* QUICK [CODE] starts a quick match (or joins CODE, getting its game);
-		 * QUICK_STATUS follows it: state busy, joined, hosting or failed. */
-		static char const* const names[] = { "idle", "busy", "joined", "hosting", "failed" };
+		 * REMATCH plays the last opponent again; QUICK_STATUS follows either:
+		 * state busy, joined, hosting, failed or rematch (waiting for the
+		 * opponent). "can_rematch" says a finished match can be replayed. */
+		static char const* const names[] = { "idle", "busy", "joined", "hosting", "failed", "rematch" };
+		char peer[NETPLAY_LOBBY_NAME_LEN + 1U];
+		char why[128];
+		boole can_rematch;
 		int state;
 		boole ok = TRUE;
 		if (strcasecmp(sub, "QUICK") == 0) ok = netplay_quick_start(cfg.lobby_server, arg);
+		if (strcasecmp(sub, "REMATCH") == 0) ok = netplay_quick_rematch();
 		state = netplay_quick_state();
-		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"state\":\"%s\",\"status\":\"",
-			ok ? 1U : 0U, ((state >= 0) && (state <= NETPLAY_QUICK_FAILED)) ? names[state] : "idle");
+		can_rematch = netplay_quick_rematch_available(peer, sizeof(peer), why, sizeof(why));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"can_rematch\":%u,\"opponent\":\"", ok ? 1U : 0U, can_rematch ? 1U : 0U);
+		api_json_escape_append(buf, sizeof(buf), &pos, peer);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"ended\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, why);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"state\":\"%s\",\"status\":\"",
+			((state >= 0) && (state <= NETPLAY_QUICK_REMATCH)) ? names[state] : "idle");
 		api_json_escape_append(buf, sizeof(buf), &pos, netplay_quick_status());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"code\":\"");
 		api_json_escape_append(buf, sizeof(buf), &pos, netplay_quick_room());
@@ -3655,7 +3671,7 @@ static void api_handle_netplay_lobby(char* rest)
 		netplay_disconnect();
 		api_queue_json("{\"ok\":1}");
 	}else{
-		api_reply_error("usage: NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|LIBRARY|JOIN|READY|START|LEAVE");
+		api_reply_error("usage: NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|REMATCH|LIBRARY|JOIN|READY|START|LEAVE");
 	}
 }
 #endif

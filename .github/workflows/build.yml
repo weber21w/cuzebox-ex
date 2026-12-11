@@ -48,6 +48,7 @@ jobs:
           python3 tools/test_tv_sync.py
           make check-bootloader
           python3 tools/web_assets_to_c.py --check
+          python3 tools/netplay_compat.py --check
       - name: Pinned UzeNet firmware and adapter regression
         run: python3 tools/test_uzenet.py
       - name: Netplay rollback regression

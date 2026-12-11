@@ -95,7 +95,28 @@ as you can get that game. In order:
    download is skipped for the next one.
 
 When nobody is waiting, or no waiting game can be had, and a game is loaded,
-it hosts that game for the next player instead.
+it hosts that game for the next player instead. With no game loaded it joins
+the match that has waited longest and plays **the host's copy**
+(`... PLAYING LEE'S COPY OF ...`): the host sends its game over the match
+connection, through the relay too (so also to and from the browser build), and
+it is checked against the host's CRC. The copy is only kept in memory, never
+saved to your ROM folder, so games from the library and your own files keep
+matching the host's build exactly. Games up to 512 KB are sent this way; the
+host can turn sending off (`NetplayRomSend=0`) or lower the limit
+(`NetplayRomMaxSize`).
+
+The host is told when someone joins its match, even while it plays something
+else or the window is in the background: a line on screen, a short chime and,
+where the system has it, a flashing taskbar button.
+
+When a match played through the lobby ends (one player left, or the
+connection dropped), Play Online shows **REMATCH** with whom you played. Either
+player may press it first: the host reopens the same room, not listed this
+time, and the guest keeps trying to join it for a minute. **NOT NOW** hides it.
+
+A match whose host has gone quiet for 7 seconds (closed the emulator or lost
+its connection without leaving) is no longer listed, before the relay drops it
+after 15 seconds.
 
 When a match is of a game you do not have loaded, **GET GAME & JOIN** (in
 Browse Games and on the chat's match lines) and QUICK MATCH get it the same
@@ -110,7 +131,7 @@ SHA-256, and reused next time. The library is only used over https (redirects
 included): a game from it runs in the emulator. This needs the site's public
 game downloads setting on (it is on at uzenet.us) and a native build; the
 browser build loads games from the page instead. A game not in the library
-still needs your own copy.
+(a custom build, say) comes from the host, as above.
 
 The server refuses a name someone else used in the lobby in the last hour
 ("SOMEONE ELSE USES THE NAME ..., PICK ANOTHER"), and messages with words it
@@ -118,7 +139,7 @@ blocks.
 
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the
-lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|LIBRARY|JOIN|READY|START|LEAVE`
+lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|QUICK|QUICK_STATUS|REMATCH|LIBRARY|JOIN|READY|START|LEAVE`
 (see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
 match between two local emulators that way.
 
@@ -126,7 +147,7 @@ match between two local emulators that way.
 
 - Use **Simple Netplay** first.
 - Use **Manual Online** only when you specifically need direct UDP host/join or want to inspect the transport setup in more detail.
-- Both players need the same CUEX version. If they differ, both are told which version each has, such as `v2026.12.09`. Builds made from source without a release name use their git version.
+- Both players need compatible CUEX versions: releases whose emulation core and netplay protocol are the same play each other, whatever their release names (a release that only changes the GUI or tools still pairs with the one before). Each build sends its release name with a compatibility key, such as `v2026.12.12.1+CDE0CED6`; the key is made from the core's source files (`tools/netplay_compat.py` writes it to `netplay_compat.h`, and CI checks it is current), the netplay protocol version and its features. If they cannot play, both are told which release each has. Builds from before this rule need the exact same release name.
 
 ## What is synchronized at match start
 

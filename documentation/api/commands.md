@@ -602,25 +602,27 @@ Useful for menus, deterministic title-screen navigation, and simple gameplay che
 ### `NETPLAY_STATUS`
 
 Connection, lobby and session state as JSON, including `room_code` (the relay
-room) and `peer_name`.
+room), `peer_name`, and the CRCs of the loaded game and the other player's
+(`rom_crc`, `peer_rom_crc`).
 
 ### `NETPLAY_LOBBY SERVER [HOST[:PORT]]`
 
 Shows or sets the lobby server (saved as `NetplayLobbyServer`, default
-`uzenet.us`). The reply includes this build's `version` (its `VER_NAME`), which
-other players must match.
+`uzenet.us`). The reply includes this build's `version` (its `VER_NAME`) and
+`netplay_version`, the release name with the compatibility key that other
+players are matched by (see [../netplay.md](../netplay.md)).
 
 ```text
-{"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.09"}
+{"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.12.1","netplay_version":"v2026.12.12.1+CDE0CED6"}
 ```
 
 ### `NETPLAY_LOBBY LIST [ALL]`
 
-Lists matches waiting for a player on this version, of the loaded ROM unless
-`ALL` is given. Waits up to 1.5 seconds for the lobby.
+Lists matches waiting for a player on a compatible version, of the loaded ROM
+unless `ALL` is given. Waits up to 1.5 seconds for the lobby.
 
 ```text
-{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.09","note":"best of 3","rom_crc":"69B24B1D","age_s":4}]}
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.12.1+CDE0CED6","note":"best of 3","rom_crc":"69B24B1D","age_s":4}]}
 ```
 
 ### `NETPLAY_LOBBY NOTE [TEXT]`
@@ -671,23 +673,31 @@ Looking for a match: posts a request for a game, the loaded one unless
 `TITLE` is given, which the server shows as "<name> wants to play <title>".
 At most once a minute; replies as `CHAT` does.
 
-### `NETPLAY_LOBBY QUICK [CODE]` / `NETPLAY_LOBBY QUICK_STATUS`
+### `NETPLAY_LOBBY QUICK [CODE]` / `NETPLAY_LOBBY QUICK_STATUS` / `NETPLAY_LOBBY REMATCH`
 
-Quick match: joins a match waiting on this CUEX version, any game (or the
-match with room `CODE`): one of the loaded game; else one of a game with a copy
-here (a `.uze` in the ROM folder or its `uzenet-library` folder with the
+Quick match: joins a match waiting on a compatible CUEX version, any game (or
+the match with room `CODE`): one of the loaded game; else one of a game with a
+copy here (a `.uze` in the ROM folder or its `uzenet-library` folder with the
 host's CRC); else the oldest whose game the game library has in the host's
 build (see `LIBRARY`), downloaded to `<rom folder>/uzenet-library/` and
 checked against the library's size and SHA-256. The game is loaded and its CRC
 checked against the host's before joining. When nobody is waiting, or no
 waiting game can be had, and a game is loaded (and no `CODE` was given), it
-hosts that game, listed, for the next player. Returns at once; while `state`
-is `busy` (finding or getting the game), ask `QUICK_STATUS` again. `state` is
-`idle`, `busy`, `joined`, `hosting` or `failed`; `status` says what happened
-or what to do; `code` is the room and `rom` the game file used.
+hosts that game, listed, for the next player. With no game loaded it joins the
+oldest waiting match and plays the host's copy, which the host sends over the
+match connection (`status` says `PLAYING <HOST>'S COPY OF <TITLE>`); the copy is
+kept in memory only. Returns at once; while `state` is `busy` (finding or
+getting the game), ask `QUICK_STATUS` again. `state` is `idle`, `busy`,
+`joined`, `hosting`, `failed` or `rematch`; `status` says what happened or what
+to do; `code` is the room and `rom` the game file used.
+
+After a match through the relay ends, `can_rematch` is 1, with `opponent` and
+why it `ended`. `REMATCH` plays that opponent again in the same room: the host
+reopens it unlisted, the guest tries to join it for a minute; either may ask
+first. `state` is `rematch` until the other player is back.
 
 ```text
-{"ok":1,"state":"joined","status":"JOINING Lee'S Barbarian - ROOM HZ7JSC","code":"HZ7JSC","rom":"roms/uzenet-library/BARBARIN.UZE"}
+{"ok":1,"can_rematch":0,"opponent":"THE OTHER PLAYER","ended":"","state":"joined","status":"JOINING Lee'S Barbarian - ROOM HZ7JSC","code":"HZ7JSC","rom":"roms/uzenet-library/BARBARIN.UZE"}
 ```
 
 ### `NETPLAY_LOBBY LIBRARY [URL|-]`
