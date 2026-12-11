@@ -25,6 +25,7 @@ static struct{
 	char	library[256];		/* set for tests; else https://<lobby host> */
 	netplay_relay_room_entry_t	cand[NETPLAY_LOBBY_LIST_MAX];	/* waiting matches, oldest first */
 	auint	ncand;
+	boole	can_host;		/* none of them can be had: host the loaded game */
 #ifdef NQ_LIBRARY
 	/* The worker's: set before it starts, read back once done is 1. */
 	SDL_Thread*	thread;
@@ -76,12 +77,16 @@ boole netplay_quick_has_library(void)
 #endif
 }
 
-void netplay_quick_set_library(char const *base_url)
+boole netplay_quick_set_library(char const *base_url)
 {
 	size_t n;
+	if ((base_url != NULL) && (base_url[0] != 0) && !remote_library_url_ok(base_url)){
+		return FALSE;   /* https only, but for this computer */
+	}
 	snprintf(nq.library, sizeof(nq.library), "%s", (base_url != NULL) ? base_url : "");
 	n = strlen(nq.library);
 	while ((n > 0U) && (nq.library[n - 1U] == '/')){ nq.library[--n] = 0; }
+	return TRUE;
 }
 
 void netplay_quick_library(char const *lobby_server, char *out, auint out_size)
@@ -121,27 +126,60 @@ static boole nq_join(auint i)
 	return TRUE;
 }
 
+/* Puts the loaded game up, listed, for the next player; why says why. */
+static boole nq_host(char const *why)
+{
+	if (!netplay_lobby_host_match(nq.lobby, 0U, TRUE, mainui_get_current_rom_name())){
+		nq_set(NETPLAY_QUICK_FAILED, "COULD NOT OPEN A MATCH ON %s", nq.lobby);
+		return FALSE;
+	}
+	nq_set(NETPLAY_QUICK_HOSTING, "%s: HOSTING %s", why, mainui_get_current_rom_name());
+	return TRUE;
+}
+
 #ifdef NQ_LIBRARY
+/* Picks a waiting match this player can get the game of, and gets it:
+**  1. the player's own copy of any waiting game (same CRC) in the ROM folder
+**     or its uzenet-library folder: nothing to download;
+**  2. else the library, oldest match first. A game it does not have, has only
+**     in another build, or that fails to download moves on to the next match. */
 static int SDLCALL nq_worker(void *arg)
 {
 	int n;
+	int other = -1;		/* a match whose game the library has in another build */
 	boole listed = FALSE;
+	auint i;
 	(void)arg;
 	nq.pick = -1;
+	for (i = 0U; i < nq.ncand; ++i){
+		if (remote_library_find_local(nq.rom_dir, nq.cand[i].rom_crc, nq.path, sizeof(nq.path))){
+			nq.pick = (int)i;
+			SDL_AtomicSet(&nq.done, 1);
+			return 0;
+		}
+	}
 	n = remote_library_fetch(nq.base, nq.lib, REMOTE_LIBRARY_MAX, nq.wstatus, sizeof(nq.wstatus));
-	for (auint i = 0U; (n >= 0) && (i < nq.ncand); ++i){
-		int k = remote_library_find(nq.lib, (auint)n, nq.cand[i].game_title);
+	for (i = 0U; (n >= 0) && (i < nq.ncand); ++i){
+		boole other_build = FALSE;
+		int k = remote_library_find_game(nq.lib, (auint)n, nq.cand[i].rom_crc, nq.cand[i].game_title, &other_build);
+		if (other_build && (other < 0)) other = (int)i;
 		if (k < 0) continue;
 		listed = TRUE;
 		if (remote_library_download(nq.base, &nq.lib[k], nq.rom_dir, nq.path, sizeof(nq.path), nq.wstatus, sizeof(nq.wstatus))){
 			nq.pick = (int)i;
+			break;
 		}
-		break;   /* a failed download fails the next one too */
+		/* wstatus says why; the next match may still work */
 	}
 	if ((n >= 0) && !listed){
-		snprintf(nq.wstatus, sizeof(nq.wstatus), "NOT IN THE GAME LIBRARY: LOAD YOUR COPY OF %s TO PLAY %s",
-		         nq.cand[0].game_title[0] ? nq.cand[0].game_title : "THE HOST'S GAME",
-		         nq.cand[0].host_name[0] ? nq.cand[0].host_name : "THE HOST");
+		netplay_relay_room_entry_t const *e = &nq.cand[(other >= 0) ? other : 0];
+		if (other >= 0){
+			snprintf(nq.wstatus, sizeof(nq.wstatus), "THE LIBRARY HAS ANOTHER BUILD OF %s THAN %s: LOAD THEIR VERSION TO PLAY",
+			         e->game_title[0] ? e->game_title : "THE GAME", e->host_name[0] ? e->host_name : "THE HOST");
+		}else{
+			snprintf(nq.wstatus, sizeof(nq.wstatus), "NOT IN THE GAME LIBRARY: LOAD YOUR COPY OF %s TO PLAY %s",
+			         e->game_title[0] ? e->game_title : "THE HOST'S GAME", e->host_name[0] ? e->host_name : "THE HOST");
+		}
 	}
 	SDL_AtomicSet(&nq.done, 1);
 	return 0;
@@ -187,18 +225,15 @@ boole netplay_quick_start(char const *lobby_server, char const *room_code)
 			nq_set(NETPLAY_QUICK_FAILED, "NOBODY IS WAITING. LOAD A GAME, THEN QUICK MATCH HOSTS IT.");
 			return FALSE;
 		}
-		if (!netplay_lobby_host_match(nq.lobby, 0U, TRUE, mainui_get_current_rom_name())){
-			nq_set(NETPLAY_QUICK_FAILED, "COULD NOT OPEN A MATCH ON %s", nq.lobby);
-			return FALSE;
-		}
-		nq_set(NETPLAY_QUICK_HOSTING, "NOBODY WAS WAITING: HOSTING %s", mainui_get_current_rom_name());
-		return TRUE;
+		return nq_host("NOBODY WAS WAITING");
 	}
 	/* A match of the loaded game needs no download. */
 	if (nq_has_rom()) netplay_get_local_identity(&crc, NULL, NULL, NULL, NULL);
 	for (auint i = 0U; i < nq.ncand; ++i){
 		if ((crc != 0U) && (nq.cand[i].rom_crc == crc)) return nq_join(i);
 	}
+	/* If no waiting game can be had, the loaded one goes up instead (not for a room code given). */
+	nq.can_host = (((room_code == NULL) || (room_code[0] == 0)) && nq_has_rom()) ? TRUE : FALSE;
 #ifdef NQ_LIBRARY
 	netplay_quick_library(nq.lobby, nq.base, sizeof(nq.base));
 	snprintf(nq.rom_dir, sizeof(nq.rom_dir), "%s", mainui_get_rom_path() ? mainui_get_rom_path() : "");
@@ -211,12 +246,13 @@ boole netplay_quick_start(char const *lobby_server, char const *room_code)
 		return FALSE;
 	}
 	if (nq.ncand == 1U){
-		nq_set(NETPLAY_QUICK_BUSY, "GETTING %s FROM THE GAME LIBRARY", nq.cand[0].game_title);
+		nq_set(NETPLAY_QUICK_BUSY, "GETTING %s", nq.cand[0].game_title);
 	}else{
-		nq_set(NETPLAY_QUICK_BUSY, "LOOKING IN THE GAME LIBRARY");
+		nq_set(NETPLAY_QUICK_BUSY, "LOOKING FOR A WAITING GAME YOU CAN GET");
 	}
 	return TRUE;
 #else
+	if (nq.can_host) return nq_host("NO WAITING GAME IS LOADED HERE");
 	nq_set(NETPLAY_QUICK_FAILED, "LOAD %s TO PLAY %s", nq.cand[0].game_title[0] ? nq.cand[0].game_title : "THE HOST'S GAME",
 	       nq.cand[0].host_name[0] ? nq.cand[0].host_name : "THE HOST");
 	return FALSE;
@@ -232,7 +268,11 @@ void netplay_quick_tick(void)
 	SDL_WaitThread(nq.thread, NULL);
 	nq.thread = NULL;
 	if (nq.pick < 0){
-		nq_set(NETPLAY_QUICK_FAILED, "%s", nq.wstatus);
+		if (nq.can_host){
+			(void)nq_host("NO WAITING GAME YOU CAN GET");
+		}else{
+			nq_set(NETPLAY_QUICK_FAILED, "%s", nq.wstatus);
+		}
 		return;
 	}
 	e = &nq.cand[nq.pick];

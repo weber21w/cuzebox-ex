@@ -29,8 +29,10 @@ char const*	remote_roms_get_last_rom_path(void);
 /*
 ** The game library of a UzeNet site (/api/roms on https://uzenet.us, the
 ** official ROM set the lobby page also uses), so a lobby match's game can be
-** fetched. These make no GUI calls and keep no shared state: they may run on
-** a worker thread.
+** fetched. These make no GUI calls: they may run on a worker thread.
+**
+** A library is used over https only (redirects included), except on this
+** computer (http://localhost, 127.0.0.1 or [::1]), for tests.
 */
 #define REMOTE_LIBRARY_MAX		256U
 #define REMOTE_LIBRARY_DIR		"uzenet-library"
@@ -41,12 +43,22 @@ typedef struct{
 	char	file_name[64];
 	uint32	file_size;
 	char	sha256[65];
+	uint32	rom_crc;	/* the .uze header's program CRC, as the lobby names a game; 0 if the site does not list it */
 } remote_library_rom_t;
 
+/* TRUE for a library address these may use: https://..., or http:// on this computer. In every build. */
+boole		remote_library_url_ok(char const* base_url);
 /* Lists the library at base_url ("https://uzenet.us"): the number of games, or -1 (see status). */
 int		remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size);
 /* The entry for a game as the lobby names it (the ROM's title): by title or by file name without its extension, any case; -1 if none. */
 int		remote_library_find(remote_library_rom_t const* roms, auint count, char const* title);
+/* The entry for a lobby match's game: the one with its CRC; else, when the
+** site lists no CRCs, the one with its title. -1 if none; *other_build is set
+** when the library has the title only in another build (another CRC). */
+int		remote_library_find_game(remote_library_rom_t const* roms, auint count, uint32 crc, char const* title, boole* other_build);
+/* A .uze in rom_dir or its uzenet-library folder whose header has this
+** program CRC (not 0): the player's own copy of a match's game. */
+boole		remote_library_find_local(char const* rom_dir, uint32 crc, char* path, auint path_size);
 /* Puts the game in <rom_dir>/uzenet-library/<file name>, downloading it unless an identical copy is there, and checks its size and SHA-256. */
 boole		remote_library_download(char const* base_url, remote_library_rom_t const* rom, char const* rom_dir, char* path, auint path_size, char* status, auint status_size);
 

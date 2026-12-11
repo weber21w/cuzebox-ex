@@ -30,12 +30,13 @@ char const*	netplay_quick_room(void);
 auint		netplay_quick_age_s(void);
 /* Forgets a finished quick match's outcome (not one still running), e.g. once the list is newer. */
 void		netplay_quick_clear(void);
-/* The game file it downloaded and loaded, or "". */
+/* The game file it loaded (the player's own copy or a download), or "". */
 char const*	netplay_quick_rom_path(void);
 /* Whether this build can get games from the library. */
 boole		netplay_quick_has_library(void);
-/* The library's site: https://<lobby host> unless set here ("" restores that; for tests). */
-void		netplay_quick_set_library(char const *base_url);
+/* The library's site: https://<lobby host> unless set here ("" restores that).
+** FALSE, changing nothing, for an address other than https:// or http:// to this computer. */
+boole		netplay_quick_set_library(char const *base_url);
 void		netplay_quick_library(char const *lobby_server, char *out, auint out_size);
 
 #endif

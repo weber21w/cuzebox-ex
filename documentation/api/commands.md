@@ -673,16 +673,18 @@ At most once a minute; replies as `CHAT` does.
 
 ### `NETPLAY_LOBBY QUICK [CODE]` / `NETPLAY_LOBBY QUICK_STATUS`
 
-Quick match: joins the match that has waited longest on this CUEX version, any
-game (or the match with room `CODE`). When that match is of another game than
-the loaded one, the game first comes from the game library (see `LIBRARY`):
-downloaded to `<rom folder>/uzenet-library/`, checked against the library's
-size and SHA-256, loaded, and its CRC checked against the host's. When nobody
-is waiting and a game is loaded, it hosts that game, listed, for the next
-player. Returns at once; while `state` is `busy` (getting the game), ask
-`QUICK_STATUS` again. `state` is `idle`, `busy`, `joined`, `hosting` or
-`failed`; `status` says what happened or what to do; `code` is the room and
-`rom` the game file used.
+Quick match: joins a match waiting on this CUEX version, any game (or the
+match with room `CODE`): one of the loaded game; else one of a game with a copy
+here (a `.uze` in the ROM folder or its `uzenet-library` folder with the
+host's CRC); else the oldest whose game the game library has in the host's
+build (see `LIBRARY`), downloaded to `<rom folder>/uzenet-library/` and
+checked against the library's size and SHA-256. The game is loaded and its CRC
+checked against the host's before joining. When nobody is waiting, or no
+waiting game can be had, and a game is loaded (and no `CODE` was given), it
+hosts that game, listed, for the next player. Returns at once; while `state`
+is `busy` (finding or getting the game), ask `QUICK_STATUS` again. `state` is
+`idle`, `busy`, `joined`, `hosting` or `failed`; `status` says what happened
+or what to do; `code` is the room and `rom` the game file used.
 
 ```text
 {"ok":1,"state":"joined","status":"JOINING Lee'S Barbarian - ROOM HZ7JSC","code":"HZ7JSC","rom":"roms/uzenet-library/BARBARIN.UZE"}
@@ -692,9 +694,13 @@ player. Returns at once; while `state` is `busy` (getting the game), ask
 
 The game library quick match and **GET GAME & JOIN** use: the website of the
 lobby server (`https://<lobby host>`) unless `URL` is set; `-` goes back to
-that. It is the site's `/api/roms` list and downloads, which work for anyone
-while the site's public game downloads setting is on. `available` is 0 in
-builds without downloads (the browser build).
+that. It is the site's `/api/roms` list (with each game's `rom_crc`, on sites
+that send it) and downloads, which work for anyone while the site's public
+game downloads setting is on. Only `https://` addresses are accepted, and
+transfers stay on https through redirects; `http://` only to this computer
+(`localhost`, `127.0.0.1`, `[::1]`), for tests. Any other address gives
+`"ok":0` and changes nothing. `available` is 0 in builds without downloads
+(the browser build).
 
 ```text
 {"ok":1,"available":1,"library":"https://uzenet.us"}

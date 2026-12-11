@@ -3642,7 +3642,10 @@ static void api_handle_netplay_lobby(char* rest)
 	}else if (strcasecmp(sub, "LIBRARY") == 0){
 		/* The site games come from: https://<lobby host>, or a URL given here ("-" restores that). */
 		char url[256];
-		if (arg != NULL) netplay_quick_set_library((strcmp(arg, "-") == 0) ? "" : arg);
+		if ((arg != NULL) && !netplay_quick_set_library((strcmp(arg, "-") == 0) ? "" : arg)){
+			api_reply_error("the game library must use https:// (http:// only to this computer)");
+			return;
+		}
 		netplay_quick_library(cfg.lobby_server, url, sizeof(url));
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"available\":%u,\"library\":\"", netplay_quick_has_library() ? 1U : 0U);
 		api_json_escape_append(buf, sizeof(buf), &pos, url);

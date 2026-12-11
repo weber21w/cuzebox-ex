@@ -12,6 +12,9 @@
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
 #include <curl/curl.h>
 #endif
+#if defined(ENABLE_REMOTE_ROMS)
+#include <dirent.h>
+#endif
 
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 #include <direct.h>
@@ -48,6 +51,40 @@ static void remote_copy_str(char* dst, auint cap, char const* src)
 	if (src == NULL){ src = ""; }
 	strncpy(dst, src, cap - 1U);
 	dst[cap - 1U] = 0;
+}
+
+/* s starts with prefix, any case. */
+static boole remote_starts_with_ci(char const* s, char const* prefix)
+{
+	while (*prefix != 0){
+		if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)){ return FALSE; }
+		s++;
+		prefix++;
+	}
+	return TRUE;
+}
+
+/* https://<host>..., or http:// to this computer (tests): a library must not be
+** fetched in the clear, since a game from it runs in the emulator. */
+static boole remote_library_https(char const* base_url)
+{
+	return ((base_url != NULL) && remote_starts_with_ci(base_url, "https://") && (base_url[8] != 0) && (base_url[8] != '/')) ? TRUE : FALSE;
+}
+
+boole remote_library_url_ok(char const* base_url)
+{
+	static char const* const local[] = { "localhost", "127.0.0.1", "[::1]" };
+	auint i;
+	if (remote_library_https(base_url)){ return TRUE; }
+	if ((base_url == NULL) || !remote_starts_with_ci(base_url, "http://")){ return FALSE; }
+	for (i = 0U; i < (auint)(sizeof(local) / sizeof(local[0])); i++){
+		size_t n = strlen(local[i]);
+		char after;
+		if (!remote_starts_with_ci(base_url + 7, local[i])){ continue; }
+		after = base_url[7U + n];
+		if ((after == 0) || (after == ':') || (after == '/')){ return TRUE; }
+	}
+	return FALSE;
 }
 
 #if !defined(ENABLE_REMOTE_ROMS)
@@ -130,6 +167,24 @@ int remote_library_find(remote_library_rom_t const* roms, auint count, char cons
 	(void)count;
 	(void)title;
 	return -1;
+}
+
+int remote_library_find_game(remote_library_rom_t const* roms, auint count, uint32 crc, char const* title, boole* other_build)
+{
+	(void)roms;
+	(void)count;
+	(void)crc;
+	(void)title;
+	if (other_build != NULL){ *other_build = FALSE; }
+	return -1;
+}
+
+boole remote_library_find_local(char const* rom_dir, uint32 crc, char* path, auint path_size)
+{
+	(void)rom_dir;
+	(void)crc;
+	if ((path != NULL) && (path_size != 0U)){ path[0] = 0; }
+	return FALSE;
 }
 
 boole remote_library_download(char const* base_url, remote_library_rom_t const* rom, char const* rom_dir, char* path, auint path_size, char* status, auint status_size)
@@ -250,7 +305,7 @@ static size_t remote_curl_write_file(void* ptr, size_t size, size_t nmemb, void*
 	return fwrite(ptr, size, nmemb, f);
 }
 
-static boole remote_http_request(remote_mem_t* out, char const* url, char const* post_fields, char const* out_path)
+static boole remote_http_request(remote_mem_t* out, char const* url, char const* post_fields, char const* out_path, boole https_only)
 {
 	CURL* curl;
 	CURLcode rc;
@@ -284,6 +339,16 @@ static boole remote_http_request(remote_mem_t* out, char const* url, char const*
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeboxEX-RemoteRoms/1.0");
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+	if (https_only){
+		/* Redirects too: an https library must not hand off to http. */
+#if LIBCURL_VERSION_NUM >= 0x075500
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+	}
 
 	if(post_fields != NULL){
 		curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -324,19 +389,29 @@ static boole remote_http_request(remote_mem_t* out, char const* url, char const*
 	return ok;
 }
 
+static boole remote_http_get_ex(remote_mem_t* out, char const* url, boole https_only)
+{
+	return remote_http_request(out, url, NULL, NULL, https_only);
+}
+
 static boole remote_http_get(remote_mem_t* out, char const* url)
 {
-	return remote_http_request(out, url, NULL, NULL);
+	return remote_http_get_ex(out, url, FALSE);
 }
 
 static boole remote_http_post(remote_mem_t* out, char const* url, char const* form)
 {
-	return remote_http_request(out, url, form, NULL);
+	return remote_http_request(out, url, form, NULL, FALSE);
+}
+
+static boole remote_http_download_ex(char const* url, char const* out_path, boole https_only)
+{
+	return remote_http_request(NULL, url, NULL, out_path, https_only);
 }
 
 static boole remote_http_download(char const* url, char const* out_path)
 {
-	return remote_http_request(NULL, url, NULL, out_path);
+	return remote_http_download_ex(url, out_path, FALSE);
 }
 
 #else
@@ -417,13 +492,21 @@ static boole remote_http_command(remote_mem_t* out, char const* cmd)
 	return TRUE;
 }
 
-static boole remote_http_get(remote_mem_t* out, char const* url)
+/* curl's options that keep a transfer, redirects included, on https. */
+#define REMOTE_CURL_HTTPS_ONLY "--proto =https --proto-redir =https "
+
+static boole remote_http_get_ex(remote_mem_t* out, char const* url, boole https_only)
 {
 	char qurl[2048];
 	char cmd[2304];
 	if (!remote_shell_quote(qurl, sizeof(qurl), url)){ return FALSE; }
-	snprintf(cmd, sizeof(cmd), "curl -L --fail --silent --show-error %s 2>&1", qurl);
+	snprintf(cmd, sizeof(cmd), "curl -L %s--fail --silent --show-error %s 2>&1", https_only ? REMOTE_CURL_HTTPS_ONLY : "", qurl);
 	return remote_http_command(out, cmd);
+}
+
+static boole remote_http_get(remote_mem_t* out, char const* url)
+{
+	return remote_http_get_ex(out, url, FALSE);
 }
 
 static boole remote_http_post(remote_mem_t* out, char const* url, char const* form)
@@ -437,7 +520,7 @@ static boole remote_http_post(remote_mem_t* out, char const* url, char const* fo
 	return remote_http_command(out, cmd);
 }
 
-static boole remote_http_download(char const* url, char const* out_path)
+static boole remote_http_download_ex(char const* url, char const* out_path, boole https_only)
 {
 	char qurl[2048];
 	char qout[2048];
@@ -445,9 +528,14 @@ static boole remote_http_download(char const* url, char const* out_path)
 	int  rc;
 	if (!remote_shell_quote(qurl, sizeof(qurl), url)){ return FALSE; }
 	if (!remote_shell_quote(qout, sizeof(qout), out_path)){ return FALSE; }
-	snprintf(cmd, sizeof(cmd), "curl -L --fail --silent --show-error -o %s %s", qout, qurl);
+	snprintf(cmd, sizeof(cmd), "curl -L %s--fail --silent --show-error -o %s %s", https_only ? REMOTE_CURL_HTTPS_ONLY : "", qout, qurl);
 	rc = system(cmd);
 	return (rc == 0);
+}
+
+static boole remote_http_download(char const* url, char const* out_path)
+{
+	return remote_http_download_ex(url, out_path, FALSE);
 }
 
 #endif
@@ -1004,12 +1092,17 @@ int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint 
 	remote_mem_t mem;
 	char const* p;
 	auint count = 0U;
-	snprintf(url, sizeof(url), "%s/api/roms", (base_url != NULL) ? base_url : "https://uzenet.us");
+	if (base_url == NULL){ base_url = "https://uzenet.us"; }
+	if (!remote_library_url_ok(base_url)){
+		remote_copy_status(status, status_size, "THE GAME LIBRARY MUST USE HTTPS, NOT %s", base_url);
+		return -1;
+	}
+	snprintf(url, sizeof(url), "%s/api/roms", base_url);
 	url[sizeof(url) - 1U] = 0;
 	mem.data = NULL;
 	mem.size = 0U;
 	mem.cap = 0U;
-	if (!remote_http_get(&mem, url) || (mem.data == NULL)){
+	if (!remote_http_get_ex(&mem, url, remote_library_https(base_url)) || (mem.data == NULL)){
 		remote_mem_free(&mem);
 		remote_copy_status(status, status_size, "COULD NOT GET THE GAME LIBRARY FROM %s (IT MAY NEED SIGNING IN THERE)", (base_url != NULL) ? base_url : "");
 		return -1;
@@ -1033,7 +1126,13 @@ int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint 
 		    remote_library_field(p, next, "file_size", num, sizeof(num)) &&
 		    remote_library_field(p, next, "sha256", r->sha256, sizeof(r->sha256)) &&
 		    (r->id != 0U) && (strlen(r->sha256) == 64U)){
+			char crc[16];
 			r->file_size = (uint32)strtoul(num, NULL, 10);
+			/* Sites since 2026-12 list "rom_crc":"69B24B1D" ("" when unknown). */
+			if (remote_library_field(p, next, "rom_crc", crc, sizeof(crc)) && (strlen(crc) == 8U) &&
+			    (strspn(crc, "0123456789abcdefABCDEF") == 8U)){
+				r->rom_crc = (uint32)strtoul(crc, NULL, 16);
+			}
 			count++;
 		}
 		p = next;
@@ -1075,6 +1174,71 @@ int remote_library_find(remote_library_rom_t const* roms, auint count, char cons
 	return -1;
 }
 
+int remote_library_find_game(remote_library_rom_t const* roms, auint count, uint32 crc, char const* title, boole* other_build)
+{
+	auint i;
+	int k;
+	if (other_build != NULL){ *other_build = FALSE; }
+	if (roms == NULL){ return -1; }
+	if (crc != 0U){
+		for (i = 0U; i < count; i++){
+			if (roms[i].rom_crc == crc){ return (int)i; }
+		}
+	}
+	k = remote_library_find(roms, count, title);
+	if ((k >= 0) && (crc != 0U) && (roms[k].rom_crc != 0U)){
+		/* Listed with its CRC, and it is another one: no use downloading it. */
+		if (other_build != NULL){ *other_build = TRUE; }
+		return -1;
+	}
+	return k;   /* an older site lists no CRC: checked once loaded */
+}
+
+/* The program CRC in a .uze file's header, 0 if it is not one or has none. */
+static uint32 remote_uze_header_crc(char const* path)
+{
+	unsigned char head[512];
+	FILE* f = fopen(path, "rb");
+	size_t got;
+	if (f == NULL){ return 0U; }
+	got = fread(head, 1U, sizeof(head), f);
+	fclose(f);
+	if ((got != sizeof(head)) || (memcmp(head, "UZEBOX", 6U) != 0)){ return 0U; }
+	return (uint32)head[334] | ((uint32)head[335] << 8) | ((uint32)head[336] << 16) | ((uint32)head[337] << 24);
+}
+
+static boole remote_find_local_in(char const* dir, uint32 crc, char* path, auint path_size)
+{
+	DIR* d = opendir(dir);
+	struct dirent* ent;
+	boole found = FALSE;
+	if (d == NULL){ return FALSE; }
+	while (!found && ((ent = readdir(d)) != NULL)){
+		size_t n = strlen(ent->d_name);
+		char full[REMOTE_ROMS_PATH_CAP];
+		if ((n < 5U) || !remote_starts_with_ci(ent->d_name + n - 4U, ".uze")){ continue; }
+		remote_join_path(full, sizeof(full), dir, ent->d_name);
+		if (remote_uze_header_crc(full) == crc){
+			remote_copy_str(path, path_size, full);
+			found = TRUE;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+boole remote_library_find_local(char const* rom_dir, uint32 crc, char* path, auint path_size)
+{
+	char lib[REMOTE_ROMS_PATH_CAP];
+	if ((path == NULL) || (path_size == 0U)){ return FALSE; }
+	path[0] = 0;
+	if (crc == 0U){ return FALSE; }
+	if ((rom_dir == NULL) || (rom_dir[0] == 0)){ rom_dir = "."; }
+	if (remote_find_local_in(rom_dir, crc, path, path_size)){ return TRUE; }
+	remote_join_path(lib, sizeof(lib), rom_dir, REMOTE_LIBRARY_DIR);
+	return remote_find_local_in(lib, crc, path, path_size);
+}
+
 /* A file name from the library that is safe to use as one here. */
 static boole remote_library_file_name_ok(char const* name)
 {
@@ -1097,6 +1261,11 @@ boole remote_library_download(char const* base_url, remote_library_rom_t const* 
 	unsigned long long size = 0U;
 	if ((rom == NULL) || (path == NULL) || (path_size == 0U)){ return FALSE; }
 	path[0] = 0;
+	if (base_url == NULL){ base_url = "https://uzenet.us"; }
+	if (!remote_library_url_ok(base_url)){
+		remote_copy_status(status, status_size, "THE GAME LIBRARY MUST USE HTTPS, NOT %s", base_url);
+		return FALSE;
+	}
 	if (!remote_library_file_name_ok(rom->file_name)){
 		remote_copy_status(status, status_size, "THE LIBRARY'S FILE NAME FOR %s IS NOT USABLE", rom->title);
 		return FALSE;
@@ -1113,10 +1282,10 @@ boole remote_library_download(char const* base_url, remote_library_rom_t const* 
 		return TRUE;
 	}
 	snprintf(part, sizeof(part), "%s.part", path);
-	snprintf(url, sizeof(url), "%s/api/roms/%u/download", (base_url != NULL) ? base_url : "https://uzenet.us", (unsigned)rom->id);
+	snprintf(url, sizeof(url), "%s/api/roms/%u/download", base_url, (unsigned)rom->id);
 	url[sizeof(url) - 1U] = 0;
 	remove(part);
-	if (!remote_http_download(url, part)){
+	if (!remote_http_download_ex(url, part, remote_library_https(base_url))){
 		remove(part);
 		remote_copy_status(status, status_size, "COULD NOT DOWNLOAD %s", rom->title);
 		return FALSE;
