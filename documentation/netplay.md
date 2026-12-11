@@ -32,8 +32,65 @@ Important notes:
 
 - **Host Game** requires a loaded ROM.
 - **Join Game** can work even if the joining side has no ROM loaded yet, depending on ROM sync settings.
-- If **Public Room** is enabled, the room can appear in **Browse Games**.
+- If **Public Room** is enabled, the match is listed in the emulator lobby: **Browse Games**
+  and the lobby page (see below) show it until someone joins.
 - If a room is private, the joiner needs the room code.
+
+### The emulator lobby
+
+Simple Netplay hosts, joins and browses through a lobby server, set in
+**Netplay Settings > Lobby server** (`NetplayLobbyServer` in `config.cfg`, default
+`uzenet.us`; `host` or `host:port`, port 43810 by default). **DEFAULT** puts
+`uzenet.us` back. The lobby is part of uzenet-relay, so a match is an ordinary
+relay room: hole punching and relay fallback work as before.
+
+The lobby only matches players who can actually play together:
+
+- **Browse Games** lists the matches waiting for a player on your CUEX version.
+  With **This game only** ticked (the default when a ROM is loaded) it lists
+  only matches of that ROM.
+- Joining a match hosted by another CUEX version is refused with
+  `VERSION MISMATCH: HOST HAS <version>`.
+- A match leaves the list once a guest joins.
+- A public match can carry a short **Note** ("best of 3", "beginners
+  welcome"), shown under it in **Browse Games** and on the lobby page.
+
+While a hosted match waits, **COPY INVITE LINK** next to its room code copies
+`https://<lobby server>/emu_lobby/?code=<ROOM CODE>` to the clipboard. A friend
+who opens it sees the match picked out on the lobby page, with how to join it
+from CUzeboxEX or in the browser.
+
+The same lobby is shown at `https://uzenet.us/emu_lobby/`, which lists the
+waiting matches with their room codes and notes, counts the players waiting and
+playing on each version and, where the server installs it, lets a browser player
+host or join with the browser build (relay only, see
+[emscripten.md](emscripten.md#emulator-lobby-netplay)).
+
+**Browse Games** also has the lobby chat, shared with the lobby page: type in
+the box under it and press Enter or **SAY**. Messages go out under your netplay
+name; the server keeps only the last ones, for up to an hour. While the window
+is open the chat updates every few seconds in the background, also during a
+match. When someone opens a public match, the server says so in the chat
+("Lee is hosting Megatris - best of 3 - room ABC123") with a **JOIN** button,
+or why this emulator cannot join it (being played, another game loaded, or not
+listed for this version).
+
+**LOOKING FOR A MATCH** asks for the loaded game ("Lee wants to play
+Megatris", once a minute). Players who have that game loaded see **HOST IT**
+under the request, and the chat line above tells you when someone hosts it.
+Once Browse Games has been opened (or you asked), the emulator keeps checking
+every 15 seconds with the window closed, while a game is loaded and no match
+is running, and says on screen when someone hosts or asks for the loaded game.
+
+The server refuses a name someone else used in the lobby in the last hour
+("SOMEONE ELSE USES THE NAME ..., PICK ANOTHER"), and messages with words it
+blocks.
+
+The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
+relay without the lobby can still be used with room codes. Scripts can use the
+lobby through the API: `NETPLAY_LOBBY SERVER|NAME|LIST|NOTE|HOST|INVITE|CHAT|CHATLOG|ASK|JOIN|READY|START|LEAVE`
+(see [api/commands.md](api/commands.md)); `tools/test_netplay_lobby.py` plays a
+match between two local emulators that way.
 
 ### Fastest rule of thumb
 
@@ -500,11 +557,15 @@ Remote haptic events are intentionally not synchronized because they do not affe
 Netplay now requires both peers to agree on the effective input topology used for emulation:
 
 - tap present on P1/P2
-- active slot on each port
-- slot-to-virtual-device assignment
-- virtual-device emulation type/options/packet defaults
+- active slot and probe state on each port
+- the device each slot presents to the game: its type, options and haptic setting
 
 Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeboxEX will reject the session as an input-topology mismatch.
+
+Which virtual device number fills a slot, what drives it (keyboard, gamepad) and
+its current buttons are not compared. A slot without a virtual device reads as a
+plain pad, so it matches a `Pad16`: a profile using the built-in pads (the native
+default) plays one with two `Pad16` devices (the browser default).
 
 
 ## Input Trace Window

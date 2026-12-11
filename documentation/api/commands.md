@@ -597,6 +597,100 @@ Queues a short scripted input sequence.
 
 Useful for menus, deterministic title-screen navigation, and simple gameplay checks.
 
+## Netplay
+
+### `NETPLAY_STATUS`
+
+Connection, lobby and session state as JSON, including `room_code` (the relay
+room) and `peer_name`.
+
+### `NETPLAY_LOBBY SERVER [HOST[:PORT]]`
+
+Shows or sets the lobby server (saved as `NetplayLobbyServer`, default
+`uzenet.us`). The reply includes this build's `version` (its `VER_NAME`), which
+other players must match.
+
+```text
+{"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.09"}
+```
+
+### `NETPLAY_LOBBY LIST [ALL]`
+
+Lists matches waiting for a player on this version, of the loaded ROM unless
+`ALL` is given. Waits up to 1.5 seconds for the lobby.
+
+```text
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.09","note":"best of 3","rom_crc":"69B24B1D","age_s":4}]}
+```
+
+### `NETPLAY_LOBBY NOTE [TEXT]`
+
+Shows or sets the note listed with the matches this emulator hosts from then
+on (up to 31 printable characters; the rest of the line is the note, `-`
+clears it).
+
+```text
+{"ok":1,"note":"best of 3"}
+```
+
+### `NETPLAY_LOBBY HOST [PRIVATE]` / `NETPLAY_LOBBY JOIN <CODE>`
+
+Hosts a match of the loaded ROM (listed unless `PRIVATE`) or joins one by room
+code. Both return at once; follow progress with `NETPLAY_STATUS`.
+
+### `NETPLAY_LOBBY INVITE`
+
+Once the hosted match has its room code, returns it and the lobby page link
+that opens it, or an error when no match is open.
+
+```text
+{"ok":1,"code":"HZ7JSC","link":"https://uzenet.us/emu_lobby/?code=HZ7JSC"}
+```
+
+### `NETPLAY_LOBBY CHAT <TEXT>` / `NETPLAY_LOBBY CHATLOG [AFTER_ID]`
+
+The lobby chat, one public channel on the lobby server that the Browse games
+window and the lobby page also show. `CHAT` says the rest of the line (up to
+119 printable characters) under the netplay name; `CHATLOG` only reads. Both
+return up to 8 messages, oldest first: after `AFTER_ID`, or the newest ones
+when it is left out or `0`. While `latest` is past the last `id` returned, ask
+again from that id. Posting too fast gives `"ok":0` and a status asking to
+wait. The server keeps messages in memory for up to an hour. Its own lines
+announcing a new public match have `"match":1` and the room `code` to join;
+requests for a game have `"wanted":1`. A name another player used in the lobby
+in the last hour, or a word the server blocks, gives `"ok":0` with the reason
+in `status`.
+
+```text
+{"ok":1,"latest":13,"status":"","messages":[{"id":12,"age_s":5,"name":"Player","text":"anyone up for a match?"},{"id":13,"age_s":0,"name":"Lee","text":"is hosting Barbarian - best of 3 - room HZ7JSC","match":1,"code":"HZ7JSC"}]}
+```
+
+### `NETPLAY_LOBBY ASK [TITLE]`
+
+Looking for a match: posts a request for a game, the loaded one unless
+`TITLE` is given, which the server shows as "<name> wants to play <title>".
+At most once a minute; replies as `CHAT` does.
+
+### `NETPLAY_LOBBY NAME <NAME>`
+
+Sets the netplay name, shown to the other player and in the chat.
+
+### `GUI OPEN|CLOSE <WINDOW>` / `GUI SHOT` / `GUI SHOT_STATUS`
+
+Opens or closes a GUI window by its title, `_` for spaces (`GUI OPEN
+BROWSE_GAMES`), for tests and screenshots. `GUI SHOT` saves the next frame as
+drawn to the screenshot folder, with the GUI when `SCREENSHOT_SETTINGS SET
+INCLUDE_GUI 1`; `GUI SHOT_STATUS` returns `{"ok":1,"path":"..."}` once it is
+saved (empty before). Needs a build with the GUI and a window: not with
+`--headless` (`tools/test_netplay_lobby.py --gui-shot` runs one under
+`xvfb-run`).
+
+### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`
+
+Sets this side ready, starts the match (host, once both are ready; otherwise
+`{"ok":0,"error":"cannot start yet"}`), or leaves it.
+`tools/test_netplay_lobby.py` uses these to play a match between two emulators.
+
 ## Output and capture
 
 ### `SCREENSHOT [path]`

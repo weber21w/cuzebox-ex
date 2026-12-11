@@ -921,6 +921,7 @@ static void main_apply_netplay_config_runtime(void)
 	npcfg.relay_server_host[sizeof(npcfg.relay_server_host) - 1U] = 0;
 	strncpy(npcfg.network_interface, main_cfg.netplay_network_interface, sizeof(npcfg.network_interface) - 1U);
 	npcfg.network_interface[sizeof(npcfg.network_interface) - 1U] = 0;
+	main_copy_str(npcfg.lobby_server, sizeof(npcfg.lobby_server), main_cfg.netplay_lobby_server[0] ? main_cfg.netplay_lobby_server : NETPLAY_LOBBY_SERVER_DEFAULT);
 	npcfg.relay_allow_direct = TRUE;
 	npcfg.relay_allow_relay = TRUE;
 	netplay_set_config(&npcfg);
@@ -1123,6 +1124,7 @@ static void main_cfg_capture_runtime(void)
 		main_cfg.netplay_relay_host[APPCFG_PATH_MAX - 1U] = 0;
 		strncpy(main_cfg.netplay_network_interface, npcfg.network_interface, APPCFG_PATH_MAX - 1U);
 		main_cfg.netplay_network_interface[APPCFG_PATH_MAX - 1U] = 0;
+		main_copy_str(main_cfg.netplay_lobby_server, sizeof(main_cfg.netplay_lobby_server), npcfg.lobby_server[0] ? npcfg.lobby_server : NETPLAY_LOBBY_SERVER_DEFAULT);
 	}
 	strncpy(main_cfg.remote_roms_host, remote_roms_get_host(), APPCFG_PATH_MAX - 1U);
 	main_cfg.remote_roms_host[APPCFG_PATH_MAX - 1U] = 0;
@@ -2577,35 +2579,36 @@ static uint32 main_hash_step(uint32 h, uint32 v)
 	return h;
 }
 
+/*
+ * Netplay peers must present the same devices to the game: the multitap state
+ * and, per slot, the device the console reads. Only that is hashed. Host-side
+ * details (which keyboard or gamepad drives a virtual device, its slot number,
+ * its current buttons) differ between players without affecting the game, and
+ * a slot without a virtual device reads as a plain pad, the same as a PAD16.
+ * So a browser profile (two keyboard/gamepad PAD16s) matches a native one that
+ * uses the built-in pads.
+ */
 uint32 mainui_get_input_topology_hash(void)
 {
 	uint32 h = 2166136261U;
 	auint port;
 	auint slot;
-	auint id;
 	for (port = 0U; port < CU_MULTITAP_MAX_PORTS; port++){
 		h = main_hash_step(h, cu_multitap_get_tap_present(port) ? 1U : 0U);
 		h = main_hash_step(h, cu_multitap_get_active_slot(port) & 0xFFU);
 		h = main_hash_step(h, cu_multitap_get_probe_pending(port) ? 1U : 0U);
 		for (slot = 0U; slot < CU_MULTITAP_MAX_SLOTS; slot++){
-			h = main_hash_step(h, cu_multitap_get_slot_vdev(port, slot));
-		}
-	}
-	for (id = 0U; id < CU_VDEV_MAX; id++){
-		cu_vdev_t const* v = cu_vdev_get(id);
-		auint b;
-		if (v == NULL){
-			h = main_hash_step(h, 0xFFFFFFFFU);
-			continue;
-		}
-		h = main_hash_step(h, v->used ? 1U : 0U);
-		h = main_hash_step(h, (uint32)v->type);
-		h = main_hash_step(h, (uint32)v->options);
-		h = main_hash_step(h, (uint32)(v->low16 & 0xFFFFU));
-		h = main_hash_step(h, (uint32)(v->high16 & 0xFFFFU));
-		for (b = 0U; b < CU_VDEV_MAX_BINDINGS; b++){
-			h = main_hash_step(h, (uint32)v->binding[b].type);
-			h = main_hash_step(h, (uint32)(v->binding[b].flags & 0xFFFFU));
+			auint id = cu_multitap_get_slot_vdev(port, slot);
+			cu_vdev_t const* v = (id != CU_VDEV_INVALID) ? cu_vdev_get(id) : NULL;
+			if ((v == NULL) || !v->used){
+				h = main_hash_step(h, (uint32)CU_VDEV_TYPE_PAD16);
+				h = main_hash_step(h, 0U);
+				h = main_hash_step(h, 0U);
+				continue;
+			}
+			h = main_hash_step(h, (uint32)v->type);
+			h = main_hash_step(h, (uint32)v->options);
+			h = main_hash_step(h, v->haptic_enabled ? 1U : 0U);
 		}
 	}
 	return h;

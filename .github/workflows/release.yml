@@ -124,6 +124,50 @@ jobs:
           name: cuex-rg40xx-stock
           path: dist/
           if-no-files-found: error
+  # The browser emulator for the emulator lobby page (uzenet.us/emu_lobby).
+  # It is built with this release's version name, so browser players match
+  # native players on this release. uzenet-main installs it with
+  # uzenet-site/emu_lobby/install-browser-emulator.sh.
+  web:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.12
+          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.12
+      - name: Build the netplay browser emulator
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          make TSYS=emscripten FLAG_WEB_NETPLAY=1 VER_NAME="$VER_NAME" -j2
+          for f in netplay_web_host netplay_web_join netplay_web_status; do
+            grep -q "_$f" _obj_/emscripten/cuzebox.js || { echo "::error::$f is not exported"; exit 1; }
+          done
+      - name: Browser smoke test
+        run: |
+          npm install --prefix _obj_/web-test --no-save playwright
+          _obj_/web-test/node_modules/.bin/playwright install --with-deps chromium
+          NODE_PATH="$PWD/_obj_/web-test/node_modules" node tools/test_web_build.js
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          pkg="CUEX-$VERSION-emu-lobby-web"
+          mkdir -p "_obj_/$pkg" dist
+          cp _obj_/emscripten/cuzebox.js _obj_/emscripten/cuzebox.wasm "_obj_/$pkg/"
+          python3 -c 'import json,sys; print(json.dumps({"script": "cuzebox.js", "version": sys.argv[1]}))' "$VER_NAME" > "_obj_/$pkg/emulator.json"
+          (cd "_obj_/$pkg" && zip -9 -X "../../dist/$pkg.zip" cuzebox.js cuzebox.wasm emulator.json)
+          (cd dist && sha256sum "$pkg.zip" > "$pkg-SHA256SUMS.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuex-emu-lobby-web
+          path: dist/
+          if-no-files-found: error
   macos:
     uses: ./.github/workflows/macos.yml
     with:
@@ -134,8 +178,8 @@ jobs:
     if: >-
       always() && startsWith(github.ref, 'refs/tags/v') &&
       needs.linux.result == 'success' && needs.windows.result == 'success' &&
-      needs.rg40xx.result == 'success'
-    needs: [linux, windows, macos, rg40xx]
+      needs.rg40xx.result == 'success' && needs.web.result == 'success'
+    needs: [linux, windows, macos, rg40xx, web]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

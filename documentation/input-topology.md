@@ -222,11 +222,12 @@ For netplay, CUzeboxEX treats UzeTap control as decoded frame events rather than
 Netplay now requires both peers to agree on the effective input topology used for emulation:
 
 - tap present on P1/P2
-- active slot on each port
-- slot-to-virtual-device assignment
-- virtual-device emulation type/options/packet defaults
+- active slot and probe state on each port
+- the device each slot presents to the game: its type, options and haptic setting
 
 Host bindings do not need to match, but the emulated topology must. If the peers disagree, CUzeboxEX will reject the session as an input-topology mismatch.
+A slot without a virtual device reads as a plain pad and so matches a `Pad16`;
+see [netplay.md](netplay.md#topology-matching).
 
 
 ## Low16 remap

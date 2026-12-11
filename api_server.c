@@ -35,6 +35,9 @@
 #include "netplay.h"
 #include "textgui.h"
 #endif
+#ifdef ENABLE_MICROUI
+#include "microui/mui_integration.h"
+#endif
 
 extern Uint32 SDL_GetTicks(void);
 
@@ -3431,12 +3434,196 @@ static void api_handle_netplay_status(void)
 	api_json_escape_append(buf, sizeof(buf), &pos, st.notice);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"compat_reason\":\"");
 	api_json_escape_append(buf, sizeof(buf), &pos, st.compat_reason);
+	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"room_code\":\"");
+	api_json_escape_append(buf, sizeof(buf), &pos, st.relay_room_code);
+	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"peer_name\":\"");
+	api_json_escape_append(buf, sizeof(buf), &pos, st.peer_name);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
 		"\",\"runtime\":{\"active\":%u,\"predicted\":%u,\"stalled\":%u,\"resim_applied\":%u,\"frame\":%u,\"rollback_window\":%u,\"input_delay\":%u,\"resim_from\":%u,\"resim_to\":%u}}",
 		(unsigned)rt.active, (unsigned)rt.predicted_any, (unsigned)rt.stalled, (unsigned)rt.resim_applied,
 		(unsigned)rt.frame, (unsigned)rt.rollback_window, (unsigned)rt.input_delay,
 		(unsigned)rt.resim_from_frame, (unsigned)rt.resim_to_frame);
 	api_queue_json(buf);
+}
+
+/*
+ * NETPLAY_LOBBY SERVER [HOST[:PORT]]   show or set the preferred lobby server
+ * NETPLAY_LOBBY LIST [ALL]             matches for this version (and loaded game)
+ * NETPLAY_LOBBY NOTE [TEXT]            show or set the note listed with matches you host
+ * NETPLAY_LOBBY HOST [PRIVATE]         open a match for the loaded game
+ * NETPLAY_LOBBY INVITE                 room code and lobby page link of the open match
+ * NETPLAY_LOBBY CHAT <TEXT>            say something in the lobby chat
+ * NETPLAY_LOBBY CHATLOG [AFTER_ID]     lobby chat messages after AFTER_ID (default: the newest)
+ * NETPLAY_LOBBY JOIN <CODE>            join a match by room code
+ * NETPLAY_LOBBY READY [0|1]            lobby ready flag
+ * NETPLAY_LOBBY START                  host: start the match once both are ready
+ * NETPLAY_LOBBY LEAVE                  disconnect
+ */
+static void api_handle_netplay_lobby(char* rest)
+{
+	char* sub = api_next_token(&rest);
+	char* arg = api_next_token(&rest);
+	netplay_config_t cfg;
+	char buf[4096];
+	auint pos = 0U;
+	netplay_get_config(&cfg);
+	if ((sub == NULL) || (strcasecmp(sub, "SERVER") == 0)){
+		if (arg != NULL){
+			char host[NETPLAY_RELAY_HOST_LEN + 1U];
+			if (!netplay_parse_server(arg, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), NULL)){
+				api_reply_error("bad lobby server");
+				return;
+			}
+			snprintf(cfg.lobby_server, sizeof(cfg.lobby_server), "%s", arg);
+			netplay_set_config(&cfg);
+			mainui_touch_config();
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"lobby_server\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, cfg.lobby_server);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"name\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, cfg.local_name);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"version\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, VER_NAME);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "LIST") == 0){
+		netplay_relay_room_entry_t entries[NETPLAY_LOBBY_LIST_MAX];
+		auint count = 0U;
+		auint total = 0U;
+		uint32 crc = 0U;
+		char status[128];
+		boole ok;
+		if ((arg == NULL) || (strcasecmp(arg, "ALL") != 0)){
+			netplay_get_local_identity(&crc, NULL, NULL, NULL, NULL);
+		}
+		ok = netplay_lobby_fetch_matches(cfg.lobby_server, crc, entries, NETPLAY_LOBBY_LIST_MAX, &count, &total, status, sizeof(status));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"total\":%u,\"status\":\"", ok ? 1U : 0U, (unsigned)total);
+		api_json_escape_append(buf, sizeof(buf), &pos, status);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"matches\":[");
+		for (auint i = 0U; i < count; ++i){
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s{\"code\":\"", i ? "," : "");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].room_code);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"host\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].host_name);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"title\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].game_title);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"version\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].emu_version);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"note\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].note);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u}",
+				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s);
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "NOTE") == 0){
+		if (arg != NULL){
+			/* The note is the rest of the line; "-" clears it. */
+			char note[NETPLAY_LOBBY_NOTE_LEN + 1U];
+			if (strcmp(arg, "-") == 0) note[0] = 0;
+			else snprintf(note, sizeof(note), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+			netplay_set_lobby_note(note);
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"note\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_get_lobby_note());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "NAME") == 0){
+		/* The netplay name, shown to other players and in the chat. */
+		if (arg == NULL){
+			api_reply_error("usage: NETPLAY_LOBBY NAME <name>");
+			return;
+		}
+		snprintf(cfg.local_name, sizeof(cfg.local_name), "%s", arg);
+		netplay_set_config(&cfg);
+		mainui_touch_config();
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"name\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, cfg.local_name);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if ((strcasecmp(sub, "CHAT") == 0) || (strcasecmp(sub, "CHATLOG") == 0) || (strcasecmp(sub, "ASK") == 0)){
+		netplay_chat_msg_t msgs[NETPLAY_CHAT_PAGE];
+		char text[NETPLAY_CHAT_TEXT_LEN + 1U];
+		char status[128];
+		auint count = 0U;
+		uint32 latest = 0U;
+		uint32 after = 0U;
+		boole ok;
+		text[0] = 0;
+		if (strcasecmp(sub, "CHAT") == 0){
+			/* The message is the rest of the line. */
+			if (arg == NULL){
+				api_reply_error("usage: NETPLAY_LOBBY CHAT <text>");
+				return;
+			}
+			snprintf(text, sizeof(text), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+		}else if (strcasecmp(sub, "ASK") == 0){
+			/* Looking for a match: the title given, else the loaded game's. */
+			if (arg != NULL){
+				snprintf(text, sizeof(text), "%s%s%s", arg, ((rest != NULL) && (rest[0] != 0)) ? " " : "", (rest != NULL) ? rest : "");
+			}else{
+				snprintf(text, sizeof(text), "%s", mainui_get_current_rom_name());
+			}
+			netplay_lobby_chat_next_is_ask();
+		}else if (arg != NULL){
+			after = (uint32)strtoul(arg, NULL, 10);
+		}
+		ok = netplay_lobby_chat(cfg.lobby_server, after, text, msgs, NETPLAY_CHAT_PAGE, &count, &latest, status, sizeof(status));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"latest\":%u,\"status\":\"", ok ? 1U : 0U, (unsigned)latest);
+		api_json_escape_append(buf, sizeof(buf), &pos, status);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"messages\":[");
+		for (auint i = 0U; i < count; ++i){
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s{\"id\":%u,\"age_s\":%u,\"name\":\"", i ? "," : "",
+				(unsigned)msgs[i].id, (unsigned)msgs[i].age_s);
+			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].name);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"text\":\"");
+			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].text);
+			if (msgs[i].match){
+				pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"match\":1,\"code\":\"");
+				api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].room_code);
+			}
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"%s}", msgs[i].wanted ? ",\"wanted\":1" : "");
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "INVITE") == 0){
+		netplay_status_t st;
+		char link[NETPLAY_RELAY_HOST_LEN + 64U];
+		netplay_get_status(&st);
+		if (!st.relay_room_ready || !netplay_lobby_invite_link(cfg.lobby_server, st.relay_room_code, link, sizeof(link))){
+			api_reply_error("no open lobby match");
+			return;
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"code\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, st.relay_room_code);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"link\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, link);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "HOST") == 0){
+		boole is_public = ((arg == NULL) || (strcasecmp(arg, "PRIVATE") != 0)) ? TRUE : FALSE;
+		if (!netplay_lobby_host_match(cfg.lobby_server, 0U, is_public, mainui_get_current_rom_name())){
+			api_reply_error("could not open lobby match");
+			return;
+		}
+		api_queue_json("{\"ok\":1}");
+	}else if (strcasecmp(sub, "JOIN") == 0){
+		if ((arg == NULL) || !netplay_lobby_join_match(cfg.lobby_server, arg, 0U)){
+			api_reply_error("could not join lobby match");
+			return;
+		}
+		api_queue_json("{\"ok\":1}");
+	}else if (strcasecmp(sub, "READY") == 0){
+		netplay_lobby_set_ready(((arg == NULL) || (strtoul(arg, NULL, 0) != 0UL)) ? TRUE : FALSE);
+		api_queue_json("{\"ok\":1}");
+	}else if (strcasecmp(sub, "START") == 0){
+		api_queue_json(netplay_lobby_start_match() ? "{\"ok\":1}" : "{\"ok\":0,\"error\":\"cannot start yet\"}");
+	}else if (strcasecmp(sub, "LEAVE") == 0){
+		netplay_disconnect();
+		api_queue_json("{\"ok\":1}");
+	}else{
+		api_reply_error("usage: NETPLAY_LOBBY SERVER|LIST|NOTE|HOST|INVITE|JOIN|READY|START|LEAVE");
+	}
 }
 #endif
 
@@ -4819,7 +5006,7 @@ static void api_handle_messages(char* rest)
 
 static void api_handle_help(void)
 {
-	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"RESET\",\"QUIT\"]}");
+	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"RESET\",\"QUIT\"]}");
 }
 
 static void api_process_command(char* line)
@@ -4979,6 +5166,8 @@ static void api_process_command(char* line)
 #ifdef ENABLE_NETPLAY
 	}else if ((strcmp(cmd, "NETPLAY_STATUS") == 0) || (strcmp(cmd, "netplay_status") == 0)){
 		api_handle_netplay_status();
+	}else if ((strcmp(cmd, "NETPLAY_LOBBY") == 0) || (strcmp(cmd, "netplay_lobby") == 0)){
+		api_handle_netplay_lobby(rest);
 #endif
 	}else if ((strcmp(cmd, "EMU_STATUS") == 0) || (strcmp(cmd, "emu_status") == 0)){
 		api_handle_emu_status();
@@ -5025,6 +5214,42 @@ static void api_process_command(char* line)
 		api_handle_video_beam(rest);
 	}else if (!api_stricmp(cmd, "INPUT_MOVIE")){
 		api_handle_input_movie(rest);
+	}else if (!api_stricmp(cmd, "GUI")){
+		/* GUI OPEN|CLOSE <window>: e.g. GUI OPEN BROWSE_GAMES. GUI SHOT saves the
+		 * next frame as drawn (with the GUI when SCREENSHOT_SETTINGS INCLUDE_GUI
+		 * is 1); GUI SHOT_STATUS gives its path once saved. For tests. */
+		char op[16] = "";
+		char win[64] = "";
+		int n = (rest != NULL) ? sscanf(rest, "%15s %63s", op, win) : 0;
+#ifdef ENABLE_MICROUI
+		if ((n >= 1) && !api_stricmp(op, "SHOT")){
+			mui_api_shot_request();
+			api_queue_json("{\"ok\":1}");
+			return;
+		}
+		if ((n >= 1) && !api_stricmp(op, "SHOT_STATUS")){
+			char sbuf[600];
+			auint spos = 0U;
+			spos += (auint)snprintf(sbuf + spos, sizeof(sbuf) - spos, "{\"ok\":1,\"path\":\"");
+			api_json_escape_append(sbuf, sizeof(sbuf), &spos, mui_api_shot_result());
+			spos += (auint)snprintf(sbuf + spos, sizeof(sbuf) - spos, "\"}");
+			api_queue_json(sbuf);
+			return;
+		}
+#endif
+		if ((n != 2) || (api_stricmp(op, "OPEN") && api_stricmp(op, "CLOSE"))){
+			api_reply_error("usage: GUI OPEN|CLOSE <window title, '_' for spaces> | GUI SHOT | GUI SHOT_STATUS");
+			return;
+		}
+#ifdef ENABLE_MICROUI
+		if (!mui_api_window(win, api_stricmp(op, "OPEN") ? FALSE : TRUE)){
+			api_reply_error("unknown window");
+			return;
+		}
+		api_queue_json("{\"ok\":1}");
+#else
+		api_reply_error("this build has no GUI");
+#endif
 	}else if ((strcmp(cmd, "SCREENSHOT") == 0) || (strcmp(cmd, "screenshot") == 0)){
 		api_handle_screenshot(rest);
 	}else if ((strcmp(cmd, "PAUSE") == 0) || (strcmp(cmd, "pause") == 0)){

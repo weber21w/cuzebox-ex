@@ -15,9 +15,87 @@ uint32 netplay_build_id(void)
 	return h;
 }
 
-#if !defined(ENABLE_NETPLAY)
-
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+
+boole netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port)
+{
+	char const *end;
+	char const *colon;
+	size_t len;
+	unsigned long p = default_port;
+	if ((spec == NULL) || (host == NULL) || (host_size == 0U)){
+		return FALSE;
+	}
+	while ((*spec == ' ') || (*spec == '\t')){ spec++; }
+	end = spec + strlen(spec);
+	while ((end > spec) && ((end[-1] == ' ') || (end[-1] == '\t'))){ end--; }
+	if (spec[0] == '['){
+		char const *close = memchr(spec, ']', (size_t)(end - spec));
+		if (close == NULL){ return FALSE; }
+		if ((close + 1 < end) && (close[1] == ':')){
+			p = strtoul(close + 2, NULL, 10);
+		}
+		spec++;
+		end = close;
+	}else{
+		colon = memchr(spec, ':', (size_t)(end - spec));
+		/* One colon separates a port; more than one is a bare IPv6 address. */
+		if ((colon != NULL) && (memchr(colon + 1, ':', (size_t)(end - colon - 1)) == NULL)){
+			p = strtoul(colon + 1, NULL, 10);
+			end = colon;
+		}
+	}
+	len = (size_t)(end - spec);
+	if ((len == 0U) || (len >= host_size) || (p == 0UL) || (p > 65535UL)){
+		return FALSE;
+	}
+	memcpy(host, spec, len);
+	host[len] = 0;
+	if (port != NULL){ *port = (auint)p; }
+	return TRUE;
+}
+
+static char netplay_lobby_note[NETPLAY_LOBBY_NOTE_LEN + 1U];
+
+void netplay_set_lobby_note(char const *note)
+{
+	auint o = 0U;
+	if (note != NULL){
+		while ((*note == ' ') || (*note == '\t')){ note++; }
+		for (; (*note != 0) && (o < NETPLAY_LOBBY_NOTE_LEN); note++){
+			unsigned char c = (unsigned char)*note;
+			netplay_lobby_note[o++] = ((c >= 32U) && (c < 127U)) ? (char)c : ' ';
+		}
+	}
+	while ((o > 0U) && (netplay_lobby_note[o - 1U] == ' ')){ o--; }
+	netplay_lobby_note[o] = 0;
+}
+
+char const* netplay_get_lobby_note(void)
+{
+	return netplay_lobby_note;
+}
+
+boole netplay_lobby_invite_link(char const *lobby_server, char const *room_code, char *out, auint out_size)
+{
+	/* The lobby page is the lobby server's website, whatever UDP port it uses. */
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port;
+	int n;
+	if ((out == NULL) || (out_size == 0U)){ return FALSE; }
+	out[0] = 0;
+	if ((room_code == NULL) || (room_code[0] == 0) ||
+		!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		return FALSE;
+	}
+	n = snprintf(out, out_size, (strchr(host, ':') != NULL) ? "https://[%s]/emu_lobby/?code=%s" : "https://%s/emu_lobby/?code=%s", host, room_code);
+	if ((n < 0) || ((auint)n >= out_size)){ out[0] = 0; return FALSE; }
+	return TRUE;
+}
+
+#if !defined(ENABLE_NETPLAY)
 
 static netplay_config_t netplay_cfg_stub = {
 	1U,
@@ -134,6 +212,59 @@ boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 		strncpy(status, "Netplay disabled at build time", status_size - 1U);
 		status[status_size - 1U] = 0;
 	}
+	return FALSE;
+}
+
+boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	(void)rom_crc;
+	if (out_total != NULL){ *out_total = 0U; }
+	return netplay_relay_fetch_public_rooms(lobby_server, 0U, entries, max_entries, out_count, status, status_size);
+}
+
+boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	(void)lobby_server;
+	(void)after_id;
+	(void)text;
+	(void)msgs;
+	(void)max_msgs;
+	if (out_count != NULL){ *out_count = 0U; }
+	if (out_latest != NULL){ *out_latest = 0U; }
+	if ((status != NULL) && (status_size != 0U)){
+		strncpy(status, "Netplay disabled at build time", status_size - 1U);
+		status[status_size - 1U] = 0;
+	}
+	return FALSE;
+}
+
+int netplay_lobby_chat_begin(char const *lobby_server, uint32 after_id, char const *text, char *status, auint status_size)
+{
+	return netplay_lobby_chat(lobby_server, after_id, text, NULL, 0U, NULL, NULL, status, status_size) ? 1 : -1;
+}
+
+int netplay_lobby_chat_check(netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	(void)msgs; (void)max_msgs; (void)status; (void)status_size;
+	if (out_count != NULL){ *out_count = 0U; }
+	if (out_latest != NULL){ *out_latest = 0U; }
+	return 0;
+}
+
+boole netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title)
+{
+	(void)lobby_server;
+	(void)local_port;
+	(void)public_room;
+	(void)game_title;
+	return FALSE;
+}
+
+boole netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port)
+{
+	(void)lobby_server;
+	(void)room_code;
+	(void)local_port;
 	return FALSE;
 }
 
@@ -420,6 +551,7 @@ typedef struct{
 	char	local_name[NETPLAY_LOBBY_NAME_LEN + 1U];
 	char	local_pad_labels[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U];
 	char	rom_name[64];
+	char	lobby_server[NETPLAY_RELAY_HOST_LEN + 1U];
 } netplay_cfg_t;
 
 #define NETPLAY_START_CHUNK	((auint)sizeof(((netplay_pkt_t*)0)->rom_name))
@@ -517,6 +649,7 @@ typedef struct{
 	auint	relay_server_port;
 	char	relay_room_code[NETPLAY_RELAY_ROOM_CODE_LEN + 1U];
 	boole	relay_room_public;
+	boole	relay_lobby_match;
 	char	relay_game_title[NETPLAY_RELAY_GAME_TITLE_LEN + 1U];
 #define NETPLAY_DEVICE_HISTORY_SEND	8U
 #define NETPLAY_INPUT_HISTORY_KEEP	64U
@@ -1396,37 +1529,54 @@ static void netplay_default_local_labels(void)
 	}
 }
 
+/* The name and pad labels travel in 12-byte fields in the packet's 64-byte
+** text: the name and the first four pad labels fit. (All of them used to be
+** required, so nothing was sent and peers never saw each other's names.) */
+static auint netplay_label_fields_fitting(size_t size)
+{
+	auint n = (auint)(size / NETPLAY_LABEL_FIELD_SIZE);
+	return (n < NETPLAY_LABEL_FIELD_COUNT) ? n : NETPLAY_LABEL_FIELD_COUNT;
+}
+
 static void netplay_pack_label_fields(char *dst, size_t dsz)
 {
 	auint i;
+	auint n;
 	if ((dst == NULL) || (dsz == 0U)){
 		return;
 	}
 	memset(dst, 0, dsz);
-	if (dsz < (NETPLAY_LABEL_FIELD_COUNT * NETPLAY_LABEL_FIELD_SIZE)){
+	n = netplay_label_fields_fitting(dsz);
+	if (n == 0U){
 		return;
 	}
 	memcpy(dst, netplay_cfg.local_name, strnlen(netplay_cfg.local_name, NETPLAY_LABEL_FIELD_SIZE));
-	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
+	for (i = 0U; (i + 1U) < n; i++){
 		memcpy(dst + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE),
 		       netplay_cfg.local_pad_labels[i],
 		       strnlen(netplay_cfg.local_pad_labels[i], NETPLAY_LABEL_FIELD_SIZE));
 	}
 }
 
-static void netplay_unpack_label_fields(char const *src, char *name_dst, char pad_dst[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U])
+static void netplay_unpack_label_fields(char const *src, size_t ssz, char *name_dst, char pad_dst[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U])
 {
 	auint i;
+	auint n;
 	if (src == NULL){
 		return;
 	}
-	if (name_dst != NULL){
+	n = netplay_label_fields_fitting(ssz);
+	if ((name_dst != NULL) && (n > 0U)){
 		memcpy(name_dst, src, NETPLAY_LABEL_FIELD_SIZE);
 		name_dst[NETPLAY_LOBBY_NAME_LEN] = 0;
 	}
 	for (i = 0U; i < ROLLBACK_MAX_PLAYERS; i++){
-		memcpy(pad_dst[i], src + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE), NETPLAY_LABEL_FIELD_SIZE);
-		pad_dst[i][NETPLAY_LOBBY_PAD_LABEL_LEN] = 0;
+		if ((i + 1U) < n){
+			memcpy(pad_dst[i], src + ((i + 1U) * NETPLAY_LABEL_FIELD_SIZE), NETPLAY_LABEL_FIELD_SIZE);
+			pad_dst[i][NETPLAY_LOBBY_PAD_LABEL_LEN] = 0;
+		}else{
+			pad_dst[i][0] = 0;
+		}
 	}
 }
 
@@ -1967,8 +2117,13 @@ static boole netplay_resolve_peer(char const *host, auint port, int family, int 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = family;
 	hints.ai_socktype = socktype;
-#ifdef AI_ADDRCONFIG
+#if defined(AI_ADDRCONFIG) && !defined(TARGET_EMSCRIPTEN)
+	/* Emscripten's getaddrinfo refuses AI_ADDRCONFIG outright. */
 	hints.ai_flags = AI_ADDRCONFIG;
+#endif
+#ifdef TARGET_EMSCRIPTEN
+	/* Its socket layer is IPv4 only. */
+	if (family == AF_UNSPEC){ hints.ai_family = AF_INET; }
 #endif
 	snprintf(portbuf, sizeof(portbuf), "%u", (unsigned)port);
 	if (getaddrinfo(host, portbuf, &hints, &res) != 0){
@@ -2070,6 +2225,23 @@ static void netplay_refresh_local_rom_info(void)
 	}
 }
 
+/*
+ * A browser build reaches the relay through the WebSocket gateway
+ * (uzenet-relay-ws), which Emscripten's socket layer uses for every UDP
+ * destination. It cannot punch a direct UDP path, open the TCP ROM listener or
+ * wait on a socket, so it plays relay only and both players must load the ROM.
+ */
+static void netplay_apply_platform_limits(void)
+{
+#ifdef TARGET_EMSCRIPTEN
+	netplay_cfg.relay_allow_direct = FALSE;
+	netplay_cfg.relay_allow_relay = TRUE;
+	netplay_cfg.rom_send_enabled = FALSE;
+	netplay_cfg.rom_receive_enabled = FALSE;
+	netplay_cfg.rom_sync_mode = NETPLAY_ROM_SYNC_OFF;
+#endif
+}
+
 static void netplay_load_cfg_defaults(void)
 {
 	char const *sync;
@@ -2102,6 +2274,11 @@ static void netplay_load_cfg_defaults(void)
 				netplay_cfg.relay_server_host[sizeof(netplay_cfg.relay_server_host) - 1U] = 0;
 			}
 		}
+		{
+			char const *lobby = getenv("CZ_NETPLAY_LOBBY");
+			snprintf(netplay_cfg.lobby_server, sizeof(netplay_cfg.lobby_server), "%s",
+				((lobby != NULL) && (lobby[0] != 0)) ? lobby : NETPLAY_LOBBY_SERVER_DEFAULT);
+		}
 		sync = getenv("CZ_NETPLAY_ROM_SYNC");
 		netplay_cfg.rom_sync_mode = netplay_parse_sync_mode(sync, NETPLAY_ROM_SYNC_MISMATCH);
 		netplay_cfg.network_interface[0] = 0;
@@ -2110,6 +2287,7 @@ static void netplay_load_cfg_defaults(void)
 		netplay_default_local_labels();
 		netplay_cfg.configured = TRUE;
 	}
+	netplay_apply_platform_limits();
 	(void)netplay_refresh_interfaces();
 	netplay_refresh_local_rom_info();
 }
@@ -2265,18 +2443,34 @@ static boole netplay_send_relay_request(uint8 type, char const *room_code)
 	req.name[sizeof(req.name) - 1U] = 0;
 	req.want_direct = netplay_cfg.relay_allow_direct ? 1U : 0U;
 	req.want_relay = netplay_cfg.relay_allow_relay ? 1U : 0U;
-	if (type == UZRLT_CREATE_REQ){
-		uzrl_room_req_v2_t req2;
-		memset(&req2, 0, sizeof(req2));
-		req2.base = req;
-		req2.room_flags = netplay_state.relay_room_public ? UZRL_FLAG_PUBLIC_ROOM : 0U;
-		if (netplay_state.relay_game_title[0] != 0){
-			strncpy(req2.game_title, netplay_state.relay_game_title, sizeof(req2.game_title) - 1U);
-			req2.game_title[sizeof(req2.game_title) - 1U] = 0;
+	{
+		/* v3 carries the version name, which the relay compares on JOIN and
+		 * the lobby filters by. Older relays read only the prefix they know. */
+		uzrl_room_req_v3_t req3;
+		memset(&req3, 0, sizeof(req3));
+		req3.v2.base = req;
+		if (type == UZRLT_CREATE_REQ){
+			req3.v2.room_flags = netplay_state.relay_room_public ? UZRL_FLAG_PUBLIC_ROOM : 0U;
+			if (netplay_state.relay_room_public && netplay_state.relay_lobby_match){
+				req3.v2.room_flags |= UZRL_FLAG_EMU_LOBBY;
+			}
+			if (netplay_state.relay_game_title[0] != 0){
+				strncpy(req3.v2.game_title, netplay_state.relay_game_title, sizeof(req3.v2.game_title) - 1U);
+				req3.v2.game_title[sizeof(req3.v2.game_title) - 1U] = 0;
+			}
 		}
-		return netplay_send_relay_control(type, 0U, &req2, sizeof(req2));
+		strncpy(req3.emu_version, VER_NAME, sizeof(req3.emu_version) - 1U);
+		req3.emu_version[sizeof(req3.emu_version) - 1U] = 0;
+		if ((type == UZRLT_CREATE_REQ) && netplay_state.relay_lobby_match){
+			/* v4 adds the note shown with the match in the lobby. */
+			uzrl_room_req_v4_t req4;
+			memset(&req4, 0, sizeof(req4));
+			req4.v3 = req3;
+			strncpy(req4.note, netplay_lobby_note, sizeof(req4.note) - 1U);
+			return netplay_send_relay_control(type, 0U, &req4, sizeof(req4));
+		}
+		return netplay_send_relay_control(type, 0U, &req3, sizeof(req3));
 	}
-	return netplay_send_relay_control(type, 0U, &req, sizeof(req));
 }
 
 static boole netplay_send_relay_heartbeat(void)
@@ -3033,7 +3227,7 @@ static void netplay_handle_lobby_labels(netplay_pkt_t const *pkt)
 		}
 		return;
 	}
-	netplay_unpack_label_fields(pkt->rom_name, netplay_state.peer_name, netplay_state.peer_pad_labels);
+	netplay_unpack_label_fields(pkt->rom_name, sizeof(pkt->rom_name), netplay_state.peer_name, netplay_state.peer_pad_labels);
 	if (netplay_state.mode == NETPLAY_MODE_SERVER){
 		char forced_name[NETPLAY_LOBBY_NAME_LEN + 1U];
 		netplay_make_unique_name(forced_name, sizeof(forced_name), netplay_state.peer_name, netplay_cfg.local_name, NULL);
@@ -3740,6 +3934,7 @@ void netplay_reset(void)
 	netplay_state.peer_host[0] = 0;
 	netplay_state.relay_room_code[0] = 0;
 	netplay_state.relay_room_public = TRUE;
+	netplay_state.relay_lobby_match = FALSE;
 	netplay_state.relay_game_title[0] = 0;
 	netplay_state.compat_reason[0] = 0;
 	netplay_state.peer_rom_crc = 0U;
@@ -3854,6 +4049,7 @@ void netplay_get_config(netplay_config_t *cfg)
 	memcpy(cfg->network_interface, netplay_cfg.network_interface, sizeof(cfg->network_interface));
 	memcpy(cfg->local_name, netplay_cfg.local_name, sizeof(cfg->local_name));
 	memcpy(cfg->local_pad_labels, netplay_cfg.local_pad_labels, sizeof(cfg->local_pad_labels));
+	memcpy(cfg->lobby_server, netplay_cfg.lobby_server, sizeof(cfg->lobby_server));
 }
 
 void netplay_set_config(netplay_config_t const *cfg)
@@ -3879,6 +4075,11 @@ void netplay_set_config(netplay_config_t const *cfg)
 	memcpy(netplay_cfg.network_interface, cfg->network_interface, sizeof(netplay_cfg.network_interface));
 	memcpy(netplay_cfg.local_name, cfg->local_name, sizeof(cfg->local_name));
 	memcpy(netplay_cfg.local_pad_labels, cfg->local_pad_labels, sizeof(netplay_cfg.local_pad_labels));
+	memcpy(netplay_cfg.lobby_server, cfg->lobby_server, sizeof(netplay_cfg.lobby_server));
+	netplay_cfg.lobby_server[sizeof(netplay_cfg.lobby_server) - 1U] = 0;
+	if (netplay_cfg.lobby_server[0] == 0){
+		snprintf(netplay_cfg.lobby_server, sizeof(netplay_cfg.lobby_server), "%s", NETPLAY_LOBBY_SERVER_DEFAULT);
+	}
 	if (netplay_cfg.local_player == 0U){ netplay_cfg.local_player = 1U; }
 	if (netplay_cfg.max_players == 0U){ netplay_cfg.max_players = 2U; }
 	if (netplay_cfg.max_players > ROLLBACK_MAX_PLAYERS){ netplay_cfg.max_players = ROLLBACK_MAX_PLAYERS; }
@@ -3901,6 +4102,7 @@ void netplay_set_config(netplay_config_t const *cfg)
 		netplay_cfg.relay_allow_direct = TRUE;
 		netplay_cfg.relay_allow_relay = TRUE;
 	}
+	netplay_apply_platform_limits();
 	netplay_default_local_labels();
 	netplay_cfg.configured = TRUE;
 	netplay_mark_labels_dirty();
@@ -3911,6 +4113,7 @@ void netplay_set_rom_sync_mode(netplay_rom_sync_mode_t mode)
 {
 	netplay_load_cfg_defaults();
 	netplay_cfg.rom_sync_mode = mode;
+	netplay_apply_platform_limits();
 }
 
 netplay_rom_sync_mode_t netplay_get_rom_sync_mode(void)
@@ -4178,7 +4381,427 @@ boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 	return FALSE;
 }
 
+#define NETPLAY_STATUS(...) do{ if ((status != NULL) && (status_size != 0U)) snprintf(status, status_size, __VA_ARGS__); }while(0)
+
+boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	SOCKET sock;
+	int family;
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_lobby_list_resp_t) + 64U];
+	uzrl_header_t hdr;
+	uzrl_lobby_list_req_t req;
+	uint32 deadline;
+	if (out_count != NULL) *out_count = 0U;
+	if (out_total != NULL) *out_total = 0U;
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	/* The browser cannot wait here for the reply; its page lists the lobby. */
+	(void)host; (void)port; (void)addr; (void)addr_len; (void)sock; (void)family;
+	(void)buf; (void)hdr; (void)req; (void)deadline; (void)rom_crc;
+	NETPLAY_STATUS("BROWSE MATCHES ON THE LOBBY PAGE");
+	return FALSE;
+#endif
+	if ((entries == NULL) || (max_entries == 0U) || !netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		NETPLAY_STATUS("INVALID LOBBY SERVER");
+		return FALSE;
+	}
+	if (!netplay_resolve_peer(host, port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &addr, &addr_len)){
+		NETPLAY_STATUS("UNABLE TO RESOLVE LOBBY %s", host);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)&addr)->sa_family;
+	sock = socket(family, SOCK_DGRAM, 0);
+	if ((sock == INVALID_SOCKET) || !netplay_prepare_socket_common(sock) || !netplay_bind_local_udp(sock, family, 0U, netplay_cfg.network_interface)){
+		if (sock != INVALID_SOCKET) NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("UNABLE TO OPEN UDP SOCKET");
+		return FALSE;
+	}
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic_be = htonl(UZRL_MAGIC_U32);
+	hdr.version = UZRL_VERSION;
+	hdr.type = UZRLT_LOBBY_LIST_REQ;
+	hdr.header_len = (uint8)sizeof(hdr);
+	hdr.payload_len_be = htons((uint16)sizeof(req));
+	memset(&req, 0, sizeof(req));
+	req.app_id_be = htonl(rom_crc);
+	req.limit = (uint8)((max_entries > UZRL_LOBBY_LIST_MAX) ? UZRL_LOBBY_LIST_MAX : max_entries);
+	strncpy(req.emu_version, VER_NAME, sizeof(req.emu_version) - 1U);
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), &req, sizeof(req));
+	if (sendto(sock, (char const*)buf, (int)(sizeof(hdr) + sizeof(req)), 0, (struct sockaddr*)&addr, addr_len) != (int)(sizeof(hdr) + sizeof(req))){
+		NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("FAILED TO REACH LOBBY %s", host);
+		return FALSE;
+	}
+	deadline = netplay_now_ms() + 1500U;
+	for (;;){
+		fd_set rfds;
+		struct timeval tv;
+		int got;
+		uint16 plen;
+		sint32 left = (sint32)(deadline - netplay_now_ms());
+		if (left <= 0){
+			break;
+		}
+		FD_ZERO(&rfds);
+		FD_SET(sock, &rfds);
+		tv.tv_sec = left / 1000;
+		tv.tv_usec = (left % 1000) * 1000;
+		if (select((int)(sock + 1), &rfds, NULL, NULL, &tv) <= 0){
+			break;
+		}
+		got = (int)recvfrom(sock, (char*)buf, (int)sizeof(buf), 0, NULL, NULL);
+		if (got < (int)sizeof(hdr)){
+			continue;
+		}
+		memcpy(&hdr, buf, sizeof(hdr));
+		plen = ntohs(hdr.payload_len_be);
+		if ((ntohl(hdr.magic_be) != UZRL_MAGIC_U32) || (hdr.header_len != sizeof(hdr)) || ((auint)got < (auint)(sizeof(hdr) + plen))){
+			continue;
+		}
+		if (hdr.type == UZRLT_ERROR){
+			/* Relays without the lobby answer "unsupported packet type". */
+			NETPLAY_CLOSESOCK(sock);
+			NETPLAY_STATUS("LOBBY NOT AVAILABLE ON %s", host);
+			return FALSE;
+		}
+		if ((hdr.type == UZRLT_LOBBY_LIST) && (plen >= offsetof(uzrl_lobby_list_resp_t, entries))){
+			uzrl_lobby_list_resp_t resp;
+			auint count;
+			memset(&resp, 0, sizeof(resp));
+			memcpy(&resp, buf + sizeof(hdr), (plen < sizeof(resp)) ? plen : sizeof(resp));
+			count = resp.count;
+			if (count > (plen - offsetof(uzrl_lobby_list_resp_t, entries)) / sizeof(uzrl_lobby_entry_t)) count = (auint)((plen - offsetof(uzrl_lobby_list_resp_t, entries)) / sizeof(uzrl_lobby_entry_t));
+			if (count > max_entries) count = max_entries;
+			for (auint i = 0U; i < count; ++i){
+				uzrl_lobby_entry_t const *e = &resp.entries[i];
+				netplay_relay_room_entry_t *o = &entries[i];
+				memset(o, 0, sizeof(*o));
+				memcpy(o->room_code, e->room_code, UZRL_ROOM_CODE_LEN);
+				o->room_code[NETPLAY_RELAY_ROOM_CODE_LEN] = 0;
+				memcpy(o->host_name, e->host_name, NETPLAY_LOBBY_NAME_LEN);
+				o->host_name[NETPLAY_LOBBY_NAME_LEN] = 0;
+				memcpy(o->game_title, e->game_title, NETPLAY_RELAY_GAME_TITLE_LEN);
+				o->game_title[NETPLAY_RELAY_GAME_TITLE_LEN] = 0;
+				memcpy(o->emu_version, e->emu_version, NETPLAY_EMU_VERSION_LEN);
+				o->emu_version[NETPLAY_EMU_VERSION_LEN] = 0;
+				o->rom_crc = ntohl(e->app_id_be);
+				o->age_s = ntohs(e->age_s_be);
+				o->member_count = e->member_count;
+				o->is_public = ((e->flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
+				o->in_progress = ((e->flags & UZRL_FLAG_IN_PROGRESS) != 0U) ? TRUE : FALSE;
+				memcpy(o->note, e->note, NETPLAY_LOBBY_NOTE_LEN);
+				o->note[NETPLAY_LOBBY_NOTE_LEN] = 0;
+			}
+			NETPLAY_CLOSESOCK(sock);
+			if (out_count != NULL) *out_count = count;
+			if (out_total != NULL) *out_total = ntohs(resp.total_be);
+			if (count != 0U){
+				NETPLAY_STATUS("%u MATCH%s WAITING ON %s", (unsigned)ntohs(resp.total_be), (ntohs(resp.total_be) == 1U) ? "" : "ES", host);
+			}else{
+				NETPLAY_STATUS("NO MATCHES WAITING ON %s", host);
+			}
+			return TRUE;
+		}
+	}
+	NETPLAY_CLOSESOCK(sock);
+	NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", host);
+	return FALSE;
+}
+
+/*
+ * Lobby chat. One UDP socket to the lobby server stays open (reopened when
+ * the server setting changes), so the window can ask without waiting:
+ * netplay_lobby_chat_begin() sends a request and netplay_lobby_chat_check()
+ * picks up the answer on a later frame. netplay_lobby_chat() waits for it,
+ * for the API.
+ */
+#define NETPLAY_CHAT_TIMEOUT_MS 3000U
+
+static struct{
+	SOCKET	sock;
+	char	server[NETPLAY_RELAY_HOST_LEN + 8U];
+	char	host[NETPLAY_RELAY_HOST_LEN + 1U];
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	boole	pending;
+	uint32	sent_ms;
+	boole	ask_next;	/* the next post is a game request */
+} netplay_chat_io = { INVALID_SOCKET, "", "", { 0 }, 0, FALSE, 0U, FALSE };
+
+void netplay_lobby_chat_next_is_ask(void)
+{
+	netplay_chat_io.ask_next = TRUE;
+}
+
+#ifndef TARGET_EMSCRIPTEN
+static boole netplay_chat_open(char const *lobby_server, char *status, auint status_size)
+{
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	int family;
+	char const *server = (lobby_server != NULL) ? lobby_server : "";
+	if ((netplay_chat_io.sock != INVALID_SOCKET) && (strcmp(netplay_chat_io.server, server) == 0)) return TRUE;
+	if (netplay_chat_io.sock != INVALID_SOCKET){
+		NETPLAY_CLOSESOCK(netplay_chat_io.sock);
+		netplay_chat_io.sock = INVALID_SOCKET;
+	}
+	netplay_chat_io.pending = FALSE;
+	if (!netplay_parse_server(server, NETPLAY_LOBBY_PORT_DEFAULT, netplay_chat_io.host, sizeof(netplay_chat_io.host), &port)){
+		NETPLAY_STATUS("INVALID LOBBY SERVER");
+		return FALSE;
+	}
+	if (!netplay_resolve_peer(netplay_chat_io.host, port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &netplay_chat_io.addr, &netplay_chat_io.addr_len)){
+		NETPLAY_STATUS("UNABLE TO RESOLVE LOBBY %s", netplay_chat_io.host);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)&netplay_chat_io.addr)->sa_family;
+	netplay_chat_io.sock = socket(family, SOCK_DGRAM, 0);
+	if ((netplay_chat_io.sock == INVALID_SOCKET) || !netplay_prepare_socket_common(netplay_chat_io.sock) || !netplay_bind_local_udp(netplay_chat_io.sock, family, 0U, netplay_cfg.network_interface)){
+		if (netplay_chat_io.sock != INVALID_SOCKET) NETPLAY_CLOSESOCK(netplay_chat_io.sock);
+		netplay_chat_io.sock = INVALID_SOCKET;
+		NETPLAY_STATUS("UNABLE TO OPEN UDP SOCKET");
+		return FALSE;
+	}
+	snprintf(netplay_chat_io.server, sizeof(netplay_chat_io.server), "%s", server);
+	return TRUE;
+}
+
+static boole netplay_chat_send_req(uint32 after_id, char const *text, char *status, auint status_size)
+{
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_lobby_chat_req_t)];
+	uzrl_header_t hdr;
+	uzrl_lobby_chat_req_t req;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic_be = htonl(UZRL_MAGIC_U32);
+	hdr.version = UZRL_VERSION;
+	hdr.type = UZRLT_LOBBY_CHAT_REQ;
+	hdr.header_len = (uint8)sizeof(hdr);
+	hdr.payload_len_be = htons((uint16)sizeof(req));
+	memset(&req, 0, sizeof(req));
+	req.after_id_be = htonl(after_id);
+	strncpy(req.name, netplay_cfg.local_name, sizeof(req.name) - 1U);
+	if (text != NULL) strncpy(req.text, text, sizeof(req.text) - 1U);
+	if ((text != NULL) && (text[0] != 0) && netplay_chat_io.ask_next){
+		req.flags = UZRL_CHAT_FLAG_WANTED;
+		req.text[UZRL_GAME_TITLE_LEN - 1U] = 0;
+		netplay_chat_io.ask_next = FALSE;
+	}
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), &req, sizeof(req));
+	if (sendto(netplay_chat_io.sock, (char const*)buf, (int)sizeof(buf), 0, (struct sockaddr*)&netplay_chat_io.addr, netplay_chat_io.addr_len) != (int)sizeof(buf)){
+		NETPLAY_STATUS("FAILED TO REACH LOBBY %s", netplay_chat_io.host);
+		return FALSE;
+	}
+	netplay_chat_io.pending = TRUE;
+	netplay_chat_io.sent_ms = netplay_now_ms();
+	return TRUE;
+}
+
+/* A match line ends "room <CODE>": keep the code so the window can join it. */
+static void netplay_chat_match_code(netplay_chat_msg_t *o)
+{
+	char const *p = strstr(o->text, "room ");
+	char const *last = NULL;
+	while (p != NULL){ last = p; p = strstr(p + 1, "room "); }
+	if (last != NULL){
+		snprintf(o->room_code, sizeof(o->room_code), "%s", last + 5);
+	}
+}
+
+/*
+ * Reads what has arrived on the chat socket, waiting up to wait_ms.
+ * Returns 1 for a chat answer, -1 for an error from the server, 0 for none.
+ */
+static int netplay_chat_read(uint32 wait_ms, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_lobby_chat_resp_t) + 64U];
+	uint32 deadline = netplay_now_ms() + wait_ms;
+	for (;;){
+		fd_set rfds;
+		struct timeval tv;
+		uzrl_header_t hdr;
+		int got;
+		uint16 plen;
+		sint32 left = (sint32)(deadline - netplay_now_ms());
+		if (left < 0) left = 0;
+		FD_ZERO(&rfds);
+		FD_SET(netplay_chat_io.sock, &rfds);
+		tv.tv_sec = left / 1000;
+		tv.tv_usec = (left % 1000) * 1000;
+		if (select((int)(netplay_chat_io.sock + 1), &rfds, NULL, NULL, &tv) <= 0) return 0;
+		got = (int)recvfrom(netplay_chat_io.sock, (char*)buf, (int)sizeof(buf), 0, NULL, NULL);
+		if (got < (int)sizeof(hdr)) continue;
+		memcpy(&hdr, buf, sizeof(hdr));
+		plen = ntohs(hdr.payload_len_be);
+		if ((ntohl(hdr.magic_be) != UZRL_MAGIC_U32) || (hdr.header_len != sizeof(hdr)) || ((auint)got < (auint)(sizeof(hdr) + plen))) continue;
+		if (hdr.type == UZRLT_ERROR){
+			uint16 code = 0U;
+			if (plen >= 2U){ memcpy(&code, buf + sizeof(hdr), 2U); code = ntohs(code); }
+			if (code == UZRL_ERR_CHAT_LIMIT) NETPLAY_STATUS("SENDING TOO FAST, WAIT A FEW SECONDS");
+			else if (code == UZRL_ERR_CHAT_OFF) NETPLAY_STATUS("CHAT IS OFF ON %s", netplay_chat_io.host);
+			else if (code == UZRL_ERR_NAME_TAKEN) NETPLAY_STATUS("SOMEONE ELSE USES THE NAME %s, PICK ANOTHER", netplay_cfg.local_name);
+			else if (code == UZRL_ERR_CHAT_REFUSED) NETPLAY_STATUS("THE SERVER REFUSED THAT MESSAGE");
+			else NETPLAY_STATUS("NO LOBBY CHAT ON %s", netplay_chat_io.host);
+			return -1;
+		}
+		if ((hdr.type == UZRLT_LOBBY_CHAT) && (plen >= offsetof(uzrl_lobby_chat_resp_t, entries))){
+			uzrl_lobby_chat_resp_t resp;
+			auint count;
+			memset(&resp, 0, sizeof(resp));
+			memcpy(&resp, buf + sizeof(hdr), (plen < sizeof(resp)) ? plen : sizeof(resp));
+			count = resp.count;
+			if (count > (plen - offsetof(uzrl_lobby_chat_resp_t, entries)) / sizeof(uzrl_chat_entry_t)) count = (auint)((plen - offsetof(uzrl_lobby_chat_resp_t, entries)) / sizeof(uzrl_chat_entry_t));
+			if (count > max_msgs) count = max_msgs;
+			for (auint i = 0U; i < count; ++i){
+				uzrl_chat_entry_t const *e = &resp.entries[i];
+				netplay_chat_msg_t *o = &msgs[i];
+				memset(o, 0, sizeof(*o));
+				o->id = ntohl(e->id_be);
+				o->age_s = ntohs(e->age_s_be);
+				memcpy(o->name, e->name, NETPLAY_CHAT_NAME_LEN);
+				memcpy(o->text, e->text, NETPLAY_CHAT_TEXT_LEN);
+				if ((e->flags & UZRL_CHAT_FLAG_MATCH) != 0U){
+					o->match = TRUE;
+					netplay_chat_match_code(o);
+				}
+				if ((e->flags & UZRL_CHAT_FLAG_WANTED) != 0U) o->wanted = TRUE;
+			}
+			if (out_count != NULL) *out_count = count;
+			if (out_latest != NULL) *out_latest = ntohl(resp.latest_id_be);
+			return 1;
+		}
+	}
+}
+#endif
+
+int netplay_lobby_chat_begin(char const *lobby_server, uint32 after_id, char const *text, char *status, auint status_size)
+{
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	(void)lobby_server; (void)after_id; (void)text;
+	NETPLAY_STATUS("CHAT ON THE LOBBY PAGE");
+	return -1;
+#else
+	if (netplay_chat_io.pending && ((uint32)(netplay_now_ms() - netplay_chat_io.sent_ms) < NETPLAY_CHAT_TIMEOUT_MS)
+	    && (netplay_chat_io.sock != INVALID_SOCKET) && (strcmp(netplay_chat_io.server, (lobby_server != NULL) ? lobby_server : "") == 0)){
+		return 0;
+	}
+	netplay_chat_io.pending = FALSE;
+	if (!netplay_chat_open(lobby_server, status, status_size)) return -1;
+	return netplay_chat_send_req(after_id, text, status, status_size) ? 1 : -1;
+#endif
+}
+
+int netplay_lobby_chat_check(netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	if (out_count != NULL) *out_count = 0U;
+	if (out_latest != NULL) *out_latest = 0U;
+#ifdef TARGET_EMSCRIPTEN
+	(void)msgs; (void)max_msgs; (void)status; (void)status_size;
+	return 0;
+#else
+	int r;
+	if (!netplay_chat_io.pending || (netplay_chat_io.sock == INVALID_SOCKET)) return 0;
+	r = netplay_chat_read(0U, msgs, max_msgs, out_count, out_latest, status, status_size);
+	if (r != 0){
+		netplay_chat_io.pending = FALSE;
+		return r;
+	}
+	if ((uint32)(netplay_now_ms() - netplay_chat_io.sent_ms) >= NETPLAY_CHAT_TIMEOUT_MS){
+		netplay_chat_io.pending = FALSE;
+		NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", netplay_chat_io.host);
+		return -1;
+	}
+	return 0;
+#endif
+}
+
+boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
+{
+	if (out_count != NULL) *out_count = 0U;
+	if (out_latest != NULL) *out_latest = 0U;
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	(void)lobby_server; (void)after_id; (void)text; (void)msgs; (void)max_msgs;
+	NETPLAY_STATUS("CHAT ON THE LOBBY PAGE");
+	return FALSE;
+#else
+	{
+		netplay_chat_msg_t drop[1];
+		int r;
+		if (!netplay_chat_open(lobby_server, status, status_size)) return FALSE;
+		/* Drop a late answer to an earlier request. */
+		while (netplay_chat_read(0U, drop, 0U, NULL, NULL, NULL, 0U) != 0){ }
+		if (!netplay_chat_send_req(after_id, text, status, status_size)) return FALSE;
+		r = netplay_chat_read(1500U, msgs, max_msgs, out_count, out_latest, status, status_size);
+		netplay_chat_io.pending = FALSE;
+		if (r == 0) NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", netplay_chat_io.host);
+		return (r == 1) ? TRUE : FALSE;
+	}
+#endif
+}
+
+static boole netplay_open_relay_host_ex(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title, boole lobby_match);
+
 boole netplay_open_relay_host(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title)
+{
+	return netplay_open_relay_host_ex(relay_host, relay_port, local_port, room_code, public_room, game_title, FALSE);
+}
+
+boole netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title)
+{
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	if (!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		return FALSE;
+	}
+	return netplay_open_relay_host_ex(host, port, local_port, NULL, public_room, game_title, TRUE);
+}
+
+boole netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port)
+{
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	if (!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		return FALSE;
+	}
+	return netplay_open_relay_join(host, port, room_code, local_port);
+}
+
+/* Resolves the relay, drops any current session and opens the UDP socket. */
+static boole netplay_open_relay_socket(char const *relay_host, auint relay_port, auint local_port, struct sockaddr_storage *relay_addr, socklen_t *relay_len, SOCKET *out_sock, int *out_family)
+{
+	char msg[NETPLAY_RELAY_HOST_LEN + 48U];
+	SOCKET sock;
+	int family;
+	if (!netplay_resolve_peer(relay_host, relay_port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, relay_addr, relay_len)){
+		snprintf(msg, sizeof(msg), "cannot resolve relay %s", relay_host);
+		netplay_set_error(msg);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)relay_addr)->sa_family;
+	netplay_disconnect();
+	netplay_state.last_notice[0] = 0;
+	sock = socket(family, SOCK_DGRAM, 0);
+	if (sock == INVALID_SOCKET){
+		netplay_set_error("cannot open a UDP socket");
+		return FALSE;
+	}
+	if (!netplay_prepare_socket_common(sock) || !netplay_bind_local_udp(sock, family, local_port, netplay_cfg.network_interface)){
+		NETPLAY_CLOSESOCK(sock);
+		netplay_set_error("cannot bind the local UDP port");
+		return FALSE;
+	}
+	*out_sock = sock;
+	*out_family = family;
+	return TRUE;
+}
+
+static boole netplay_open_relay_host_ex(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title, boole lobby_match)
 {
 	struct sockaddr_storage relay_addr;
 	socklen_t relay_len;
@@ -4187,22 +4810,7 @@ boole netplay_open_relay_host(char const *relay_host, auint relay_port, auint lo
 	if ((relay_host == NULL) || (relay_host[0] == 0)){
 		return FALSE;
 	}
-	if (!netplay_resolve_peer(relay_host, relay_port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &relay_addr, &relay_len)){
-		return FALSE;
-	}
-	family = ((struct sockaddr const*)&relay_addr)->sa_family;
-	netplay_disconnect();
-	netplay_state.last_notice[0] = 0;
-	sock = socket(family, SOCK_DGRAM, 0);
-	if (sock == INVALID_SOCKET){
-		return FALSE;
-	}
-	if (!netplay_prepare_socket_common(sock)){
-		NETPLAY_CLOSESOCK(sock);
-		return FALSE;
-	}
-	if (!netplay_bind_local_udp(sock, family, local_port, netplay_cfg.network_interface)){
-		NETPLAY_CLOSESOCK(sock);
+	if (!netplay_open_relay_socket(relay_host, relay_port, local_port, &relay_addr, &relay_len, &sock, &family)){
 		return FALSE;
 	}
 	netplay_state.sock = sock;
@@ -4224,6 +4832,7 @@ boole netplay_open_relay_host(char const *relay_host, auint relay_port, auint lo
 		netplay_state.relay_room_code[sizeof(netplay_state.relay_room_code) - 1U] = 0;
 	}
 	netplay_state.relay_room_public = public_room;
+	netplay_state.relay_lobby_match = lobby_match;
 	if ((game_title != NULL) && (game_title[0] != 0)){
 		strncpy(netplay_state.relay_game_title, game_title, sizeof(netplay_state.relay_game_title) - 1U);
 		netplay_state.relay_game_title[sizeof(netplay_state.relay_game_title) - 1U] = 0;
@@ -4247,22 +4856,7 @@ boole netplay_open_relay_join(char const *relay_host, auint relay_port, char con
 	if ((relay_host == NULL) || (relay_host[0] == 0) || (room_code == NULL) || (room_code[0] == 0)){
 		return FALSE;
 	}
-	if (!netplay_resolve_peer(relay_host, relay_port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &relay_addr, &relay_len)){
-		return FALSE;
-	}
-	family = ((struct sockaddr const*)&relay_addr)->sa_family;
-	netplay_disconnect();
-	netplay_state.last_notice[0] = 0;
-	sock = socket(family, SOCK_DGRAM, 0);
-	if (sock == INVALID_SOCKET){
-		return FALSE;
-	}
-	if (!netplay_prepare_socket_common(sock)){
-		NETPLAY_CLOSESOCK(sock);
-		return FALSE;
-	}
-	if (!netplay_bind_local_udp(sock, family, local_port, netplay_cfg.network_interface)){
-		NETPLAY_CLOSESOCK(sock);
+	if (!netplay_open_relay_socket(relay_host, relay_port, local_port, &relay_addr, &relay_len, &sock, &family)){
 		return FALSE;
 	}
 	netplay_state.sock = sock;
@@ -4857,5 +5451,94 @@ boole netplay_lobby_get_chat_line(auint index, char *dst, auint dst_size)
 	dst[dst_size - 1U] = 0;
 	return TRUE;
 }
+
+#ifdef TARGET_EMSCRIPTEN
+/*
+ * Entry points for the emulator lobby page (uzenet.us/emu_lobby), called with
+ * Module.ccall. The page sets Module.websocket.url to its gateway, so the
+ * lobby server name only has to resolve; all relay traffic goes there.
+ */
+#include <emscripten.h>
+
+static char netplay_web_status_buf[1024];
+
+static void netplay_web_json_str(auint *pos, char const *s)
+{
+	char *out = netplay_web_status_buf;
+	auint cap = (auint)sizeof(netplay_web_status_buf);
+	if (*pos + 2U >= cap) return;
+	out[(*pos)++] = '"';
+	for (; (s != NULL) && (*s != 0) && (*pos + 8U < cap); ++s){
+		unsigned char c = (unsigned char)*s;
+		if ((c == '"') || (c == '\\')){ out[(*pos)++] = '\\'; out[(*pos)++] = (char)c; }
+		else if (c < 0x20U){ *pos += (auint)snprintf(out + *pos, cap - *pos, "\\u%04x", (unsigned)c); }
+		else{ out[(*pos)++] = (char)c; }
+	}
+	out[(*pos)++] = '"';
+	out[*pos] = 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int netplay_web_host(char const *lobby_server, char const *game_title, char const *note)
+{
+	netplay_set_lobby_note(note);
+	return netplay_lobby_host_match(lobby_server, 0U, TRUE, game_title) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int netplay_web_join(char const *lobby_server, char const *room_code)
+{
+	return netplay_lobby_join_match(lobby_server, room_code, 0U) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void netplay_web_set_name(char const *name)
+{
+	netplay_load_cfg_defaults();
+	if (name == NULL) return;
+	snprintf(netplay_cfg.local_name, sizeof(netplay_cfg.local_name), "%s", name);
+	netplay_mark_labels_dirty();
+}
+
+EMSCRIPTEN_KEEPALIVE void netplay_web_ready(int ready)
+{
+	netplay_lobby_set_ready(ready ? TRUE : FALSE);
+}
+
+EMSCRIPTEN_KEEPALIVE int netplay_web_start(void)
+{
+	return netplay_lobby_start_match() ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void netplay_web_leave(void)
+{
+	netplay_disconnect();
+}
+
+EMSCRIPTEN_KEEPALIVE char const *netplay_web_status(void)
+{
+	netplay_status_t st;
+	auint pos = 0U;
+	netplay_get_status(&st);
+	pos += (auint)snprintf(netplay_web_status_buf, sizeof(netplay_web_status_buf),
+		"{\"version\":");
+	netplay_web_json_str(&pos, VER_NAME);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos,
+		",\"rom_crc\":\"%08X\",\"relay_ready\":%u,\"peer_present\":%u,\"connected\":%u,\"is_host\":%u,"
+		"\"local_ready\":%u,\"peer_ready\":%u,\"session_started\":%u,\"ping_ms\":%u,\"room_code\":",
+		(unsigned)st.rom_crc, st.relay_room_ready ? 1U : 0U, st.relay_peer_present ? 1U : 0U,
+		st.connected ? 1U : 0U, st.lobby_is_host ? 1U : 0U, st.lobby_local_ready ? 1U : 0U,
+		st.lobby_peer_ready ? 1U : 0U, st.session_started ? 1U : 0U, (unsigned)st.ping_smoothed_ms);
+	netplay_web_json_str(&pos, st.relay_room_code);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"peer_name\":");
+	netplay_web_json_str(&pos, st.peer_name);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"local_name\":");
+	netplay_web_json_str(&pos, st.local_name);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"notice\":");
+	netplay_web_json_str(&pos, (st.compat_reason[0] != 0) ? st.compat_reason : st.notice);
+	if (pos + 2U < sizeof(netplay_web_status_buf)){
+		netplay_web_status_buf[pos++] = '}';
+		netplay_web_status_buf[pos] = 0;
+	}
+	return netplay_web_status_buf;
+}
+#endif /* TARGET_EMSCRIPTEN */
 
 #endif /* ENABLE_NETPLAY */

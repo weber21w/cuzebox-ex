@@ -86,6 +86,7 @@ static int roundtrip(void)
 	expected.cheats_autoloadsave = !expected.cheats_autoloadsave;
 	main_copy_str(expected.netplay_name, sizeof(expected.netplay_name), "test=value # spaces");
 	snprintf(expected.netplay_relay_host, sizeof(expected.netplay_relay_host), "test=value # spaces");
+	snprintf(expected.netplay_lobby_server, sizeof(expected.netplay_lobby_server), "lobby.example:43899");
 	snprintf(expected.netplay_network_interface, sizeof(expected.netplay_network_interface), "test=value # spaces");
 	snprintf(expected.remote_roms_host, sizeof(expected.remote_roms_host), "test=value # spaces");
 	snprintf(expected.video_dump_file, sizeof(expected.video_dump_file), "test=value # spaces");
@@ -190,6 +191,7 @@ static int roundtrip(void)
 	CHECK(memcmp(&expected.netplay_pad_labels, &loaded.netplay_pad_labels, sizeof(expected.netplay_pad_labels)) == 0, "netplay_pad_labels round trip");
 	CHECK(memcmp(&expected.netplay_relay_port, &loaded.netplay_relay_port, sizeof(expected.netplay_relay_port)) == 0, "netplay_relay_port round trip");
 	CHECK(strcmp(expected.netplay_relay_host, loaded.netplay_relay_host) == 0, "netplay_relay_host round trip");
+	CHECK(strcmp(expected.netplay_lobby_server, loaded.netplay_lobby_server) == 0, "netplay_lobby_server round trip");
 	CHECK(strcmp(expected.netplay_network_interface, loaded.netplay_network_interface) == 0, "netplay_network_interface round trip");
 	CHECK(strcmp(expected.remote_roms_host, loaded.remote_roms_host) == 0, "remote_roms_host round trip");
 	CHECK(strcmp(expected.video_dump_file, loaded.video_dump_file) == 0, "video_dump_file round trip");

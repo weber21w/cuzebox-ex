@@ -47,6 +47,16 @@ enum{
 #define NETPLAY_RELAY_ROOM_CODE_LEN	8U
 #define NETPLAY_RELAY_GAME_TITLE_LEN	48U
 #define NETPLAY_RELAY_BROWSE_MAX	8U
+/* Emulator matchmaking lobby: a relay server listing matches by game and version. */
+#define NETPLAY_LOBBY_SERVER_DEFAULT	"uzenet.us"
+#define NETPLAY_LOBBY_PORT_DEFAULT	43810U
+#define NETPLAY_LOBBY_LIST_MAX	8U
+#define NETPLAY_EMU_VERSION_LEN	31U
+#define NETPLAY_LOBBY_NOTE_LEN	31U
+/* Lobby chat: one public channel on the lobby server. */
+#define NETPLAY_CHAT_NAME_LEN	15U
+#define NETPLAY_CHAT_TEXT_LEN	119U
+#define NETPLAY_CHAT_PAGE	8U
 #define NETPLAY_IFACE_MAX		32U
 #define NETPLAY_IFACE_VALUE_LEN	64U
 #define NETPLAY_IFACE_LABEL_LEN	128U
@@ -59,7 +69,23 @@ typedef struct{
 	char	game_title[NETPLAY_RELAY_GAME_TITLE_LEN + 1U];
 	auint	member_count;
 	boole	is_public;
+	/* Lobby matches only: */
+	uint32	rom_crc;
+	char	emu_version[NETPLAY_EMU_VERSION_LEN + 1U];
+	auint	age_s;
+	boole	in_progress;
+	char	note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 } netplay_relay_room_entry_t;
+
+typedef struct{
+	uint32	id;
+	auint	age_s;
+	char	name[NETPLAY_CHAT_NAME_LEN + 1U];
+	char	text[NETPLAY_CHAT_TEXT_LEN + 1U];
+	boole	match;		/* the server's "is hosting ... - room CODE" line */
+	char	room_code[NETPLAY_RELAY_ROOM_CODE_LEN + 1U];
+	boole	wanted;		/* the server's "wants to play <title>" line */
+} netplay_chat_msg_t;
 
 typedef struct{
 	char	value[NETPLAY_IFACE_VALUE_LEN];
@@ -190,6 +216,8 @@ typedef struct{
 	char	network_interface[NETPLAY_IFACE_VALUE_LEN];
 	char	local_name[NETPLAY_LOBBY_NAME_LEN + 1U];
 	char	local_pad_labels[ROLLBACK_MAX_PLAYERS][NETPLAY_LOBBY_PAD_LABEL_LEN + 1U];
+	/* Preferred lobby server, "host" or "host:port" ("[v6addr]:port"). */
+	char	lobby_server[NETPLAY_RELAY_HOST_LEN + 1U];
 } netplay_config_t;
 
 void	netplay_init(void);
@@ -208,6 +236,31 @@ boole	netplay_open_server(auint local_port);
 boole	netplay_open_relay_host(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title);
 boole	netplay_open_relay_join(char const *relay_host, auint relay_port, char const *room_code, auint local_port);
 boole	netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, char *status, auint status_size);
+/* Splits "host", "host:port", "[v6]:port" or a bare IPv6 address. */
+boole	netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port);
+/* Emulator lobby: matches for this version (and rom_crc unless 0), oldest first. */
+boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+/* Lobby chat: posts text (when not NULL or empty) under the netplay name, then
+** returns the messages after after_id (0: the newest), oldest first, and the
+** newest id. Ask again from the last id while it is below *out_latest. */
+boole	netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size);
+/* The same without waiting: _begin sends the request (1 sent, 0 one is
+** still out, -1 failed: see status); _check, called on later frames, gives 1
+** with the answer, 0 while none has come, -1 on an error or after 3 s. */
+int	netplay_lobby_chat_begin(char const *lobby_server, uint32 after_id, char const *text, char *status, auint status_size);
+int	netplay_lobby_chat_check(netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size);
+/* Makes the next post (by either call above) a request for a game: its text
+** is the game's title and the server posts "wants to play <title>", at most
+** once a minute per player. */
+void	netplay_lobby_chat_next_is_ask(void);
+/* Hosts the loaded game as a lobby match (public) or a code-only room on the lobby server. */
+boole	netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title);
+boole	netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port);
+/* Short note shown with the next match this emulator hosts ("best of 3"). */
+void	netplay_set_lobby_note(char const *note);
+char const*	netplay_get_lobby_note(void);
+/* The lobby page link that opens room_code: https://<lobby host>/emu_lobby/?code=CODE */
+boole	netplay_lobby_invite_link(char const *lobby_server, char const *room_code, char *out, auint out_size);
 auint	netplay_refresh_interfaces(void);
 auint	netplay_get_interface_count(void);
 char const*	netplay_get_interface_label(auint idx);
