@@ -3552,6 +3552,10 @@ static void api_handle_netplay_lobby(char* rest)
 			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].name);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"text\":\"");
 			api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].text);
+			if (msgs[i].match){
+				pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"match\":1,\"code\":\"");
+				api_json_escape_append(buf, sizeof(buf), &pos, msgs[i].room_code);
+			}
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");

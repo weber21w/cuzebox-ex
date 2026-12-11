@@ -68,9 +68,10 @@ host or join with the browser build (relay only, see
 
 **Browse Games** also has the lobby chat, shared with the lobby page: type in
 the box under it and press Enter or **SAY**. Messages go out under your netplay
-name; the server keeps only the last ones, for up to an hour. Since each update
-waits for the server, the window updates the chat by itself (every 10 seconds)
-only while no match is being played; **REFRESH** updates it at any time.
+name; the server keeps only the last ones, for up to an hour. While the window
+is open the chat updates every few seconds in the background, also during a
+match. When someone opens a public match, the server says so in the chat
+("Lee is hosting Megatris - best of 3 - room ABC123") with a **JOIN** button.
 
 The Manual Online **Uzenet relay** section still uses `NetplayRelayHost`, so a
 relay without the lobby can still be used with room codes. Scripts can use the

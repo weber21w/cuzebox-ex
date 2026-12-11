@@ -145,6 +145,11 @@ def main():
         assert a.cmd("NETPLAY_LOBBY HOST")["ok"]
         code = a.wait("room code", lambda s: s["relay_ready"] and s["room_code"])["room_code"]
         print("host opened match", code)
+        # The lobby announces it in the chat, with the code to join.
+        posts = [m for m in b.cmd("NETPLAY_LOBBY CHATLOG")["messages"] if m.get("match")]
+        assert posts and posts[-1]["code"] == code and posts[-1]["name"] == a.player \
+            and posts[-1]["text"].endswith("best of 3 - room " + code), posts
+        print("chat: %s %s" % (posts[-1]["name"], posts[-1]["text"]))
         invite = a.cmd("NETPLAY_LOBBY INVITE")
         assert invite.get("ok") and invite["code"] == code, invite
         # The lobby page is on the lobby host's website, without the UDP port.

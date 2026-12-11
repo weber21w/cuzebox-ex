@@ -186,7 +186,14 @@ typedef struct {
  * oldest after after_id come first, so a client asks again while
  * latest_id is past the last entry it got. Messages are kept in memory
  * for an hour at most.
+ *
+ * The relay also posts a line itself when a public emulator lobby match
+ * opens, flagged UZRL_CHAT_FLAG_MATCH: name is the host's name and text reads
+ * "is hosting <title>[ - <note>] - room <CODE>", the room code always last,
+ * so a client can offer to join it.
  */
+#define UZRL_CHAT_FLAG_MATCH 0x01
+
 #pragma pack(push, 1)
 typedef struct {
 	uint32_t after_id_be;
@@ -199,7 +206,8 @@ typedef struct {
 typedef struct {
 	uint32_t id_be;
 	uint16_t age_s_be;
-	uint8_t reserved[2];
+	uint8_t flags;          /* UZRL_CHAT_FLAG_* */
+	uint8_t reserved;
 	char name[UZRL_NAME_LEN];
 	char text[UZRL_CHAT_TEXT_LEN];
 } uzrl_chat_entry_t;

@@ -82,6 +82,8 @@ typedef struct{
 	auint	age_s;
 	char	name[NETPLAY_CHAT_NAME_LEN + 1U];
 	char	text[NETPLAY_CHAT_TEXT_LEN + 1U];
+	boole	match;		/* the server's "is hosting ... - room CODE" line */
+	char	room_code[NETPLAY_RELAY_ROOM_CODE_LEN + 1U];
 } netplay_chat_msg_t;
 
 typedef struct{
@@ -241,6 +243,11 @@ boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 ** returns the messages after after_id (0: the newest), oldest first, and the
 ** newest id. Ask again from the last id while it is below *out_latest. */
 boole	netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size);
+/* The same without waiting: _begin sends the request (1 sent, 0 one is
+** still out, -1 failed: see status); _check, called on later frames, gives 1
+** with the answer, 0 while none has come, -1 on an error or after 3 s. */
+int	netplay_lobby_chat_begin(char const *lobby_server, uint32 after_id, char const *text, char *status, auint status_size);
+int	netplay_lobby_chat_check(netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size);
 /* Hosts the loaded game as a lobby match (public) or a code-only room on the lobby server. */
 boole	netplay_lobby_host_match(char const *lobby_server, auint local_port, boole public_room, char const *game_title);
 boole	netplay_lobby_join_match(char const *lobby_server, char const *room_code, auint local_port);

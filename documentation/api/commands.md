@@ -655,10 +655,11 @@ window and the lobby page also show. `CHAT` says the rest of the line (up to
 return up to 8 messages, oldest first: after `AFTER_ID`, or the newest ones
 when it is left out or `0`. While `latest` is past the last `id` returned, ask
 again from that id. Posting too fast gives `"ok":0` and a status asking to
-wait. The server keeps messages in memory for up to an hour.
+wait. The server keeps messages in memory for up to an hour. Its own lines
+announcing a new public match have `"match":1` and the room `code` to join.
 
 ```text
-{"ok":1,"latest":12,"status":"","messages":[{"id":12,"age_s":0,"name":"Player","text":"anyone up for a match?"}]}
+{"ok":1,"latest":13,"status":"","messages":[{"id":12,"age_s":5,"name":"Player","text":"anyone up for a match?"},{"id":13,"age_s":0,"name":"Lee","text":"is hosting Barbarian - best of 3 - room HZ7JSC","match":1,"code":"HZ7JSC"}]}
 ```
 
 ### `NETPLAY_LOBBY READY [0|1]` / `NETPLAY_LOBBY START` / `NETPLAY_LOBBY LEAVE`

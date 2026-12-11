@@ -402,7 +402,7 @@ static auint mui_online_room_total = 0U;
 static char  mui_online_room_status[256] = "";
 /* Lobby chat, shown in the Browse games window. */
 #define MUI_CHAT_KEEP 32U
-#define MUI_CHAT_AUTO_MS 10000U
+#define MUI_CHAT_AUTO_MS 3000U
 static netplay_chat_msg_t mui_chat_msgs[MUI_CHAT_KEEP];
 static auint mui_chat_count = 0U;
 static uint32 mui_chat_last_id = 0U;
@@ -4364,47 +4364,75 @@ static void mui_online_refresh_public_rooms(void)
 }
 
 /*
- * Fetches new lobby chat messages, posting text first when given. Each call
- * waits for the lobby server's answer, so the window asks only now and then.
+ * Lobby chat in the Browse games window, without ever waiting for the
+ * server: each frame mui_chat_tick() picks up an answer that has arrived and,
+ * when it is time (or a message is waiting to go), sends the next request.
  */
-static void mui_chat_update(char const *text)
+static boole mui_chat_queued = FALSE;     /* SAY pressed; mui_chat_input goes with the next request */
+static boole mui_chat_sending = FALSE;    /* the request out carries mui_chat_input */
+
+static void mui_chat_merge(netplay_chat_msg_t const *got, auint count, uint32 latest)
+{
+	if (latest < mui_chat_last_id){
+		/* The server restarted and its ids began again. */
+		mui_chat_count = 0U;
+		mui_chat_last_id = 0U;
+	}
+	for (auint i = 0U; i < count; ++i){
+		if (got[i].id <= mui_chat_last_id) continue;
+		if (mui_chat_count == MUI_CHAT_KEEP){
+			memmove(&mui_chat_msgs[0], &mui_chat_msgs[1], sizeof(mui_chat_msgs[0]) * (MUI_CHAT_KEEP - 1U));
+			mui_chat_count--;
+		}
+		mui_chat_msgs[mui_chat_count++] = got[i];
+		mui_chat_last_id = got[i].id;
+		mui_chat_scroll = TRUE;
+	}
+	if (count == 0U){
+		mui_chat_last_id = latest;
+	}
+}
+
+static void mui_chat_tick(boole say)
 {
 	netplay_chat_msg_t got[NETPLAY_CHAT_PAGE];
 	auint count = 0U;
 	uint32 latest = 0U;
-	/* After a failure (server down, no chat there) wait longer, as each try
-	 * can hold the window for up to 1.5 s. */
-	mui_chat_next_ms = (uint32)SDL_GetTicks() + MUI_CHAT_AUTO_MS * 6U;
-	if ((text != NULL) && (text[0] != 0)){
-		mui_apply_netplay_config();   /* post under the name typed in this window */
-	}
-	for (int page = 0; page < 8; ++page){
+	uint32 now = (uint32)SDL_GetTicks();
+	char status[128];
+	int r = netplay_lobby_chat_check(got, NETPLAY_CHAT_PAGE, &count, &latest, status, sizeof(status));
+	if (r > 0){
+		if (mui_chat_sending) mui_chat_input[0] = 0;
+		mui_chat_sending = FALSE;
 		mui_chat_status[0] = 0;
-		if (!netplay_lobby_chat(mui_np_lobby(), mui_chat_last_id, (page == 0) ? text : NULL, got, NETPLAY_CHAT_PAGE, &count, &latest, mui_chat_status, sizeof(mui_chat_status))){
-			return;
+		mui_chat_merge(got, count, latest);
+		/* A full page means more are waiting: ask again at once. */
+		mui_chat_next_ms = ((count == NETPLAY_CHAT_PAGE) && (mui_chat_last_id < latest)) ? now : now + MUI_CHAT_AUTO_MS;
+	}else if (r < 0){
+		boole too_fast = (strstr(status, "TOO FAST") != NULL) ? TRUE : FALSE;
+		/* Too fast: the message goes again in a few seconds. */
+		mui_chat_queued = (too_fast && (mui_chat_sending || mui_chat_queued)) ? TRUE : FALSE;
+		mui_chat_sending = FALSE;
+		snprintf(mui_chat_status, sizeof(mui_chat_status), "%s", status);
+		mui_chat_next_ms = now + (too_fast ? 3000U : MUI_CHAT_AUTO_MS * 10U);
+	}
+	if (say && (mui_chat_input[0] != 0) && !mui_chat_sending){
+		mui_chat_queued = TRUE;
+		mui_chat_next_ms = now;
+	}
+	if ((sint32)(now - mui_chat_next_ms) >= 0){
+		if (mui_chat_queued) mui_apply_netplay_config();   /* post under the name typed in this window */
+		r = netplay_lobby_chat_begin(mui_np_lobby(), mui_chat_last_id, mui_chat_queued ? mui_chat_input : NULL, status, sizeof(status));
+		if (r > 0){
+			mui_chat_sending = mui_chat_queued;
+			mui_chat_queued = FALSE;
+			mui_chat_next_ms = now + MUI_CHAT_AUTO_MS;   /* the answer sets it again */
+		}else if (r < 0){
+			mui_chat_queued = FALSE;
+			snprintf(mui_chat_status, sizeof(mui_chat_status), "%s", status);
+			mui_chat_next_ms = now + MUI_CHAT_AUTO_MS * 10U;
 		}
-		mui_chat_next_ms = (uint32)SDL_GetTicks() + MUI_CHAT_AUTO_MS;
-		if (latest < mui_chat_last_id){
-			/* The server restarted and its ids began again. */
-			mui_chat_count = 0U;
-			mui_chat_last_id = 0U;
-		}
-		for (auint i = 0U; i < count; ++i){
-			if (got[i].id <= mui_chat_last_id) continue;
-			if (mui_chat_count == MUI_CHAT_KEEP){
-				memmove(&mui_chat_msgs[0], &mui_chat_msgs[1], sizeof(mui_chat_msgs[0]) * (MUI_CHAT_KEEP - 1U));
-				mui_chat_count--;
-			}
-			mui_chat_msgs[mui_chat_count++] = got[i];
-			mui_chat_last_id = got[i].id;
-			mui_chat_scroll = TRUE;
-		}
-		if (count == 0U){
-			mui_chat_last_id = latest;
-		}
-		if ((count < NETPLAY_CHAT_PAGE) || (mui_chat_last_id >= latest)){
-			break;
-		}
+		/* 0: a request is still out; its answer comes first. */
 	}
 }
 
@@ -4418,7 +4446,7 @@ static void mui_build_online_games_window(mu_Context* ctx)
 		mu_layout_row(ctx, 3, (int[]){ mui_button_width("REFRESH"), mui_checkbox_width("THIS GAME ONLY"), -1 }, 24);
 		if (mu_button(ctx, "REFRESH")){
 			mui_online_refresh_public_rooms();
-			mui_chat_update(NULL);
+			mui_chat_next_ms = (uint32)SDL_GetTicks();   /* chat too, on the next frame */
 		}
 		if (mu_checkbox(ctx, "THIS GAME ONLY", &state)){
 			mui_online_this_game = state ? 1 : 0;
@@ -4468,22 +4496,34 @@ static void mui_build_online_games_window(mu_Context* ctx)
 		mu_end_panel(ctx);
 
 		/* Lobby chat: everyone on this lobby server, here and on its web page.
-		 * It updates by itself only while no match is being played, since each
-		 * update waits for the server. */
-		if (!netplay_is_connected() && ((sint32)((uint32)SDL_GetTicks() - mui_chat_next_ms) >= 0)){
-			mui_chat_update(NULL);
-		}
+		 * Updated in the background every few seconds while this window is open. */
+		mui_chat_tick(FALSE);
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, mui_chat_status[0] ? mui_chat_status : "LOBBY CHAT");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, -30);
 		mu_begin_panel(ctx, "online_games_chat");
 		{
 			mu_Container *chat_panel = mu_get_current_container(ctx);
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			for (auint i = 0U; i < mui_chat_count; ++i){
-				snprintf(line, sizeof(line), "%s: %s", mui_chat_msgs[i].name[0] ? mui_chat_msgs[i].name : "Player", mui_chat_msgs[i].text);
+				char const *who = mui_chat_msgs[i].name[0] ? mui_chat_msgs[i].name : "Player";
+				if (mui_chat_msgs[i].match && (mui_chat_msgs[i].room_code[0] != 0)){
+					/* The server's line for a new match: join it from here. */
+					mu_layout_row(ctx, 2, (int[]){ -mui_button_width("JOIN") - 4, -1 }, 0);
+					snprintf(line, sizeof(line), "%s %s", who, mui_chat_msgs[i].text);
+					mu_label(ctx, line);
+					mu_push_id(ctx, &mui_chat_msgs[i].id, (int)sizeof(mui_chat_msgs[i].id));
+					if (mu_button(ctx, "JOIN")){
+						snprintf(mui_np_room_code, sizeof(mui_np_room_code), "%s", mui_chat_msgs[i].room_code);
+						(void)mui_online_join_room();
+					}
+					mu_pop_id(ctx);
+					continue;
+				}
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				snprintf(line, sizeof(line), "%s: %s", who, mui_chat_msgs[i].text);
 				mu_label(ctx, line);
 			}
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			if (mui_chat_count == 0U){
 				mu_label(ctx, "NO MESSAGES IN THE LAST HOUR.");
 			}
@@ -4495,12 +4535,7 @@ static void mui_build_online_games_window(mu_Context* ctx)
 		mu_end_panel(ctx);
 		mu_layout_row(ctx, 2, (int[]){ -mui_button_width("SAY") - 4, -1 }, 24);
 		if ((mu_textbox(ctx, mui_chat_input, (int)sizeof(mui_chat_input)) & MU_RES_SUBMIT) | mu_button(ctx, "SAY")){
-			if (mui_chat_input[0] != 0){
-				mui_chat_update(mui_chat_input);
-				if (mui_chat_status[0] == 0){
-					mui_chat_input[0] = 0;
-				}
-			}
+			mui_chat_tick(TRUE);
 		}
 #else
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
