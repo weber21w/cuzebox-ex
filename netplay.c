@@ -4,20 +4,80 @@
 #include "netplay_host.h"
 #include "netplay_pace.h"
 #include "mainui.h"
+#include "netplay_compat.h"
 
-uint32 netplay_build_id(void)
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The netplay wire format. Raise it for any change older builds would
+ * misread; it is part of the compatibility key below. */
+#define NETPLAY_VERSION	12U
+
+static uint32 netplay_fnv1a(uint32 h, char const *s)
 {
-	char const *s = VER_NAME;
-	uint32 h = 2166136261UL;
 	while (*s != 0){
 		h = (h ^ (uint8)(*s++)) * 16777619UL;
 	}
 	return h;
 }
 
-#include <stddef.h>
-#include <stdlib.h>
-#include <string.h>
+/* The compatibility key: builds with the same emulation core (netplay_compat.h),
+ * wire format and netplay features emulate identically and can play together,
+ * whatever their release names. */
+uint32 netplay_build_id(void)
+{
+	char extra[48];
+	snprintf(extra, sizeof(extra), "/%u/%08lX", (unsigned)NETPLAY_VERSION, (unsigned long)NETPLAY_FEATURES_DEFAULT);
+	return netplay_fnv1a(netplay_fnv1a(2166136261UL, NETPLAY_COMPAT_ID), extra);
+}
+
+char const *netplay_version_name(void)
+{
+	static char name[NETPLAY_EMU_VERSION_LEN + 1U];
+	if (name[0] == 0){
+		/* "<release>+<key>": the release name for people, shortened if it
+		 * must be, and the key, which is what peers and the lobby compare. */
+		int keep = (int)NETPLAY_EMU_VERSION_LEN - 9;
+		snprintf(name, sizeof(name), "%.*s+%08lX", keep, VER_NAME, (unsigned long)netplay_build_id());
+	}
+	return name;
+}
+
+/* The key of a version name, or NULL for a name without one (older builds). */
+static char const *netplay_version_key(char const *v)
+{
+	char const *plus = (v != NULL) ? strrchr(v, '+') : NULL;
+	auint i;
+	if (plus == NULL){ return NULL; }
+	for (i = 1U; i <= 8U; i++){
+		char c = plus[i];
+		if (!(((c >= '0') && (c <= '9')) || ((c >= 'A') && (c <= 'F')) || ((c >= 'a') && (c <= 'f')))){ return NULL; }
+	}
+	return (plus[9] == 0) ? (plus + 1) : NULL;
+}
+
+boole netplay_versions_compatible(char const *a, char const *b)
+{
+	char const *ka = netplay_version_key(a);
+	char const *kb = netplay_version_key(b);
+	if ((a == NULL) || (b == NULL)){ return FALSE; }
+	if ((ka != NULL) && (kb != NULL)){
+		return (strncmp(ka, kb, 8U) == 0) ? TRUE : FALSE;
+	}
+	return (strcmp(a, b) == 0) ? TRUE : FALSE;
+}
+
+void netplay_version_display(char const *v, char *out, auint size)
+{
+	char const *k = netplay_version_key(v);
+	auint n = (v == NULL) ? 0U : (auint)((k != NULL) ? (size_t)(k - 1 - v) : strlen(v));
+	if (size == 0U){ return; }
+	if (n >= size){ n = size - 1U; }
+	if (n != 0U){ memcpy(out, v, n); }
+	out[n] = 0;
+}
 
 boole netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port)
 {
@@ -199,6 +259,11 @@ boole netplay_open_relay_join(char const *relay_host, auint relay_port, char con
 	(void)room_code;
 	(void)local_port;
 	return FALSE;
+}
+
+void netplay_join_any_game(boole on)
+{
+	(void)on;
 }
 
 boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, char *status, auint status_size)
@@ -694,13 +759,31 @@ typedef struct{
 	auint	repair_rx_got;
 	uint32	repair_rx_hash;
 	uint8	repair_rx_have[64];
+	/* The host's game sent over the match connection (relay or direct UDP). */
+	uint8	*romx_tx;
+	auint	romx_tx_size;
+	auint	romx_tx_next;
+	auint	romx_tx_count;
+	uint32	romx_tx_id;
+	uint32	romx_tx_hash;
+	uint32	romx_tx_crc;
+	boole	romx_rx_active;
+	uint32	romx_rx_id;
+	auint	romx_rx_tries;
+	uint32	romx_rx_last_ms;
+	uint8	*romx_rx;
+	auint	romx_rx_size;
+	auint	romx_rx_count;
+	auint	romx_rx_got;
+	uint32	romx_rx_hash;
+	uint32	romx_rx_crc;
+	uint8	romx_rx_have[64];
 	char	chat_lines[NETPLAY_LOBBY_CHAT_LINES][NETPLAY_LOBBY_CHAT_LINE_CHARS];
 	auint	chat_head;
 	auint	chat_count;
 } netplay_state_t;
 
 #define NETPLAY_MAGIC	0x435a5242UL	/* CZRB */
-#define NETPLAY_VERSION	12U
 
 #define NETPLAY_TYPE_HELLO		1U
 #define NETPLAY_TYPE_HELLO_ACK		2U
@@ -728,6 +811,8 @@ typedef struct{
 #define NETPLAY_TYPE_REPAIR_REQUEST	23U
 #define NETPLAY_TYPE_REPAIR_DONE	24U
 #define NETPLAY_TYPE_REPAIR_FAIL	25U
+/* Guest -> host: send your game over this connection (buttons = transfer id). */
+#define NETPLAY_TYPE_ROM_SEND_REQUEST	26U
 
 #define NETPLAY_PKT_FLAG_ROM_PRESENT	0x01U
 #define NETPLAY_PKT_FLAG_ROM_SENDABLE	0x02U
@@ -756,7 +841,7 @@ typedef struct{
 #define NETPLAY_DEVICE_HISTORY_MAX	((auint)(sizeof(((netplay_pkt_t*)0)->rom_name) / sizeof(netplay_dev_hist_pkt_t)))
 #define NETPLAY_UZRL_PEER_INFO_LEGACY_SIZE	28U
 
-static netplay_cfg_t   netplay_cfg = { FALSE, 0U, 0U, 0U, (NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP), 1U, 2U, FALSE, FALSE, 0x00000001UL, NETPLAY_ROM_SYNC_MISMATCH, TRUE, TRUE, 0U, (4U * 1024U * 1024U), 43810U, TRUE, TRUE, "uzenet.us", "", "", { "", "", "", "" } };
+static netplay_cfg_t   netplay_cfg = { FALSE, 0U, 0U, 0U, NETPLAY_FEATURES_DEFAULT, 1U, 2U, FALSE, FALSE, 0x00000001UL, NETPLAY_ROM_SYNC_MISMATCH, TRUE, TRUE, 0U, (4U * 1024U * 1024U), 43810U, TRUE, TRUE, "uzenet.us", "", "", { "", "", "", "" } };
 static netplay_state_t netplay_state;
 static void netplay_init_pkt(netplay_pkt_t *pkt, uint8 type);
 static void netplay_send_rom_error(char const *reason);
@@ -767,6 +852,9 @@ static boole netplay_send_name_override_pkt(char const *name);
 static boole netplay_send_disconnect_pkt(void);
 static void netplay_drop_connection(char const *reason);
 static void netplay_repair_reset(void);
+static void netplay_romx_reset(void);
+static boole netplay_romx_supported(void);
+static void netplay_romx_request(void);
 static void netplay_record_local_input(auint player, auint frame, auint buttons);
 static void netplay_record_local_device_event(auint frame, rollback_device_event_t const *ev);
 static auint netplay_pack_local_input_history(auint player, auint frame, netplay_pkt_t *pkt);
@@ -2257,7 +2345,7 @@ static void netplay_load_cfg_defaults(void)
 		netplay_cfg.local_player_mask = netplay_parse_mask_env("CZ_NETPLAY_PLAYER_MASK", netplay_mask_for_player(netplay_cfg.local_player));
 		netplay_cfg.local_player_mask = netplay_sanitize_player_mask(netplay_cfg.local_player_mask, netplay_cfg.max_players);
 		netplay_cfg.local_player = netplay_primary_player_from_mask(netplay_cfg.local_player_mask, netplay_cfg.max_players);
-		netplay_cfg.feature_flags = netplay_get_env_u32("CZ_NETPLAY_FEATURES", (auint)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP));
+		netplay_cfg.feature_flags = netplay_get_env_u32("CZ_NETPLAY_FEATURES", (auint)NETPLAY_FEATURES_DEFAULT);
 		netplay_cfg.rom_send_enabled = netplay_get_env_bool("CZ_NETPLAY_ROM_SEND", TRUE);
 		netplay_cfg.rom_receive_enabled = netplay_get_env_bool("CZ_NETPLAY_ROM_RECEIVE", TRUE);
 		netplay_cfg.rom_tcp_port = netplay_get_env_u32("CZ_NETPLAY_ROM_TCP_PORT", 0U);
@@ -2386,7 +2474,7 @@ static void netplay_init_pkt(netplay_pkt_t *pkt, uint8 type)
 	pkt->aux0 = htonl(netplay_cfg.local_player_mask);
 	pkt->max_players = htons((uint16)netplay_cfg.max_players);
 	pkt->version = NETPLAY_VERSION;
-	strncpy(pkt->build_name, VER_NAME, sizeof(pkt->build_name) - 1U);
+	strncpy(pkt->build_name, netplay_version_name(), sizeof(pkt->build_name) - 1U);
 	pkt->type = type;
 	pkt->player = (uint8)netplay_primary_player_from_mask(netplay_cfg.local_player_mask, netplay_cfg.max_players);
 	pkt->flags = flags;
@@ -2430,6 +2518,15 @@ static boole netplay_send_relay_control(uint8 type, uint8 flags, void const *pay
 	return (sent == (int)(sizeof(hdr) + payload_len));
 }
 
+/* Joins send no game id while set, so the relay lets in a guest without the
+** host's game; the host then sends it (netplay_romx_*). */
+static boole netplay_join_any_game_flag = FALSE;
+
+void netplay_join_any_game(boole on)
+{
+	netplay_join_any_game_flag = on;
+}
+
 static boole netplay_send_relay_request(uint8 type, char const *room_code)
 {
 	uzrl_room_req_t req;
@@ -2438,7 +2535,7 @@ static boole netplay_send_relay_request(uint8 type, char const *room_code)
 		strncpy(req.room_code, room_code, sizeof(req.room_code));
 		req.room_code[sizeof(req.room_code) - 1U] = 0;
 	}
-	req.app_id_be = htonl(netplay_cfg.rom_crc);
+	req.app_id_be = htonl(((type == UZRLT_JOIN_REQ) && netplay_join_any_game_flag) ? 0U : netplay_cfg.rom_crc);
 	strncpy(req.name, netplay_cfg.local_name[0] ? netplay_cfg.local_name : "Player", sizeof(req.name));
 	req.name[sizeof(req.name) - 1U] = 0;
 	req.want_direct = netplay_cfg.relay_allow_direct ? 1U : 0U;
@@ -2459,7 +2556,7 @@ static boole netplay_send_relay_request(uint8 type, char const *room_code)
 				req3.v2.game_title[sizeof(req3.v2.game_title) - 1U] = 0;
 			}
 		}
-		strncpy(req3.emu_version, VER_NAME, sizeof(req3.emu_version) - 1U);
+		strncpy(req3.emu_version, netplay_version_name(), sizeof(req3.emu_version) - 1U);
 		req3.emu_version[sizeof(req3.emu_version) - 1U] = 0;
 		if ((type == UZRLT_CREATE_REQ) && netplay_state.relay_lobby_match){
 			/* v4 adds the note shown with the match in the lobby. */
@@ -3046,9 +3143,15 @@ static void netplay_handle_caps(netplay_pkt_t const *pkt)
 				return;
 			}
 			if (!netplay_state.rom_request_sent){
-				(void)netplay_send_pkt(NETPLAY_TYPE_ROM_REQUEST, 0U, 0U, 0U);
 				netplay_state.rom_request_sent = TRUE;
-				print_message("Netplay: requesting ROM sync from host.\n");
+				if (netplay_romx_supported()){
+					/* Over this connection: works through the relay too. */
+					netplay_state.romx_rx_tries = 0U;
+					netplay_romx_request();
+				}else{
+					(void)netplay_send_pkt(NETPLAY_TYPE_ROM_REQUEST, 0U, 0U, 0U);
+					print_message("Netplay: requesting ROM sync from host.\n");
+				}
 			}
 		}else{
 			netplay_state.local_ready = TRUE;
@@ -3466,27 +3569,236 @@ static void netplay_repair_service(uint32 now)
 	}
 }
 
+/* ---- The host's game over the match connection: the same 1 KB chunks as a
+** repair, through the relay when there is one, so a guest without the game
+** (or with another build of it) gets the host's copy wherever the two can
+** play. Transfer ids have the top bit set; repair ids never do. The game is
+** checked against the host's CRC and only kept in memory. */
+#define NETPLAY_ROMX_ID_BIT	0x80000000UL
+
+static void netplay_romx_reset(void)
+{
+	free(netplay_state.romx_tx);
+	free(netplay_state.romx_rx);
+	netplay_state.romx_tx = NULL;
+	netplay_state.romx_rx = NULL;
+	netplay_state.romx_tx_next = 0U;
+	netplay_state.romx_tx_count = 0U;
+	netplay_state.romx_rx_active = FALSE;
+	netplay_state.romx_rx_tries = 0U;
+}
+
+/* Whether this guest and its host can send the game over the connection. */
+static boole netplay_romx_supported(void)
+{
+	return (((netplay_cfg.feature_flags & NETPLAY_FEATURE_ROM_CONN) != 0U) &&
+	        ((netplay_state.peer_feature_flags & NETPLAY_FEATURE_ROM_CONN) != 0U)) ? TRUE : FALSE;
+}
+
+/* Guest: asks for the host's game (again). */
+static void netplay_romx_request(void)
+{
+	free(netplay_state.romx_rx);
+	netplay_state.romx_rx = NULL;
+	netplay_state.romx_rx_active = TRUE;
+	netplay_state.romx_rx_id = (netplay_state.romx_rx_id + 1U) | NETPLAY_ROMX_ID_BIT;
+	netplay_state.romx_rx_tries++;
+	netplay_state.romx_rx_last_ms = netplay_now_ms();
+	print_message("Netplay: asking the host for its game over the connection.\n");
+	(void)netplay_send_pkt(NETPLAY_TYPE_ROM_SEND_REQUEST, 0U, 0U, (auint)netplay_state.romx_rx_id);
+}
+
+/* Host: a guest asks for the game. */
+static void netplay_romx_handle_request(netplay_pkt_t const *pkt)
+{
+	uint8 *img = NULL;
+	uint32 size = 0U;
+	uint32 crc = 0U;
+	char name[64];
+	if (netplay_state.mode != NETPLAY_MODE_SERVER){ return; }
+	if (!netplay_cfg.rom_send_enabled){ netplay_send_rom_error("send disabled"); return; }
+	if (!netplay_cfg.rom_sendable){ netplay_send_rom_error("no sendable UZE ROM"); return; }
+	if (!main_get_loaded_rom_image(&img, &size, &crc, name, (auint)sizeof(name))){
+		netplay_send_rom_error("host could not read its game");
+		return;
+	}
+	if ((size == 0U) || (size > NETPLAY_REPAIR_MAX) || (size > netplay_cfg.rom_max_size)){
+		free(img);
+		netplay_send_rom_error("game too large to send");
+		return;
+	}
+	free(netplay_state.romx_tx);
+	netplay_state.romx_tx = img;
+	netplay_state.romx_tx_size = (auint)size;
+	netplay_state.romx_tx_crc = crc;
+	netplay_state.romx_tx_id = ntohl(pkt->buttons);
+	netplay_state.romx_tx_hash = netplay_repair_hash(img, (auint)size);
+	netplay_state.romx_tx_count = ((auint)size + NETPLAY_BULK_DATA - 1U) / NETPLAY_BULK_DATA;
+	netplay_state.romx_tx_next = 0U;
+	print_message("Netplay: sending %s (%u bytes) over the connection.\n", name, (unsigned)size);
+}
+
+/* Host: a few chunks each poll. */
+static void netplay_romx_send_chunks(void)
+{
+	uint8 buf[sizeof(netplay_bulk_hdr_t) + NETPLAY_BULK_DATA];
+	auint sent = 0U;
+	while ((netplay_state.romx_tx != NULL) && (netplay_state.romx_tx_next < netplay_state.romx_tx_count) &&
+	       (sent < NETPLAY_REPAIR_BURST)){
+		netplay_bulk_hdr_t hdr;
+		auint i = netplay_state.romx_tx_next;
+		auint off = i * NETPLAY_BULK_DATA;
+		auint len = netplay_state.romx_tx_size - off;
+		if (len > NETPLAY_BULK_DATA){ len = NETPLAY_BULK_DATA; }
+		hdr.magic = htonl(NETPLAY_BULK_MAGIC);
+		hdr.session = htonl(netplay_state.local_session);
+		hdr.repair_id = htonl(netplay_state.romx_tx_id);
+		hdr.frame = htonl(netplay_state.romx_tx_crc);
+		hdr.total = htonl((uint32)netplay_state.romx_tx_size);
+		hdr.hash = htonl(netplay_state.romx_tx_hash);
+		hdr.index = htons((uint16)i);
+		hdr.count = htons((uint16)netplay_state.romx_tx_count);
+		memcpy(buf, &hdr, sizeof(hdr));
+		memcpy(buf + sizeof(hdr), netplay_state.romx_tx + off, len);
+		(void)netplay_send_bytes(buf, (auint)sizeof(hdr) + len);
+		netplay_state.romx_tx_next++;
+		sent++;
+	}
+	if ((netplay_state.romx_tx != NULL) && (netplay_state.romx_tx_next >= netplay_state.romx_tx_count)){
+		free(netplay_state.romx_tx);   /* the guest asks again if it lost some */
+		netplay_state.romx_tx = NULL;
+	}
+}
+
+static void netplay_romx_fail(char const *why)
+{
+	netplay_romx_reset();
+	netplay_set_error(why);
+	netplay_send_rom_error(why);
+}
+
+/* Guest: a chunk of the host's game. */
+static void netplay_romx_handle_chunk(uint8 const *buf, auint len)
+{
+	netplay_bulk_hdr_t hdr;
+	auint total, count, index, off, n;
+	boole ok;
+	if (len < sizeof(hdr)){ return; }
+	memcpy(&hdr, buf, sizeof(hdr));
+	if ((!netplay_state.romx_rx_active) || (ntohl(hdr.repair_id) != netplay_state.romx_rx_id) ||
+	    ((netplay_state.peer_session != 0U) && (ntohl(hdr.session) != netplay_state.peer_session))){
+		return;
+	}
+	total = (auint)ntohl(hdr.total);
+	count = (auint)ntohs(hdr.count);
+	index = (auint)ntohs(hdr.index);
+	if ((total == 0U) || (total > NETPLAY_REPAIR_MAX) || (total > netplay_cfg.rom_max_size) ||
+	    (count != ((total + NETPLAY_BULK_DATA - 1U) / NETPLAY_BULK_DATA)) || (index >= count)){
+		return;
+	}
+	if (netplay_state.romx_rx == NULL){
+		netplay_state.romx_rx = (uint8*)malloc(total);
+		if (netplay_state.romx_rx == NULL){ return; }
+		netplay_state.romx_rx_size = total;
+		netplay_state.romx_rx_count = count;
+		netplay_state.romx_rx_crc = ntohl(hdr.frame);
+		netplay_state.romx_rx_hash = ntohl(hdr.hash);
+		netplay_state.romx_rx_got = 0U;
+		memset(netplay_state.romx_rx_have, 0, sizeof(netplay_state.romx_rx_have));
+	}
+	if ((total != netplay_state.romx_rx_size) || (count != netplay_state.romx_rx_count)){ return; }
+	if ((netplay_state.romx_rx_have[index >> 3] & (1U << (index & 7U))) != 0U){ return; }
+	off = index * NETPLAY_BULK_DATA;
+	n = total - off;
+	if (n > NETPLAY_BULK_DATA){ n = NETPLAY_BULK_DATA; }
+	if (len != (auint)sizeof(hdr) + n){ return; }
+	memcpy(netplay_state.romx_rx + off, buf + sizeof(hdr), n);
+	netplay_state.romx_rx_have[index >> 3] |= (uint8)(1U << (index & 7U));
+	netplay_state.romx_rx_got++;
+	netplay_state.romx_rx_last_ms = netplay_now_ms();
+	if (netplay_state.romx_rx_got != count){ return; }
+	if (netplay_repair_hash(netplay_state.romx_rx, total) != netplay_state.romx_rx_hash){
+		if (netplay_state.romx_rx_tries >= NETPLAY_REPAIR_TRIES){ netplay_romx_fail("the host's game arrived damaged"); }
+		else{ netplay_romx_request(); }
+		return;
+	}
+	if ((netplay_state.peer_rom_crc != 0U) && (netplay_state.romx_rx_crc != netplay_state.peer_rom_crc)){
+		netplay_romx_fail("the host sent another game than it hosts");
+		return;
+	}
+	ok = main_load_rom_from_memory(netplay_state.romx_rx, total, netplay_state.peer_rom_name[0] ? netplay_state.peer_rom_name : "host game");
+	netplay_romx_reset();
+	if (!ok){
+		netplay_romx_fail("could not load the host's game");
+		return;
+	}
+	netplay_refresh_local_rom_info();
+	if ((netplay_state.peer_rom_crc != 0U) && (netplay_cfg.rom_crc != netplay_state.peer_rom_crc)){
+		netplay_romx_fail("the host's game loaded with another CRC");
+		return;
+	}
+	netplay_state.local_ready = TRUE;
+	netplay_state.rom_transfer_needed = FALSE;
+	(void)netplay_send_rom_ready(1U);
+	print_message("Netplay: got the host's game (%u bytes, CRC %08X).\n", (unsigned)total, (unsigned)netplay_cfg.rom_crc);
+}
+
+/* Both: the host sends, the guest asks again when chunks stop coming. */
+static void netplay_romx_service(uint32 now)
+{
+	netplay_romx_send_chunks();
+	if (netplay_state.romx_rx_active &&
+	    (netplay_ms_delta(now, netplay_state.romx_rx_last_ms) >= NETPLAY_REPAIR_RETRY_MS)){
+		if (netplay_state.romx_rx_tries >= NETPLAY_REPAIR_TRIES){ netplay_romx_fail("the host's game did not arrive"); }
+		else{ netplay_romx_request(); }
+	}
+}
+
+/* A bulk chunk: a game transfer or a repair. */
+static void netplay_bulk_handle_chunk(uint8 const *buf, auint len)
+{
+	netplay_bulk_hdr_t hdr;
+	if (len < sizeof(hdr)){ return; }
+	memcpy(&hdr, buf, sizeof(hdr));
+	if ((ntohl(hdr.repair_id) & NETPLAY_ROMX_ID_BIT) != 0U){
+		netplay_romx_handle_chunk(buf, len);
+	}else{
+		netplay_repair_handle_chunk(buf, len);
+	}
+}
+
 /* Tells the player which version the other player has. */
 static void netplay_version_mismatch(netplay_pkt_t const *pkt)
 {
+	char raw[sizeof(pkt->build_name)];
 	char peer[sizeof(pkt->build_name)];
+	char mine[sizeof(pkt->build_name)];
 	char msg[128];
 	auint i;
 
-	for (i = 0U; i < (sizeof(peer) - 1U); i++){
+	for (i = 0U; i < (sizeof(raw) - 1U); i++){
 		char c = pkt->build_name[i];
 		if (c == 0){ break; }
-		peer[i] = ((c < 32) || (c > 126)) ? '?' : c;
+		raw[i] = ((c < 32) || (c > 126)) ? '?' : c;
 	}
-	peer[i] = 0;
+	raw[i] = 0;
+	netplay_version_display(raw, peer, sizeof(peer));
+	netplay_version_display(netplay_version_name(), mine, sizeof(mine));
 	if (peer[0] == 0){
-		snprintf(msg, sizeof(msg), "other player has an unknown version, you have %.31s; both need the same version", VER_NAME);
-	}else if (strncmp(peer, VER_NAME, sizeof(peer) - 1U) != 0){
-		snprintf(msg, sizeof(msg), "other player has %s, you have %.31s; both need the same version", peer, VER_NAME);
+		snprintf(msg, sizeof(msg), "other player has an unknown version, you have %s; both need the same version", mine);
+	}else if (strcmp(peer, mine) != 0){
+		snprintf(msg, sizeof(msg), "other player has %s, you have %s; these versions can't play each other", peer, mine);
 	}else{
 		snprintf(msg, sizeof(msg), "other player's %s is built differently; both need the same build", peer);
 	}
 	netplay_set_incompat(msg);
+}
+
+/* The peer's version name from a packet, terminated. */
+static void netplay_pkt_version(netplay_pkt_t const *pkt, char *out)
+{
+	memcpy(out, pkt->build_name, sizeof(pkt->build_name));
+	out[sizeof(pkt->build_name) - 1U] = 0;
 }
 
 static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct sockaddr const *from, socklen_t from_len, boole via_relay)
@@ -3495,12 +3807,14 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct socka
 	uint32 session;
 	auint frame;
 	auint buttons;
+	char peer_version[sizeof(pkt->build_name)];
 
 	if (ntohl(pkt->magic) != NETPLAY_MAGIC){
 		return;
 	}
+	netplay_pkt_version(pkt, peer_version);
 	if ((pkt->version != NETPLAY_VERSION) || (len != (auint)sizeof(netplay_pkt_t)) ||
-	    (strncmp(pkt->build_name, VER_NAME, sizeof(pkt->build_name) - 1U) != 0)){
+	    (!netplay_versions_compatible(peer_version, netplay_version_name()))){
 		netplay_version_mismatch(pkt);
 		if (netplay_state.mode == NETPLAY_MODE_CLIENT){
 			/* Stop trying: waiting would only replace the message with a timeout. */
@@ -3612,6 +3926,9 @@ static void netplay_handle_pkt(netplay_pkt_t const *pkt, auint len, struct socka
 			break;
 		case NETPLAY_TYPE_REPAIR_REQUEST:
 			netplay_repair_handle_request(pkt);
+			break;
+		case NETPLAY_TYPE_ROM_SEND_REQUEST:
+			netplay_romx_handle_request(pkt);
 			break;
 		case NETPLAY_TYPE_REPAIR_DONE:
 		case NETPLAY_TYPE_REPAIR_FAIL:
@@ -3824,7 +4141,7 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 			break;
 		case UZRLT_RELAY_FROM_PEER:
 			if ((plen >= sizeof(netplay_bulk_hdr_t)) && (ntohl(((netplay_bulk_hdr_t const*)payload)->magic) == NETPLAY_BULK_MAGIC)){
-				netplay_repair_handle_chunk(payload, (auint)plen);
+				netplay_bulk_handle_chunk(payload, (auint)plen);
 			}else if (plen >= NETPLAY_PKT_HEAD){
 				netplay_handle_pkt((netplay_pkt_t const*)payload, (auint)plen, from, from_len, TRUE);
 			}
@@ -3904,6 +4221,7 @@ void netplay_reset(void)
 	netplay_state.peer_ready = FALSE;
 	netplay_state.session_started = FALSE;
 	netplay_repair_reset();
+	netplay_romx_reset();
 	netplay_state.start_id = 0U;
 	netplay_state.start_pending = FALSE;
 	netplay_state.start_confirmed = FALSE;
@@ -4086,7 +4404,7 @@ void netplay_set_config(netplay_config_t const *cfg)
 	netplay_cfg.local_player_mask = netplay_sanitize_player_mask(netplay_cfg.local_player_mask ? netplay_cfg.local_player_mask : netplay_mask_for_player(netplay_cfg.local_player), netplay_cfg.max_players);
 	netplay_cfg.local_player = netplay_primary_player_from_mask(netplay_cfg.local_player_mask, netplay_cfg.max_players);
 	if (netplay_cfg.feature_flags == 0U){
-		netplay_cfg.feature_flags = (uint32)(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP);
+		netplay_cfg.feature_flags = (uint32)NETPLAY_FEATURES_DEFAULT;
 	}
 	if (netplay_cfg.rom_max_size == 0U){
 		netplay_cfg.rom_max_size = (4U * 1024U * 1024U);
@@ -4429,7 +4747,7 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 	memset(&req, 0, sizeof(req));
 	req.app_id_be = htonl(rom_crc);
 	req.limit = (uint8)((max_entries > UZRL_LOBBY_LIST_MAX) ? UZRL_LOBBY_LIST_MAX : max_entries);
-	strncpy(req.emu_version, VER_NAME, sizeof(req.emu_version) - 1U);
+	strncpy(req.emu_version, netplay_version_name(), sizeof(req.emu_version) - 1U);
 	memcpy(buf, &hdr, sizeof(hdr));
 	memcpy(buf + sizeof(hdr), &req, sizeof(req));
 	if (sendto(sock, (char const*)buf, (int)(sizeof(hdr) + sizeof(req)), 0, (struct sockaddr*)&addr, addr_len) != (int)(sizeof(hdr) + sizeof(req))){
@@ -4941,7 +5259,7 @@ void netplay_poll(void)
 			netplay_handle_relay_packet(buf, (auint)got, (struct sockaddr const*)&from, from_len);
 		}else if ((got >= (int)sizeof(netplay_bulk_hdr_t)) && (ntohl(((netplay_bulk_hdr_t const*)buf)->magic) == NETPLAY_BULK_MAGIC)){
 			if ((!netplay_state.peer_valid) || netplay_peer_matches((struct sockaddr const*)&from, from_len)){
-				netplay_repair_handle_chunk(buf, (auint)got);
+				netplay_bulk_handle_chunk(buf, (auint)got);
 			}
 		}else if (got >= (int)NETPLAY_PKT_HEAD){
 			netplay_handle_pkt((netplay_pkt_t const*)buf, (auint)got, (struct sockaddr const*)&from, from_len, FALSE);
@@ -4952,6 +5270,7 @@ void netplay_poll(void)
 	if (netplay_state.session_started){
 		netplay_repair_service(now);
 	}
+	netplay_romx_service(now);
 	if (netplay_state.relay_mode){
 		if ((netplay_state.relay_pending_req_type != 0U) && (!netplay_state.relay_room_ready)){
 			if ((netplay_state.relay_last_req_send_ms == 0U) || (netplay_ms_delta(now, netplay_state.relay_last_req_send_ms) >= NETPLAY_RELAY_REQ_RETRY_MS)){
@@ -5520,6 +5839,8 @@ EMSCRIPTEN_KEEPALIVE char const *netplay_web_status(void)
 	pos += (auint)snprintf(netplay_web_status_buf, sizeof(netplay_web_status_buf),
 		"{\"version\":");
 	netplay_web_json_str(&pos, VER_NAME);
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"netplay_version\":");
+	netplay_web_json_str(&pos, netplay_version_name());
 	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos,
 		",\"rom_crc\":\"%08X\",\"relay_ready\":%u,\"peer_present\":%u,\"connected\":%u,\"is_host\":%u,"
 		"\"local_ready\":%u,\"peer_ready\":%u,\"session_started\":%u,\"ping_ms\":%u,\"room_code\":",

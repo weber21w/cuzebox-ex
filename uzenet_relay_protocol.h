@@ -130,9 +130,11 @@ typedef struct {
 
 /*
  * v3 adds the emulator version name (for CUzeboxEX, its VER_NAME such as
- * "v2026.12.09.2"). Netplay only works between identical versions, so the
- * relay refuses a JOIN whose version differs from the host's, and the lobby
- * list can be filtered by it. Sent with CREATE_REQ and JOIN_REQ; older relays
+ * "v2026.12.09.2"). Netplay only works between compatible versions, so the
+ * relay refuses a JOIN whose version isn't compatible with the host's, and the
+ * lobby list can be filtered by it. A version ending in "+" and 8 hex digits
+ * carries a compatibility key: two such versions are compatible when the keys
+ * are equal, whatever comes before them; other versions must be identical. Sent with CREATE_REQ and JOIN_REQ; older relays
  * read only the prefix they know. Setting UZRL_FLAG_EMU_LOBBY in room_flags
  * lists the room in the emulator lobby.
  */

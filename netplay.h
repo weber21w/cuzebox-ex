@@ -8,12 +8,22 @@
 #define VER_NAME "unknown"
 #endif
 
-/* Identifies this build's version name; players must have the same one. */
-uint32	netplay_build_id(void);
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*
+ * Which builds can play each other. Builds whose emulation core, netplay wire
+ * format and features are the same (the key, see tools/netplay_compat.py) play
+ * together whatever their release names. The version name sent to peers and
+ * the lobby is "<release>+<8 hex digit key>"; older builds send the release
+ * name alone and only match the same name.
+ */
+uint32	netplay_build_id(void);	/* the key */
+char const*	netplay_version_name(void);
+boole	netplay_versions_compatible(char const *a, char const *b);
+/* The release part of a version name, for people. */
+void	netplay_version_display(char const *v, char *out, auint size);
 
 typedef enum{
 	NETPLAY_MODE_NONE = 0,
@@ -32,8 +42,12 @@ enum{
 	NETPLAY_FEATURE_COMPAT   = 0x00000001UL,
 	NETPLAY_FEATURE_IPV6     = 0x00000002UL,
 	NETPLAY_FEATURE_ROM_SYNC = 0x00000004UL,
-	NETPLAY_FEATURE_ROM_TCP  = 0x00000008UL
+	NETPLAY_FEATURE_ROM_TCP  = 0x00000008UL,
+	/* The host's game can be sent over the match connection itself (through
+	 * the relay too), not only by a direct TCP connection. */
+	NETPLAY_FEATURE_ROM_CONN = 0x00000010UL
 };
+#define NETPLAY_FEATURES_DEFAULT	(NETPLAY_FEATURE_COMPAT | NETPLAY_FEATURE_IPV6 | NETPLAY_FEATURE_ROM_SYNC | NETPLAY_FEATURE_ROM_TCP | NETPLAY_FEATURE_ROM_CONN)
 
 
 #define NETPLAY_LOBBY_OWNER_HOST	0U
@@ -235,6 +249,9 @@ boole	netplay_open_client(char const *host, auint port, auint local_port);
 boole	netplay_open_server(auint local_port);
 boole	netplay_open_relay_host(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title);
 boole	netplay_open_relay_join(char const *relay_host, auint relay_port, char const *room_code, auint local_port);
+/* TRUE: later relay joins accept the host's game whatever is loaded here (the
+** host sends its copy when this side lacks it); FALSE: only the same game. */
+void	netplay_join_any_game(boole on);
 boole	netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, char *status, auint status_size);
 /* Splits "host", "host:port", "[v6]:port" or a bare IPv6 address. */
 boole	netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port);

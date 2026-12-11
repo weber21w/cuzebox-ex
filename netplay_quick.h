@@ -5,10 +5,13 @@
 
 /*
 ** Quick match through the emulator lobby: joins the match that has waited
-** longest on this version, for any game. A match of the loaded game goes
-** first; for another game the emulator gets it from the lobby site's game
-** library (remote_roms.h), loads it and checks it is the host's build before
-** joining. With nobody waiting, it hosts the loaded game for the next player.
+** longest on a compatible version, for any game. A match of the loaded game
+** goes first; then one whose game the player has (same CRC); then one whose
+** game the lobby site's library (remote_roms.h) has in the host's exact build.
+** For a game neither has, a player with a game loaded hosts it for the next
+** player; one with none joins the longest waiting match and plays the host's
+** copy, which the host sends over the match connection (kept in memory only).
+** With nobody waiting, it hosts the loaded game.
 ** Downloads run on a worker thread; netplay_quick_tick(), called every frame
 ** from the main loop, does the rest.
 */
@@ -18,6 +21,7 @@
 #define NETPLAY_QUICK_JOINED	2	/* joining netplay_quick_room() */
 #define NETPLAY_QUICK_HOSTING	3	/* nobody was waiting: hosting the loaded game */
 #define NETPLAY_QUICK_FAILED	4	/* see netplay_quick_status() */
+#define NETPLAY_QUICK_REMATCH	5	/* waiting for the last opponent to come back */
 
 /* Starts a quick match, or with room_code, joins that match, getting its game
 ** first when needed. FALSE when it cannot start (see netplay_quick_status()). */
@@ -38,5 +42,19 @@ boole		netplay_quick_has_library(void);
 ** FALSE, changing nothing, for an address other than https:// or http:// to this computer. */
 boole		netplay_quick_set_library(char const *base_url);
 void		netplay_quick_library(char const *lobby_server, char *out, auint out_size);
+
+/*
+** Rematch: after a match through a relay ends, both players can ask for
+** another. The host reopens the same room code, unlisted, with the game it
+** has loaded; the guest keeps trying to join that code for a minute. So it
+** works whichever of them asks first. netplay_quick_tick() notices matches
+** ending and runs the guest's retries.
+*/
+boole		netplay_quick_rematch(void);
+/* Whether a match ended that can be replayed; peer gets the opponent's name
+** and why the match ended (either may be NULL). */
+boole		netplay_quick_rematch_available(char *peer, auint peer_size, char *why, auint why_size);
+/* Forgets the ended match (the player closed the offer). */
+void		netplay_quick_rematch_forget(void);
 
 #endif
