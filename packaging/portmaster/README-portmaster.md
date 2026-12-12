@@ -5,7 +5,7 @@ This directory is produced by `make TARGET_PORTMASTER=1 package-portmaster`.
 What it does:
 - builds a Linux AArch64 CUzeboxEX binary
 - stages it into a PortMaster-style folder
-- writes a zip containing the launch script, `port.json`, and app directory
+- writes a zip containing the launch script and app directory (with `port.json` inside it)
 
 Typical build examples:
 
@@ -86,7 +86,8 @@ PortMaster targets with sane cross-build defaults.
 
 Run `make rgb30-package` to produce `cuzebox-rgb30-portmaster.zip`.
 Use `FLAG_DEBUGGER=1 FLAG_API_SERVER=1` to include development tools.
-The archive has `CUzeboxEX.sh` and `CUzeboxEX/` at its root, matching `port.json`.
+The archive has `CUzeboxEX.sh` and `CUzeboxEX/` at its root, matching
+`CUzeboxEX/port.json` (PortMaster reads it from the port's folder).
 Install through PortMaster's `ports/autoinstall` folder. See the repository's
 `documentation/handhelds-rgb30.md` for dArkOS and ROCKNIX instructions.
 

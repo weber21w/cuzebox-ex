@@ -27,9 +27,11 @@ def main():
         )
         with zipfile.ZipFile(archive) as package:
             names = set(package.namelist())
+            # PortMaster reads port.json from the port's folder, not the archive root.
             assert {"CUzeboxEX.sh", "CUzeboxEX/cuzebox", "CUzeboxEX/config.cfg",
-                    "port.json", "README-portmaster.md"} <= names
-            metadata = json.loads(package.read("port.json"))
+                    "CUzeboxEX/port.json", "README-portmaster.md"} <= names
+            assert "port.json" not in names
+            metadata = json.loads(package.read("CUzeboxEX/port.json"))
             assert all(item in names for item in metadata["items"])
             assert package.getinfo("CUzeboxEX.sh").external_attr >> 16 & 0o111
             package.extractall(work / "installed ports")
