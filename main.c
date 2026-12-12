@@ -1260,8 +1260,14 @@ static void main_sd_apply_policy(void)
 /* Subfolders may be kept off the card only while the guest cannot create files:
 ** it could otherwise recreate a folder it does not see, then overwrite what is
 ** inside. So enabling file creation remounts a card which lacks any. */
+static void main_sd_refused(char const* msg)
+{
+	main_system_alert("%s", msg);
+}
+
 static void main_sd_apply_access(void)
 {
+	cu_vfat_set_notice_hook(main_sd_refused);
 	filesys_set_sd_allow_new_files(main_cfg.sd_allow_new_files);
 	cu_vfat_set_subfolders(main_cfg.sd_subfolders || main_cfg.sd_allow_new_files);
 	if (main_cfg.sd_allow_new_files && cu_vfat_subfolders_hidden()){
