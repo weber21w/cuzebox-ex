@@ -97,4 +97,29 @@ class ReleaseTools(unittest.TestCase):
             self.assertNotEqual(r.returncode,0)
             self.assertIn(b'Conflicting release asset',r.stderr)
 
+    def test_latest_names_copy_packages_and_rewrite_checksums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);tag='v2026.12.12'
+            (root/f'CUEX-{tag}-windows-x86_64.zip').write_bytes(b'win')
+            (root/f'CUEX-{tag}-source.tar.gz').write_bytes(b'src')
+            (root/'FFmpeg-9.0.2-source.tar.gz').write_bytes(b'ffmpeg')
+            (root/f'CUEX-{tag}-windows-x86_64-SHA256SUMS.txt').write_text(
+                hashlib.sha256(b'win').hexdigest()+f'  CUEX-{tag}-windows-x86_64.zip\n'+
+                hashlib.sha256(b'src').hexdigest()+f'  CUEX-{tag}-source.tar.gz\n')
+            tool=str(Path(__file__).with_name('latest_release_names.py'))
+            subprocess.run([__import__('sys').executable,tool,str(root),tag],check=True,capture_output=True)
+            self.assertEqual((root/'CUEX-windows-x86_64.zip').read_bytes(),b'win')
+            self.assertEqual((root/'CUEX-source.tar.gz').read_bytes(),b'src')
+            self.assertTrue((root/f'CUEX-{tag}-windows-x86_64.zip').exists())
+            self.assertFalse((root/'FFmpeg-source.tar.gz').exists())
+            lines=(root/'CUEX-windows-x86_64-SHA256SUMS.txt').read_text().splitlines()
+            self.assertEqual(len(lines),2)
+            for line in lines:
+                expected,filename=line.split(None,1)
+                self.assertNotIn(tag,filename)
+                self.assertEqual(expected,hashlib.sha256((root/filename).read_bytes()).hexdigest())
+            # A second run would overwrite: refused.
+            r=subprocess.run([__import__('sys').executable,tool,str(root),tag],capture_output=True)
+            self.assertNotEqual(r.returncode,0)
+
 if __name__=='__main__':unittest.main()

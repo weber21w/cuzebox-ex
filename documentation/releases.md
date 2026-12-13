@@ -5,6 +5,20 @@ builds downloadable Actions artifacts. Pushing a `v*` tag builds the same matrix
 and creates a **draft** GitHub release only after every package job succeeds.
 Draft publication is a separate review step. This workflow does not merge PRs.
 
+Each release also carries every package under a name without the version
+(`CUEX-windows-x86_64.zip` beside `CUEX-v2026.12.12-windows-x86_64.zip`,
+written by `tools/latest_release_names.py`), so these links always download the
+newest published release (drafts and pre-releases are skipped by GitHub):
+
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-windows-x86_64.zip
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-x86_64.AppImage
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-x86_64.tar.gz
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-arm64-unsigned.zip
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-x86_64-unsigned.zip
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-rg40xx-stock.zip
+
+Each has a matching `-SHA256SUMS.txt` that lists the version-less names.
+
 The reusable `.github/workflows/macos.yml` also runs Mac builds/tests on pushes
 to `main` and `codex/**`, pull requests, or manual dispatch. The release workflow
 calls the same jobs, so test artifacts and release artifacts use the same recipe.
