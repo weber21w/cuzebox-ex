@@ -6,6 +6,7 @@
 #include "mainui.h"
 #include "netplay_compat.h"
 
+#include <ctype.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,6 +287,31 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 	if (out_total != NULL){ *out_total = 0U; }
 	return netplay_relay_fetch_public_rooms(lobby_server, 0U, entries, max_entries, out_count, status, status_size);
 }
+
+boole netplay_lobby_fetch_watchable(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	return netplay_lobby_fetch_matches(lobby_server, rom_crc, entries, max_entries, out_count, out_total, status, status_size);
+}
+
+boole netplay_stream_begin(boole allowed){ (void)allowed; return FALSE; }
+void  netplay_stream_add(void const *data, auint size){ (void)data; (void)size; }
+void  netplay_stream_end(void){}
+auint netplay_stream_spectators(void){ return 0U; }
+boole netplay_spectate_begin(char const *lobby_server, char const *room_code, char *status, auint status_size)
+{
+	(void)lobby_server; (void)room_code;
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "Netplay disabled at build time"); }
+	return FALSE;
+}
+int netplay_spectate_poll(uint8 *out, auint out_size, auint *out_len, boole *live, char *status, auint status_size)
+{
+	(void)out; (void)out_size;
+	if (out_len != NULL){ *out_len = 0U; }
+	if (live != NULL){ *live = FALSE; }
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "Netplay disabled at build time"); }
+	return -1;
+}
+void netplay_spectate_end(void){}
 
 boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
 {
@@ -4057,6 +4083,129 @@ static boole netplay_decode_relay_peer_endpoint(void const *payload, auint plen,
 	return TRUE;
 }
 
+/*
+ * Spectating, the host's side: the match stream goes to the lobby server in
+ * order, at most NETPLAY_STREAM_WINDOW bytes past what it has acknowledged.
+ * When acknowledgements stop coming, what it doesn't have is sent again.
+ */
+#define NETPLAY_STREAM_MAX       (8UL * 1024UL * 1024UL)
+#define NETPLAY_STREAM_WINDOW    (16U * 1024U)
+#define NETPLAY_STREAM_RESEND_MS 600U
+#define NETPLAY_STREAM_BATCH_MS  200U   /* small pieces wait this long for more */
+
+static struct{
+	boole	on;
+	uint32	id;
+	uint8	*data;
+	uint32	size, cap;
+	uint32	acked;		/* bytes the lobby server has */
+	uint32	sent;		/* sent up to here */
+	uint32	sent_ms;
+	uint32	ack_ms;		/* the last progress */
+	auint	spectators;
+} netplay_stream;
+
+static void netplay_stream_pump(uint32 now, boole force)
+{
+	auint n;
+	if ((!netplay_stream.on) || (netplay_state.relay_session_id == 0U)){ return; }
+	if ((netplay_stream.sent > netplay_stream.acked) && (netplay_ms_delta(now, netplay_stream.ack_ms) >= NETPLAY_STREAM_RESEND_MS)){
+		netplay_stream.sent = netplay_stream.acked;
+		netplay_stream.ack_ms = now;
+	}
+	if (netplay_stream.sent >= netplay_stream.size){ return; }
+	if ((!force) && ((netplay_stream.size - netplay_stream.sent) < 512U) && (netplay_ms_delta(now, netplay_stream.sent_ms) < NETPLAY_STREAM_BATCH_MS)){ return; }
+	if (netplay_stream.sent == netplay_stream.acked){ netplay_stream.ack_ms = now; }
+	for (n = 0U; (n < 8U) && (netplay_stream.sent < netplay_stream.size) && (netplay_stream.sent < (netplay_stream.acked + NETPLAY_STREAM_WINDOW)); n++){
+		uzrl_stream_data_t pkt;
+		uint32 len = netplay_stream.size - netplay_stream.sent;
+		if (len > UZRL_STREAM_CHUNK){ len = UZRL_STREAM_CHUNK; }
+		memset(&pkt, 0, offsetof(uzrl_stream_data_t, data));
+		pkt.stream_id_be = htonl(netplay_stream.id);
+		pkt.offset_be = htonl(netplay_stream.sent);
+		pkt.flags = (netplay_stream.sent == 0U) ? UZRL_STREAM_FLAG_START : 0U;
+		memcpy(pkt.data, netplay_stream.data + netplay_stream.sent, len);
+		(void)netplay_send_relay_control(UZRLT_STREAM_DATA, 0U, &pkt, (auint)(offsetof(uzrl_stream_data_t, data) + len));
+		netplay_stream.sent += len;
+	}
+	netplay_stream.sent_ms = now;
+}
+
+static void netplay_stream_free(void)
+{
+	free(netplay_stream.data);
+	memset(&netplay_stream, 0, sizeof(netplay_stream));
+}
+
+boole netplay_stream_begin(boole allowed)
+{
+	netplay_stream_end();
+	if ((!allowed) || (!netplay_state.enabled) || (!netplay_state.relay_mode) || (!netplay_state.relay_room_public) ||
+	    (netplay_state.mode != NETPLAY_MODE_SERVER) || (netplay_state.relay_session_id == 0U)){
+		return FALSE;
+	}
+	netplay_stream.id = netplay_rand32();
+	if (netplay_stream.id == 0U){ netplay_stream.id = 1U; }
+	netplay_stream.ack_ms = netplay_now_ms();
+	netplay_stream.on = TRUE;
+	return TRUE;
+}
+
+void netplay_stream_add(void const *data, auint size)
+{
+	if ((!netplay_stream.on) || (data == NULL) || (size == 0U)){ return; }
+	if (((unsigned long)netplay_stream.size + size) > NETPLAY_STREAM_MAX){
+		print_message("Netplay: the match is too long to stream; spectators see no more of it\n");
+		netplay_stream_free();
+		return;
+	}
+	if ((netplay_stream.size + size) > netplay_stream.cap){
+		uint32 cap = (netplay_stream.cap != 0U) ? netplay_stream.cap : 65536U;
+		uint8 *p;
+		while (cap < (netplay_stream.size + size)){ cap *= 2U; }
+		p = (uint8*)realloc(netplay_stream.data, cap);
+		if (p == NULL){ netplay_stream_free(); return; }
+		netplay_stream.data = p;
+		netplay_stream.cap = cap;
+	}
+	memcpy(netplay_stream.data + netplay_stream.size, data, size);
+	netplay_stream.size += (uint32)size;
+}
+
+void netplay_stream_end(void)
+{
+	if (netplay_stream.on){ netplay_stream_pump(netplay_now_ms(), TRUE); } /* The rest, once */
+	netplay_stream_free();
+}
+
+auint netplay_stream_spectators(void)
+{
+	return netplay_stream.on ? netplay_stream.spectators : 0U;
+}
+
+static void netplay_stream_handle_ack(uint8 const *payload, auint plen)
+{
+	uzrl_stream_ack_t ack;
+	uint32 id, len;
+	if ((!netplay_stream.on) || (plen < sizeof(ack))){ return; }
+	memcpy(&ack, payload, sizeof(ack));
+	id = ntohl(ack.stream_id_be);
+	len = ntohl(ack.length_be);
+	netplay_stream.spectators = ntohs(ack.spectators_be);
+	if (id != netplay_stream.id){
+		/* The lobby server doesn't have this stream (it lost the start, or
+		 * restarted): from the beginning again. */
+		netplay_stream.acked = 0U;
+		netplay_stream.sent = 0U;
+		return;
+	}
+	if ((len > netplay_stream.acked) && (len <= netplay_stream.size)){
+		netplay_stream.acked = len;
+		netplay_stream.ack_ms = netplay_now_ms();
+	}
+	if (netplay_stream.sent < netplay_stream.acked){ netplay_stream.sent = netplay_stream.acked; }
+}
+
 static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sockaddr const *from, socklen_t from_len)
 {
 	uzrl_header_t hdr;
@@ -4087,7 +4236,11 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 				netplay_state.relay_room_id = ntohl(hdr.room_id_be);
 				memcpy(netplay_state.relay_room_code, resp.room_code, UZRL_ROOM_CODE_LEN);
 				netplay_state.relay_room_code[NETPLAY_RELAY_ROOM_CODE_LEN] = 0;
-				netplay_state.relay_room_public = ((hdr.flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
+				/* The host also gets ROOM_JOINED when a guest joins, from relays that
+				 * leave the room's flags out of it: only its own room's answer counts. */
+				if ((hdr.type == UZRLT_ROOM_CREATED) || (netplay_state.mode != NETPLAY_MODE_SERVER)){
+					netplay_state.relay_room_public = ((hdr.flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
+				}
 				netplay_state.relay_room_ready = TRUE;
 				netplay_state.relay_pending_req_type = 0U;
 				netplay_state.last_notice[0] = 0;
@@ -4151,11 +4304,22 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 			return;
 		case UZRLT_HEARTBEAT_ACK:
 			break;
+		case UZRLT_STREAM_ACK:
+			netplay_stream_handle_ack(payload, plen);
+			break;
 		case UZRLT_ERROR:
 			if (plen >= sizeof(uzrl_error_t)){
 				uzrl_error_t err;
 				memcpy(&err, payload, sizeof(err));
 				err.message[sizeof(err.message) - 1U] = 0;
+				/* About the match stream: no spectators this time, nothing else changes.
+				 * Lobby servers from before spectating don't know STREAM_DATA. */
+				if (netplay_stream.on && netplay_state.connected &&
+				    ((ntohs(err.code_be) == UZRL_ERR_NO_STREAM) || ((ntohs(err.code_be) == UZRL_ERR_UNSUPPORTED) && (netplay_stream.acked == 0U)))){
+					print_message("Netplay: spectators can't watch this match: %s\n", err.message);
+					netplay_stream_free();
+					break;
+				}
 				strncpy(netplay_state.last_notice, err.message[0] ? err.message : "relay error", sizeof(netplay_state.last_notice) - 1U);
 				netplay_state.last_notice[sizeof(netplay_state.last_notice) - 1U] = 0;
 				print_message("Netplay relay: %s\n", netplay_state.last_notice);
@@ -4701,7 +4865,19 @@ boole netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 
 #define NETPLAY_STATUS(...) do{ if ((status != NULL) && (status_size != 0U)) snprintf(status, status_size, __VA_ARGS__); }while(0)
 
+static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc, uint8 flags, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+
 boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	return netplay_lobby_fetch_flags(lobby_server, rom_crc, 0U, entries, max_entries, out_count, out_total, status, status_size);
+}
+
+boole netplay_lobby_fetch_watchable(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	return netplay_lobby_fetch_flags(lobby_server, rom_crc, UZRL_LOBBY_LIST_WATCHABLE, entries, max_entries, out_count, out_total, status, status_size);
+}
+
+static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc, uint8 flags, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
 {
 	char host[NETPLAY_RELAY_HOST_LEN + 1U];
 	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
@@ -4719,7 +4895,7 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 #ifdef TARGET_EMSCRIPTEN
 	/* The browser cannot wait here for the reply; its page lists the lobby. */
 	(void)host; (void)port; (void)addr; (void)addr_len; (void)sock; (void)family;
-	(void)buf; (void)hdr; (void)req; (void)deadline; (void)rom_crc;
+	(void)buf; (void)hdr; (void)req; (void)deadline; (void)rom_crc; (void)flags;
 	NETPLAY_STATUS("BROWSE MATCHES ON THE LOBBY PAGE");
 	return FALSE;
 #endif
@@ -4747,6 +4923,7 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 	memset(&req, 0, sizeof(req));
 	req.app_id_be = htonl(rom_crc);
 	req.limit = (uint8)((max_entries > UZRL_LOBBY_LIST_MAX) ? UZRL_LOBBY_LIST_MAX : max_entries);
+	req.flags = flags;
 	strncpy(req.emu_version, netplay_version_name(), sizeof(req.emu_version) - 1U);
 	memcpy(buf, &hdr, sizeof(hdr));
 	memcpy(buf + sizeof(hdr), &req, sizeof(req));
@@ -4812,13 +4989,16 @@ boole netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netp
 				o->member_count = e->member_count;
 				o->is_public = ((e->flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
 				o->in_progress = ((e->flags & UZRL_FLAG_IN_PROGRESS) != 0U) ? TRUE : FALSE;
+				o->watchable = ((e->flags & UZRL_FLAG_SPECTATE) != 0U) ? TRUE : FALSE;
 				memcpy(o->note, e->note, NETPLAY_LOBBY_NOTE_LEN);
 				o->note[NETPLAY_LOBBY_NOTE_LEN] = 0;
 			}
 			NETPLAY_CLOSESOCK(sock);
 			if (out_count != NULL) *out_count = count;
 			if (out_total != NULL) *out_total = ntohs(resp.total_be);
-			if (count != 0U){
+			if ((flags & UZRL_LOBBY_LIST_WATCHABLE) != 0U){
+				NETPLAY_STATUS("%u MATCH%s TO WATCH ON %s", (unsigned)ntohs(resp.total_be), (ntohs(resp.total_be) == 1U) ? "" : "ES", host);
+			}else if (count != 0U){
 				NETPLAY_STATUS("%u MATCH%s WAITING ON %s", (unsigned)ntohs(resp.total_be), (ntohs(resp.total_be) == 1U) ? "" : "ES", host);
 			}else{
 				NETPLAY_STATUS("NO MATCHES WAITING ON %s", host);
@@ -5063,6 +5243,206 @@ boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *
 #endif
 }
 
+/*
+ * Spectating, the spectator's side: asks the lobby server for the match
+ * stream a piece at a time, a few pieces ahead while behind, and every
+ * NETPLAY_SPEC_IDLE_MS once it has everything. Pieces arrive in order or are
+ * asked for again.
+ */
+#define NETPLAY_SPEC_TIMEOUT_MS  8000U
+#define NETPLAY_SPEC_RETRY_MS    400U
+#define NETPLAY_SPEC_IDLE_MS     250U
+#define NETPLAY_SPEC_AHEAD       4U
+
+#ifndef TARGET_EMSCRIPTEN
+static struct{
+	SOCKET	sock;
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	char	host[NETPLAY_RELAY_HOST_LEN + 1U];
+	char	code[NETPLAY_RELAY_ROOM_CODE_LEN + 1U];
+	uint32	id;		/* 0 until the first answer */
+	uint32	have;		/* bytes received in order */
+	uint32	length;		/* the stream's length, as last heard */
+	uint32	asked;		/* asked for up to here */
+	uint32	ask_ms;
+	uint32	rx_ms;
+	boole	live;
+	boole	got_any;
+} netplay_spec = { INVALID_SOCKET };
+
+static void netplay_spec_ask(uint32 offset)
+{
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_spectate_req_t) + UZRL_STREAM_CHUNK];
+	uzrl_header_t hdr;
+	uzrl_spectate_req_t req;
+	memset(buf, 0, sizeof(buf));
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic_be = htonl(UZRL_MAGIC_U32);
+	hdr.version = UZRL_VERSION;
+	hdr.type = UZRLT_SPECTATE_REQ;
+	hdr.header_len = (uint8)sizeof(hdr);
+	hdr.payload_len_be = htons((uint16)(sizeof(req) + UZRL_STREAM_CHUNK));
+	memset(&req, 0, sizeof(req));
+	memcpy(req.room_code, netplay_spec.code, NETPLAY_RELAY_ROOM_CODE_LEN);
+	req.stream_id_be = htonl(netplay_spec.id);
+	req.offset_be = htonl(offset);
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), &req, sizeof(req));
+	(void)sendto(netplay_spec.sock, (char const*)buf, (int)sizeof(buf), 0, (struct sockaddr*)&netplay_spec.addr, netplay_spec.addr_len);
+}
+#endif
+
+void netplay_spectate_end(void)
+{
+#ifndef TARGET_EMSCRIPTEN
+	if (netplay_spec.sock != INVALID_SOCKET){ NETPLAY_CLOSESOCK(netplay_spec.sock); }
+	memset(&netplay_spec, 0, sizeof(netplay_spec));
+	netplay_spec.sock = INVALID_SOCKET;
+#endif
+}
+
+boole netplay_spectate_begin(char const *lobby_server, char const *room_code, char *status, auint status_size)
+{
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	(void)lobby_server; (void)room_code;
+	NETPLAY_STATUS("WATCHING MATCHES NEEDS THE DESKTOP CUEX");
+	return FALSE;
+#else
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	int family;
+	auint i, n = 0U;
+	netplay_spectate_end();
+	for (i = 0U; (room_code != NULL) && (room_code[i] != 0) && (n < NETPLAY_RELAY_ROOM_CODE_LEN); i++){
+		if (isalnum((unsigned char)room_code[i])){ netplay_spec.code[n++] = (char)toupper((unsigned char)room_code[i]); }
+	}
+	netplay_spec.code[n] = 0;
+	if (n == 0U){
+		NETPLAY_STATUS("NO MATCH CODE");
+		return FALSE;
+	}
+	if (!netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, netplay_spec.host, sizeof(netplay_spec.host), &port)){
+		NETPLAY_STATUS("INVALID LOBBY SERVER");
+		return FALSE;
+	}
+	if (!netplay_resolve_peer(netplay_spec.host, port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &netplay_spec.addr, &netplay_spec.addr_len)){
+		NETPLAY_STATUS("UNABLE TO RESOLVE LOBBY %s", netplay_spec.host);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)&netplay_spec.addr)->sa_family;
+	netplay_spec.sock = socket(family, SOCK_DGRAM, 0);
+	if ((netplay_spec.sock == INVALID_SOCKET) || !netplay_prepare_socket_common(netplay_spec.sock) || !netplay_bind_local_udp(netplay_spec.sock, family, 0U, netplay_cfg.network_interface)){
+		netplay_spectate_end();
+		NETPLAY_STATUS("UNABLE TO OPEN UDP SOCKET");
+		return FALSE;
+	}
+	netplay_spec.live = TRUE;
+	netplay_spec.rx_ms = netplay_now_ms();
+	netplay_spec.ask_ms = netplay_spec.rx_ms - NETPLAY_SPEC_TIMEOUT_MS; /* ask now */
+	return TRUE;
+#endif
+}
+
+int netplay_spectate_poll(uint8 *out, auint out_size, auint *out_len, boole *live, char *status, auint status_size)
+{
+	if (out_len != NULL) *out_len = 0U;
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	(void)out; (void)out_size;
+	if (live != NULL) *live = FALSE;
+	NETPLAY_STATUS("WATCHING MATCHES NEEDS THE DESKTOP CUEX");
+	return -1;
+#else
+	int ret = 1;
+	auint len = 0U;
+	uint32 now;
+	if (live != NULL) *live = netplay_spec.live;
+	if (netplay_spec.sock == INVALID_SOCKET){
+		NETPLAY_STATUS("NOT WATCHING A MATCH");
+		return -1;
+	}
+	for (;;){
+		uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_spectate_data_t) + 64U];
+		fd_set rfds;
+		struct timeval tv;
+		uzrl_header_t hdr;
+		int got;
+		uint16 plen;
+		uint8 const *p;
+		FD_ZERO(&rfds);
+		FD_SET(netplay_spec.sock, &rfds);
+		tv.tv_sec = 0;
+		tv.tv_usec = 0;
+		if (select((int)(netplay_spec.sock + 1), &rfds, NULL, NULL, &tv) <= 0){ break; }
+		got = (int)recvfrom(netplay_spec.sock, (char*)buf, (int)sizeof(buf), 0, NULL, NULL);
+		if (got < (int)sizeof(hdr)){ if (got < 0){ break; } continue; }
+		memcpy(&hdr, buf, sizeof(hdr));
+		plen = ntohs(hdr.payload_len_be);
+		if ((ntohl(hdr.magic_be) != UZRL_MAGIC_U32) || (hdr.header_len != sizeof(hdr)) || ((auint)got < (auint)(sizeof(hdr) + plen))){ continue; }
+		p = buf + sizeof(hdr);
+		if (hdr.type == UZRLT_ERROR){
+			uint16 code = 0U;
+			if (plen >= 2U){ memcpy(&code, p, 2U); code = ntohs(code); }
+			if (code == UZRL_ERR_NO_STREAM) NETPLAY_STATUS("THIS MATCH CAN'T BE WATCHED");
+			else if (code == UZRL_ERR_ROOM_NOT_FOUND) NETPLAY_STATUS(netplay_spec.got_any ? "THE MATCH HAS ENDED" : "THE MATCH %s HAS ENDED OR NEVER WAS", netplay_spec.code);
+			else NETPLAY_STATUS("THE LOBBY SERVER %s CAN'T SHOW MATCHES", netplay_spec.host);
+			return -1;
+		}
+		if ((hdr.type == UZRLT_SPECTATE_DATA) && (plen >= offsetof(uzrl_spectate_data_t, data))){
+			uzrl_spectate_data_t d;
+			uint32 id, off, n = (uint32)(plen - offsetof(uzrl_spectate_data_t, data));
+			if (n > UZRL_STREAM_CHUNK){ n = UZRL_STREAM_CHUNK; }
+			memcpy(&d, p, offsetof(uzrl_spectate_data_t, data) + n);
+			id = ntohl(d.stream_id_be);
+			off = ntohl(d.offset_be);
+			netplay_spec.rx_ms = netplay_now_ms();
+			if (id != netplay_spec.id){
+				if (off != 0U){ continue; }   /* Wait for the start */
+				if (netplay_spec.id != 0U){
+					/* A new match in the room: start over. */
+					ret = 2;
+					len = 0U;
+					netplay_spec.asked = 0U;
+				}
+				netplay_spec.id = id;
+				netplay_spec.have = 0U;
+			}
+			netplay_spec.length = ntohl(d.length_be);
+			netplay_spec.live = ((d.flags & UZRL_SPECTATE_FLAG_LIVE) != 0U) ? TRUE : FALSE;
+			if ((off == netplay_spec.have) && (n != 0U) && ((len + n) <= out_size) && (out != NULL)){
+				memcpy(out + len, d.data, n);
+				len += n;
+				netplay_spec.have += n;
+				netplay_spec.got_any = TRUE;
+			}
+		}
+	}
+	now = netplay_now_ms();
+	if (netplay_ms_delta(now, netplay_spec.rx_ms) >= NETPLAY_SPEC_TIMEOUT_MS){
+		NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", netplay_spec.host);
+		return -1;
+	}
+	if (netplay_spec.asked < netplay_spec.have){ netplay_spec.asked = netplay_spec.have; }
+	if (netplay_ms_delta(now, netplay_spec.ask_ms) >= NETPLAY_SPEC_RETRY_MS){ netplay_spec.asked = netplay_spec.have; }
+	if (netplay_spec.have >= netplay_spec.length){
+		if (netplay_ms_delta(now, netplay_spec.ask_ms) >= NETPLAY_SPEC_IDLE_MS){
+			netplay_spec_ask(netplay_spec.have);
+			netplay_spec.ask_ms = now;
+		}
+	}else{
+		while ((netplay_spec.asked < netplay_spec.length) && (netplay_spec.asked < (netplay_spec.have + (NETPLAY_SPEC_AHEAD * UZRL_STREAM_CHUNK)))){
+			netplay_spec_ask(netplay_spec.asked);
+			netplay_spec.asked += UZRL_STREAM_CHUNK;
+			netplay_spec.ask_ms = now;
+		}
+	}
+	if (out_len != NULL) *out_len = len;
+	if (live != NULL) *live = (netplay_spec.live || (netplay_spec.have < netplay_spec.length)) ? TRUE : FALSE;
+	return ret;
+#endif
+}
+
 static boole netplay_open_relay_host_ex(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title, boole lobby_match);
 
 boole netplay_open_relay_host(char const *relay_host, auint relay_port, auint local_port, char const *room_code, boole public_room, char const *game_title)
@@ -5203,6 +5583,8 @@ boole netplay_open_relay_join(char const *relay_host, auint relay_port, char con
 
 void netplay_disconnect(void)
 {
+	/* What spectators don't have yet, while the lobby server can still be reached. */
+	netplay_stream_pump(netplay_now_ms(), TRUE);
 	if ((netplay_state.last_notice[0] == 0) && netplay_state.enabled){
 		strncpy(netplay_state.last_notice, "disconnected", sizeof(netplay_state.last_notice) - 1U);
 		netplay_state.last_notice[sizeof(netplay_state.last_notice) - 1U] = 0;
@@ -5286,6 +5668,7 @@ void netplay_poll(void)
 			(void)netplay_send_relay_heartbeat();
 			netplay_state.relay_last_heartbeat_ms = now;
 		}
+		netplay_stream_pump(now, FALSE);
 		if (netplay_state.relay_direct_candidate && (!netplay_state.relay_direct_established) && (netplay_state.peer_addr_len != 0U)){
 			if ((netplay_state.relay_last_punch_send_ms == 0U) || (netplay_ms_delta(now, netplay_state.relay_last_punch_send_ms) >= NETPLAY_RELAY_PUNCH_RETRY_MS)){
 				(void)netplay_send_direct_probe();

@@ -207,6 +207,34 @@ stops the replay, and it pauses at the end. Scripts use
 `MATCH_REPLAY PLAY <path>|STOP|STATUS|SAVE [0|1]` (see [api/commands.md](api/commands.md)).
 The file format is in [match-replay-format.md](match-replay-format.md).
 
+## Watching matches live
+
+Public lobby matches can be watched while they are played. **Browse Games**
+lists them under the matches waiting for a player, marked **BEING PLAYED**, with
+a **WATCH** button; the lobby chat's line for the match gets one too once it
+has started. Watching works like a replay that grows: the host's emulator sends
+its replay records to the lobby server as the match goes on, and yours plays
+them about two seconds behind the players. Start watching late and it runs fast
+(without sound) until it has caught up. When the players leave, it plays to the
+end of what they played and says "THE MATCH ENDED (m:ss)". If the host starts
+another match in the same room, watching moves on to it.
+
+Hosts let others watch their public matches unless they clear **OTHERS MAY
+WATCH MY PUBLIC MATCHES** in **Play Online** (`AllowSpectators=0` in
+config.cfg); the line beside it says how many are watching. Private (code-only)
+rooms are never streamed. The host sends a few hundred bytes a second, once,
+to the lobby server, however many watch. Spectators need the game, a CUEX that
+can play netplay with the host's, and the desktop CUEX: the browser emulator
+can't watch yet. The lobby server keeps a match for a minute after its host
+leaves, so those who are behind can see the end.
+
+Scripts use `MATCH_REPLAY WATCH <room code>`, `MATCH_REPLAY STOP`,
+`MATCH_REPLAY STATUS` (with `spectate`: `connecting`, `waiting`,
+`catching_up` or `watching`), `MATCH_REPLAY SPECTATORS [0|1]`, and
+`NETPLAY_LOBBY LIST WATCH` for the matches that can be watched. Lobby servers
+need the spectating protocol (uzenet-main PROTOCOL.md, "Spectating"); on older
+ones there is nothing to watch, and matches play as before.
+
 ## Main ways to connect
 
 ### 1. Relay room

@@ -185,6 +185,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->sd_allow_new_files = FALSE;
 	cfg->check_for_updates = TRUE;
 	cfg->save_match_replays = TRUE;
+	cfg->allow_spectators = TRUE;
 	cfg->sd_subfolders = TRUE;
 	/* NORMAL is exactly the original cu_spisd.c hardcoded timing model. */
 	cfg->sd_timing_preset = 4U; /* .UZE HINT; absent/unknown hints resolve to NORMAL. */
@@ -390,6 +391,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "CheckForUpdates=%u\n", cfg->check_for_updates ? 1U : 0U);
 	fprintf(f, "# SaveMatchReplays: save each netplay match to the replays folder, to watch again\n");
 	fprintf(f, "SaveMatchReplays=%u\n", cfg->save_match_replays ? 1U : 0U);
+	fprintf(f, "AllowSpectators=%u\n", cfg->allow_spectators ? 1U : 0U);
 	fprintf(f, "# SdSubfolders: 0 leaves subfolders off the SD card, so huge folder trees load faster (ignored with SdAllowNewFiles=1)\n");
 	fprintf(f, "SdSubfolders=%u\n", cfg->sd_subfolders ? 1U : 0U);
 	fprintf(f, "# SD timing model: 0=custom, 1=slow, 2=normal (original CUzeBox constants), 3=fast\n");
@@ -662,6 +664,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->check_for_updates = appcfg_parse_bool(val, cfg->check_for_updates);
 		}else if (strcmp(key, "SaveMatchReplays") == 0){
 			cfg->save_match_replays = appcfg_parse_bool(val, cfg->save_match_replays);
+		}else if (strcmp(key, "AllowSpectators") == 0){
+			cfg->allow_spectators = appcfg_parse_bool(val, cfg->allow_spectators);
 		}else if (strcmp(key, "SdTimingPreset") == 0){
 			cfg->sd_timing_preset = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "SdInitMs") == 0){

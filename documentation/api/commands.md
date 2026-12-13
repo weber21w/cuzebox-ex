@@ -611,6 +611,20 @@ line the GUI shows, such as `REPLAY FINISHED (1:30)` or
 `REPLAY DIFFERS FROM THE MATCH AT 0:12`. `SAVE` turns saving each match to
 `replays/` on or off.
 
+### `MATCH_REPLAY WATCH <code>|SPECTATORS [0|1]`
+
+`WATCH` watches the public lobby match with that room code live (see
+[../netplay.md](../netplay.md), "Watching matches live"); `STOP` stops. While
+watching, `STATUS` also gives `spectate` (`connecting`, `waiting`,
+`catching_up` or `watching`; `none` otherwise) and `room`, and `status` ends
+with `THE MATCH ENDED (m:ss)`. `SPECTATORS` sets whether others may watch the
+public matches hosted here (`AllowSpectators`); `STATUS` gives it as
+`allow_spectators`, and `spectators`, how many watch the match being hosted.
+
+```text
+{"ok":1,"playing":1,"frame":2400,"frames":2512,"save":1,"spectate":"watching","room":"HZ7JSC","allow_spectators":1,"spectators":0,"status":"WATCHING HOSTA VS GUESTB LIVE"}
+```
+
 ## Netplay
 
 ### `NETPLAY_STATUS`
@@ -630,13 +644,14 @@ players are matched by (see [../netplay.md](../netplay.md)).
 {"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.12.1","netplay_version":"v2026.12.12.1+CDE0CED6"}
 ```
 
-### `NETPLAY_LOBBY LIST [ALL]`
+### `NETPLAY_LOBBY LIST [ALL|WATCH]`
 
 Lists matches waiting for a player on a compatible version, of the loaded ROM
-unless `ALL` is given. Waits up to 1.5 seconds for the lobby.
+unless `ALL` is given. `WATCH` lists instead the matches being played that can
+be watched, of any game. Waits up to 1.5 seconds for the lobby.
 
 ```text
-{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.12.1+CDE0CED6","note":"best of 3","rom_crc":"69B24B1D","age_s":4}]}
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.12.1+CDE0CED6","note":"best of 3","rom_crc":"69B24B1D","age_s":4,"in_progress":0,"watchable":0}]}
 ```
 
 ### `NETPLAY_LOBBY NOTE [TEXT]`
