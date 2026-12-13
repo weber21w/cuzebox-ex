@@ -27,7 +27,7 @@ if [ -n "$controlfolder" ]; then
     export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-${SDL_GAMECONTROLLERCONFIG:-}}"
 fi
 
-# SDL handles controllers itself; no missing joy.gptk or compat binary is needed.
+# SDL handles controllers itself; no joy.gptk or compat binary is needed (gptokeyb is optional, below).
 # Keep config.cfg beside the binary, as in the standalone launcher.
 export SDL_GAMECONTROLLERCONFIG_FILE="${SDL_GAMECONTROLLERCONFIG_FILE:-$APP_DIR/gamecontrollerdb.txt}"
 export LD_LIBRARY_PATH="$APP_DIR/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -35,6 +35,18 @@ cd "$APP_DIR" || exit 1
 if [ -n "$controlfolder" ]; then
     # Run cleanup even when the emulator returns an error.
     trap 'status=$?; trap - EXIT; pm_finish; exit "$status"' EXIT
+    # Optional, from Dan MacDonald's launcher (PR #10): gptokeyb turns pad
+    # input into keys and mouse, which some ROCKNIX setups need for the analog
+    # stick in the GUI. Off by default, because SDL already reads the pad and
+    # both together send every press twice. Turn it on by putting a joy.gptk
+    # mapping in CUzeboxEX/, or with CUZEBOX_GPTOKEYB=1 (gptokeyb's defaults).
+    if [ -n "${GPTOKEYB:-}" ] && { [ -f "$APP_DIR/joy.gptk" ] || [ "${CUZEBOX_GPTOKEYB:-0}" = 1 ]; }; then
+        if [ -f "$APP_DIR/joy.gptk" ]; then
+            $GPTOKEYB "cuzebox" -c "$APP_DIR/joy.gptk" &
+        else
+            $GPTOKEYB "cuzebox" &
+        fi
+    fi
     pm_platform_helper "$BIN"
     "$BIN" "$@"
     exit $?

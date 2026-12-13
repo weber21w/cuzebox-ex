@@ -93,6 +93,10 @@ Install through PortMaster's `ports/autoinstall` folder. See the repository's
 
 The launcher discovers PortMaster, loads its controller configuration, and calls
 its platform setup and cleanup hooks. Without PortMaster it launches directly.
-Native SDL controller support does not require a GPTOKEYB mapping. The package
+Native SDL controller support does not require a GPTOKEYB mapping. Under
+PortMaster, gptokeyb (from Dan MacDonald's launcher) can still be turned on:
+put a `joy.gptk` mapping in `CUzeboxEX/`, or set `CUZEBOX_GPTOKEYB=1` to use
+gptokeyb's defaults. It is off by default because SDL and gptokeyb together
+deliver each press twice. The package
 contains only the normal `cuzebox` binary; older libc systems need a compatible
 build rather than an automatic switch to a nonexistent `.compat` executable.

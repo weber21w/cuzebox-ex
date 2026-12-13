@@ -62,7 +62,10 @@ On ROCKNIX:
 The contributor reported that the analog stick moved the GUI cursor under
 ROCKNIX, but not under dArkOS, with their launcher, which ran PortMaster's
 gptokeyb with its own mapping. This package's launcher uses SDL controller
-input instead and has not been checked for that on a device. ROMs can be
+input instead and has not been checked for that on a device. To use gptokeyb
+as he did, put a `joy.gptk` mapping in `CUzeboxEX/` or set
+`CUZEBOX_GPTOKEYB=1` (gptokeyb's defaults); it is off otherwise because SDL
+and gptokeyb together send each press twice. ROMs can be
 placed beside the binary or passed as a launcher argument.
 
 For packaging regression checks on Linux/WSL, run
