@@ -13,6 +13,8 @@ newest published release (drafts and pre-releases are skipped by GitHub):
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-windows-x86_64.zip
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-x86_64.AppImage
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-x86_64.tar.gz
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-aarch64.AppImage
+- https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-aarch64.tar.gz
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-arm64-unsigned.zip
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-x86_64-unsigned.zip
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-rg40xx-stock.zip
@@ -143,6 +145,8 @@ Linux uses linuxdeploy for shared-library closure and appimagetool with a pinned
 runtime. Bundling does not remove the glibc/kernel/graphics-driver compatibility
 baseline. The tar.gz fallback contains `CUEX/AppRun`; it requires no FUSE.
 The AppImage can also use `APPIMAGE_EXTRACT_AND_RUN=1` on hosts without FUSE.
+The release builds both `--arch x86_64` (ubuntu-22.04) and `--arch aarch64`
+(GitHub's ubuntu-22.04-arm runner), each natively with its own pinned tools.
 
 On Windows, build with MinGW64 and pass `--platform windows`, the `.exe` paths,
 and `--dependency-dir C:/path/to/mingw64/bin`. The packager follows PE imports,
