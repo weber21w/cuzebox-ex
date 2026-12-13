@@ -79,8 +79,13 @@ def provenance(resources,args):
             'source_tree_sha256':tree,'source_files':manifest,'input_binary_sha256':digest(args.binary),
             'input_ffmpeg_sha256':digest(args.ffmpeg),'input_hash_scope':'Build inputs before dependency relocation or signing; SHA256SUMS verifies final downloads.',
             'ffmpeg_version':output([args.ffmpeg,'-version']).splitlines()[0],
-            'macos_signing':'ad-hoc, not Developer ID/notarized' if args.platform=='macos' else None}
+            'macos_signing':macos_signing_note() if args.platform=='macos' else None}
     (resources/'BUILDINFO.json').write_text(json.dumps(record,indent=2)+'\n')
+
+def macos_signing_note():
+    identity,notary=macos_signing()
+    if not identity:return 'ad-hoc, not Developer ID/notarized'
+    return 'Developer ID, hardened runtime'+(', notarized and stapled' if notary else ', not notarized')
 
 def resources(dest):
     dest.mkdir(parents=True,exist_ok=True)
@@ -258,16 +263,44 @@ def macos_package(stage,args):
           'CFBundleVersion':'1','CFBundleIconFile':'cuex.icns','LSMinimumSystemVersion':'15.0',
           'NSHighResolutionCapable':True}
     with (contents/'Info.plist').open('wb') as f:plistlib.dump(info,f)
+    identity,notary=macos_signing()
     provenance(res,args)
-    # Ad-hoc signing makes native Apple Silicon test packages runnable. This
-    # is deliberately not described as Developer ID signing or notarization.
+    # Without a Developer ID (the default) ad-hoc signing makes native Apple
+    # Silicon test packages runnable; they are named -unsigned. With one, the
+    # hardened runtime and a secure timestamp are what notarization requires.
     # Signing the main executable can make codesign inspect the whole bundle.
     # Sign its helper executables first, including unsigned Intel FFmpeg builds.
-    for p in copied+executables[1:]+executables[:1]:run(['codesign','--force','--sign','-',p])
-    run(['codesign','--force','--sign','-',app]);run(['codesign','--verify','--deep','--strict',app])
-    archive=args.out/f'CUEX-{args.version}-macos-{args.arch}-unsigned.zip'
+    sign=['codesign','--force','--sign',identity] if identity else ['codesign','--force','--sign','-']
+    if identity:sign+=['--options','runtime','--timestamp']
+    for p in copied+executables[1:]+executables[:1]:run([*sign,p])
+    run([*sign,app]);run(['codesign','--verify','--deep','--strict',app])
+    notarized=False
+    if identity and notary:
+        # Apple checks the upload; the ticket is stapled so Gatekeeper accepts
+        # the app offline. The final ZIP is made after stapling.
+        upload=stage/'notarize.zip'
+        run(['ditto','-c','-k','--keepParent',app,upload])
+        result=json.loads(output(['xcrun','notarytool','submit',upload,*notary,'--wait','--output-format','json']))
+        print('Notarization:',result.get('status'),result.get('id'),flush=True)
+        if result.get('status')!='Accepted':raise RuntimeError(f'Notarization not accepted: {result}')
+        run(['xcrun','stapler','staple',app]);run(['xcrun','stapler','validate',app])
+        run(['spctl','--assess','--type','execute','--verbose',app])
+        notarized=True
+    archive=args.out/f'CUEX-{args.version}-macos-{args.arch}{"" if notarized else "-unsigned"}.zip'
     write_zip(archive,app,app.name)
     return [archive]
+
+def macos_signing():
+    """Developer ID signing and notarization, when the build supplies them.
+    CUEX_MACOS_SIGN_IDENTITY: a keychain identity ("Developer ID Application:
+    Name (TEAMID)"). CUEX_NOTARY_KEY (an App Store Connect API .p8 file),
+    CUEX_NOTARY_KEY_ID and CUEX_NOTARY_ISSUER: notarytool's API key. Returns
+    (identity or '', notarytool credential arguments or None)."""
+    identity=os.environ.get('CUEX_MACOS_SIGN_IDENTITY','').strip()
+    key,key_id,issuer=(os.environ.get(n,'').strip() for n in ('CUEX_NOTARY_KEY','CUEX_NOTARY_KEY_ID','CUEX_NOTARY_ISSUER'))
+    notary=['--key',key,'--key-id',key_id,'--issuer',issuer] if (key and key_id and issuer) else None
+    if notary and not Path(key).is_file():raise RuntimeError('CUEX_NOTARY_KEY is not a file')
+    return identity,notary
 
 def write_zip(archive,folder,prefix):
     with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
