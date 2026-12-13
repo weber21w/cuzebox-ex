@@ -10,6 +10,13 @@ update-check-test: $(OBD)/update_check_test.exe
 $(OBD)/update_check_test.exe: tests/update_check/update_check_test.c update_check.c update_check.h | $(OBD)
 	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
 
+.PHONY: update-install-test
+update-install-test: $(OBD)/update_install_test.exe
+	$(OBD)/update_install_test.exe
+
+$(OBD)/update_install_test.exe: tests/update_check/update_install_test.c update_install.c update_install.h | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
+
 .PHONY: interrupt-test
 interrupt-test: $(OBD)/interrupt_regression.exe
 	mkdir -p $(OBD)/interrupt-run

@@ -96,6 +96,19 @@ boole remote_latest_release(char* tag, auint tag_size)
 	return FALSE;
 }
 
+boole remote_download_https(char const* url, char const* path)
+{
+	(void)url; (void)path;
+	return FALSE;
+}
+
+boole remote_sha256_file(char const* path, char hash[65])
+{
+	(void)path;
+	if (hash != NULL){ hash[0] = 0; }
+	return FALSE;
+}
+
 void remote_roms_init(void)
 {
 	memset(&remote_state, 0, sizeof(remote_state));
@@ -1108,6 +1121,21 @@ boole remote_latest_release(char* tag, auint tag_size)
 	ok = remote_release_tag_from_json(mem.data, tag, tag_size);
 	remote_mem_free(&mem);
 	return ok;
+}
+
+boole remote_sha256_file(char const* path, char hash[65])
+{
+	if (hash != NULL){ hash[0] = 0; }
+	return ((path != NULL) && (hash != NULL)) ? remote_file_sha256(path, hash, NULL) : FALSE;
+}
+
+boole remote_download_https(char const* url, char const* path)
+{
+	if ((url == NULL) || (path == NULL)){ return FALSE; }
+	remove(path);
+	if (remote_http_download_ex(url, path, TRUE)){ return TRUE; }
+	remove(path);
+	return FALSE;
 }
 
 int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size)

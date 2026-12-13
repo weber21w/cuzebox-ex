@@ -68,5 +68,11 @@ boole		remote_library_download(char const* base_url, remote_library_rom_t const*
 #define REMOTE_RELEASES_API	"https://api.github.com/repos/weber21w/cuzebox-ex/releases/latest"
 #define REMOTE_RELEASES_PAGE	"https://github.com/weber21w/cuzebox-ex/releases/latest"
 boole		remote_latest_release(char* tag, auint tag_size);
+/* A release file: downloads url (https only, redirects included) to path.
+** FALSE without downloads. No GUI calls. */
+#define REMOTE_RELEASES_DOWNLOAD	"https://github.com/weber21w/cuzebox-ex/releases/download"
+boole		remote_download_https(char const* url, char const* path);
+/* The SHA-256 of a file as 64 lower-case hex digits; FALSE if unreadable or in a build without downloads. */
+boole		remote_sha256_file(char const* path, char hash[65]);
 
 #endif
