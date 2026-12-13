@@ -196,6 +196,8 @@ jobs:
           MACOS: ${{ needs.macos.result }}
         run: |
           python3 tools/collect_release_artifacts.py downloads release-assets
+          # Version-less copies, for releases/latest/download/CUEX-<platform> links.
+          python3 tools/latest_release_names.py release-assets "$TAG"
           notes=packaging/release/RELEASE-NOTES.md
           if [ "$MACOS" != success ]; then
             cp "$notes" "$RUNNER_TEMP/notes.md"; notes=$RUNNER_TEMP/notes.md
