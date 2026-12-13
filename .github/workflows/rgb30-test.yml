@@ -1,0 +1,41 @@
+name: RGB30 PortMaster test build
+# Builds cuzebox-rgb30-portmaster.zip on a 64-bit ARM runner, for testing on
+# a device with documentation/handheld-device-checklist.md. Not a release.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packaging/portmaster/**'
+      - 'tools/build_rgb30.sh'
+      - 'tools/test_portmaster_package.py'
+      - '.github/workflows/rgb30-test.yml'
+permissions:
+  contents: read
+jobs:
+  rgb30:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential libsdl2-dev libasound2-dev pkg-config zip
+      - name: Launcher and package regression
+        run: python3 tools/test_portmaster_package.py
+      - name: Build the PortMaster package
+        run: |
+          set -euo pipefail
+          make -j4 rgb30-package
+          unzip -l cuzebox-rgb30-portmaster.zip
+          unzip -o -q cuzebox-rgb30-portmaster.zip -d _obj_/rgb30-check
+          file _obj_/rgb30-check/CUzeboxEX/cuzebox
+          # The newest glibc symbol it needs: the device's glibc must be at least this.
+          need=$(readelf -V _obj_/rgb30-check/CUzeboxEX/cuzebox | grep -o 'GLIBC_[0-9.]*' | sed s/GLIBC_// | sort -Vu | tail -n 1)
+          echo "needs glibc $need" | tee _obj_/rgb30-check/GLIBC.txt
+          echo "### RGB30 test build: needs glibc $need" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuzebox-rgb30-portmaster-test
+          path: |
+            cuzebox-rgb30-portmaster.zip
+            documentation/handheld-device-checklist.md
+            _obj_/rgb30-check/GLIBC.txt
+          if-no-files-found: error
