@@ -11,6 +11,18 @@
     "url": "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64",
     "sha256": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
   },
+  "linuxdeploy-aarch64": {
+    "url": "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-aarch64.AppImage",
+    "sha256": "620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff"
+  },
+  "appimagetool-aarch64": {
+    "url": "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage",
+    "sha256": "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+  },
+  "runtime-aarch64": {
+    "url": "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64",
+    "sha256": "9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900"
+  },
   "x264-source": {
     "revision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
     "url": "https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz",

@@ -139,9 +139,12 @@ def windows_dependencies(executables,dest,search,objdump):
         if licenses.is_dir():
             shutil.copytree(licenses,dest/'licenses'/'mingw-sdk',dirs_exist_ok=True)
 
-def appimage_tool(name,cache,args):
-    binary=fetch(name,cache)
-    env=dict(os.environ,APPIMAGE_EXTRACT_AND_RUN='1',ARCH='x86_64')
+# Linux architectures the pinned AppImage toolchain covers: ELF e_machine of the executables.
+LINUX_ARCHES={'x86_64':62,'aarch64':183}
+
+def appimage_tool(name,cache,args,arch='x86_64'):
+    binary=fetch(f'{name}-{arch}',cache)
+    env=dict(os.environ,APPIMAGE_EXTRACT_AND_RUN='1',ARCH=arch)
     run([binary,*args],env=env)
 
 def linux_package(stage,args):
@@ -163,7 +166,7 @@ exec "$HERE/usr/bin/cuzebox" --resource-dir "$HERE/usr/share/cuex" "$@"
     (app/'AppRun').write_text(launcher);(app/'AppRun').chmod(0o755)
     params=['--appdir',app,'--executable',bindir/'cuzebox','--executable',bindir/'ffmpeg','--desktop-file',desktop,'--icon-file',icon]
     if args.ffprobe:params+=['--executable',bindir/'ffprobe']
-    appimage_tool('linuxdeploy-x86_64',args.cache,params)
+    appimage_tool('linuxdeploy',args.cache,params,args.arch)
     # Keep our launcher: linuxdeploy may create an AppRun link only when absent.
     provenance(res,args)
     libraries=set()
@@ -179,8 +182,8 @@ exec "$HERE/usr/bin/cuzebox" --resource-dir "$HERE/usr/share/cuex" "$@"
     archive=args.out/(base+'.tar.gz')
     with tarfile.open(archive,'w:gz') as tar:tar.add(app,arcname='CUEX')
     image=args.out/(base+'.AppImage')
-    runtime=fetch('runtime-x86_64',args.cache)
-    appimage_tool('appimagetool-x86_64',args.cache,['--runtime-file',runtime,'--mksquashfs-opt=-processors','--mksquashfs-opt=2',app,image])
+    runtime=fetch(f'runtime-{args.arch}',args.cache)
+    appimage_tool('appimagetool',args.cache,['--runtime-file',runtime,'--mksquashfs-opt=-processors','--mksquashfs-opt=2',app,image],args.arch)
     return [archive,image]
 
 def macho_deps(path):
@@ -288,15 +291,15 @@ def build(args):
         setattr(args,name,Path(getattr(args,name)).resolve())
         if not getattr(args,name).is_file():raise RuntimeError(f'Missing {name}: {getattr(args,name)}')
     if args.ffprobe:args.ffprobe=Path(args.ffprobe).resolve()
+    if args.platform=='linux' and args.arch not in LINUX_ARCHES:raise RuntimeError(f'The pinned AppImage toolchain supports {", ".join(LINUX_ARCHES)} only')
     for p in (args.binary,args.ffmpeg):
         with p.open('rb') as f:header=f.read(64)
-        if args.platform=='linux' and (header[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',header,18)[0]!=62):raise RuntimeError(f'Expected a Linux x86_64 ELF executable: {p}')
+        if args.platform=='linux' and (header[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',header,18)[0]!=LINUX_ARCHES[args.arch]):raise RuntimeError(f'Expected a Linux {args.arch} ELF executable: {p}')
         if args.platform=='windows':
             if header[:2]!=b'MZ':raise RuntimeError(f'Expected a Windows PE executable: {p}')
             with p.open('rb') as f:f.seek(struct.unpack_from('<I',header,60)[0]);signature=f.read(6)
             if signature!=b'PE\0\0\x64\x86':raise RuntimeError(f'Expected a Windows x86_64 executable: {p}')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}',args.version):raise RuntimeError('Invalid release version')
-    if args.platform=='linux' and args.arch!='x86_64':raise RuntimeError('The pinned AppImage toolchain currently supports x86_64 only')
     args.out=Path(args.out).resolve();args.out.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='cuex-stage-',dir=args.out))
     try:

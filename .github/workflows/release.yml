@@ -14,8 +14,18 @@ env:
   # The builds' version name; netplay only joins players whose names match.
   VER_NAME: ${{ inputs.version || github.ref_name }}
 jobs:
+  # Desktop Linux on x86-64 PCs and on 64-bit ARM (Raspberry Pi 4/5 with a
+  # 64-bit OS, ARM laptops). Ubuntu 22.04 keeps the glibc floor at 2.35.
   linux:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
@@ -36,11 +46,11 @@ jobs:
         env:
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          python3 tools/release_package.py build --platform linux --version "$VERSION" --binary _obj_/release/cuzebox --ffmpeg _obj_/ffmpeg/prefix/bin/ffmpeg --ffprobe _obj_/ffmpeg/prefix/bin/ffprobe
+          python3 tools/release_package.py build --platform linux --arch ${{ matrix.arch }} --version "$VERSION" --binary _obj_/release/cuzebox --ffmpeg _obj_/ffmpeg/prefix/bin/ffmpeg --ffprobe _obj_/ffmpeg/prefix/bin/ffprobe
           python3 tools/test_release_package.py --linux dist/*.AppImage
       - uses: actions/upload-artifact@v4
         with:
-          name: cuex-linux-x86_64
+          name: cuex-linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
   windows:
