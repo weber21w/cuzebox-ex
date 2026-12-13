@@ -3,6 +3,13 @@ include Makefile
 
 PREF_TEST_OBJECTS = $(filter-out $(OBD)/main.o $(OBD)/winicon.o,$(OBJECTS))
 
+.PHONY: update-check-test
+update-check-test: $(OBD)/update_check_test.exe
+	$(OBD)/update_check_test.exe
+
+$(OBD)/update_check_test.exe: tests/update_check/update_check_test.c update_check.c update_check.h | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
+
 .PHONY: interrupt-test
 interrupt-test: $(OBD)/interrupt_regression.exe
 	mkdir -p $(OBD)/interrupt-run

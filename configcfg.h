@@ -89,6 +89,7 @@ typedef struct{
 	auint filter_crt_mode;
 	auint spiram_pages_mode;
 	boole sd_allow_new_files;
+	boole check_for_updates;	/* ask GitHub once per run whether a newer release is out */
 	boole sd_subfolders;
 	auint sd_timing_preset;
 	auint sd_init_ms;

@@ -32,6 +32,7 @@
 #ifdef ENABLE_NETPLAY
 #include "../netplay.h"
 #include "../netplay_quick.h"
+#include "../update_check.h"
 #include "../rollback.h"
 #endif
 
@@ -4661,6 +4662,14 @@ static void mui_build_online_games_window(mu_Context* ctx)
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(line, sizeof(line), "LOBBY %s - PLAYERS ON CUEX %s", mui_np_lobby(), VER_NAME);
 		mu_label(ctx, line);
+		if (update_check_newer()[0] != 0){
+			/* Most players move to the newest release, and other versions do not see each other's matches. */
+			snprintf(line, sizeof(line), "CUEX %s IS OUT: MOST PLAYERS MAY BE ON IT", update_check_newer());
+			mu_label(ctx, line);
+			if (mu_button(ctx, "GET THE NEW VERSION")){
+				mainui_open_url(REMOTE_RELEASES_PAGE);
+			}
+		}
 		if (mui_quick_status_shown()){
 			mui_quick_status_line(ctx);   /* in place of the list's status */
 		}else if (mui_online_room_status[0] != 0){
@@ -5497,6 +5506,13 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "PAUSE WHILE GUI OPEN", &state)){
 				mainui_set_gui_pause_while_open(state ? TRUE : FALSE);
 			}
+#ifndef TARGET_EMSCRIPTEN
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			state = mainui_get_check_for_updates() ? 1 : 0;
+			if (mu_checkbox(ctx, "CHECK FOR UPDATES AT START", &state)){
+				mainui_set_check_for_updates(state ? TRUE : FALSE);
+			}
+#endif
 #ifdef ENABLE_GUI_VKEYBOARD
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_gui_virtual_keyboard() ? 1 : 0;

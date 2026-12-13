@@ -264,6 +264,8 @@ void mainui_set_filter_scale_mode(auint mode);
 void mainui_set_filter_crt_mode(auint mode);
 void mainui_set_spiram_pages_mode(auint mode);
 void mainui_set_sd_allow_new_files(boole enable);
+boole mainui_get_check_for_updates(void);
+void mainui_set_check_for_updates(boole enable);
 void mainui_set_sd_subfolders(boole enable);
 void mainui_set_sd_timing_preset(auint preset);
 void mainui_set_sd_timing_custom(cu_spisd_model_t const* model);
@@ -300,6 +302,7 @@ boole mainui_load_rom_file(char const* path);
 
 void mainui_system_message(char const* fmt, ...);
 boole mainui_open_web_tool(char const* section);
+boole mainui_open_url(char const* url);
 
 boole mainui_add_cheat_entry(auint* out_idx);
 boole mainui_set_cheat_entry(auint idx, cheat_entry_t const* in);

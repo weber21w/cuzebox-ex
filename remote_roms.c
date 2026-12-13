@@ -1,6 +1,7 @@
 #include "remote_roms.h"
 
 #include "mainui.h"
+#include "update_check.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +89,12 @@ boole remote_library_url_ok(char const* base_url)
 }
 
 #if !defined(ENABLE_REMOTE_ROMS)
+
+boole remote_latest_release(char* tag, auint tag_size)
+{
+	if ((tag != NULL) && (tag_size != 0U)){ tag[0] = 0; }
+	return FALSE;
+}
 
 void remote_roms_init(void)
 {
@@ -1084,6 +1091,23 @@ static boole remote_library_field(char const* p, char const* end, char const* ke
 		out[n] = 0;
 		return (n != 0U) ? TRUE : FALSE;
 	}
+}
+
+boole remote_latest_release(char* tag, auint tag_size)
+{
+	remote_mem_t mem;
+	boole ok;
+	if ((tag != NULL) && (tag_size != 0U)){ tag[0] = 0; }
+	mem.data = NULL;
+	mem.size = 0U;
+	mem.cap = 0U;
+	if (!remote_http_get_ex(&mem, REMOTE_RELEASES_API, TRUE) || (mem.data == NULL)){
+		remote_mem_free(&mem);
+		return FALSE;
+	}
+	ok = remote_release_tag_from_json(mem.data, tag, tag_size);
+	remote_mem_free(&mem);
+	return ok;
 }
 
 int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size)

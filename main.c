@@ -79,6 +79,7 @@
 #include "screenshot_options.h"
 #include "netplay.h"
 #include "netplay_quick.h"
+#include "update_check.h"
 #include "netplay_host.h"
 #include "eepdump.h"
 #include "romdump.h"
@@ -3723,6 +3724,20 @@ void mainui_set_spiram_pages_mode(auint mode)
 	}
 }
 
+boole mainui_get_check_for_updates(void)
+{
+	return main_cfg.check_for_updates;
+}
+
+/* Takes effect from the next start. */
+void mainui_set_check_for_updates(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if (main_cfg.check_for_updates == enable){ return; }
+	main_cfg.check_for_updates = enable;
+	main_cfg_mark_dirty();
+}
+
 void mainui_set_sd_allow_new_files(boole enable)
 {
 	enable = enable ? TRUE : FALSE;
@@ -7164,10 +7179,17 @@ void mainui_system_message(char const* fmt, ...)
 boole mainui_open_web_tool(char const* section)
 {
 	char url[256];
-	char cmd[384];
-	int rc;
 	if ((section == NULL) || (section[0] == 0)){ section = ""; }
 	snprintf(url, sizeof(url), "http://127.0.0.1:%u/%s", (unsigned)web_server_get_port(), section);
+	return mainui_open_url(url);
+}
+
+/* Opens a fixed http(s) address (never text from a game or the network) in the browser. */
+boole mainui_open_url(char const* url)
+{
+	char cmd[384];
+	int rc;
+	if ((url == NULL) || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) || strchr(url, '"')){ return FALSE; }
 #if SDL_VERSION_ATLEAST(2,0,14)
 	if (SDL_OpenURL(url) == 0){
 		main_system_message("WEB: %s", url);
@@ -7810,6 +7832,7 @@ static void main_loop(void)
  }
 #endif
  netplay_quick_tick();
+ update_check_tick();
  main_netplay_sync_runtime_state();
  main_acceleration_tick(ctick);
  drift = main_tdrift;
@@ -8329,6 +8352,8 @@ int main (int argc, char** argv)
  savestate_init();
  remote_roms_init();
  remote_roms_set_host(main_cfg.remote_roms_host[0] ? main_cfg.remote_roms_host : "uzenet.us");
+ /* Headless runs (tests, recording) never ask. */
+ update_check_start(main_cfg.check_for_updates && !main_headless);
 
  if (!startup_has_path){
   strncpy(startup_game, runtime_paths.mode!=RP_LEGACY?"roms/Bootloader.hex":"Bootloader.hex", sizeof(startup_game) - 1U);

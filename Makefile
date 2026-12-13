@@ -125,6 +125,7 @@ OBJECTS += $(OBD)/savestate.o
 OBJECTS += $(OBD)/rollback.o
 OBJECTS += $(OBD)/netplay.o
 OBJECTS += $(OBD)/netplay_quick.o
+OBJECTS += $(OBD)/update_check.o
 ifeq ($(TSYS),windows_mingw)
 OBJECTS += $(OBD)/winicon.o
 endif
@@ -542,6 +543,9 @@ $(OBD)/netplay.o: netplay.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/netplay_quick.o: netplay_quick.c $(DEPS)
+	$(CC) -c $< -o $@ $(CFSPD)
+
+$(OBD)/update_check.o: update_check.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/textgui.o: textgui.c $(DEPS)

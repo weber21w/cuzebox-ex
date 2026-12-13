@@ -88,7 +88,7 @@ jobs:
       - name: Keyboard and controller shortcut regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile shortcuts-test
       - name: Cheat editor Save regression
-        run: make -j2 TSYS=linux -f tests/preferences/Makefile cheats-test
+        run: make -j2 TSYS=linux -f tests/preferences/Makefile cheats-test update-check-test
       - name: Input playback and video regression
         run: |
           make -j2 TSYS=linux -f tests/preferences/Makefile input-playback-test input-movie-test storage-test
