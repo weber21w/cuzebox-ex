@@ -15,6 +15,8 @@ newest published release (drafts and pre-releases are skipped by GitHub):
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-linux-x86_64.tar.gz
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-arm64-unsigned.zip
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-macos-x86_64-unsigned.zip
+  (once Developer ID signing is set up, see "macOS signing" below, these are
+  `CUEX-macos-arm64.zip` and `CUEX-macos-x86_64.zip`)
 - https://github.com/weber21w/cuzebox-ex/releases/latest/download/CUEX-rg40xx-stock.zip
 
 Each has a matching `-SHA256SUMS.txt` that lists the version-less names.
@@ -179,10 +181,38 @@ dependencies, rewrites library references into Contents/Frameworks, includes
 helpers/resources, creates an icon and Info.plist, and ad-hoc signs the result.
 When the SDK supplies sdl2-compat, its dynamically loaded SDL3 runtime and its
 dependencies are also bundled; installed Homebrew libraries are not required.
-It does **not** use Developer ID or notarize. Public supported Mac releases
-should add Developer ID signing, hardened runtime and notarization, and be
-tested on actual Mac desktops/controllers/serial devices. The first pipeline
-produces explicitly labeled unsigned test packages, not a Universal 2 build.
+By default it does **not** use Developer ID or notarize: the packages are
+explicitly labeled `-unsigned` test packages (not a Universal 2 build), and
+Gatekeeper asks the player to approve them.
+
+### macOS signing (optional)
+
+With these repository secrets (Settings > Secrets and variables > Actions),
+`macos.yml` signs with your Developer ID, using the hardened runtime and a
+secure timestamp, notarizes with Apple, and staples the ticket. The ZIP is then
+named `CUEX-<tag>-macos-<arch>.zip`, without `-unsigned`, and the latest link
+becomes `…/releases/latest/download/CUEX-macos-arm64.zip`. Without the secrets
+(and in pull requests from forks) nothing changes.
+
+| Secret | What it is |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | The "Developer ID Application" certificate and its private key, exported from Keychain Access as .p12, then base64 (`base64 -i cert.p12 \| pbcopy`) |
+| `MACOS_CERTIFICATE_PASSWORD` | The password chosen when exporting the .p12 |
+| `MACOS_SIGNING_IDENTITY` | The certificate's name, e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `MACOS_NOTARY_KEY_P8` | An App Store Connect API key (Users and Access > Integrations, "Developer" access) .p8 file, base64 |
+| `MACOS_NOTARY_KEY_ID` | That key's ID |
+| `MACOS_NOTARY_ISSUER` | The issuer ID shown above the keys |
+
+A Developer ID certificate needs a paid Apple Developer Program membership.
+Signing alone without the three notary secrets still produces a `-unsigned`
+ZIP, because Gatekeeper rejects un-notarized apps the same way. The packager
+reads `CUEX_MACOS_SIGN_IDENTITY`, `CUEX_NOTARY_KEY` (a .p8 path),
+`CUEX_NOTARY_KEY_ID` and `CUEX_NOTARY_ISSUER` for a local signed build.
+The workflow imports the certificate into a temporary keychain and deletes it
+and the key files after the build. BUILDINFO.json records which signing was used.
+
+Supported Mac releases should still be tested on actual Mac
+desktops/controllers/serial devices.
 
 ## Provenance and verification
 

@@ -172,6 +172,8 @@ jobs:
     uses: ./.github/workflows/macos.yml
     with:
       version: ${{ inputs.version || github.ref_name }}
+    # Only for optional Developer ID signing and notarization (macos.yml).
+    secrets: inherit
   # GitHub sometimes has no Mac free for a long time. The release is made
   # without the macOS packages then; "Re-run failed jobs" adds them later.
   release:
