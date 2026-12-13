@@ -356,7 +356,11 @@ static boole remote_http_request(remote_mem_t* out, char const* url, char const*
 	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+	/* Files (a release package is tens of MB) get longer than API replies;
+	** a stalled transfer still ends after 60 s below 1 KB/s. */
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, (out_path != NULL) ? 1800L : 60L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeboxEX-RemoteRoms/1.0");
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
 	if (https_only){
