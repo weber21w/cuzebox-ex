@@ -7,7 +7,7 @@ Coverage includes:
 - FAT16 volume boot-sector jump, parameter block and `55 AA` signature
 - existing-file writes with `SdAllowNewFiles=0`
 - blocked creation/growth while the option is disabled
-- with the option disabled, a refused new file, growth or rename stays readable on the card in memory (the program reads back what it wrote) and the user is told the file is not saved (issue #41)
+- with the option disabled, a refused new file, growth or rename stays readable on the card in memory (the program reads back what it wrote) and the user is told the file is not saved (issue #41); turning the option on afterwards saves the held new files and growth to the host (the GUI asks the player at the first refused file)
 - create, grow, shrink, rename, delete, and root directory-slot reuse
 - 4 GiB aggregate writable-SD cap, including recursive host-directory accounting
 - traversal and symlink/reparse-point containment checks

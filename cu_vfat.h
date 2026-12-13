@@ -193,9 +193,14 @@ void cu_vfat_set_io_hooks(cu_vfat_read_hook_t read_hook, cu_vfat_write_hook_t wr
 ** change to a file cannot reach the host folder (SdAllowNewFiles=0: a new
 ** file, growth past the host file's size, or a rename). The card keeps the
 ** refused data in memory, so the program reads back what it wrote, until the
-** card is rebuilt. */
-typedef void (*cu_vfat_notice_hook_t)(char const* msg);
+** card is rebuilt. path is the file's name on the card ("saves/hi.dat"). */
+typedef void (*cu_vfat_notice_hook_t)(char const* path, char const* msg);
 void cu_vfat_set_notice_hook(cu_vfat_notice_hook_t hook);
+
+/* Once SdAllowNewFiles is on: puts what the host refused so far on the host
+** (new folders and files, growth), as the card has it. Renames stay refused:
+** the host file keeps its old name. Returns the number of files saved. */
+auint cu_vfat_commit_refused(void);
 
 
 #endif

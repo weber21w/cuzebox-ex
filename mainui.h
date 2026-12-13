@@ -264,6 +264,9 @@ void mainui_set_filter_scale_mode(auint mode);
 void mainui_set_filter_crt_mode(auint mode);
 void mainui_set_spiram_pages_mode(auint mode);
 void mainui_set_sd_allow_new_files(boole enable);
+/* TRUE once, when a game's new SD file was refused and the player should be
+** asked whether to allow new files; name gets the file's card path. */
+boole mainui_sd_ask_take(char* name, auint name_size);
 void mainui_set_sd_subfolders(boole enable);
 void mainui_set_sd_timing_preset(auint preset);
 void mainui_set_sd_timing_custom(cu_spisd_model_t const* model);

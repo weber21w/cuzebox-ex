@@ -1262,9 +1262,28 @@ static void main_sd_apply_policy(void)
 /* Subfolders may be kept off the card only while the guest cannot create files:
 ** it could otherwise recreate a folder it does not see, then overwrite what is
 ** inside. So enabling file creation remounts a card which lacks any. */
-static void main_sd_refused(char const* msg)
+/* The first file refused gets the player asked (GUI builds, not in a netplay
+** session, where the other player's card must stay the same): asked once per
+** run, NOT NOW leaves it at the alerts. */
+static char main_sd_ask_name[64];
+static boole main_sd_ask_pending;
+static boole main_sd_ask_done;
+
+static void main_sd_refused(char const* path, char const* msg)
 {
 	main_system_alert("%s", msg);
+	if (main_sd_ask_done || main_sd_ask_pending || main_headless || netplay_is_connected()){ return; }
+	snprintf(main_sd_ask_name, sizeof(main_sd_ask_name), "%s", (path != NULL) ? path : "");
+	main_sd_ask_pending = TRUE;
+}
+
+boole mainui_sd_ask_take(char* name, auint name_size)
+{
+	if (!main_sd_ask_pending){ return FALSE; }
+	main_sd_ask_pending = FALSE;
+	main_sd_ask_done = TRUE;
+	if ((name != NULL) && (name_size != 0U)){ snprintf(name, name_size, "%s", main_sd_ask_name); }
+	return main_cfg.sd_allow_new_files ? FALSE : TRUE;
 }
 
 static void main_sd_apply_access(void)
@@ -3728,6 +3747,13 @@ void mainui_set_sd_allow_new_files(boole enable)
 	enable = enable ? TRUE : FALSE;
 	if (main_cfg.sd_allow_new_files == enable){ return; }
 	main_cfg.sd_allow_new_files = enable;
+	if (enable){
+		/* Save what the card held back so far, before any remount drops it. */
+		auint saved;
+		filesys_set_sd_allow_new_files(TRUE);
+		saved = cu_vfat_commit_refused();
+		if (saved != 0U){ main_system_message("SD: %u HELD FILE%s SAVED TO YOUR COMPUTER", (unsigned)saved, (saved == 1U) ? "" : "S"); }
+	}
 	main_sd_apply_access();
 	main_cfg_mark_dirty();
 }

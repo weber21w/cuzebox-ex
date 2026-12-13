@@ -3,5 +3,5 @@
  * emulate identically, so the lobby pairs them across release names. */
 #ifndef NETPLAY_COMPAT_H
 #define NETPLAY_COMPAT_H
-#define NETPLAY_COMPAT_ID "3c995735"
+#define NETPLAY_COMPAT_ID "1cc8f953"
 #endif
