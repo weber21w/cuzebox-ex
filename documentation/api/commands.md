@@ -620,6 +620,10 @@ watching, `STATUS` also gives `spectate` (`connecting`, `waiting`,
 with `THE MATCH ENDED (m:ss)`. `SPECTATORS` sets whether others may watch the
 public matches hosted here (`AllowSpectators`); `STATUS` gives it as
 `allow_spectators`, and `spectators`, how many watch the match being hosted.
+`STATUS` also gives `result` (the netplay match's last result: 1 = player 1
+won, 2 = player 2, 3 = draw, 0 = none) and `result_frame`.
+`MATCH_REPLAY RESULT 1|2|3` acts as if the game gave the match result hint
+now (see [../netplay.md](../netplay.md#rankings)), for testing.
 
 ```text
 {"ok":1,"playing":1,"frame":2400,"frames":2512,"save":1,"spectate":"watching","room":"HZ7JSC","allow_spectators":1,"spectators":0,"status":"WATCHING HOSTA VS GUESTB LIVE"}
@@ -642,6 +646,15 @@ players are matched by (see [../netplay.md](../netplay.md)).
 
 ```text
 {"ok":1,"lobby_server":"uzenet.us","version":"v2026.12.12.1","netplay_version":"v2026.12.12.1+CDE0CED6"}
+```
+
+### `NETPLAY_LOBBY RANKINGS [ALL] [OFFSET]`
+
+The lobby's leaderboard of the loaded game, or of all games with `ALL`, eight
+players from `OFFSET` (0 = the top). Waits up to 1.5 seconds for the lobby.
+
+```text
+{"ok":1,"rom_crc":"69B24B1D","total":2,"offset":0,"status":"2 RANKED PLAYERS ON uzenet.us","players":[{"rank":1,"name":"HOSTA","played":1,"wins":1,"losses":0,"draws":1},{"rank":2,"name":"GUESTB","played":1,"wins":0,"losses":1,"draws":1}]}
 ```
 
 ### `NETPLAY_LOBBY LIST [ALL|WATCH]`

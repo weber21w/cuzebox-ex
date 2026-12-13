@@ -235,6 +235,26 @@ Scripts use `MATCH_REPLAY WATCH <room code>`, `MATCH_REPLAY STOP`,
 need the spectating protocol (uzenet-main PROTOCOL.md, "Spectating"); on older
 ones there is nothing to watch, and matches play as before.
 
+## Rankings
+
+The lobby server keeps a leaderboard per game, by player name. A lobby match
+counts as played for both players once the guest has been in it for a minute,
+or once it has a result. Games that say who won (the `EMU_HINT_MATCH_RESULT`
+hint, see [hex-hints.md](hex-hints.md)) also count wins, losses and draws:
+when the game gives a result, both players see "NAME WINS" or "THE MATCH IS A
+DRAW", the match replay keeps it, and the host's emulator reports it with the
+two players' names. Players are ranked by wins, then matches played, then
+fewest losses. The default name "Player" is not ranked.
+
+**Play Online → RANKINGS** shows the loaded game's leaderboard (**THIS GAME**)
+or everyone's across all games (**ALL GAMES**), eight at a time; the lobby web
+page has it too. Names are not accounts: anyone can play under any name not in
+use at the time, so rankings are for fun, not proof.
+
+Scripts use `NETPLAY_LOBBY RANKINGS [ALL] [OFFSET]`, and `MATCH_REPLAY STATUS`
+gives `result` and `result_frame` of the match being played.
+`MATCH_REPLAY RESULT 1|2|3` acts as if the game gave the hint, for testing.
+
 ## Main ways to connect
 
 ### 1. Relay room

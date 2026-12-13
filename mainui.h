@@ -275,6 +275,10 @@ void mainui_set_save_match_replays(boole enable);
 boole mainui_match_replay_play(char const* path);
 /* TRUE while a replay plays or a live match is being watched. */
 boole mainui_match_replay_active(void);
+/* The last result (0x87 hint) of the netplay match being played: 1 = player 1
+** won, 2 = player 2, 3 = draw, 0 = none yet. */
+auint mainui_match_result(auint *frame);
+void  mainui_match_result_hint(auint result); /* as the game's hint, for testing */
 void mainui_match_replay_stop(void);
 /* Watching a lobby match live (its host streams it through the lobby server). */
 boole mainui_match_spectate(char const* lobby_server, char const* room_code);

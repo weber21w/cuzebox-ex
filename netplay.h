@@ -280,6 +280,19 @@ auint	netplay_stream_spectators(void);
 boole	netplay_spectate_begin(char const *lobby_server, char const *room_code, char *status, auint status_size);
 int	netplay_spectate_poll(uint8 *out, auint out_size, auint *out_len, boole *live, char *status, auint status_size);
 void	netplay_spectate_end(void);
+/* Rankings. The host reports a match result (1 = player 1 won, 2 = player 2,
+** 3 = draw) at the frame it came; the lobby counts it once. */
+boole	netplay_report_result(auint result, auint frame, char const *p1, char const *p2);
+typedef struct{
+	char	name[NETPLAY_LOBBY_NAME_LEN + 1U];
+	auint	played;
+	auint	wins;
+	auint	losses;
+	auint	draws;
+}netplay_ranking_t;
+#define NETPLAY_RANKINGS_PAGE 8U
+/* The leaderboard of rom_crc's game, or of all games for 0. */
+boole	netplay_rankings_fetch(char const *lobby_server, uint32 rom_crc, auint offset, netplay_ranking_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
 /* Lobby chat: posts text (when not NULL or empty) under the netplay name, then
 ** returns the messages after after_id (0: the newest), oldest first, and the
 ** newest id. Ask again from the last id while it is below *out_latest. */

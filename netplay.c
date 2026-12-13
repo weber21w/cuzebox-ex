@@ -312,6 +312,19 @@ int netplay_spectate_poll(uint8 *out, auint out_size, auint *out_len, boole *liv
 	return -1;
 }
 void netplay_spectate_end(void){}
+boole netplay_report_result(auint result, auint frame, char const *p1, char const *p2)
+{
+	(void)result; (void)frame; (void)p1; (void)p2;
+	return FALSE;
+}
+boole netplay_rankings_fetch(char const *lobby_server, uint32 rom_crc, auint offset, netplay_ranking_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	(void)lobby_server; (void)rom_crc; (void)offset; (void)entries; (void)max_entries;
+	if (out_count != NULL){ *out_count = 0U; }
+	if (out_total != NULL){ *out_total = 0U; }
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "Netplay disabled at build time"); }
+	return FALSE;
+}
 
 boole netplay_lobby_chat(char const *lobby_server, uint32 after_id, char const *text, netplay_chat_msg_t *msgs, auint max_msgs, auint *out_count, uint32 *out_latest, char *status, auint status_size)
 {
@@ -4137,6 +4150,27 @@ static void netplay_stream_free(void)
 	memset(&netplay_stream, 0, sizeof(netplay_stream));
 }
 
+/*
+** Rankings: the host of a relay match tells the lobby who won (a game's 0x87
+** hint, once its frame is final). Sent twice: the lobby counts it once.
+*/
+boole netplay_report_result(auint result, auint frame, char const *p1, char const *p2)
+{
+	uzrl_result_report_t rep;
+	if ((result < UZRL_RESULT_P1) || (result > UZRL_RESULT_DRAW) || (!netplay_state.enabled) || (!netplay_state.relay_mode) ||
+	    (netplay_state.mode != NETPLAY_MODE_SERVER) || (netplay_state.relay_session_id == 0U)){
+		return FALSE;
+	}
+	memset(&rep, 0, sizeof(rep));
+	rep.result = (uint8)result;
+	rep.frame_be = htonl((uint32)frame);
+	strncpy(rep.p1, (p1 != NULL) ? p1 : "", sizeof(rep.p1) - 1U);
+	strncpy(rep.p2, (p2 != NULL) ? p2 : "", sizeof(rep.p2) - 1U);
+	(void)netplay_send_relay_control(UZRLT_RESULT_REPORT, 0U, &rep, (auint)sizeof(rep));
+	(void)netplay_send_relay_control(UZRLT_RESULT_REPORT, 0U, &rep, (auint)sizeof(rep));
+	return TRUE;
+}
+
 boole netplay_stream_begin(boole allowed)
 {
 	netplay_stream_end();
@@ -5002,6 +5036,127 @@ static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc,
 				NETPLAY_STATUS("%u MATCH%s WAITING ON %s", (unsigned)ntohs(resp.total_be), (ntohs(resp.total_be) == 1U) ? "" : "ES", host);
 			}else{
 				NETPLAY_STATUS("NO MATCHES WAITING ON %s", host);
+			}
+			return TRUE;
+		}
+	}
+	NETPLAY_CLOSESOCK(sock);
+	NETPLAY_STATUS("NO ANSWER FROM LOBBY %s", host);
+	return FALSE;
+}
+
+/*
+ * Rankings: the leaderboard of one game (rom_crc), or of all games (0), from
+ * the lobby server. Waits up to 1.5 seconds. Player names are not accounts,
+ * so this is for fun, not proof.
+ */
+boole netplay_rankings_fetch(char const *lobby_server, uint32 rom_crc, auint offset, netplay_ranking_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size)
+{
+	char host[NETPLAY_RELAY_HOST_LEN + 1U];
+	auint port = NETPLAY_LOBBY_PORT_DEFAULT;
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+	SOCKET sock;
+	int family;
+	uint8 buf[sizeof(uzrl_header_t) + sizeof(uzrl_rankings_resp_t) + 64U];
+	uzrl_header_t hdr;
+	uzrl_rankings_req_t req;
+	auint want, req_len;
+	uint32 deadline;
+	if (out_count != NULL) *out_count = 0U;
+	if (out_total != NULL) *out_total = 0U;
+	if ((status != NULL) && (status_size != 0U)) status[0] = 0;
+#ifdef TARGET_EMSCRIPTEN
+	(void)host; (void)port; (void)addr; (void)addr_len; (void)sock; (void)family; (void)want; (void)req_len;
+	(void)buf; (void)hdr; (void)req; (void)deadline; (void)rom_crc; (void)offset; (void)entries; (void)max_entries;
+	NETPLAY_STATUS("SEE THE RANKINGS ON THE LOBBY PAGE");
+	return FALSE;
+#endif
+	if ((entries == NULL) || (max_entries == 0U) || !netplay_parse_server(lobby_server, NETPLAY_LOBBY_PORT_DEFAULT, host, sizeof(host), &port)){
+		NETPLAY_STATUS("INVALID LOBBY SERVER");
+		return FALSE;
+	}
+	if (!netplay_resolve_peer(host, port, (netplay_selected_bind_family() != AF_UNSPEC) ? netplay_selected_bind_family() : AF_UNSPEC, SOCK_DGRAM, &addr, &addr_len)){
+		NETPLAY_STATUS("UNABLE TO RESOLVE LOBBY %s", host);
+		return FALSE;
+	}
+	family = ((struct sockaddr const*)&addr)->sa_family;
+	sock = socket(family, SOCK_DGRAM, 0);
+	if ((sock == INVALID_SOCKET) || !netplay_prepare_socket_common(sock) || !netplay_bind_local_udp(sock, family, 0U, netplay_cfg.network_interface)){
+		if (sock != INVALID_SOCKET) NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("UNABLE TO OPEN UDP SOCKET");
+		return FALSE;
+	}
+	want = (max_entries > UZRL_RANKINGS_MAX) ? UZRL_RANKINGS_MAX : max_entries;
+	/* The lobby answers with no more than it is sent: room for the answer. */
+	req_len = (auint)(offsetof(uzrl_rankings_resp_t, entries) + (want * sizeof(uzrl_ranking_entry_t)));
+	memset(buf, 0, sizeof(buf));
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic_be = htonl(UZRL_MAGIC_U32);
+	hdr.version = UZRL_VERSION;
+	hdr.type = UZRLT_RANKINGS_REQ;
+	hdr.header_len = (uint8)sizeof(hdr);
+	hdr.payload_len_be = htons((uint16)req_len);
+	memset(&req, 0, sizeof(req));
+	req.app_id_be = htonl(rom_crc);
+	req.offset_be = htons((uint16)((offset > 65535U) ? 65535U : offset));
+	req.limit = (uint8)want;
+	memcpy(buf, &hdr, sizeof(hdr));
+	memcpy(buf + sizeof(hdr), &req, sizeof(req));
+	if (sendto(sock, (char const*)buf, (int)(sizeof(hdr) + req_len), 0, (struct sockaddr*)&addr, addr_len) != (int)(sizeof(hdr) + req_len)){
+		NETPLAY_CLOSESOCK(sock);
+		NETPLAY_STATUS("FAILED TO REACH LOBBY %s", host);
+		return FALSE;
+	}
+	deadline = netplay_now_ms() + 1500U;
+	for (;;){
+		fd_set rfds;
+		struct timeval tv;
+		int got;
+		uint16 plen;
+		sint32 left = (sint32)(deadline - netplay_now_ms());
+		if (left <= 0){ break; }
+		FD_ZERO(&rfds);
+		FD_SET(sock, &rfds);
+		tv.tv_sec = left / 1000;
+		tv.tv_usec = (left % 1000) * 1000;
+		if (select((int)(sock + 1), &rfds, NULL, NULL, &tv) <= 0){ break; }
+		got = (int)recvfrom(sock, (char*)buf, (int)sizeof(buf), 0, NULL, NULL);
+		if (got < (int)sizeof(hdr)){ continue; }
+		memcpy(&hdr, buf, sizeof(hdr));
+		plen = ntohs(hdr.payload_len_be);
+		if ((ntohl(hdr.magic_be) != UZRL_MAGIC_U32) || (hdr.header_len != sizeof(hdr)) || ((auint)got < (auint)(sizeof(hdr) + plen))){ continue; }
+		if (hdr.type == UZRLT_ERROR){
+			NETPLAY_CLOSESOCK(sock);
+			NETPLAY_STATUS("THE LOBBY SERVER %s HAS NO RANKINGS", host);
+			return FALSE;
+		}
+		if ((hdr.type == UZRLT_RANKINGS) && (plen >= offsetof(uzrl_rankings_resp_t, entries))){
+			uzrl_rankings_resp_t resp;
+			auint count;
+			memset(&resp, 0, sizeof(resp));
+			memcpy(&resp, buf + sizeof(hdr), (plen < sizeof(resp)) ? plen : sizeof(resp));
+			count = resp.count;
+			if (count > (plen - offsetof(uzrl_rankings_resp_t, entries)) / sizeof(uzrl_ranking_entry_t)) count = (auint)((plen - offsetof(uzrl_rankings_resp_t, entries)) / sizeof(uzrl_ranking_entry_t));
+			if (count > max_entries) count = max_entries;
+			for (auint i = 0U; i < count; ++i){
+				uzrl_ranking_entry_t const *e = &resp.entries[i];
+				netplay_ranking_t *o = &entries[i];
+				memset(o, 0, sizeof(*o));
+				memcpy(o->name, e->name, NETPLAY_LOBBY_NAME_LEN);
+				o->name[NETPLAY_LOBBY_NAME_LEN] = 0;
+				o->played = ntohl(e->played_be);
+				o->wins = ntohl(e->wins_be);
+				o->losses = ntohl(e->losses_be);
+				o->draws = ntohl(e->draws_be);
+			}
+			NETPLAY_CLOSESOCK(sock);
+			if (out_count != NULL) *out_count = count;
+			if (out_total != NULL) *out_total = ntohs(resp.total_be);
+			if (ntohs(resp.total_be) == 0U){
+				NETPLAY_STATUS("NO RANKED PLAYERS YET ON %s", host);
+			}else{
+				NETPLAY_STATUS("%u RANKED PLAYER%s ON %s", (unsigned)ntohs(resp.total_be), (ntohs(resp.total_be) == 1U) ? "" : "S", host);
 			}
 			return TRUE;
 		}

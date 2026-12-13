@@ -338,6 +338,11 @@ static void main_rec_repair(auint frame, uint8 const *data, auint size);
 static void main_rec_close(void);
 static void main_rec_open(netplay_status_t const *st);
 static void main_rec_tick(void);
+static void main_res_hint(auint value);
+static void main_res_begin(netplay_status_t const *st);
+static void main_res_rollback(auint frame);
+static void main_res_tick(void);
+static auint main_np_run_frame = 0U; /* the netplay frame being emulated, for match results */
 static void main_rpl_stop(char const *why);
 static boole main_rpl_active(void);
 static uint8 main_np_rec_start[NETPLAY_START_STATE_SIZE];  /* this match's start state */
@@ -2048,6 +2053,7 @@ static void main_netplay_resim_to_current(void)
 	main_np_last_resim = TRUE;
 	main_np_resim_from = loaded_frame;
 	main_np_hash_forget_from(loaded_frame);
+	main_res_rollback(loaded_frame);
 	main_np_resim_to = main_np_frame;
 	main_netplay_audio_resync();
 	print_message("Netplay: rollback correction, resim %u..%u.\n",
@@ -2066,6 +2072,7 @@ static void main_netplay_resim_to_current(void)
 		main_np_hash_capture(frame);
 		main_netplay_apply_frame_inputs(frame);
 		if (!main_netplay_cheats_blocked()){ cheats_apply(); }
+		main_np_run_frame = frame;
 		(void)frame_run(TRUE, FALSE);
 #ifdef ENABLE_DEBUGGER
 		if (frame_breakpoint_hit(TRUE, &break_addr)){
@@ -2162,7 +2169,9 @@ static boole main_netplay_prepare_live_frame(void)
 	main_np_hash_capture(main_np_frame);
 	main_np_hash_send_final();
 	main_netplay_apply_frame_inputs(main_np_frame);
+	main_np_run_frame = main_np_frame;
 	main_rec_tick();
+	main_res_tick();
 	return TRUE;
 }
 
@@ -2220,6 +2229,7 @@ static void main_rec_open(netplay_status_t const *st)
 	auint i, j = 0U;
 	boole save;
 	if (!main_np_rec_start_valid){ return; }
+	main_res_begin(st);
 	main_rec_streaming = netplay_stream_begin(main_cfg.allow_spectators);
 	save = main_cfg.save_match_replays;
 	if ((!save) && (!main_rec_streaming)){ return; }
@@ -2315,12 +2325,100 @@ static void main_rec_repair(auint frame, uint8 const *data, auint size)
 	match_replay_encode_repair(&main_rec_enc, &main_rec_buf, frame, data, size);
 }
 
+/*
+** Match results. Games say who won with the 0x87 hint (1 = player 1, 2 =
+** player 2, 3 = draw). In a two-player netplay match a result waits until
+** its frame's inputs are final (a rollback drops it; the replayed frames
+** give it again if it still happens), then it goes into the match replay,
+** to the lobby for its rankings (from the host), and on screen. A game that
+** repeats it on its results screen is counted once.
+*/
+#define MAIN_RES_PENDING 8U
+#define MAIN_RES_GAP     300U /* frames (5 s): results closer than this are one */
+typedef struct{ auint frame; auint result; }main_res_t;
+static main_res_t main_res_pending[MAIN_RES_PENDING];
+static auint      main_res_count = 0U;
+static boole      main_res_on = FALSE;
+static boole      main_res_any = FALSE;      /* a result was counted this match */
+static auint      main_res_frame = 0U;       /* the last one's frame and value */
+static auint      main_res_value = 0U;
+static char       main_res_names[2][NETPLAY_LOBBY_NAME_LEN + 1U];
+
+static void main_res_begin(netplay_status_t const *st)
+{
+	auint i;
+	main_res_count = 0U;
+	main_res_any = FALSE;
+	main_res_frame = 0U;
+	main_res_value = 0U;
+	main_res_on = (st->max_players == 0U) || (st->max_players == 2U);
+	for (i = 0U; i < 2U; i++){
+		char const *name = main_netplay_player_is_owned(main_np_local_mask, i) ? st->local_name :
+		                   main_netplay_player_is_owned(main_np_remote_mask, i) ? st->peer_name : "";
+		snprintf(main_res_names[i], sizeof(main_res_names[i]), "%s", name);
+	}
+}
+
+static void main_res_hint(auint value)
+{
+	auint frame = main_np_run_frame;
+	auint i;
+	if ((!main_res_on) || (value < MATCH_REPLAY_RESULT_P1) || (value > MATCH_REPLAY_RESULT_DRAW)){ return; }
+	if (main_res_any && (frame < (main_res_frame + MAIN_RES_GAP))){ return; }
+	for (i = 0U; i < main_res_count; i++){
+		if ((frame >= main_res_pending[i].frame) && (frame < (main_res_pending[i].frame + MAIN_RES_GAP))){ return; }
+	}
+	if (main_res_count >= MAIN_RES_PENDING){ return; }
+	main_res_pending[main_res_count].frame = frame;
+	main_res_pending[main_res_count].result = value;
+	main_res_count++;
+}
+
+/* Frames from 'frame' on are played again: their results are given again. */
+static void main_res_rollback(auint frame)
+{
+	while ((main_res_count != 0U) && (main_res_pending[main_res_count - 1U].frame >= frame)){ main_res_count--; }
+}
+
+static void main_res_tick(void)
+{
+	while ((main_res_count != 0U) && (main_res_pending[0].frame < main_np_frame) &&
+	       rollback_inputs_final_before(main_res_pending[0].frame + 1U)){
+		main_res_t r = main_res_pending[0];
+		main_res_count--;
+		memmove(&main_res_pending[0], &main_res_pending[1], main_res_count * sizeof(main_res_pending[0]));
+		main_res_any = TRUE;
+		main_res_frame = r.frame;
+		main_res_value = r.result;
+		if (main_rec_on){ match_replay_encode_result(&main_rec_enc, &main_rec_buf, r.frame, r.result); }
+		(void)netplay_report_result(r.result, r.frame, main_res_names[0], main_res_names[1]);
+		if (r.result == MATCH_REPLAY_RESULT_DRAW){
+			main_system_message("THE MATCH IS A DRAW");
+		}else{
+			char const *who = main_res_names[r.result - 1U];
+			main_system_message("%s%s WINS", (who[0] != 0) ? who : "PLAYER ", (who[0] != 0) ? "" : ((r.result == 1U) ? "1" : "2"));
+		}
+		print_message("Netplay: match result %u at frame %u\n", (unsigned)r.result, (unsigned)r.frame);
+	}
+}
+
+/* The last result of the match being played, 0 for none. */
+auint mainui_match_result(auint *frame)
+{
+	if (frame != NULL){ *frame = main_res_frame; }
+	return main_res_any ? main_res_value : 0U;
+}
+
+void mainui_match_result_hint(auint result){ main_res_hint(result); }
+
 static void main_rec_close(void)
 {
 	boole keep;
 	if (!main_rec_on){
 		if (main_rec_streaming){ netplay_stream_end(); }
 		main_rec_streaming = FALSE;
+		main_res_on = FALSE;
+		main_res_count = 0U;
 		return;
 	}
 	main_rec_tick();
@@ -2331,6 +2429,8 @@ static void main_rec_close(void)
 	main_rec_streaming = FALSE;
 	match_replay_buf_free(&main_rec_buf);
 	main_rec_streamed = 0U;
+	main_res_on = FALSE;
+	main_res_count = 0U;
 	if (main_rec_file == NULL){ return; }
 	keep = (main_rec_next >= MAIN_REC_MIN_FRAMES) && (!main_rec_failed);
 	if (fclose(main_rec_file) != 0){ keep = FALSE; }
@@ -7542,6 +7642,8 @@ static void main_hex_hint(auint command, auint value)
   main_apply_rom_peripheral_policy(main_rom_is_uze, main_rom_is_uze ? &main_rom_head : NULL);
   return;
  }
+ /* Match results come from UZE games too. */
+ if (command == 0x87U){ main_res_hint(value); return; }
  if (main_rom_is_uze) return;
  if (command > 0U && command <= 7U){
   main_hex_video = (main_hex_video & ~command) | (value & command);
