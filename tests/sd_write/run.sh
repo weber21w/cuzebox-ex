@@ -34,3 +34,15 @@ cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
   "$ROOT/tests/sd_write/shared_card_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" \
   -o "$TMP/shared_card_regression"
 "$TMP/shared_card_regression"
+
+cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
+  -I"$TMP/include" -I"$ROOT" \
+  "$ROOT/tests/sd_write/uzedisk_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" \
+  -o "$TMP/uzedisk_regression"
+"$TMP/uzedisk_regression"
+
+cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
+  -I"$TMP/include" -I"$ROOT" \
+  "$ROOT/tests/sd_write/refused_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" \
+  -o "$TMP/refused_regression"
+"$TMP/refused_regression"

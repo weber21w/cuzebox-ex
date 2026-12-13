@@ -13,6 +13,7 @@
 
 #include "cu_vfat.h"
 #include "filesys.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -68,6 +69,7 @@ static cu_state_vfat_t vfat_state;
 static auint vfat_last_node;
 static boole vfat_broken;
 static auint vfat_lnode;
+static boole vfat_lnode_host;   /* vfat_lnode's host file exists */
 static uint8 vfat_root_shadow[CU_VFAT_ROOT_SIZE * 32U];
 static vfat_sparse_sector_t* vfat_sparse;
 static auint vfat_sparse_count;
@@ -109,9 +111,36 @@ static char* vfat_strdup(char const* s)
  return p;
 }
 
+/* Files whose changes the host refused (SdAllowNewFiles=0), told once each. */
+#define VFAT_REFUSED_MAX 16U
+static cu_vfat_notice_hook_t vfat_notice_hook;
+static char vfat_refused[VFAT_REFUSED_MAX][64];
+static auint vfat_refused_count;
+
+void cu_vfat_set_notice_hook(cu_vfat_notice_hook_t hook){ vfat_notice_hook = hook; }
+
+static void vfat_refused_notice(char const* path)
+{
+ char msg[160];
+ auint i;
+ if (path == NULL){ return; }
+ for (i = 0U; i < vfat_refused_count; ++i){
+  if (strncmp(vfat_refused[i], path, sizeof(vfat_refused[0]) - 1U) == 0){ return; }
+ }
+ if (vfat_refused_count < VFAT_REFUSED_MAX){
+  strncpy(vfat_refused[vfat_refused_count], path, sizeof(vfat_refused[0]) - 1U);
+  vfat_refused[vfat_refused_count][sizeof(vfat_refused[0]) - 1U] = 0;
+  vfat_refused_count++;
+ }
+ snprintf(msg, sizeof(msg), "SD: %s NOT SAVED TO YOUR COMPUTER - TURN ON ALLOW NEW SD FILES", path);
+ print_error("%s\n", msg);
+ if (vfat_notice_hook != NULL){ vfat_notice_hook(msg); }
+}
+
 static void vfat_runtime_clear(void)
 {
  auint i;
+ vfat_refused_count = 0U;
  filesys_flush(FILESYS_CH_SD);
  for (i = 0U; i < vfat_node_count; ++i){ free(vfat_nodes[i].path); }
  free(vfat_nodes); vfat_nodes = NULL; vfat_node_count = 0U; vfat_node_cap = 0U;
@@ -426,7 +455,7 @@ static void vfat_write_file_sparse(auint ni)
   auint cl = vfat_sector_cluster(vfat_sparse[i].sector);
   if (vfat_chain_contains(vfat_nodes[ni].start_cluster, cl, &ci)){
    auint off = ((vfat_sparse[i].sector - VFAT_DATA_SECTOR) % VFAT_SECTORS_CLUSTER) * 512U;
-   if (vfat_lnode != ni){ filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
+   if (vfat_lnode != ni){ vfat_lnode_host = filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
    filesys_setpos(FILESYS_CH_SD, ci * VFAT_CLUSTER_BYTES + off);
    if (filesys_write(FILESYS_CH_SD, vfat_sparse[i].data, 512U) == 512U){ vfat_sparse_remove_index(i); continue; }
   }
@@ -479,6 +508,21 @@ static void vfat_sync_entry(char const* parent_path, auint parent_cluster, auint
 
  if (ni == VFAT_NODE_NONE){
   auint mv = vfat_find_move_candidate(ns, nk, sector, index);
+  if ((mv != VFAT_NODE_NONE) && (!allow) && (nk == 1U)){
+   /* A new name for an existing file's clusters (a rename, or a copy which
+   ** shares them), which the host may not do: the new entry reads and writes
+   ** the same host file, and the old entry keeps it (FAT renames delete the
+   ** old entry next, which leaves the host file alone without permission). */
+   char shared[VFAT_PATH_MAX];
+   strncpy(shared, vfat_nodes[mv].path, sizeof(shared)-1U); shared[sizeof(shared)-1U]=0;
+   ni = vfat_node_add(sector, index, parent_cluster, ns, newe[11], shared);
+   if (ni == VFAT_NODE_NONE){ return; }
+   vfat_root_hname_set(sector, index, shared);
+   vfat_refused_notice(newpath);
+   vfat_last_node = VFAT_NODE_NONE;
+   vfat_lnode = VFAT_NODE_NONE;
+   return;
+  }
   if (mv != VFAT_NODE_NONE){
    char oldpath[VFAT_PATH_MAX];
    strncpy(oldpath, vfat_nodes[mv].path, sizeof(oldpath)-1U); oldpath[sizeof(oldpath)-1U]=0;
@@ -497,6 +541,7 @@ static void vfat_sync_entry(char const* parent_path, auint parent_cluster, auint
   if (ni == VFAT_NODE_NONE){ return; }
   vfat_root_hname_set(sector, index, newpath);
   if (allow && (nk == 2U)){ (void)filesys_mkdir_sd(newpath); }
+  if (!allow){ vfat_refused_notice(newpath); }   /* not created on the host */
   if (nk == 2U){ vfat_discover_directory(newpath, ns, 0U); }
  }else{
   boole wasdir = vfat_node_isdir(&vfat_nodes[ni]);
@@ -510,7 +555,14 @@ static void vfat_sync_entry(char const* parent_path, auint parent_cluster, auint
   }else if ((ok != 0U) && (memcmp(olde, newe, 11U) != 0) && (strcmp(vfat_nodes[ni].path, newpath) != 0)){
    char oldpath[VFAT_PATH_MAX];
    strncpy(oldpath, vfat_nodes[ni].path, sizeof(oldpath)-1U); oldpath[sizeof(oldpath)-1U]=0;
-   if ((!allow) || filesys_rename_sd(oldpath, newpath)){ vfat_node_rename_prefix(ni, newpath); }
+   if (allow){
+    if (filesys_rename_sd(oldpath, newpath)){ vfat_node_rename_prefix(ni, newpath); }
+   }else if (nk == 2U){
+    vfat_node_rename_prefix(ni, newpath);
+   }else{
+    /* The host file keeps its name and stays what this entry reads. */
+    vfat_refused_notice(newpath);
+   }
   }
   vfat_nodes[ni].parent_cluster = parent_cluster;
   vfat_nodes[ni].start_cluster = ns;
@@ -998,7 +1050,7 @@ static void vfat_buffer_data_sector(auint sector)
    ** host file only on the next directory update; until then it is current. */
    sp = vfat_sparse_get(sector, FALSE);
    if (sp != NULL){ memcpy(vfat_state.rwbuf, sp->data, 512U); return; }
-   if (vfat_lnode != ni){ filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
+   if (vfat_lnode != ni){ vfat_lnode_host = filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
    filesys_setpos(FILESYS_CH_SD, fpos); (void)filesys_read(FILESYS_CH_SD, vfat_state.rwbuf, 512U);
   }
  }else{
@@ -1050,16 +1102,28 @@ void cu_vfat_write(auint pos, auint data)
    vfat_sync_dir_sector(vfat_nodes[ni].path, vfat_nodes[ni].start_cluster, sector, oldsec, vfat_state.rwbuf);
    sp = vfat_sparse_get(sector, TRUE); if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }
   }else if (ni != VFAT_NODE_NONE){
-   if (vfat_lnode != ni){ filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
-   asint fi = vfat_sparse_find(sector);
-   boole wrote;
-   filesys_setpos(FILESYS_CH_SD, fpos);
-   wrote = (filesys_write(FILESYS_CH_SD, vfat_state.rwbuf, 512U) == 512U);
+   asint fi;
+   boole wrote = FALSE;
+   boole allow = filesys_get_sd_allow_new_files();
+   if (vfat_lnode != ni){ vfat_lnode_host = filesys_open(FILESYS_CH_SD, vfat_nodes[ni].path); vfat_lnode = ni; }
+   fi = vfat_sparse_find(sector);
+   /* Without the permission a file missing on the host cannot be created:
+   ** don't try (each try reports a failed open). */
+   if (allow || vfat_lnode_host){
+    filesys_setpos(FILESYS_CH_SD, fpos);
+    wrote = (filesys_write(FILESYS_CH_SD, vfat_state.rwbuf, 512U) == 512U);
+   }
    /* Any copy from before the cluster was linked is now stale: it must not be
    ** written back over this data by vfat_write_file_sparse(). */
-   if (fi >= 0){
-    if (wrote){ vfat_sparse_remove_index((auint)fi); }
-    else{ memcpy(vfat_sparse[(auint)fi].data, vfat_state.rwbuf, 512U); }
+   if (wrote){
+    if (fi >= 0){ vfat_sparse_remove_index((auint)fi); }
+   }else{
+    /* The host refused it (a new file, or past the host file's size with
+    ** SdAllowNewFiles=0): keep it on the card, in memory, so the program
+    ** reads back what it wrote, and tell the user it is not saved. */
+    vfat_sparse_sector_t* sp = (fi >= 0) ? &vfat_sparse[(auint)fi] : vfat_sparse_get(sector, TRUE);
+    if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }
+    if (!allow){ vfat_refused_notice(vfat_nodes[ni].path); }
    }
   }else{
    vfat_sparse_sector_t* sp = vfat_sparse_get(sector, TRUE); if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }

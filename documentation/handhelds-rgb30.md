@@ -8,10 +8,16 @@ default. Explicit command-line feature overrides still work.
 
 ## PortMaster package and installation
 
-PortMaster packaging and dArkOS installation guidance incorporate
-[Dan MacDonald's PR #6](https://github.com/weber21w/cuzebox-ex/pull/6).
+PortMaster packaging and the ROCKNIX and dArkOS installation guidance
+incorporate Dan MacDonald's
+[PR #6](https://github.com/weber21w/cuzebox-ex/pull/6) and
+[PR #10](https://github.com/weber21w/cuzebox-ex/pull/10).
 The RGB30 package targets AArch64 Linux; other handhelds may need their own
 build profile and compatible runtime libraries.
+
+The RGB30 has two main custom firmwares, [ROCKNIX](https://rocknix.org/) and
+[dArkOS](https://github.com/christianhaitian/dArkOS). ROCKNIX includes
+PortMaster.
 
 Check dependencies, then build the autoinstall archive:
 
@@ -23,7 +29,8 @@ make rgb30-package FLAG_DEBUGGER=1 FLAG_API_SERVER=1
 ```
 
 This creates `cuzebox-rgb30-portmaster.zip`. Its root contains `CUzeboxEX.sh`,
-`CUzeboxEX/`, `port.json` and the package README. The launcher uses PortMaster
+`CUzeboxEX/` (with `port.json` inside, where PortMaster reads it) and the
+package README. The launcher uses PortMaster
 controls and platform setup/cleanup when installed, and also runs standalone.
 It preserves ROM arguments and uses native SDL controller input. No game ROMs,
 compatibility executable, or runtime libraries are bundled. Build against the
@@ -35,11 +42,31 @@ SD card's EASYROMS partition and launch **OPTIONS → TOOLS → PortMaster** to
 install it. Restart EmulationStation using **START → QUIT → RESTART
 EMULATIONSTATION** so CUzeboxEX appears in Ports. Menu names can vary by release.
 
-The contributor reported that the ROCKNIX Ports menu did not launch installed
-ports on their system; direct script launch over SSH or the standalone integration
-below are alternatives. They also reported unresolved analog-stick GUI cursor
-control. ROMs can be placed beside the binary or passed as a launcher argument;
-packaging changes alone do not resolve that input issue.
+On ROCKNIX:
+
+- **Update PortMaster first.** It changes often: after connecting to Wi-Fi,
+  open PortMaster from the **Tools** menu, then **Options → Update PortMaster**.
+- **Delete `ports_scripts` before installing.** Current ROCKNIX builds create
+  `/storage/roms/ports_scripts`. While it exists, PortMaster puts launcher
+  scripts there, and EmulationStation does not scan it, so installed ports do
+  not appear (dArkOS does not create it). If nothing has been installed with
+  PortMaster yet, delete the folder; launchers then go to `/storage/roms/ports/`.
+- Copy the archive to `/roms/ports/PortMaster/autoinstall` and open
+  **Tools → PortMaster** to install it. If CUzeboxEX does not appear in Ports,
+  reboot or refresh the EmulationStation menus.
+- **Undervolt if it crashes.** The contributor's RGB30 restarted or crashed
+  until undervolting was set, on both ROCKNIX and dArkOS. On ROCKNIX:
+  **START → SYSTEM SETTINGS → TWEAKS → UNDERVOLT-CPU**, choose
+  `RK3566-UNDERVOLT-CPU-L3.DTBO`.
+
+The contributor reported that the analog stick moved the GUI cursor under
+ROCKNIX, but not under dArkOS, with their launcher, which ran PortMaster's
+gptokeyb with its own mapping. This package's launcher uses SDL controller
+input instead and has not been checked for that on a device. To use gptokeyb
+as he did, put a `joy.gptk` mapping in `CUzeboxEX/` or set
+`CUZEBOX_GPTOKEYB=1` (gptokeyb's defaults); it is off otherwise because SDL
+and gptokeyb together send each press twice. ROMs can be
+placed beside the binary or passed as a launcher argument.
 
 For packaging regression checks on Linux/WSL, run
 `python3 tools/test_portmaster_package.py`. This checks archive paths, launcher

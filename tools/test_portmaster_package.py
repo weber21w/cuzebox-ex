@@ -27,9 +27,11 @@ def main():
         )
         with zipfile.ZipFile(archive) as package:
             names = set(package.namelist())
+            # PortMaster reads port.json from the port's folder, not the archive root.
             assert {"CUzeboxEX.sh", "CUzeboxEX/cuzebox", "CUzeboxEX/config.cfg",
-                    "port.json", "README-portmaster.md"} <= names
-            metadata = json.loads(package.read("port.json"))
+                    "CUzeboxEX/port.json", "README-portmaster.md"} <= names
+            assert "port.json" not in names
+            metadata = json.loads(package.read("CUzeboxEX/port.json"))
             assert all(item in names for item in metadata["items"])
             assert package.getinfo("CUzeboxEX.sh").external_attr >> 16 & 0o111
             package.extractall(work / "installed ports")
@@ -50,13 +52,24 @@ def main():
             'get_controls() { sdl_controllerconfig="test-controller"; }\n'
             'pm_platform_helper() { printf "setup\\n" >> "$TEST_HOOKS"; }\n'
             'pm_finish() { printf "finish\\n" >> "$TEST_HOOKS"; }\n'
+            'GPTOKEYB="fake_gptokeyb"\n'
+            'fake_gptokeyb() { printf "gptokeyb %s\\n" "$*" >> "$TEST_HOOKS"; }\n'
         )
         env["TEST_HOOKS"] = str(work / "hooks.log")
         result = subprocess.run(["bash", launcher, "a rom.uze"], env=env)
         assert result.returncode == 7
         assert (work / "launch.log").read_text().splitlines()[-1] == "test-controller"
+        # gptokeyb is off unless asked for: SDL already reads the pad.
         assert (work / "hooks.log").read_text().splitlines() == ["setup", "finish"]
-    print("PASS: PortMaster archive, arguments, controls, cleanup and exit status")
+        # A joy.gptk mapping beside the binary turns it on (Dan MacDonald's launcher).
+        (work / "hooks.log").unlink()
+        (installed / "CUzeboxEX/joy.gptk").write_text("a = enter\n")
+        result = subprocess.run(["bash", launcher, "a rom.uze"], env=env)
+        assert result.returncode == 7
+        hooks = sorted((work / "hooks.log").read_text().splitlines())
+        assert hooks == sorted(["gptokeyb cuzebox -c " + str(installed / "CUzeboxEX/joy.gptk"),
+                                "setup", "finish"]), hooks
+    print("PASS: PortMaster archive, arguments, controls, optional gptokeyb, cleanup and exit status")
 
 
 if __name__ == "__main__":

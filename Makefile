@@ -124,6 +124,7 @@ endif
 OBJECTS += $(OBD)/savestate.o
 OBJECTS += $(OBD)/rollback.o
 OBJECTS += $(OBD)/netplay.o
+OBJECTS += $(OBD)/netplay_quick.o
 ifeq ($(TSYS),windows_mingw)
 OBJECTS += $(OBD)/winicon.o
 endif
@@ -256,12 +257,13 @@ portmaster-stage: $(OUT)
 	$(INSTALL) -m 644 readme.md "$(PORTMASTER_STAGE_DIR)/$(PORTMASTER_NAME)/readme.md"
 	@if [ -f icon.png ]; then $(INSTALL) -m 644 icon.png "$(PORTMASTER_STAGE_DIR)/$(PORTMASTER_NAME)/icon.png"; fi
 	$(INSTALL) -m 755 "$(PORTMASTER_SCRIPT_SRC)" "$(PORTMASTER_STAGE_DIR)/$(PORTMASTER_NAME).sh"
-	$(INSTALL) -m 644 "$(PORTMASTER_JSON_SRC)" "$(PORTMASTER_STAGE_DIR)/port.json"
+	@# PortMaster reads port.json from the port's own folder (found on an RGB30 by Dan MacDonald, PR #10).
+	$(INSTALL) -m 644 "$(PORTMASTER_JSON_SRC)" "$(PORTMASTER_STAGE_DIR)/$(PORTMASTER_NAME)/port.json"
 	$(INSTALL) -m 644 "$(PORTMASTER_README_SRC)" "$(PORTMASTER_STAGE_DIR)/README-portmaster.md"
 
 package-portmaster: portmaster-stage
 	rm -f "$(PORTMASTER_OUT_ZIP)"
-	cd "$(PORTMASTER_STAGE_DIR)" && zip -qr "$(abspath $(PORTMASTER_OUT_ZIP))" "$(PORTMASTER_NAME).sh" "$(PORTMASTER_NAME)" port.json README-portmaster.md
+	cd "$(PORTMASTER_STAGE_DIR)" && zip -qr "$(abspath $(PORTMASTER_OUT_ZIP))" "$(PORTMASTER_NAME).sh" "$(PORTMASTER_NAME)" README-portmaster.md
 
 .PHONY: rgb30 rgb30-doctor rgb30-package portmaster-stage package-portmaster
 rgb30:
@@ -537,6 +539,9 @@ $(OBD)/rollback.o: rollback.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/netplay.o: netplay.c $(DEPS)
+	$(CC) -c $< -o $@ $(CFSPD)
+
+$(OBD)/netplay_quick.o: netplay_quick.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/textgui.o: textgui.c $(DEPS)
