@@ -62,4 +62,11 @@ boole		remote_library_find_local(char const* rom_dir, uint32 crc, char* path, au
 /* Puts the game in <rom_dir>/uzenet-library/<file name>, downloading it unless an identical copy is there, and checks its size and SHA-256. */
 boole		remote_library_download(char const* base_url, remote_library_rom_t const* rom, char const* rom_dir, char* path, auint path_size, char* status, auint status_size);
 
+/* The newest published CUzeboxEX release's tag ("v2026.12.12"), from GitHub
+** over https. FALSE when it cannot be found out (no network, a build without
+** downloads). No GUI calls: may run on a worker thread. */
+#define REMOTE_RELEASES_API	"https://api.github.com/repos/weber21w/cuzebox-ex/releases/latest"
+#define REMOTE_RELEASES_PAGE	"https://github.com/weber21w/cuzebox-ex/releases/latest"
+boole		remote_latest_release(char* tag, auint tag_size);
+
 #endif
