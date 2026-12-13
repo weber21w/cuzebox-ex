@@ -177,6 +177,36 @@ game ROM, which both already have, nor the SD card, which each machine keeps.
 A match repairs at most three times; after that, or if the state cannot be sent,
 both are told to restart the match.
 
+## Match replays
+
+Each player's emulator saves every match to the `replays` folder (next to
+`screenshots` and `savestates`), as `GAME_YYYY-MM-DD_HHMMSS.cmr`. To watch one, open
+**Play Online**, click **WATCH A REPLAY** and pick it. Clear **SAVE EACH MATCH**
+there to stop saving them (`SaveMatchReplays=0` in config.cfg). Matches shorter
+than five seconds are not kept.
+
+A replay holds the match's start state (the same state that both players started
+from) and every frame's inputs once they are final. Watching it loads the game,
+resets it from that state and plays the inputs back, so it shows exactly what
+both players saw. A ten-minute match is a few dozen KB. Watching does not touch
+your own saves: as for the joining player in a match, EEPROM and SD card changes
+stay in memory, until another game is loaded.
+
+Replays also hold the host's once-a-second fingerprints. If the game being
+watched ever differs from them, "REPLAY DIFFERS FROM THE MATCH AT m:ss" says when.
+This happens when the watcher's SD card lacks a file that the match used (you
+are told at the start how many are missing), or the watcher's controller
+settings for the match's players differ (a mouse in place of a pad). A replay
+from a joining player whose game was repaired holds the host's state too, and
+takes it at the same frame.
+
+To watch a replay, you need a CUEX that can play netplay with the one that
+recorded it, and the same game. The game is found when it is already loaded, or
+in the loaded game's folder, the ROM folder or `roms/`. Loading another game
+stops the replay, and it pauses at the end. Scripts use
+`MATCH_REPLAY PLAY <path>|STOP|STATUS|SAVE [0|1]` (see [api/commands.md](api/commands.md)).
+The file format is in [match-replay-format.md](match-replay-format.md).
+
 ## Main ways to connect
 
 ### 1. Relay room
