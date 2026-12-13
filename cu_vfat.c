@@ -134,7 +134,7 @@ static void vfat_refused_notice(char const* path)
  }
  snprintf(msg, sizeof(msg), "SD: %s NOT SAVED TO YOUR COMPUTER - TURN ON ALLOW NEW SD FILES", path);
  print_error("%s\n", msg);
- if (vfat_notice_hook != NULL){ vfat_notice_hook(msg); }
+ if (vfat_notice_hook != NULL){ vfat_notice_hook(path, msg); }
 }
 
 static void vfat_runtime_clear(void)
@@ -1129,6 +1129,75 @@ void cu_vfat_write(auint pos, auint data)
    vfat_sparse_sector_t* sp = vfat_sparse_get(sector, TRUE); if (sp != NULL){ memcpy(sp->data, vfat_state.rwbuf, 512U); }
   }
  }
+}
+
+/* The 32-byte directory entry of a node: in the root, or a subdirectory's sparse sector. */
+static uint8 const* vfat_node_entry(vfat_node_t const* n)
+{
+ vfat_sparse_sector_t* sp;
+ if (n->entry_index >= 16U){ return NULL; }
+ if (n->entry_sector < VFAT_DATA_SECTOR){
+  auint pos = (n->entry_sector << 9) + (n->entry_index * 32U);
+  return ((pos >= VFAT_ROOT_BASE) && ((pos + 32U) <= CU_VFAT_SYS_SIZE)) ? &vfat_state.sys[pos] : NULL;
+ }
+ sp = vfat_sparse_get(n->entry_sector, FALSE);
+ return (sp != NULL) ? &sp->data[n->entry_index * 32U] : NULL;
+}
+
+/* A file node with data the host refused, still held in memory. */
+static boole vfat_node_has_sparse(auint ni)
+{
+ auint i;
+ for (i = 0U; i < vfat_sparse_count; ++i){
+  if ((vfat_sparse[i].sector >= VFAT_DATA_SECTOR) &&
+      vfat_chain_contains(vfat_nodes[ni].start_cluster, vfat_sector_cluster(vfat_sparse[i].sector), NULL)){ return TRUE; }
+ }
+ return FALSE;
+}
+
+auint cu_vfat_commit_refused(void)
+{
+ auint i, depth, saved = 0U;
+ if (!filesys_get_sd_allow_new_files()){ return 0U; }
+ filesys_flush(FILESYS_CH_SD);
+ vfat_lnode = VFAT_NODE_NONE;
+ /* Folders first, parents before children (fewer slashes first). */
+ for (depth = 0U; depth <= VFAT_IMPORT_DEPTH; ++depth){
+  for (i = 0U; i < vfat_node_count; ++i){
+   char const* p;
+   auint d = 0U;
+   if (!vfat_node_isdir(&vfat_nodes[i])){ continue; }
+   for (p = vfat_nodes[i].path; *p != 0; ++p){ if (*p == '/'){ d++; } }
+   if (d == depth){ (void)filesys_mkdir_sd(vfat_nodes[i].path); }
+  }
+ }
+ for (i = 0U; i < vfat_node_count; ++i){
+  uint8 const* e;
+  boole missing;
+  if (vfat_node_isdir(&vfat_nodes[i])){ continue; }
+  {
+   /* A name the host refused that shares an earlier entry's host file (a
+   ** copy or rename): that entry decides the host file's size. */
+   auint j;
+   for (j = 0U; j < i; ++j){ if (VFAT_HOST_NAMECMP(vfat_nodes[j].path, vfat_nodes[i].path) == 0){ break; } }
+   if (j < i){ continue; }
+  }
+  missing = !filesys_open(FILESYS_CH_SD, vfat_nodes[i].path);
+  filesys_flush(FILESYS_CH_SD);
+  if (!missing && !vfat_node_has_sparse(i)){ continue; }   /* nothing held back */
+  e = vfat_node_entry(&vfat_nodes[i]);
+  if ((e == NULL) || (vfat_entry_kind(e) != 1U)){ continue; }
+  if (!filesys_resize_sd(vfat_nodes[i].path, vfat_entry_size(e))){ continue; }
+  vfat_write_file_sparse(i);
+  vfat_lnode = VFAT_NODE_NONE;
+  (void)filesys_resize_sd(vfat_nodes[i].path, vfat_entry_size(e));   /* whole sectors went past the end */
+  print_info("SD: %s SAVED TO YOUR COMPUTER\n", vfat_nodes[i].path);
+  saved++;
+ }
+ filesys_flush(FILESYS_CH_SD);
+ vfat_lnode = VFAT_NODE_NONE;
+ vfat_refused_count = 0U;
+ return saved;
 }
 
 cu_state_vfat_t* cu_vfat_get_state(void){ return &vfat_state; }

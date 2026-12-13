@@ -189,7 +189,7 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("INPUT",          show_config_input,    8,     MUI_BAR_HEIGHT + 10, 560, 480, 0,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("CONTROLLER MAPPING", show_controller_mapping, 12, MUI_BAR_HEIGHT + 6, 500, 500, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("DEVICES",        show_config_devices,  8,     MUI_BAR_HEIGHT + 10, 428, 520, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
-	MUI_WINDOW_DESC("ALLOW NEW SD FILES?", show_sd_write_warning, 92, MUI_BAR_HEIGHT + 54, 560, 250, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
+	MUI_WINDOW_DESC("ALLOW NEW SD FILES?", show_sd_write_warning, 92, MUI_BAR_HEIGHT + 54, 560, 280, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("AUDIO",          show_config_audio,    8,     MUI_BAR_HEIGHT + 10, 432, 430, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("PATHS",          show_config_paths,    8,     MUI_BAR_HEIGHT + 10, 448, 338, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("GUI",            show_config_gui,      8,     MUI_BAR_HEIGHT + 4,  500, 392, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
@@ -5992,10 +5992,21 @@ static void mui_build_config_page_window(mu_Context* ctx)
 	mui_draw_gui_color_picker_window(ctx);
 }
 
+/* Set when a game's refused save opened the window ("" from the settings). */
+static char mui_sd_ask_name[64];
+
 static void mui_build_sd_write_warning_window(mu_Context* ctx)
 {
-	if (!mui_window_begin(ctx, MUI_WIN_SD_WRITE_WARNING)){ return; }
+	char line[128];
+	boole asked;
+	if (!mui_window_begin(ctx, MUI_WIN_SD_WRITE_WARNING)){ mui_sd_ask_name[0] = 0; return; }
+	asked = (mui_sd_ask_name[0] != 0) ? TRUE : FALSE;
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	if (asked){
+		snprintf(line, sizeof(line), "THIS GAME TRIED TO SAVE %.40s. IT IS KEPT ONLY", mui_sd_ask_name);
+		mu_label(ctx, line);
+		mu_label(ctx, "UNTIL THE GAME CLOSES. ALLOW TO SAVE IT ON YOUR COMPUTER.");
+	}
 	mu_label(ctx, "WARNING: THIS GIVES EMULATED ROMS FULL FILE-WRITE ACCESS");
 	mu_label(ctx, "WITHIN THE SD CARD TREE: CREATE, RESIZE, RENAME, DELETE FILES/FOLDERS.");
 	mu_label(ctx, "A MALICIOUS OR UNTRUSTED ROM COULD DAMAGE OR ERASE FILES,");
@@ -6004,15 +6015,17 @@ static void mui_build_sd_write_warning_window(mu_Context* ctx)
 	mu_label(ctx, "NESTED DIRECTORIES ARE INCLUDED.");
 	mu_label(ctx, "TOTAL WRITABLE SD CONTENT IS CAPPED AT 4 GIB.");
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	mu_label(ctx, "NOTE: NORMAL WRITES TO EXISTING SD FILES ARE ALREADY EMULATED.");
-	mu_layout_row(ctx, 2, (int[]){ mui_button_width("ALLOW"), mui_button_width("CANCEL") }, 24);
+	if (!asked){ mu_label(ctx, "NOTE: NORMAL WRITES TO EXISTING SD FILES ARE ALREADY EMULATED."); }
+	mu_layout_row(ctx, 2, (int[]){ mui_button_width("ALLOW"), mui_button_width(asked ? "NOT NOW" : "CANCEL") }, 24);
 	if (mu_button(ctx, "ALLOW")){
-		mainui_set_sd_allow_new_files(TRUE);
+		mainui_set_sd_allow_new_files(TRUE);   /* also saves what the card held back */
 		mui_window_close(ctx, MUI_WIN_SD_WRITE_WARNING);
 		mui_system_message("FULL SD FILE WRITES ENABLED");
+		mui_sd_ask_name[0] = 0;
 	}
-	if (mu_button(ctx, "CANCEL")){
+	if (mu_button(ctx, asked ? "NOT NOW" : "CANCEL")){
 		mui_window_close(ctx, MUI_WIN_SD_WRITE_WARNING);
+		mui_sd_ask_name[0] = 0;
 	}
 	mui_window_end(ctx, MUI_WIN_SD_WRITE_WARNING);
 }
@@ -9515,6 +9528,10 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	mui_netplay_auto_open_lobby(mui_state.ctx);
 	mui_chat_background_tick(mui_state.ctx);
 #endif
+	/* A game's new SD file was refused: ask whether to allow new files. */
+	if (mainui_sd_ask_take(mui_sd_ask_name, sizeof(mui_sd_ask_name))){
+		mui_window_open(mui_state.ctx, MUI_WIN_SD_WRITE_WARNING);
+	}
 	mui_refresh_visibility();
 	if (!mui_state.bar_visible && !mui_state.bar_pinned){ return; }
 

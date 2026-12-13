@@ -4,6 +4,7 @@
 ** folder must not change beyond the existing files' current extent, but the
 ** program must read back exactly what it wrote (the card keeps refused data
 ** in memory for the session), and the user is told which file was not saved.
+** If the user then allows new files, the held data is saved to the host.
 */
 #include "filesys.h"
 #include "cu_vfat.h"
@@ -20,8 +21,9 @@
 static char notices[16][256];
 static unsigned notice_count;
 
-static void on_notice(char const *msg)
+static void on_notice(char const *file, char const *msg)
 {
+ assert((file != NULL) && (strstr(msg, file) != NULL));
  if (notice_count < 16U){ snprintf(notices[notice_count++], sizeof(notices[0]), "%s", msg); }
 }
 
@@ -218,6 +220,27 @@ int main(void)
  assert(fsize(path) == (long long)sizeof(old));
  assert(noticed("copy.bas"));
  printf("  rename refused on the host, data still readable\n");
+
+ /* 4. The player then allows new files: what was held in memory reaches the
+ **    host. The new file is created with its content, the grown file gets its
+ **    full new content, and the name sharing telnet.bas does not shrink it. */
+ assert(cu_vfat_commit_refused() == 0U);   /* nothing while still refused */
+ filesys_set_sd_allow_new_files(TRUE);
+ assert(cu_vfat_commit_refused() == 2U);
+ snprintf(path, sizeof(path), "%s/telnetc.bas", dir);
+ assert(fsize(path) == 20804);
+ fill(want, 20804U, 2);
+ read_file(path, got, 20804U);
+ assert(memcmp(got, want, 20804U) == 0);
+ snprintf(path, sizeof(path), "%s/telnet.bas", dir);
+ assert(fsize(path) == 33000);
+ fill(want, 33000U, 3);
+ read_file(path, got, 33000U);
+ assert(memcmp(got, want, 33000U) == 0);
+ snprintf(path, sizeof(path), "%s/copy.bas", dir);
+ assert(fsize(path) < 0);
+ assert(cu_vfat_commit_refused() == 0U);   /* all saved: nothing left */
+ printf("  allowed afterwards: held files saved to the host\n");
 
  filesys_flushall();
  printf("refused_regression: PASS\n");
