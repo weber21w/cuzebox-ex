@@ -4288,11 +4288,13 @@ static void mui_apply_pending_file_change(void)
 	if (mui_pending_file_apply[0] == 0){ return; }
 	switch (mui_pending_file_target){
 		case MUI_FILE_TARGET_MATCH_REPLAY:
+#ifdef ENABLE_NETPLAY
 			if (mainui_match_replay_play(mui_pending_file_apply)){
 				mui_close_all_windows();
 			}else{
 				snprintf(mui_np_status, sizeof(mui_np_status), "%s", mainui_match_replay_status());
 			}
+#endif
 			break;
         case MUI_FILE_TARGET_IDENTITY_CERT:
         case MUI_FILE_TARGET_IDENTITY_KEY:
