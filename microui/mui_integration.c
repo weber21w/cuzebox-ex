@@ -5545,6 +5545,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "CHECK FOR UPDATES AT START", &state)){
 				mainui_set_check_for_updates(state ? TRUE : FALSE);
 			}
+#ifdef ENABLE_NETPLAY /* the update check and installer come with netplay */
 			if (update_check_newer()[0] != 0){
 				char line[96];
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
@@ -5553,6 +5554,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				mui_update_controls(ctx);
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			}
+#endif
 #endif
 #ifdef ENABLE_GUI_VKEYBOARD
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
