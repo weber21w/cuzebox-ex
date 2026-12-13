@@ -71,7 +71,11 @@ placed beside the binary or passed as a launcher argument.
 For packaging regression checks on Linux/WSL, run
 `python3 tools/test_portmaster_package.py`. This checks archive paths, launcher
 arguments, controller setup, cleanup and exit status using a mock executable.
-It does not substitute for testing on a physical handheld.
+It does not substitute for testing on a physical handheld: for that, the
+"RGB30 PortMaster test build" workflow (Actions, run manually) builds the ZIP
+on a 64-bit ARM runner, and
+[handheld-device-checklist.md](handheld-device-checklist.md) lists what to try
+on the device.
 
 ## Standalone integration
 
