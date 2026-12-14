@@ -2304,6 +2304,42 @@ static void api_handle_input_movie(char* rest)
  api_reply_ok_simple(NULL);
 }
 
+/*
+ * MATCH_REPLAY PLAY <path>   watch a netplay match replay (.cmr)
+ * MATCH_REPLAY STOP
+ * MATCH_REPLAY STATUS        playing, frame, frames and the status line
+ * MATCH_REPLAY SAVE [0|1]    whether netplay matches are saved to replays/
+ */
+static void api_handle_match_replay(char* rest)
+{
+	char *sub = rest ? api_next_token(&rest) : NULL;
+	char buf[512];
+	auint pos = 0U, frame = 0U, frames = 0U;
+	if ((sub == NULL) || !api_stricmp(sub, "STATUS")){
+		mainui_match_replay_progress(&frame, &frames);
+		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"playing\":%u,\"frame\":%u,\"frames\":%u,\"save\":%u,\"status\":\"",
+			(unsigned)mainui_match_replay_active(), (unsigned)frame, (unsigned)frames, (unsigned)mainui_get_save_match_replays());
+		api_json_escape_append(buf, sizeof(buf), &pos, mainui_match_replay_status());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+		return;
+	}
+	if (!api_stricmp(sub, "STOP")){ mainui_match_replay_stop(); api_reply_ok_simple(NULL); return; }
+	if (!api_stricmp(sub, "SAVE")){
+		if (rest != NULL){ api_trim(rest); }
+		if ((rest != NULL) && (rest[0] != 0)){ mainui_set_save_match_replays((rest[0] == '1') ? TRUE : FALSE); }
+		api_reply_ok_simple(NULL);
+		return;
+	}
+	if (!api_stricmp(sub, "PLAY") && (rest != NULL)){
+		api_trim(rest);
+		if (!mainui_match_replay_play(rest)){ api_reply_error(mainui_match_replay_status()); return; }
+		api_reply_ok_simple(NULL);
+		return;
+	}
+	api_reply_error("MATCH_REPLAY PLAY <path> / STOP / STATUS / SAVE [0|1]");
+}
+
 static void api_handle_screenshot(char* rest)
 {
 	char pathbuf[APPCFG_PATH_MAX + 96U];
@@ -5263,6 +5299,8 @@ static void api_process_command(char* line)
 		api_handle_video_beam(rest);
 	}else if (!api_stricmp(cmd, "INPUT_MOVIE")){
 		api_handle_input_movie(rest);
+	}else if (!api_stricmp(cmd, "MATCH_REPLAY")){
+		api_handle_match_replay(rest);
 	}else if (!api_stricmp(cmd, "GUI")){
 		/* GUI OPEN|CLOSE <window>: e.g. GUI OPEN BROWSE_GAMES. GUI SHOT saves the
 		 * next frame as drawn (with the GUI when SCREENSHOT_SETTINGS INCLUDE_GUI

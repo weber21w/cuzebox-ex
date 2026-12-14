@@ -237,6 +237,7 @@ static boole mui_window_seen_frame[MUI_WIN_COUNT];
 #define MUI_FILE_TARGET_IDENTITY_CERT 8
 #define MUI_FILE_TARGET_IDENTITY_KEY 9
 #define MUI_FILE_TARGET_IDENTITY_CA 10
+#define MUI_FILE_TARGET_MATCH_REPLAY 11
 
 
 static char  mui_cfg_rom_path[MUI_CFG_PATH_CAP];
@@ -4285,6 +4286,15 @@ static void mui_apply_pending_file_change(void)
 {
 	if (mui_pending_file_apply[0] == 0){ return; }
 	switch (mui_pending_file_target){
+		case MUI_FILE_TARGET_MATCH_REPLAY:
+#ifdef ENABLE_NETPLAY
+			if (mainui_match_replay_play(mui_pending_file_apply)){
+				mui_close_all_windows();
+			}else{
+				snprintf(mui_np_status, sizeof(mui_np_status), "%s", mainui_match_replay_status());
+			}
+#endif
+			break;
         case MUI_FILE_TARGET_IDENTITY_CERT:
         case MUI_FILE_TARGET_IDENTITY_KEY:
         case MUI_FILE_TARGET_IDENTITY_CA:
@@ -4855,6 +4865,37 @@ static void mui_build_online_games_window(mu_Context* ctx)
 }
 #endif
 
+#ifdef ENABLE_NETPLAY
+/* Match replays: saving them, and watching one (from replays/). */
+static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* st)
+{
+	char line[200];
+	int save = mainui_get_save_match_replays() ? 1 : 0;
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	mu_label(ctx, "MATCH REPLAYS");
+	if (mainui_match_replay_active()){
+		auint f = 0U, n = 0U;
+		mainui_match_replay_progress(&f, &n);
+		snprintf(line, sizeof(line), "REPLAY %u:%02u OF %u:%02u", (unsigned)(f / 3600U), (unsigned)((f / 60U) % 60U),
+			(unsigned)(n / 3600U), (unsigned)((n / 60U) % 60U));
+		mu_layout_row(ctx, 2, (int[]){ mui_get_text_width(line, -1) + 12, mui_button_width("STOP REPLAY") }, 24);
+		mu_label(ctx, line);
+		if (mu_button(ctx, "STOP REPLAY")){ mainui_match_replay_stop(); }
+	}else{
+		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("SAVE EACH MATCH"), mui_button_width("WATCH A REPLAY") }, 24);
+		if (mu_checkbox(ctx, "SAVE EACH MATCH", &save)){ mainui_set_save_match_replays(save ? TRUE : FALSE); }
+		if (mu_button_ex(ctx, "WATCH A REPLAY", 0, st->enabled ? MU_OPT_NOINTERACT : 0)){
+			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
+			mui_filedialog_open(&mui_cfg_file_dialog, "WATCH A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
+		}
+	}
+	if (mainui_match_replay_status()[0] != 0){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_text(ctx, mainui_match_replay_status());
+	}
+}
+#endif
+
 static void mui_build_play_online_window(mu_Context* ctx)
 {
 	if (!mui_window_begin(ctx, MUI_WIN_PLAY_ONLINE)){ return; }
@@ -4982,6 +5023,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mu_label(ctx, "CONNECTING...");
 		}
 		mu_label(ctx, mui_np_status);
+		mui_match_replay_controls(ctx, &st);
 #else
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, "NETPLAY IS DISABLED IN THIS BUILD.");

@@ -597,6 +597,20 @@ Queues a short scripted input sequence.
 
 Useful for menus, deterministic title-screen navigation, and simple gameplay checks.
 
+In a netplay match these inputs are the local player's pads: they are sent to
+the other player like keys and gamepads are.
+
+## Match replays
+
+### `MATCH_REPLAY PLAY <path>|STOP|STATUS|SAVE [0|1]`
+
+`PLAY` watches a saved netplay match (`.cmr`, see
+[../match-replay-format.md](../match-replay-format.md)), loading its game if
+needed. `STATUS` gives `playing`, `frame`, `frames`, `save` and `status`, the
+line the GUI shows, such as `REPLAY FINISHED (1:30)` or
+`REPLAY DIFFERS FROM THE MATCH AT 0:12`. `SAVE` turns saving each match to
+`replays/` on or off.
+
 ## Netplay
 
 ### `NETPLAY_STATUS`

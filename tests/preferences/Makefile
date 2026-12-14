@@ -10,6 +10,13 @@ update-check-test: $(OBD)/update_check_test.exe
 $(OBD)/update_check_test.exe: tests/update_check/update_check_test.c update_check.c update_check.h | $(OBD)
 	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
 
+.PHONY: match-replay-test
+match-replay-test: $(OBD)/match_replay_test.exe
+	$(OBD)/match_replay_test.exe
+
+$(OBD)/match_replay_test.exe: tests/match_replay/match_replay_test.c match_replay.c match_replay.h | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
+
 .PHONY: update-install-test
 update-install-test: $(OBD)/update_install_test.exe
 	$(OBD)/update_install_test.exe

@@ -269,6 +269,15 @@ void mainui_set_sd_allow_new_files(boole enable);
 boole mainui_sd_ask_take(char* name, auint name_size);
 boole mainui_get_check_for_updates(void);
 void mainui_set_check_for_updates(boole enable);
+/* Match replays (.cmr): netplay matches saved to replays/, played back. */
+boole mainui_get_save_match_replays(void);
+void mainui_set_save_match_replays(boole enable);
+boole mainui_match_replay_play(char const* path);
+boole mainui_match_replay_active(void);
+void mainui_match_replay_stop(void);
+char const* mainui_match_replay_status(void);
+void mainui_match_replay_progress(auint* frame, auint* frames);
+char const* mainui_match_replay_dir(void); /* made if missing */
 void mainui_set_sd_subfolders(boole enable);
 void mainui_set_sd_timing_preset(auint preset);
 void mainui_set_sd_timing_custom(cu_spisd_model_t const* model);

@@ -90,6 +90,7 @@ typedef struct{
 	auint spiram_pages_mode;
 	boole sd_allow_new_files;
 	boole check_for_updates;	/* ask GitHub once per run whether a newer release is out */
+	boole save_match_replays;	/* netplay matches go to replays/ */
 	boole sd_subfolders;
 	auint sd_timing_preset;
 	auint sd_init_ms;
