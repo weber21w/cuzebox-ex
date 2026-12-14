@@ -8,16 +8,22 @@
 ** "v2026.12.12") asks GitHub for the newest published release on a worker
 ** thread (CheckForUpdates=1, the default). Players can only play lobby matches
 ** with compatible versions, so an old build is told when there is a new one.
-** Development builds ("v2026.12.12-3-gabc1234"), the browser build and
-** headless runs do not ask.
+** Development builds ("v2026.12.12-3-gabc1234"), the browser build, headless
+** runs and runs started with --no-update-check do not ask.
 */
 
 /* Starts the check if enabled and this build is a release. */
 void		update_check_start(boole enabled);
+/* Turns the check off for the rest of this run: a check still waiting for
+** GitHub is ignored, and a newer release already found is forgotten (no
+** message, no INSTALL IT NOW). */
+void		update_check_stop(void);
 /* Call every frame: says once, as a system message, that a newer release is out. */
 void		update_check_tick(void);
-/* The newer release's tag, or "" (none, not known yet, or not checked). */
+/* The newer release's tag, or "" (none, not known yet, not checked, or stopped). */
 char const*	update_check_newer(void);
+/* This run's check: "off" (not started), "checking", "done" or "stopped". */
+char const*	update_check_state(void);
 
 /* For tests and the check itself, no network: */
 /* A release name: "v" then dot-separated numbers ("v2026.12.12", "v2026.12.09.3"). */

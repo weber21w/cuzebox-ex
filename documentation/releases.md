@@ -122,9 +122,21 @@ fallback described in `preference-persistence.md` still applies.
 
 ## Updates
 
-At start, CUEX asks GitHub for the newest release. **CONFIG > GUI > CHECK FOR
-UPDATES AT START** turns this off. Headless runs and development builds never
-ask. When a newer release is out, CUEX says so. **CONFIG > GUI** and the
+At start, CUEX asks GitHub for the newest release, in the background: start-up
+never waits for it, and nothing is installed unless someone asks. Ways to turn
+it off:
+
+- **CONFIG > GUI > CHECK FOR UPDATES AT START**, saved (`CheckForUpdates=0` in
+  the config file);
+- `EMU_SET check_for_updates 0` over the API, the same saved setting;
+- `--no-update-check` on the command line, for this run only.
+
+Turning it off (GUI or API) during a run also ignores a check still in
+progress and hides a newer release already found. `EMU_STATUS` reports
+`check_for_updates` (the saved setting), `update_check` (this run: `off`,
+`checking`, `done` or `stopped`) and `newer_release` (the tag, or empty).
+Headless runs and development builds never ask. When a newer release is out,
+CUEX says so. **CONFIG > GUI** and the
 lobby then show **INSTALL IT NOW** where this copy can update itself, and
 **GET THE NEW VERSION** (the release page) where it can't.
 

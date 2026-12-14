@@ -4450,10 +4450,12 @@ boole mainui_get_check_for_updates(void)
 	return main_cfg.check_for_updates;
 }
 
-/* Takes effect from the next start. */
+/* Saved. Turning it off also ends this run's check (see update_check_stop);
+** turning it on takes effect from the next start. */
 void mainui_set_check_for_updates(boole enable)
 {
 	enable = enable ? TRUE : FALSE;
+	if (!enable){ update_check_stop(); }
 	if (main_cfg.check_for_updates == enable){ return; }
 	main_cfg.check_for_updates = enable;
 	main_cfg_mark_dirty();
@@ -8984,6 +8986,7 @@ int main (int argc, char** argv)
  char const*       startup_data_dir = NULL;
  char const*       startup_resource_dir = NULL;
  boole             startup_print_paths = FALSE;
+ boole             startup_no_update_check = FALSE;
  int               arg;
 
  /* Parse before config, devices, or server initialization. These overrides
@@ -8993,6 +8996,7 @@ int main (int argc, char** argv)
   if (!strcmp(value, "--headless")){ main_headless = TRUE; }
   else if (!strcmp(value, "--paused")){ startup_paused = TRUE; }
   else if (!strcmp(value, "--unthrottled")){ main_unthrottled = TRUE; }
+  else if (!strcmp(value, "--no-update-check")){ startup_no_update_check = TRUE; }
   else if (!strcmp(value,"--user-data")||!strcmp(value,"--portable")){
    int wanted=!strcmp(value,"--user-data")?RP_USER:RP_PORTABLE;
    if(startup_path_mode!=RP_AUTO&&startup_path_mode!=wanted){fprintf(stderr,"Choose --user-data or --portable\n");return 1;}
@@ -9023,7 +9027,7 @@ int main (int argc, char** argv)
    }
    main_cli_api_port = (auint)port;
   }else if (!strcmp(value, "--help") || !strcmp(value, "-h")){
-   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [ROM]\n"
+   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [--no-update-check] [ROM]\n"
           "  --headless      No window, GUI, controllers, or speakers; enable TCP API\n"
           "  --paused        Start paused for API-controlled tests\n"
           "  --config PATH   Load/save this config instead of the default config.cfg\n"
@@ -9033,7 +9037,9 @@ int main (int argc, char** argv)
           "  --resource-dir DIR  Override the packaged resource directory\n"
           "  --print-paths   Initialize and print resolved paths, then exit\n"
           "  --api-port PORT Override the TCP API port for this process\n"
-          "  --unthrottled   Run headless emulation without the default 60 Hz limit\n");
+          "  --unthrottled   Run headless emulation without the default 60 Hz limit\n"
+          "  --no-update-check  Don't ask GitHub for a newer release this run\n"
+          "                  (the saved CheckForUpdates setting is unchanged)\n");
    return 0;
   }else if (value[0] == '-' || startup_has_path){
    fprintf(stderr, "Unknown argument or extra ROM: %s\n", value); return 1;
@@ -9100,7 +9106,8 @@ int main (int argc, char** argv)
  savestate_init();
  remote_roms_init();
  remote_roms_set_host(main_cfg.remote_roms_host[0] ? main_cfg.remote_roms_host : "uzenet.us");
- /* Headless runs (tests, recording) never ask. */
+ /* Headless runs (tests, recording) and --no-update-check runs never ask. */
+ if (startup_no_update_check){ update_check_stop(); }
  update_check_start(main_cfg.check_for_updates && !main_headless);
  update_install_set_args(argc, argv);
  update_install_cleanup();	/* what an earlier update left behind */

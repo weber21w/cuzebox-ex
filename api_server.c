@@ -17,6 +17,7 @@
 #endif
 #include "configcfg.h"
 #include "savestate.h"
+#include "update_check.h"
 #include "cu_ctr.h"
 #include "cu_avr.h"
 #include "audio.h"
@@ -5063,6 +5064,7 @@ static void api_handle_emu_status(void)
     api_json_escape_append(buf,sizeof(buf),&pos,mainui_get_video_dump_file());
     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"\",\"video_dump_status\":\""); api_json_escape_append(buf,sizeof(buf),&pos,mainui_get_video_dump_status());
     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"\",\"input_capture_active\":%u,\"input_capture_file\":\"",(unsigned)mainui_get_input_capture_active()); api_json_escape_append(buf,sizeof(buf),&pos,mainui_get_input_capture_file());
+    pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"\",\"check_for_updates\":%u,\"update_check\":\"%s\",\"newer_release\":\"",(unsigned)mainui_get_check_for_updates(),update_check_state()); api_json_escape_append(buf,sizeof(buf),&pos,update_check_newer());
     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"\",\"save_slot\":%u,\"save_slots\":[",(unsigned)savestate_get_slot());
     for(i=0;i<SAVESTATE_SLOT_COUNT;i++){ if(i)pos+=(auint)snprintf(buf+pos,sizeof(buf)-pos,","); pos+=(auint)snprintf(buf+pos,sizeof(buf)-pos,"%u",(unsigned)(savestate_slot_exists(i)?1U:0U)); }
     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"],\"recent\":[");
@@ -5087,7 +5089,7 @@ static void api_handle_emu_set(char* rest)
     KSTR("rom_dir",mainui_set_rom_path) KSTR("save_path",mainui_set_save_path) KSTR("screenshot_path",mainui_set_screenshot_path) KSTR("controllerdb_path",mainui_set_controllerdb_path) KSTR("resident_bootloader_file",mainui_set_resident_bootloader_file) KSTR("remote_roms_host",mainui_set_remote_roms_host)
     KSTR("theme_file",mainui_set_gui_theme_file) KSTR("video_dump_file",mainui_set_video_dump_file)
     KBOOL("video_dump_active",mainui_set_video_dump_active) KBOOL("video_dump_autoinc",mainui_set_video_dump_autoinc) KBOOL("video_dump_reset_first",mainui_set_video_dump_reset_first) KBOOL("video_dump_omit_messages",mainui_set_video_dump_omit_messages) KBOOL("input_capture_active",mainui_set_input_capture_active)
-    KBOOL("recent_frozen",mainui_set_recent_roms_frozen)
+    KBOOL("recent_frozen",mainui_set_recent_roms_frozen) KBOOL("check_for_updates",mainui_set_check_for_updates)
 #undef KNUM
 #undef KBOOL
 #undef KSTR
