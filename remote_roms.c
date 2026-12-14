@@ -96,6 +96,19 @@ boole remote_latest_release(char* tag, auint tag_size)
 	return FALSE;
 }
 
+boole remote_download_https(char const* url, char const* path)
+{
+	(void)url; (void)path;
+	return FALSE;
+}
+
+boole remote_sha256_file(char const* path, char hash[65])
+{
+	(void)path;
+	if (hash != NULL){ hash[0] = 0; }
+	return FALSE;
+}
+
 void remote_roms_init(void)
 {
 	memset(&remote_state, 0, sizeof(remote_state));
@@ -343,7 +356,11 @@ static boole remote_http_request(remote_mem_t* out, char const* url, char const*
 	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+	/* Files (a release package is tens of MB) get longer than API replies;
+	** a stalled transfer still ends after 60 s below 1 KB/s. */
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, (out_path != NULL) ? 1800L : 60L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeboxEX-RemoteRoms/1.0");
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
 	if (https_only){
@@ -1108,6 +1125,21 @@ boole remote_latest_release(char* tag, auint tag_size)
 	ok = remote_release_tag_from_json(mem.data, tag, tag_size);
 	remote_mem_free(&mem);
 	return ok;
+}
+
+boole remote_sha256_file(char const* path, char hash[65])
+{
+	if (hash != NULL){ hash[0] = 0; }
+	return ((path != NULL) && (hash != NULL)) ? remote_file_sha256(path, hash, NULL) : FALSE;
+}
+
+boole remote_download_https(char const* url, char const* path)
+{
+	if ((url == NULL) || (path == NULL)){ return FALSE; }
+	remove(path);
+	if (remote_http_download_ex(url, path, TRUE)){ return TRUE; }
+	remove(path);
+	return FALSE;
 }
 
 int remote_library_fetch(char const* base_url, remote_library_rom_t* out, auint max, char* status, auint status_size)

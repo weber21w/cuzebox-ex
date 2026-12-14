@@ -80,6 +80,7 @@
 #include "netplay.h"
 #include "netplay_quick.h"
 #include "update_check.h"
+#include "update_install.h"
 #include "netplay_host.h"
 #include "eepdump.h"
 #include "romdump.h"
@@ -8779,6 +8780,8 @@ int main (int argc, char** argv)
  remote_roms_set_host(main_cfg.remote_roms_host[0] ? main_cfg.remote_roms_host : "uzenet.us");
  /* Headless runs (tests, recording) never ask. */
  update_check_start(main_cfg.check_for_updates && !main_headless);
+ update_install_set_args(argc, argv);
+ update_install_cleanup();	/* what an earlier update left behind */
 
  if (!startup_has_path){
   strncpy(startup_game, runtime_paths.mode!=RP_LEGACY?"roms/Bootloader.hex":"Bootloader.hex", sizeof(startup_game) - 1U);
@@ -9004,6 +9007,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 #ifdef ENABLE_VCAP
  avconv_finalize();
 #endif
+ update_install_relaunch_if_requested();	/* RESTART CUEX after an update */
  exit(0);
 #endif
 

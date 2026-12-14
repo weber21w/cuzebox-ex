@@ -106,7 +106,7 @@ void update_check_tick(void)
 	if (update_is_release_name(uc.tag) && (update_compare_releases(uc.tag, VER_NAME) > 0)){
 		strncpy(uc.newer, uc.tag, sizeof(uc.newer) - 1U);
 		uc.newer[sizeof(uc.newer) - 1U] = 0;
-		mainui_system_message("CUEX %s IS OUT (THIS IS %s): %s", uc.newer, VER_NAME, REMOTE_RELEASES_PAGE);
+		mainui_system_message("CUEX %s IS OUT (THIS IS %s): GET IT IN CONFIG > GUI", uc.newer, VER_NAME);
 		printf("CUzeboxEX %s is out (this is %s): %s\n", uc.newer, VER_NAME, REMOTE_RELEASES_PAGE);
 		fflush(stdout);
 	}
