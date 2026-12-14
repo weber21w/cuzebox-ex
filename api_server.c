@@ -2321,16 +2321,26 @@ static void api_handle_match_replay(char* rest)
 		static char const *const spec_names[] = { "none", "connecting", "waiting", "catching_up", "watching" };
 		int spec = mainui_match_spectate_state();
 		mainui_match_replay_progress(&frame, &frames);
-		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"playing\":%u,\"frame\":%u,\"frames\":%u,\"save\":%u,\"spectate\":\"%s\",\"room\":\"%s\",\"allow_spectators\":%u,\"spectators\":%u,\"status\":\"",
+		auint result_frame = 0U;
+		auint result = mainui_match_result(&result_frame);
+		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"playing\":%u,\"frame\":%u,\"frames\":%u,\"save\":%u,\"spectate\":\"%s\",\"room\":\"%s\",\"allow_spectators\":%u,\"spectators\":%u,\"result\":%u,\"result_frame\":%u,\"status\":\"",
 			(unsigned)mainui_match_replay_active(), (unsigned)frame, (unsigned)frames, (unsigned)mainui_get_save_match_replays(),
 			spec_names[((spec >= 0) && (spec <= 4)) ? spec : 0], mainui_match_spectate_code(),
-			(unsigned)mainui_get_allow_spectators(), (unsigned)netplay_stream_spectators());
+			(unsigned)mainui_get_allow_spectators(), (unsigned)netplay_stream_spectators(), (unsigned)result, (unsigned)result_frame);
 		api_json_escape_append(buf, sizeof(buf), &pos, mainui_match_replay_status());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		api_queue_json(buf);
 		return;
 	}
 	if (!api_stricmp(sub, "STOP")){ mainui_match_replay_stop(); api_reply_ok_simple(NULL); return; }
+	if (!api_stricmp(sub, "RESULT")){
+		/* As if the game gave the 0x87 hint now: for testing result reporting. */
+		auint v = (rest != NULL) ? (auint)strtoul(rest, NULL, 10) : 0U;
+		if ((v < 1U) || (v > 3U)){ api_reply_error("usage: MATCH_REPLAY RESULT 1|2|3"); return; }
+		mainui_match_result_hint(v);
+		api_reply_ok_simple(NULL);
+		return;
+	}
 	if (!api_stricmp(sub, "SPECTATORS")){
 		if (rest != NULL){ api_trim(rest); }
 		if ((rest != NULL) && (rest[0] != 0)){ mainui_set_allow_spectators((rest[0] == '1') ? TRUE : FALSE); }
@@ -3508,6 +3518,7 @@ static void api_handle_netplay_status(void)
 /*
  * NETPLAY_LOBBY SERVER [HOST[:PORT]]   show or set the preferred lobby server
  * NETPLAY_LOBBY LIST [ALL]             matches for this version (and loaded game)
+ * NETPLAY_LOBBY RANKINGS [ALL] [OFFSET] leaderboard of the loaded game, or of all games
  * NETPLAY_LOBBY NOTE [TEXT]            show or set the note listed with matches you host
  * NETPLAY_LOBBY HOST [PRIVATE]         open a match for the loaded game
  * NETPLAY_LOBBY INVITE                 room code and lobby page link of the open match
@@ -3584,6 +3595,33 @@ static void api_handle_netplay_lobby(char* rest)
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].note);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u,\"in_progress\":%u,\"watchable\":%u}",
 				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s, (unsigned)entries[i].in_progress, (unsigned)entries[i].watchable);
+		}
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+		api_queue_json(buf);
+	}else if (strcasecmp(sub, "RANKINGS") == 0){
+		/* RANKINGS [ALL] [OFFSET]: the loaded game's leaderboard, or all games' */
+		netplay_ranking_t ranks[NETPLAY_RANKINGS_PAGE];
+		auint count = 0U, total = 0U, offset = 0U;
+		uint32 crc = 0U;
+		char status[128];
+		boole ok;
+		char *num = arg;
+		if ((arg != NULL) && (strcasecmp(arg, "ALL") == 0)){
+			num = api_next_token(&rest);
+		}else{
+			netplay_get_local_identity(&crc, NULL, NULL, NULL, NULL);
+		}
+		if (num != NULL){ offset = (auint)strtoul(num, NULL, 10); }
+		ok = netplay_rankings_fetch(cfg.lobby_server, crc, offset, ranks, NETPLAY_RANKINGS_PAGE, &count, &total, status, sizeof(status));
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"rom_crc\":\"%08X\",\"total\":%u,\"offset\":%u,\"status\":\"",
+			ok ? 1U : 0U, (unsigned)crc, (unsigned)total, (unsigned)offset);
+		api_json_escape_append(buf, sizeof(buf), &pos, status);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"players\":[");
+		for (auint i = 0U; i < count; ++i){
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s{\"rank\":%u,\"name\":\"", i ? "," : "", (unsigned)(offset + i + 1U));
+			api_json_escape_append(buf, sizeof(buf), &pos, ranks[i].name);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"played\":%u,\"wins\":%u,\"losses\":%u,\"draws\":%u}",
+				(unsigned)ranks[i].played, (unsigned)ranks[i].wins, (unsigned)ranks[i].losses, (unsigned)ranks[i].draws);
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
 		api_queue_json(buf);

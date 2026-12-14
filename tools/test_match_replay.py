@@ -75,6 +75,7 @@ def parse_replay(path):
     players = struct.unpack_from("<I", d, 120)[0]
     names = [d[136 + i * 16:152 + i * 16].split(b"\0")[0].decode() for i in range(8)]
     pos, prev, frames, hashes, events, repairs, end = hsize, [0] * players, [], {}, 0, 0, None
+    results = []
     while pos < len(d):
         kind = d[pos]
         if kind == 0x01:
@@ -99,6 +100,7 @@ def parse_replay(path):
             pos += 9 + struct.unpack_from("<I", d, pos + 5)[0]
             repairs += 1
         elif kind == 0x06:
+            results.append((struct.unpack_from("<I", d, pos + 1)[0], d[pos + 5]))
             pos += 6
         elif kind == 0xFE:
             end = struct.unpack_from("<I", d, pos + 1)[0]
@@ -106,7 +108,8 @@ def parse_replay(path):
         else:
             raise ValueError("unknown record %#x at %d" % (kind, pos))
     assert end == len(frames), ("end record", end, len(frames))
-    return {"players": players, "names": names, "frames": frames, "hashes": hashes, "events": events, "repairs": repairs}
+    return {"players": players, "names": names, "frames": frames, "hashes": hashes, "events": events, "repairs": repairs,
+            "results": results}
 
 
 def released(path, out):

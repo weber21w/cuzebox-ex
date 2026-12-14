@@ -73,6 +73,22 @@ for pause/netplay gates and reset/restore behavior.
 samples per scanline (15.7/31.4/47.2 kHz). It describes source timing and
 preserves the user's output/DSP settings. See [audio-rate hints](emulator-audio-rate-hints.md).
 
+`EmulatorHint(EMU_HINT_MATCH_RESULT, EMU_MATCH_P1_WON / EMU_MATCH_P2_WON /
+EMU_MATCH_DRAW)` (1, 2, 3) says who won a match, once, when the game knows.
+It works in both HEX and UZE games and changes nothing in the game or the
+emulator's settings. In a two-player netplay match, the emulator takes it once
+the frame it came at is final (so a rollback cannot report a result that did
+not happen), shows it, puts it in the match replay, and the host's emulator
+sends it to the lobby, whose rankings count wins, losses and draws (see
+[netplay.md](netplay.md#rankings)). Results closer than five seconds count
+once, so a game may repeat it while it shows its results screen. Outside
+netplay it is ignored. Call it from game logic that both players run the same
+way, not from a menu only one player sees.
+
+```c
+if (p1_rounds == 2) EmulatorHint(EMU_HINT_MATCH_RESULT, EMU_MATCH_P1_WON);
+```
+
 Explicit GUI/config overrides win for configuration hints. `.UZE HINT` selections also follow HEX
 hints when running HEX. Hints do not change saved preferences. CPU/watchdog
 reset clears them; HEX starts with nearest sampling, no interlace, and the

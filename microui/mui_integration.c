@@ -4960,6 +4960,51 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 		mu_text(ctx, mainui_match_replay_status());
 	}
 }
+
+/* Rankings: the lobby's leaderboard, of the loaded game or of all games. */
+static netplay_ranking_t mui_rank[NETPLAY_RANKINGS_PAGE];
+static auint mui_rank_count = 0U;
+static auint mui_rank_total = 0U;
+static auint mui_rank_offset = 0U;
+static boole mui_rank_all = FALSE;
+static char  mui_rank_status[128] = "";
+
+static void mui_rank_fetch(boole all, auint offset)
+{
+	uint32 crc = 0U;
+	if (!all){ netplay_get_local_identity(&crc, NULL, NULL, NULL, NULL); }
+	mui_rank_all = all;
+	mui_rank_offset = offset;
+	mui_rank_count = 0U;
+	(void)netplay_rankings_fetch(mui_np_lobby(), crc, offset, mui_rank, NETPLAY_RANKINGS_PAGE, &mui_rank_count, &mui_rank_total, mui_rank_status, sizeof(mui_rank_status));
+}
+
+static void mui_rankings_controls(mu_Context* ctx)
+{
+	char line[96];
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	mu_label(ctx, "RANKINGS");
+	mu_layout_row(ctx, 4, (int[]){ mui_button_width("THIS GAME"), mui_button_width("ALL GAMES"), mui_button_width("PREVIOUS"), mui_button_width("NEXT") }, 24);
+	if (mu_button(ctx, "THIS GAME")){ mui_rank_fetch(FALSE, 0U); }
+	if (mu_button(ctx, "ALL GAMES")){ mui_rank_fetch(TRUE, 0U); }
+	if (mu_button_ex(ctx, "PREVIOUS", 0, (mui_rank_offset == 0U) ? MU_OPT_NOINTERACT : 0)){
+		mui_rank_fetch(mui_rank_all, (mui_rank_offset > NETPLAY_RANKINGS_PAGE) ? (mui_rank_offset - NETPLAY_RANKINGS_PAGE) : 0U);
+	}
+	if (mu_button_ex(ctx, "NEXT", 0, ((mui_rank_offset + mui_rank_count) >= mui_rank_total) ? MU_OPT_NOINTERACT : 0)){
+		mui_rank_fetch(mui_rank_all, mui_rank_offset + NETPLAY_RANKINGS_PAGE);
+	}
+	if (mui_rank_status[0] != 0){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		snprintf(line, sizeof(line), "%s%s", mui_rank_all ? "ALL GAMES: " : "THIS GAME: ", mui_rank_status);
+		mu_text(ctx, line);
+	}
+	for (auint i = 0U; i < mui_rank_count; ++i){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		snprintf(line, sizeof(line), "%2u. %-12s  WON %u  LOST %u  DRAWN %u  PLAYED %u", (unsigned)(mui_rank_offset + i + 1U), mui_rank[i].name,
+			(unsigned)mui_rank[i].wins, (unsigned)mui_rank[i].losses, (unsigned)mui_rank[i].draws, (unsigned)mui_rank[i].played);
+		mu_label(ctx, line);
+	}
+}
 #endif
 
 static void mui_build_play_online_window(mu_Context* ctx)
@@ -5090,6 +5135,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		}
 		mu_label(ctx, mui_np_status);
 		mui_match_replay_controls(ctx, &st);
+		mui_rankings_controls(ctx);
 #else
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, "NETPLAY IS DISABLED IN THIS BUILD.");

@@ -69,6 +69,9 @@ enum {
 	/* Spectating: the host's match stream, and spectators asking for it. */
 	UZRLT_STREAM_DATA       = 0x1A,
 	UZRLT_SPECTATE_REQ      = 0x1B,
+	/* Rankings: the host's report of a match result, and the leaderboard. */
+	UZRLT_RANKINGS_REQ      = 0x1C,
+	UZRLT_RESULT_REPORT     = 0x1D,
 	UZRLT_RELAY_DATA        = 0x20,
 	UZRLT_ROOM_CREATED      = 0x30,
 	UZRLT_ROOM_JOINED       = 0x31,
@@ -83,6 +86,7 @@ enum {
 	UZRLT_CHAT_ADMIN        = 0x3A,
 	UZRLT_STREAM_ACK        = 0x3B,
 	UZRLT_SPECTATE_DATA     = 0x3C,
+	UZRLT_RANKINGS          = 0x3D,
 	UZRLT_ERROR             = 0x3F
 };
 
@@ -429,6 +433,56 @@ typedef struct {
 	uint8_t reserved[3];
 	uint8_t data[UZRL_STREAM_CHUNK];	/* payload_len - 16 bytes of it */
 } uzrl_spectate_data_t;
+#pragma pack(pop)
+
+/*
+ * Rankings. Games tell the emulator who won (the 0x87 hex hint); the host of
+ * a lobby match reports it with RESULT_REPORT. The relay also counts matches
+ * played: a guest in a lobby match for a minute or more. RANKINGS_REQ asks
+ * for the leaderboard of one game, or of all games together.
+ */
+#define UZRL_RANKINGS_MAX 8
+#define UZRL_RESULT_P1   1
+#define UZRL_RESULT_P2   2
+#define UZRL_RESULT_DRAW 3
+
+#pragma pack(push, 1)
+typedef struct {
+	uint8_t result;		/* UZRL_RESULT_* */
+	uint8_t reserved[3];
+	uint32_t frame_be;	/* the match frame it came at: repeats are counted once */
+	char p1[UZRL_NAME_LEN];	/* player 1's and player 2's names */
+	char p2[UZRL_NAME_LEN];
+} uzrl_result_report_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t app_id_be;	/* ROM CRC, or 0 for all games */
+	uint16_t offset_be;
+	uint8_t limit;		/* at most UZRL_RANKINGS_MAX; 0 = that */
+	uint8_t reserved;
+} uzrl_rankings_req_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	char name[UZRL_NAME_LEN];
+	uint32_t played_be;
+	uint32_t wins_be;
+	uint32_t losses_be;
+	uint32_t draws_be;
+} uzrl_ranking_entry_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint16_t total_be;	/* players ranked */
+	uint16_t offset_be;
+	uint8_t count;
+	uint8_t reserved[3];
+	uzrl_ranking_entry_t entries[UZRL_RANKINGS_MAX];	/* only count are sent */
+} uzrl_rankings_resp_t;
 #pragma pack(pop)
 
 #endif
