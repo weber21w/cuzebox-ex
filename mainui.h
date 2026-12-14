@@ -273,8 +273,21 @@ void mainui_set_check_for_updates(boole enable);
 boole mainui_get_save_match_replays(void);
 void mainui_set_save_match_replays(boole enable);
 boole mainui_match_replay_play(char const* path);
+/* TRUE while a replay plays or a live match is being watched. */
 boole mainui_match_replay_active(void);
 void mainui_match_replay_stop(void);
+/* Watching a lobby match live (its host streams it through the lobby server). */
+boole mainui_match_spectate(char const* lobby_server, char const* room_code);
+#define MAINUI_SPECTATE_NONE        0
+#define MAINUI_SPECTATE_CONNECTING  1
+#define MAINUI_SPECTATE_WAITING     2
+#define MAINUI_SPECTATE_CATCHING_UP 3
+#define MAINUI_SPECTATE_WATCHING    4
+int mainui_match_spectate_state(void);
+char const* mainui_match_spectate_code(void);
+/* Lets others watch the public lobby matches this emulator hosts. */
+boole mainui_get_allow_spectators(void);
+void mainui_set_allow_spectators(boole enable);
 char const* mainui_match_replay_status(void);
 void mainui_match_replay_progress(auint* frame, auint* frames);
 char const* mainui_match_replay_dir(void); /* made if missing */

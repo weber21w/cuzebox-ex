@@ -2182,16 +2182,32 @@ static match_replay_buf_t     main_rec_buf;
 static auint                  main_rec_next = 0U;      /* the next frame to write */
 static auint                  main_rec_last_hash = 0U;
 static boole                  main_rec_failed = FALSE;
+/* The same records stream to spectators while the host plays a public match. */
+static boole                  main_rec_on = FALSE;     /* recording: to a file, the stream, or both */
+static boole                  main_rec_streaming = FALSE;
+static auint                  main_rec_streamed = 0U;  /* bytes of main_rec_buf streamed */
+static auint                  main_rec_flushed = 0U;   /* frame of the last flush for the stream */
+#define MAIN_REC_STREAM_FLUSH 15U                      /* frames spectators may wait for */
 
 static void main_rec_write(boole all)
 {
-	if ((main_rec_file == NULL) || (main_rec_buf.size == 0U)){ return; }
+	if ((!main_rec_on) || (main_rec_buf.size == 0U)){ return; }
+	if (main_rec_streaming && (main_rec_buf.size > main_rec_streamed)){
+		netplay_stream_add(main_rec_buf.data + main_rec_streamed, main_rec_buf.size - main_rec_streamed);
+		main_rec_streamed = main_rec_buf.size;
+	}
+	if (main_rec_file == NULL){
+		match_replay_buf_clear(&main_rec_buf);
+		main_rec_streamed = 0U;
+		return;
+	}
 	if ((!all) && (main_rec_buf.size < 16384U)){ return; }
 	if (main_rec_buf.failed || (fwrite(main_rec_buf.data, 1U, main_rec_buf.size, main_rec_file) != main_rec_buf.size)){
 		if (!main_rec_failed){ main_system_error("COULD NOT SAVE THE MATCH REPLAY"); }
 		main_rec_failed = TRUE;
 	}
 	match_replay_buf_clear(&main_rec_buf);
+	main_rec_streamed = 0U;
 }
 
 static void main_rec_open(netplay_status_t const *st)
@@ -2203,7 +2219,11 @@ static void main_rec_open(netplay_status_t const *st)
 	time_t now = time(NULL);
 	struct tm *tmv = localtime(&now);
 	auint i, j = 0U;
-	if ((!main_cfg.save_match_replays) || (!main_np_rec_start_valid)){ return; }
+	boole save;
+	if (!main_np_rec_start_valid){ return; }
+	main_rec_streaming = netplay_stream_begin(main_cfg.allow_spectators);
+	save = main_cfg.save_match_replays;
+	if ((!save) && (!main_rec_streaming)){ return; }
 	memset(&h, 0, sizeof(h));
 	snprintf(h.emu_version, sizeof(h.emu_version), "%s", netplay_version_name());
 	(void)main_get_loaded_rom_info(&h.rom_crc, &h.rom_size, h.rom_name, sizeof(h.rom_name), NULL);
@@ -2230,24 +2250,35 @@ static void main_rec_open(netplay_status_t const *st)
 	stem[j] = 0;
 	if (j == 0U){ strcpy(stem, "match"); }
 	if ((tmv == NULL) || (strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H%M%S", tmv) == 0U)){ snprintf(stamp, sizeof(stamp), "%lu", (unsigned long)now); }
-	if (!main_mkdirs(MAIN_REC_DIR)){ main_system_error("COULD NOT MAKE THE REPLAYS FOLDER"); return; }
-	snprintf(main_rec_path, sizeof(main_rec_path), "%s/%s_%s%s", MAIN_REC_DIR, stem, stamp, MATCH_REPLAY_EXT);
-	main_rec_file = fopen(main_rec_path, "wb");
-	if (main_rec_file == NULL){ main_system_error("COULD NOT SAVE THE MATCH REPLAY"); return; }
+	if (save){
+		if (!main_mkdirs(MAIN_REC_DIR)){
+			main_system_error("COULD NOT MAKE THE REPLAYS FOLDER");
+		}else{
+			snprintf(main_rec_path, sizeof(main_rec_path), "%s/%s_%s%s", MAIN_REC_DIR, stem, stamp, MATCH_REPLAY_EXT);
+			main_rec_file = fopen(main_rec_path, "wb");
+			if (main_rec_file == NULL){ main_system_error("COULD NOT SAVE THE MATCH REPLAY"); }
+		}
+	}
+	if ((main_rec_file == NULL) && (!main_rec_streaming)){ return; }
 	match_replay_header_encode(&h, header);
 	match_replay_buf_clear(&main_rec_buf);
 	match_replay_buf_add(&main_rec_buf, header, sizeof(header));
 	match_replay_encode_begin(&main_rec_enc, h.players);
+	main_rec_on = TRUE;
+	main_rec_streamed = 0U;
+	main_rec_flushed = 0U;
 	main_rec_next = 0U;
 	main_rec_last_hash = 0U;
 	main_rec_failed = FALSE;
-	print_message("Netplay: saving the match replay to %s\n", main_rec_path);
+	if (main_rec_file != NULL){ print_message("Netplay: saving the match replay to %s\n", main_rec_path); }
+	if (main_rec_streaming){ print_message("Netplay: streaming the match for spectators\n"); }
+	main_rec_write(FALSE); /* The header, so spectators can start */
 }
 
 /* Writes every frame whose inputs are final. */
 static void main_rec_tick(void)
 {
-	if (main_rec_file == NULL){ return; }
+	if (!main_rec_on){ return; }
 	while (rollback_inputs_final_before(main_rec_next + 1U)){
 		uint32 buttons[MATCH_REPLAY_PLAYERS];
 		rollback_device_event_t events[ROLLBACK_DEVICE_EVENTS_PER_FRAME];
@@ -2264,33 +2295,47 @@ static void main_rec_tick(void)
 		match_replay_encode_frame(&main_rec_enc, &main_rec_buf, buttons, events, count);
 		main_rec_next++;
 	}
+	/* Frames like the one before are held back; spectators get them soon anyway. */
+	if (main_rec_streaming && ((main_rec_next - main_rec_flushed) >= MAIN_REC_STREAM_FLUSH)){
+		match_replay_encode_flush(&main_rec_enc, &main_rec_buf);
+		main_rec_flushed = main_rec_next;
+	}
 	main_rec_write(FALSE);
 }
 
 static void main_rec_hash(auint frame, uint32 hash)
 {
-	if ((main_rec_file == NULL) || (frame <= main_rec_last_hash)){ return; }
+	if ((!main_rec_on) || (frame <= main_rec_last_hash)){ return; }
 	main_rec_last_hash = frame;
 	match_replay_encode_hash(&main_rec_enc, &main_rec_buf, frame, hash);
 }
 
 static void main_rec_repair(auint frame, uint8 const *data, auint size)
 {
-	if ((main_rec_file == NULL) || (data == NULL)){ return; }
+	if ((!main_rec_on) || (data == NULL)){ return; }
 	match_replay_encode_repair(&main_rec_enc, &main_rec_buf, frame, data, size);
 }
 
 static void main_rec_close(void)
 {
 	boole keep;
-	if (main_rec_file == NULL){ return; }
+	if (!main_rec_on){
+		if (main_rec_streaming){ netplay_stream_end(); }
+		main_rec_streaming = FALSE;
+		return;
+	}
 	main_rec_tick();
 	match_replay_encode_end(&main_rec_enc, &main_rec_buf);
 	main_rec_write(TRUE);
+	main_rec_on = FALSE;
+	if (main_rec_streaming){ netplay_stream_end(); }
+	main_rec_streaming = FALSE;
+	match_replay_buf_free(&main_rec_buf);
+	main_rec_streamed = 0U;
+	if (main_rec_file == NULL){ return; }
 	keep = (main_rec_next >= MAIN_REC_MIN_FRAMES) && (!main_rec_failed);
 	if (fclose(main_rec_file) != 0){ keep = FALSE; }
 	main_rec_file = NULL;
-	match_replay_buf_free(&main_rec_buf);
 	if (keep){
 		print_message("Netplay: match replay saved (%u frames): %s\n", (unsigned)main_rec_next, main_rec_path);
 	}else{
@@ -2304,18 +2349,40 @@ static boole                  main_rpl_playing = FALSE;
 static auint                  main_rpl_frame = 0U;
 static boole                  main_rpl_differs = FALSE;
 static char                   main_rpl_status[160] = "";
+static boole                  main_rpl_loading = FALSE; /* starting: loading the game, resetting */
+/*
+** Watching a match live: the host's stream from the lobby server goes into the
+** decoder as it comes, and plays as a replay that grows. Playback starts once
+** MAIN_SPEC_BUFFER frames are in, waits whenever it runs out, and runs ahead
+** fast while more than MAIN_SPEC_BEHIND frames are waiting.
+*/
+#define MAIN_SPEC_BUFFER 90U
+#define MAIN_SPEC_BEHIND 300U
+static boole main_spec_mode = FALSE;     /* this playback is a live match */
+static boole main_spec_on = FALSE;       /* still reading its stream */
+static boole main_spec_more = FALSE;     /* more of it may come */
+static boole main_spec_waiting = FALSE;  /* waiting for frames */
+static boole main_spec_catchup = FALSE;
+static char  main_spec_code[16] = "";
 
 static boole main_rpl_active(void)
 {
-	return main_rpl_playing;
+	return main_rpl_playing || main_spec_mode;
 }
 
 static void main_rpl_stop(char const *why)
 {
-	if (!main_rpl_playing){ return; }
-	main_rpl_playing = FALSE;
-	cu_ctr_clear_packet_overrides();
-	cu_vfat_share_set(FALSE, NULL); /* From the next reset on */
+	if ((!main_rpl_playing) && (!main_spec_mode)){ return; }
+	if (main_spec_on){ netplay_spectate_end(); }
+	main_spec_mode = FALSE;
+	main_spec_on = FALSE;
+	main_spec_more = FALSE;
+	main_spec_catchup = FALSE;
+	if (main_rpl_playing){
+		main_rpl_playing = FALSE;
+		cu_ctr_clear_packet_overrides();
+		cu_vfat_share_set(FALSE, NULL); /* From the next reset on */
+	}
 	match_replay_decode_free(&main_rpl_dec);
 	if (why != NULL){
 		snprintf(main_rpl_status, sizeof(main_rpl_status), "%s", why);
@@ -2359,52 +2426,35 @@ static boole main_rpl_load_rom(match_replay_header_t const *h)
 	return FALSE;
 }
 
-boole mainui_match_replay_play(char const *path)
+static boole main_rpl_start_inner(void);
+
+/* Starts playing the decoded header's match: its game, its SD card files and
+** its start. Loading the game and resetting must not stop what starts here. */
+static boole main_rpl_start(void)
 {
-	FILE *f;
-	uint8 chunk[65536];
-	size_t got;
-	match_replay_header_t const *h;
+	boole ok;
+	main_rpl_loading = TRUE;
+	ok = main_rpl_start_inner();
+	main_rpl_loading = FALSE;
+	return ok;
+}
+
+static boole main_rpl_start_inner(void)
+{
+	match_replay_header_t const *h = &main_rpl_dec.header;
 	uint8 ids[CU_VFAT_SHARE_MAX * CU_VFAT_SHARE_ID];
 	uint8 have[NETPLAY_START_REPLY_SIZE];
 	auint files, kept = 0U, found = 0U, i;
-	netplay_status_t st;
 	char rel[24];
+	char const *what = main_spec_mode ? "MATCH" : "REPLAY";
 
-	main_rpl_stop(NULL);
-	netplay_get_status(&st);
-	if (st.enabled || main_np_session_active){
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "LEAVE THE NETPLAY MATCH FIRST");
-		return FALSE;
-	}
-#ifdef ENABLE_ICAP
-	if (capture_is_active()){ mainui_set_input_capture_active(FALSE); }
-#endif
-	f = ((path != NULL) && (path[0] != 0)) ? fopen(path, "rb") : NULL;
-	if (f == NULL){
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "COULD NOT OPEN THE REPLAY");
-		return FALSE;
-	}
-	match_replay_decode_init(&main_rpl_dec);
-	while ((got = fread(chunk, 1U, sizeof(chunk), f)) != 0U){
-		if (!match_replay_decode_feed(&main_rpl_dec, chunk, (auint)got)){ break; }
-	}
-	fclose(f);
-	h = &main_rpl_dec.header;
-	if ((main_rpl_dec.error != NULL) || (!main_rpl_dec.have_header) || (main_rpl_dec.frames == 0U)){
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "REPLAY: %s", (main_rpl_dec.error != NULL) ? main_rpl_dec.error : "no frames");
-		match_replay_decode_free(&main_rpl_dec);
-		return FALSE;
-	}
 	if (!netplay_versions_compatible(h->emu_version, netplay_version_name())){
 		netplay_version_display(h->emu_version, rel, sizeof(rel));
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "THIS REPLAY NEEDS CUEX %s", rel[0] ? rel : h->emu_version);
-		match_replay_decode_free(&main_rpl_dec);
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "THIS %s NEEDS CUEX %s", what, rel[0] ? rel : h->emu_version);
 		return FALSE;
 	}
 	if (!main_rpl_load_rom(h)){
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "LOAD %s FIRST: THE REPLAY'S GAME", h->rom_name[0] ? h->rom_name : "ITS GAME");
-		match_replay_decode_free(&main_rpl_dec);
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "LOAD %s FIRST: THE %s'S GAME", h->rom_name[0] ? h->rom_name : "ITS GAME", what);
 		return FALSE;
 	}
 	/* The SD card both players had: the host's files the other one had too. */
@@ -2430,10 +2480,134 @@ boole mainui_match_replay_play(char const *path)
 	if (found < kept){
 		snprintf(main_rpl_status, sizeof(main_rpl_status), "%u OF THE MATCH'S SD FILES ARE MISSING: IT MAY PLAY DIFFERENTLY", (unsigned)(kept - found));
 	}else{
-		snprintf(main_rpl_status, sizeof(main_rpl_status), "WATCHING %s VS %s", h->names[0][0] ? h->names[0] : "P1", h->names[1][0] ? h->names[1] : "P2");
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "WATCHING %s VS %s%s", h->names[0][0] ? h->names[0] : "P1", h->names[1][0] ? h->names[1] : "P2", main_spec_mode ? " LIVE" : "");
 	}
 	main_system_alert("%s", main_rpl_status);
 	return TRUE;
+}
+
+boole mainui_match_replay_play(char const *path)
+{
+	FILE *f;
+	uint8 chunk[65536];
+	size_t got;
+	netplay_status_t st;
+
+	main_rpl_stop(NULL);
+	netplay_get_status(&st);
+	if (st.enabled || main_np_session_active){
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "LEAVE THE NETPLAY MATCH FIRST");
+		return FALSE;
+	}
+#ifdef ENABLE_ICAP
+	if (capture_is_active()){ mainui_set_input_capture_active(FALSE); }
+#endif
+	f = ((path != NULL) && (path[0] != 0)) ? fopen(path, "rb") : NULL;
+	if (f == NULL){
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "COULD NOT OPEN THE REPLAY");
+		return FALSE;
+	}
+	match_replay_decode_init(&main_rpl_dec);
+	while ((got = fread(chunk, 1U, sizeof(chunk), f)) != 0U){
+		if (!match_replay_decode_feed(&main_rpl_dec, chunk, (auint)got)){ break; }
+	}
+	fclose(f);
+	if ((main_rpl_dec.error != NULL) || (!main_rpl_dec.have_header) || (main_rpl_dec.frames == 0U)){
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "REPLAY: %s", (main_rpl_dec.error != NULL) ? main_rpl_dec.error : "no frames");
+		match_replay_decode_free(&main_rpl_dec);
+		return FALSE;
+	}
+	if (!main_rpl_start()){
+		match_replay_decode_free(&main_rpl_dec);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* Watches the lobby match room_code live: see main_spec_tick(). */
+boole mainui_match_spectate(char const *lobby_server, char const *room_code)
+{
+	netplay_status_t st;
+	char status[128];
+	main_rpl_stop(NULL);
+	netplay_get_status(&st);
+	if (st.enabled || main_np_session_active){
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "LEAVE THE NETPLAY MATCH FIRST");
+		return FALSE;
+	}
+#ifdef ENABLE_ICAP
+	if (capture_is_active()){ mainui_set_input_capture_active(FALSE); }
+#endif
+	if (!netplay_spectate_begin(lobby_server, room_code, status, sizeof(status))){
+		snprintf(main_rpl_status, sizeof(main_rpl_status), "%s", status);
+		return FALSE;
+	}
+	match_replay_decode_init(&main_rpl_dec);
+	main_spec_mode = TRUE;
+	main_spec_on = TRUE;
+	main_spec_more = TRUE;
+	main_spec_waiting = TRUE;
+	main_spec_catchup = FALSE;
+	snprintf(main_spec_code, sizeof(main_spec_code), "%s", room_code);
+	snprintf(main_rpl_status, sizeof(main_rpl_status), "CONNECTING TO MATCH %s", main_spec_code);
+	return TRUE;
+}
+
+/* The stream stopped coming: play what has come, then stop. */
+static void main_spec_net_done(char const *why)
+{
+	netplay_spectate_end();
+	main_spec_on = FALSE;
+	main_spec_more = FALSE;
+	if (!main_rpl_playing){
+		main_rpl_stop(why);
+	}else{
+		print_message("Spectating: %s\n", why);
+	}
+}
+
+/* Each loop: what has come of the stream goes into the decoder. */
+static void main_spec_tick(void)
+{
+	static uint8 chunk[16384];
+	auint len = 0U;
+	boole more = TRUE;
+	char status[128];
+	int r;
+	if (!main_spec_on){ return; }
+	r = netplay_spectate_poll(chunk, sizeof(chunk), &len, &more, status, sizeof(status));
+	if (r < 0){
+		main_spec_net_done(status);
+		return;
+	}
+	if (r == 2){
+		/* A new match in the room: watch that one from its start. */
+		if (main_rpl_playing){
+			main_rpl_playing = FALSE;
+			cu_ctr_clear_packet_overrides();
+		}
+		match_replay_decode_free(&main_rpl_dec);
+		match_replay_decode_init(&main_rpl_dec);
+		main_spec_waiting = TRUE;
+		main_spec_catchup = FALSE;
+		main_system_alert("A NEW MATCH STARTED");
+	}
+	main_spec_more = more;
+	if ((len != 0U) && (!match_replay_decode_feed(&main_rpl_dec, chunk, len))){
+		char why[160];
+		snprintf(why, sizeof(why), "THE MATCH STREAM IS BROKEN: %s", (main_rpl_dec.error != NULL) ? main_rpl_dec.error : "?");
+		main_rpl_stop(why);
+		return;
+	}
+	if ((!main_rpl_playing) && main_rpl_dec.have_header){
+		if (!main_rpl_start()){
+			char why[160];
+			snprintf(why, sizeof(why), "%s", main_rpl_status);
+			main_rpl_stop(why);
+			return;
+		}
+		main_spec_waiting = TRUE;
+	}
 }
 
 /* Sets up the next frame's inputs, or FALSE when there is none (yet). */
@@ -2443,10 +2617,33 @@ static boole main_rpl_prepare_frame(void)
 	match_replay_repair_t const *r;
 	auint player, first, n, i;
 	uint32 hash;
+	if (!main_rpl_playing){ return FALSE; } /* A live match that hasn't started here yet */
+	if (main_spec_mode){
+		/* Live: keep a little ahead, wait when there is none, hurry when far behind. */
+		auint ahead = (d->frames > main_rpl_frame) ? (d->frames - main_rpl_frame) : 0U;
+		boole more = (main_spec_more && (!d->ended)) ? TRUE : FALSE;
+		if (main_spec_waiting && more && (ahead < MAIN_SPEC_BUFFER)){
+			snprintf(main_rpl_status, sizeof(main_rpl_status), "WAITING FOR THE MATCH...");
+			main_spec_catchup = FALSE;
+			return FALSE;
+		}
+		main_spec_waiting = FALSE;
+		if ((ahead == 0U) && more){
+			main_spec_waiting = TRUE;
+			main_spec_catchup = FALSE;
+			return FALSE;
+		}
+		if (main_spec_catchup){
+			if (ahead <= MAIN_SPEC_BUFFER){ main_spec_catchup = FALSE; }
+		}else if (ahead > MAIN_SPEC_BEHIND){
+			main_spec_catchup = TRUE;
+		}
+		if (!more){ main_spec_catchup = FALSE; }
+	}
 	if (main_rpl_frame >= d->frames){
 		auint secs = main_rpl_frame / 60U;
 		char done[80];
-		snprintf(done, sizeof(done), "REPLAY FINISHED (%u:%02u)", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
+		snprintf(done, sizeof(done), main_spec_mode ? "THE MATCH ENDED (%u:%02u)" : "REPLAY FINISHED (%u:%02u)", (unsigned)(secs / 60U), (unsigned)(secs % 60U));
 		main_rpl_stop(done);
 		main_ispause = TRUE;
 		return FALSE;
@@ -2485,8 +2682,29 @@ static boole main_rpl_prepare_frame(void)
 	return TRUE;
 }
 
-boole mainui_match_replay_active(void){ return main_rpl_playing; }
-void  mainui_match_replay_stop(void){ main_rpl_stop("REPLAY STOPPED"); }
+boole mainui_match_replay_active(void){ return main_rpl_active(); }
+void  mainui_match_replay_stop(void){ main_rpl_stop(main_spec_mode ? "STOPPED WATCHING" : "REPLAY STOPPED"); }
+
+int mainui_match_spectate_state(void)
+{
+	if (!main_spec_mode){ return MAINUI_SPECTATE_NONE; }
+	if (!main_rpl_playing){ return MAINUI_SPECTATE_CONNECTING; }
+	if (main_spec_waiting){ return MAINUI_SPECTATE_WAITING; }
+	if (main_spec_catchup){ return MAINUI_SPECTATE_CATCHING_UP; }
+	return MAINUI_SPECTATE_WATCHING;
+}
+
+char const* mainui_match_spectate_code(void){ return main_spec_mode ? main_spec_code : ""; }
+
+boole mainui_get_allow_spectators(void){ return main_cfg.allow_spectators; }
+
+void mainui_set_allow_spectators(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if (main_cfg.allow_spectators == enable){ return; }
+	main_cfg.allow_spectators = enable;
+	main_cfg_save_immediate();
+}
 char const* mainui_match_replay_status(void){ return main_rpl_status; }
 
 void mainui_match_replay_progress(auint *frame, auint *frames)
@@ -7910,7 +8128,7 @@ static boole main_load_rom_file_internal(char const* path)
 #ifdef ENABLE_ICAP
  if (capture_is_active()){ mainui_set_input_capture_active(FALSE); }
 #endif
-	main_rpl_stop("REPLAY STOPPED: ANOTHER GAME WAS LOADED");
+	if (!main_rpl_loading){ main_rpl_stop("REPLAY STOPPED: ANOTHER GAME WAS LOADED"); }
 if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 #ifdef ENABLE_DEBUGGER
 	if (main_dbg_profile_dirty && main_dbg_profile_loaded){ (void)mainui_debug_profile_save_current(); }
@@ -8021,7 +8239,7 @@ static void main_acceleration_tick(auint tick)
 {
  boole active = cu_avr_flash_active(TRUE);
  auint route = cu_esp_get_serial_route();
- active = ((active && !main_headless && main_cfg.fast_flash) || cu_avr_speed_requested()) &&
+ active = ((active && !main_headless && main_cfg.fast_flash) || cu_avr_speed_requested() || main_spec_catchup) &&
           (!main_ispause) && (!main_isadvfr) &&
           (!netplay_is_connected()) && (!main_np_session_active) &&
           ((route == CU_ESP_SERIAL_DISCONNECTED) ||
@@ -8449,6 +8667,8 @@ static void main_loop(void)
 
  main_gui_pause_tick();
 
+ main_spec_tick();
+
 
  /* Go on with the frame's logic. Does it here so the SDL_GetTicks() on the
  ** top of the loop is as close to the render's end as reasonably possible. */
@@ -8461,7 +8681,7 @@ static void main_loop(void)
 
   /* API inputs first: in a netplay match they are this player's pads. */
   api_server_frame_begin();
-  if (main_np_session_active || main_rpl_playing){
+  if (main_np_session_active || main_rpl_active()){
    main_netplay_capture_physical_inputs();
   }
 
@@ -8493,7 +8713,7 @@ static void main_loop(void)
 	 main_cfg_apply_runtime_pending();
     return;
    }
-  }else if (main_rpl_playing){
+  }else if (main_rpl_active()){
    if (!main_rpl_prepare_frame()){
     main_netplay_restore_physical_inputs();
     audio_sendframe(NULL, 262U);

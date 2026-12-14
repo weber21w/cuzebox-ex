@@ -2309,6 +2309,8 @@ static void api_handle_input_movie(char* rest)
  * MATCH_REPLAY STOP
  * MATCH_REPLAY STATUS        playing, frame, frames and the status line
  * MATCH_REPLAY SAVE [0|1]    whether netplay matches are saved to replays/
+ * MATCH_REPLAY WATCH <code>  watch the lobby match with this room code live
+ * MATCH_REPLAY SPECTATORS [0|1]  whether others may watch the public matches hosted here
  */
 static void api_handle_match_replay(char* rest)
 {
@@ -2316,15 +2318,33 @@ static void api_handle_match_replay(char* rest)
 	char buf[512];
 	auint pos = 0U, frame = 0U, frames = 0U;
 	if ((sub == NULL) || !api_stricmp(sub, "STATUS")){
+		static char const *const spec_names[] = { "none", "connecting", "waiting", "catching_up", "watching" };
+		int spec = mainui_match_spectate_state();
 		mainui_match_replay_progress(&frame, &frames);
-		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"playing\":%u,\"frame\":%u,\"frames\":%u,\"save\":%u,\"status\":\"",
-			(unsigned)mainui_match_replay_active(), (unsigned)frame, (unsigned)frames, (unsigned)mainui_get_save_match_replays());
+		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"playing\":%u,\"frame\":%u,\"frames\":%u,\"save\":%u,\"spectate\":\"%s\",\"room\":\"%s\",\"allow_spectators\":%u,\"spectators\":%u,\"status\":\"",
+			(unsigned)mainui_match_replay_active(), (unsigned)frame, (unsigned)frames, (unsigned)mainui_get_save_match_replays(),
+			spec_names[((spec >= 0) && (spec <= 4)) ? spec : 0], mainui_match_spectate_code(),
+			(unsigned)mainui_get_allow_spectators(), (unsigned)netplay_stream_spectators());
 		api_json_escape_append(buf, sizeof(buf), &pos, mainui_match_replay_status());
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
 		api_queue_json(buf);
 		return;
 	}
 	if (!api_stricmp(sub, "STOP")){ mainui_match_replay_stop(); api_reply_ok_simple(NULL); return; }
+	if (!api_stricmp(sub, "SPECTATORS")){
+		if (rest != NULL){ api_trim(rest); }
+		if ((rest != NULL) && (rest[0] != 0)){ mainui_set_allow_spectators((rest[0] == '1') ? TRUE : FALSE); }
+		api_reply_ok_simple(NULL);
+		return;
+	}
+	if (!api_stricmp(sub, "WATCH") && (rest != NULL)){
+		netplay_config_t cfg;
+		netplay_get_config(&cfg);
+		api_trim(rest);
+		if (!mainui_match_spectate(cfg.lobby_server, rest)){ api_reply_error(mainui_match_replay_status()); return; }
+		api_reply_ok_simple(NULL);
+		return;
+	}
 	if (!api_stricmp(sub, "SAVE")){
 		if (rest != NULL){ api_trim(rest); }
 		if ((rest != NULL) && (rest[0] != 0)){ mainui_set_save_match_replays((rest[0] == '1') ? TRUE : FALSE); }
@@ -3538,10 +3558,16 @@ static void api_handle_netplay_lobby(char* rest)
 		uint32 crc = 0U;
 		char status[128];
 		boole ok;
-		if ((arg == NULL) || (strcasecmp(arg, "ALL") != 0)){
+		boole watch = ((arg != NULL) && (strcasecmp(arg, "WATCH") == 0)) ? TRUE : FALSE;
+		if ((arg == NULL) || ((strcasecmp(arg, "ALL") != 0) && !watch)){
 			netplay_get_local_identity(&crc, NULL, NULL, NULL, NULL);
 		}
-		ok = netplay_lobby_fetch_matches(cfg.lobby_server, crc, entries, NETPLAY_LOBBY_LIST_MAX, &count, &total, status, sizeof(status));
+		if (watch){
+			/* Matches being played that can be watched, any game */
+			ok = netplay_lobby_fetch_watchable(cfg.lobby_server, 0U, entries, NETPLAY_LOBBY_LIST_MAX, &count, &total, status, sizeof(status));
+		}else{
+			ok = netplay_lobby_fetch_matches(cfg.lobby_server, crc, entries, NETPLAY_LOBBY_LIST_MAX, &count, &total, status, sizeof(status));
+		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":%u,\"total\":%u,\"status\":\"", ok ? 1U : 0U, (unsigned)total);
 		api_json_escape_append(buf, sizeof(buf), &pos, status);
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"matches\":[");
@@ -3556,8 +3582,8 @@ static void api_handle_netplay_lobby(char* rest)
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].emu_version);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"note\":\"");
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].note);
-			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u}",
-				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u,\"in_progress\":%u,\"watchable\":%u}",
+				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s, (unsigned)entries[i].in_progress, (unsigned)entries[i].watchable);
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
 		api_queue_json(buf);

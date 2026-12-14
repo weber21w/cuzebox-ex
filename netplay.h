@@ -88,6 +88,7 @@ typedef struct{
 	char	emu_version[NETPLAY_EMU_VERSION_LEN + 1U];
 	auint	age_s;
 	boole	in_progress;
+	boole	watchable;	/* its host streams it: spectators can watch */
 	char	note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 } netplay_relay_room_entry_t;
 
@@ -257,6 +258,28 @@ boole	netplay_relay_fetch_public_rooms(char const *relay_host, auint relay_port,
 boole	netplay_parse_server(char const *spec, auint default_port, char *host, auint host_size, auint *port);
 /* Emulator lobby: matches for this version (and rom_crc unless 0), oldest first. */
 boole	netplay_lobby_fetch_matches(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+/* The same for matches being played that can be watched (their hosts stream them). */
+boole	netplay_lobby_fetch_watchable(char const *lobby_server, uint32 rom_crc, netplay_relay_room_entry_t *entries, auint max_entries, auint *out_count, auint *out_total, char *status, auint status_size);
+/*
+** Spectating. The host of a public lobby match streams it (its match replay
+** bytes) through the lobby server: netplay_stream_begin() when the match
+** starts (TRUE when this match streams), _add() for each piece, _end() when
+** it stops. Pieces lost on the way are sent again.
+*/
+boole	netplay_stream_begin(boole allowed);
+void	netplay_stream_add(void const *data, auint size);
+void	netplay_stream_end(void);
+/* Spectators of this match in the last 10 s, as the lobby server last said. */
+auint	netplay_stream_spectators(void);
+/* A spectator reads a match's stream from the lobby server: _begin, then
+** _poll each frame, which copies what has arrived to out (up to out_size)
+** and returns 1 (out_len bytes, maybe 0), 2 (a new match started in the room:
+** what came before is void, out holds the start of the new one), or -1 (see
+** status). *live turns FALSE once the host has left and everything it sent
+** has come: no more is coming. */
+boole	netplay_spectate_begin(char const *lobby_server, char const *room_code, char *status, auint status_size);
+int	netplay_spectate_poll(uint8 *out, auint out_size, auint *out_len, boole *live, char *status, auint status_size);
+void	netplay_spectate_end(void);
 /* Lobby chat: posts text (when not NULL or empty) under the netplay name, then
 ** returns the messages after after_id (0: the newest), oldest first, and the
 ** newest id. Ask again from the last id while it is below *out_latest. */

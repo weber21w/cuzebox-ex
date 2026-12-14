@@ -41,12 +41,16 @@ enum {
 	/* Room is an emulator matchmaking lobby match (see LOBBY_LIST_REQ). */
 	UZRL_FLAG_EMU_LOBBY    = 0x20,
 	/* Lobby list entry: a guest has joined and the match is being played. */
-	UZRL_FLAG_IN_PROGRESS  = 0x40
+	UZRL_FLAG_IN_PROGRESS  = 0x40,
+	/* Lobby list entry: the host streams the match; it can be watched. */
+	UZRL_FLAG_SPECTATE     = 0x80
 };
 
 /* uzrl_lobby_list_req_t.flags */
 enum {
-	UZRL_LOBBY_LIST_INCLUDE_FULL = 0x01
+	UZRL_LOBBY_LIST_INCLUDE_FULL = 0x01,
+	/* Only matches being played that can be watched. */
+	UZRL_LOBBY_LIST_WATCHABLE    = 0x02
 };
 
 enum {
@@ -62,6 +66,9 @@ enum {
 	UZRLT_GATEWAY_CLIENT    = 0x18,
 	/* Chat moderation, with the relay's admin token. */
 	UZRLT_CHAT_ADMIN_REQ    = 0x19,
+	/* Spectating: the host's match stream, and spectators asking for it. */
+	UZRLT_STREAM_DATA       = 0x1A,
+	UZRLT_SPECTATE_REQ      = 0x1B,
 	UZRLT_RELAY_DATA        = 0x20,
 	UZRLT_ROOM_CREATED      = 0x30,
 	UZRLT_ROOM_JOINED       = 0x31,
@@ -74,6 +81,8 @@ enum {
 	UZRLT_LOBBY_LIST        = 0x38,
 	UZRLT_LOBBY_CHAT        = 0x39,
 	UZRLT_CHAT_ADMIN        = 0x3A,
+	UZRLT_STREAM_ACK        = 0x3B,
+	UZRLT_SPECTATE_DATA     = 0x3C,
 	UZRLT_ERROR             = 0x3F
 };
 
@@ -99,7 +108,9 @@ enum {
 	 * blocked for a while). */
 	UZRL_ERR_CHAT_REFUSED       = 14,
 	/* Lobby chat: another player in the lobby is using this name. */
-	UZRL_ERR_NAME_TAKEN         = 15
+	UZRL_ERR_NAME_TAKEN         = 15,
+	/* Spectating: the match does not stream (yet), or its stream is too long. */
+	UZRL_ERR_NO_STREAM          = 16
 };
 
 enum {
@@ -366,6 +377,58 @@ typedef struct {
 	uint16_t code_be;
 	char message[48];
 } uzrl_error_t;
+#pragma pack(pop)
+
+/*
+ * Spectating. The host of a match sends the relay its match stream (the
+ * emulator's match replay records) with STREAM_DATA; the relay keeps it with
+ * the room and answers STREAM_ACK with how much it has. Spectators ask for it
+ * a piece at a time with SPECTATE_REQ and get SPECTATE_DATA.
+ */
+#define UZRL_STREAM_CHUNK 1024
+/* uzrl_stream_data_t.flags: a new stream (a new match) starts here. */
+#define UZRL_STREAM_FLAG_START 0x01
+/* uzrl_spectate_data_t.flags: the host is still in the room. */
+#define UZRL_SPECTATE_FLAG_LIVE 0x01
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t stream_id_be;
+	uint32_t offset_be;	/* where data goes in the stream */
+	uint8_t flags;
+	uint8_t reserved[3];
+	uint8_t data[UZRL_STREAM_CHUNK];	/* payload_len - 12 bytes of it */
+} uzrl_stream_data_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t stream_id_be;
+	uint32_t length_be;	/* bytes the relay has */
+	uint16_t spectators_be;	/* spectators in the last 10 seconds */
+	uint8_t reserved[2];
+} uzrl_stream_ack_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	char room_code[UZRL_ROOM_CODE_LEN];
+	uint32_t stream_id_be;	/* 0 for the current stream */
+	uint32_t offset_be;
+	/* Padding follows: a reply carries at most as much data as the request's
+	 * payload_len - 16, so the relay never sends more than it is sent. */
+} uzrl_spectate_req_t;
+#pragma pack(pop)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t stream_id_be;
+	uint32_t offset_be;
+	uint32_t length_be;	/* the stream's length so far */
+	uint8_t flags;
+	uint8_t reserved[3];
+	uint8_t data[UZRL_STREAM_CHUNK];	/* payload_len - 16 bytes of it */
+} uzrl_spectate_data_t;
 #pragma pack(pop)
 
 #endif

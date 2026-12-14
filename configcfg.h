@@ -91,6 +91,7 @@ typedef struct{
 	boole sd_allow_new_files;
 	boole check_for_updates;	/* ask GitHub once per run whether a newer release is out */
 	boole save_match_replays;	/* netplay matches go to replays/ */
+	boole allow_spectators;		/* public lobby matches hosted here stream to spectators */
 	boole sd_subfolders;
 	auint sd_timing_preset;
 	auint sd_init_ms;

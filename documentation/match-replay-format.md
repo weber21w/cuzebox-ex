@@ -4,7 +4,10 @@ A match replay is a netplay match, saved so that it can be watched again (see
 [netplay.md](netplay.md#match-replays)). The match's start state comes first,
 then records: each frame's final inputs, the host's fingerprints, and any
 repairs. `match_replay.c` writes and reads it; spectators receive the same
-records while a match is played.
+bytes, from the host, while a match is played (see
+[netplay.md](netplay.md#watching-matches-live)). A stream holds a `REPEAT`
+record at least every 15 frames, so it never holds frames back for long, and
+it may stop without an `END` record when the host leaves.
 
 All numbers are unsigned little endian. Strings are zero-padded and may fill
 their field without a terminating zero.

@@ -403,6 +403,8 @@ static auint mui_np_iface_count = 1U;
 static char  mui_np_lobby_server[NETPLAY_RELAY_HOST_LEN + 1U] = NETPLAY_LOBBY_SERVER_DEFAULT;
 static int   mui_online_this_game = 1;
 static netplay_relay_room_entry_t mui_online_rooms[NETPLAY_LOBBY_LIST_MAX];
+static netplay_relay_room_entry_t mui_online_watch[NETPLAY_LOBBY_LIST_MAX]; /* being played, can be watched */
+static auint mui_online_watch_count = 0U;
 static auint mui_online_room_count = 0U;
 static auint mui_online_room_total = 0U;
 static char  mui_online_room_status[256] = "";
@@ -4492,10 +4494,32 @@ static void mui_online_refresh_public_rooms(void)
 	mui_online_room_count = 0U;
 	mui_online_room_total = 0U;
 	mui_online_room_status[0] = 0;
-	(void)netplay_lobby_fetch_matches(mui_np_lobby(), rom_crc, mui_online_rooms, NETPLAY_LOBBY_LIST_MAX, &mui_online_room_count, &mui_online_room_total, mui_online_room_status, sizeof(mui_online_room_status));
+	mui_online_watch_count = 0U;
+	if (netplay_lobby_fetch_matches(mui_np_lobby(), rom_crc, mui_online_rooms, NETPLAY_LOBBY_LIST_MAX, &mui_online_room_count, &mui_online_room_total, mui_online_room_status, sizeof(mui_online_room_status))){
+		/* And the matches being played that can be watched (none from older lobby servers). */
+		char status[128];
+		auint total = 0U;
+		(void)netplay_lobby_fetch_watchable(mui_np_lobby(), rom_crc, mui_online_watch, NETPLAY_LOBBY_LIST_MAX, &mui_online_watch_count, &total, status, sizeof(status));
+	}
 	if (mui_online_room_status[0] != 0){
 		snprintf(mui_np_status, sizeof(mui_np_status), "%s", mui_online_room_status);
 	}
+}
+
+static void mui_online_watch_match(char const *code)
+{
+	if (!mainui_match_spectate(mui_np_lobby(), code)){
+		snprintf(mui_online_room_status, sizeof(mui_online_room_status), "%s", mainui_match_replay_status());
+	}
+}
+
+/* A match being played that can be watched (by room code), or NULL. */
+static boole mui_online_watchable(char const *code)
+{
+	for (auint i = 0U; i < mui_online_watch_count; ++i){
+		if (strcmp(mui_online_watch[i].room_code, code) == 0) return TRUE;
+	}
+	return FALSE;
 }
 
 /*
@@ -4759,6 +4783,19 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "NO MATCHES WAITING. HOST GAME TO OPEN ONE.");
 		}
+		/* Matches being played whose hosts let others watch. */
+		for (auint i = 0U; i < mui_online_watch_count; ++i){
+			netplay_relay_room_entry_t const *w = &mui_online_watch[i];
+			mu_layout_row(ctx, 4, (int[]){ 250, 130, 110, mui_button_width("WATCH") }, 24);
+			snprintf(line, sizeof(line), "%s", w->game_title[0] ? w->game_title : "UNKNOWN GAME");
+			mu_label(ctx, line);
+			snprintf(line, sizeof(line), "HOST %s", w->host_name[0] ? w->host_name : "PLAYER");
+			mu_label(ctx, line);
+			mu_label(ctx, "BEING PLAYED");
+			mu_push_id(ctx, w->room_code, (int)strlen(w->room_code));
+			if (mu_button(ctx, "WATCH")) mui_online_watch_match(w->room_code);
+			mu_pop_id(ctx);
+		}
 		mu_end_panel(ctx);
 
 		/* Lobby chat: everyone on this lobby server, here and on its web page.
@@ -4779,7 +4816,10 @@ static void mui_build_online_games_window(mu_Context* ctx)
 					netplay_relay_room_entry_t const *e = mui_online_listed(m->room_code);
 					char const *why = NULL;
 					boole get_game = FALSE;
-					if (e == NULL){
+					boole watch = FALSE;
+					if ((e == NULL) && mui_online_watchable(m->room_code)){
+						watch = TRUE;   /* being played, and its host lets others watch */
+					}else if (e == NULL){
 						/* Not listed: started, closed, or another version (or game, with THIS GAME ONLY). */
 						if (mui_online_room_status[0] == 0) why = mui_online_this_game ? "NOT LISTED: STARTED, CLOSED, OR ANOTHER GAME OR VERSION" : "NOT LISTED: STARTED, CLOSED, OR ANOTHER VERSION";
 					}else if (e->in_progress){
@@ -4805,11 +4845,13 @@ static void mui_build_online_games_window(mu_Context* ctx)
 						mu_label(ctx, line);
 						mu_label(ctx, why);
 					}else{
-						mu_layout_row(ctx, 3, (int[]){ 24, mui_get_text_width(line, -1) + 16, mui_button_width(get_game ? "GET GAME & JOIN" : "JOIN") }, 22);
+						mu_layout_row(ctx, 3, (int[]){ 24, mui_get_text_width(line, -1) + 16, mui_button_width(watch ? "WATCH" : get_game ? "GET GAME & JOIN" : "JOIN") }, 22);
 						mu_label(ctx, "");
 						mu_label(ctx, line);
 						mu_push_id(ctx, &mui_chat_msgs[i].id, (int)sizeof(mui_chat_msgs[i].id));
-						if (get_game){
+						if (watch){
+							if (mu_button(ctx, "WATCH")) mui_online_watch_match(m->room_code);
+						}else if (get_game){
 							if (mu_button(ctx, "GET GAME & JOIN")) mui_quick_match(m->room_code);
 						}else if (mu_button(ctx, "JOIN")){
 							snprintf(mui_np_room_code, sizeof(mui_np_room_code), "%s", m->room_code);
@@ -4871,9 +4913,25 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 {
 	char line[200];
 	int save = mainui_get_save_match_replays() ? 1 : 0;
+	int watchers = mainui_get_allow_spectators() ? 1 : 0;
+	int spec = mainui_match_spectate_state();
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	mu_label(ctx, "MATCH REPLAYS");
-	if (mainui_match_replay_active()){
+	mu_label(ctx, "MATCH REPLAYS AND WATCHING");
+	if (spec != MAINUI_SPECTATE_NONE){
+		auint f = 0U, n = 0U;
+		mainui_match_replay_progress(&f, &n);
+		if (spec == MAINUI_SPECTATE_CONNECTING){
+			snprintf(line, sizeof(line), "CONNECTING TO MATCH %s", mainui_match_spectate_code());
+		}else if (spec == MAINUI_SPECTATE_WAITING){
+			snprintf(line, sizeof(line), "MATCH %s %u:%02u - WAITING FOR MORE", mainui_match_spectate_code(), (unsigned)(f / 3600U), (unsigned)((f / 60U) % 60U));
+		}else{
+			snprintf(line, sizeof(line), "MATCH %s %u:%02u%s", mainui_match_spectate_code(), (unsigned)(f / 3600U), (unsigned)((f / 60U) % 60U),
+				(spec == MAINUI_SPECTATE_CATCHING_UP) ? " - CATCHING UP" : " LIVE");
+		}
+		mu_layout_row(ctx, 2, (int[]){ mui_get_text_width(line, -1) + 12, mui_button_width("STOP WATCHING") }, 24);
+		mu_label(ctx, line);
+		if (mu_button(ctx, "STOP WATCHING")){ mainui_match_replay_stop(); }
+	}else if (mainui_match_replay_active()){
 		auint f = 0U, n = 0U;
 		mainui_match_replay_progress(&f, &n);
 		snprintf(line, sizeof(line), "REPLAY %u:%02u OF %u:%02u", (unsigned)(f / 3600U), (unsigned)((f / 60U) % 60U),
@@ -4887,6 +4945,14 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 		if (mu_button_ex(ctx, "WATCH A REPLAY", 0, st->enabled ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "WATCH A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
+		}
+		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("OTHERS MAY WATCH MY PUBLIC MATCHES"), -1 }, 24);
+		if (mu_checkbox(ctx, "OTHERS MAY WATCH MY PUBLIC MATCHES", &watchers)){ mainui_set_allow_spectators(watchers ? TRUE : FALSE); }
+		if (st->connected && (netplay_stream_spectators() != 0U)){
+			snprintf(line, sizeof(line), "%u WATCHING", (unsigned)netplay_stream_spectators());
+			mu_label(ctx, line);
+		}else{
+			mu_label(ctx, "");
 		}
 	}
 	if (mainui_match_replay_status()[0] != 0){
