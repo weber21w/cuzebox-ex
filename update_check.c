@@ -75,6 +75,7 @@ static struct{
 	SDL_Thread*	thread;
 	SDL_atomic_t	done;
 	boole		told;
+	boole		stopped;
 	char		tag[64];	/* written by the worker before done is set */
 	char		newer[64];
 } uc;
@@ -92,7 +93,7 @@ void update_check_start(boole enabled)
 #if defined(TARGET_EMSCRIPTEN)
 	(void)enabled;	/* the lobby site installs the current browser build */
 #else
-	if (!enabled || (uc.thread != NULL) || !update_is_release_name(VER_NAME)){ return; }
+	if (!enabled || uc.stopped || (uc.thread != NULL) || !update_is_release_name(VER_NAME)){ return; }
 	SDL_AtomicSet(&uc.done, 0);
 	uc.thread = SDL_CreateThread(uc_worker, "CUzeboxEX update check", NULL);
 #endif
@@ -103,7 +104,7 @@ void update_check_tick(void)
 	if ((uc.thread == NULL) || uc.told || (SDL_AtomicGet(&uc.done) == 0)){ return; }
 	uc.told = TRUE;
 	SDL_WaitThread(uc.thread, NULL);
-	if (update_is_release_name(uc.tag) && (update_compare_releases(uc.tag, VER_NAME) > 0)){
+	if (!uc.stopped && update_is_release_name(uc.tag) && (update_compare_releases(uc.tag, VER_NAME) > 0)){
 		strncpy(uc.newer, uc.tag, sizeof(uc.newer) - 1U);
 		uc.newer[sizeof(uc.newer) - 1U] = 0;
 		mainui_system_message("CUEX %s IS OUT (THIS IS %s): GET IT IN CONFIG > GUI", uc.newer, VER_NAME);
@@ -112,9 +113,22 @@ void update_check_tick(void)
 	}
 }
 
+void update_check_stop(void)
+{
+	uc.stopped = TRUE;
+	uc.newer[0] = 0;
+}
+
 char const* update_check_newer(void)
 {
 	return uc.newer;
+}
+
+char const* update_check_state(void)
+{
+	if (uc.stopped){ return "stopped"; }
+	if (uc.thread == NULL){ return "off"; }
+	return uc.told ? "done" : "checking";
 }
 
 #endif

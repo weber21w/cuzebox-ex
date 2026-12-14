@@ -809,6 +809,14 @@ It enables TCP API access without changing saved preferences. Execution is
 paced near 60 Hz by default; `--unthrottled` opts into maximum throughput.
 Paused sessions sleep while continuing to service API requests.
 
+Headless runs never ask GitHub for a newer release. A windowed run driven over
+the API (`--api-port PORT` without `--headless`) does, in the background,
+unless started with `--no-update-check` (this run only). `EMU_SET
+check_for_updates 0|1` changes the saved setting (off also stops this run's
+check and hides a newer release already found); `EMU_STATUS` reports
+`check_for_updates`, `update_check` (`off`, `checking`, `done` or `stopped`)
+and `newer_release`.
+
 Guest video pixels and source audio remain available. `AUDIO_SCOPE SOURCE`
 reads recent guest samples, including while paused. `AUDIO_SCOPE ENABLE`
 arms synchronous output resampling/filtering into the output scope buffer;

@@ -298,6 +298,8 @@ access remain available. Screenshots render on request; source audio
 is retained in a bounded ring, and output audio processing runs only while
 `AUDIO_SCOPE ENABLE` is armed. Headless screenshots omit the visual debug HUD.
 Use `RUN_FRAMES`, `STEP_FRAME`, or debugger steps to inspect a paused session.
+Headless runs never check for updates; for a windowed run driven over the API,
+add `--no-update-check`.
 
 Without `--paused`, headless emulation runs at approximately 60 Hz regardless
 of the saved limiter setting. `--unthrottled` explicitly removes this limit
