@@ -17,6 +17,13 @@ match-replay-test: $(OBD)/match_replay_test.exe
 $(OBD)/match_replay_test.exe: tests/match_replay/match_replay_test.c match_replay.c match_replay.h | $(OBD)
 	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
 
+.PHONY: update-install-test
+update-install-test: $(OBD)/update_install_test.exe
+	$(OBD)/update_install_test.exe
+
+$(OBD)/update_install_test.exe: tests/update_check/update_install_test.c update_install.c update_install.h | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out -Dmain=SDL_main,$(CFSPD))
+
 .PHONY: interrupt-test
 interrupt-test: $(OBD)/interrupt_regression.exe
 	mkdir -p $(OBD)/interrupt-run

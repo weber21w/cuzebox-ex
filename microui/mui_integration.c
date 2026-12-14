@@ -33,6 +33,7 @@
 #include "../netplay.h"
 #include "../netplay_quick.h"
 #include "../update_check.h"
+#include "../update_install.h"
 #include "../rollback.h"
 #endif
 
@@ -4446,6 +4447,39 @@ static void mui_quick_status_line(mu_Context* ctx)
 
 /* A match of a game other than the loaded one (or with none loaded): the
  * quick match gets it from the library when this build can. */
+/* Under a "CUEX vX IS OUT" line: install it in place where this copy can
+** (AppImage, Windows package), else open the release page; then restart. */
+static void mui_update_controls(mu_Context* ctx)
+{
+	static int supported = -1;	/* found out once: it reads the file system */
+	char msg[192];
+	int state = update_install_status(msg, sizeof(msg));
+	if (supported < 0){ supported = update_install_supported() ? 1 : 0; }
+	if (state == UPDATE_INSTALL_DONE){
+		mu_layout_row(ctx, 2, (int[]){ mui_button_width("RESTART CUEX"), -1 }, 24);
+		if (mu_button(ctx, "RESTART CUEX")){
+			update_install_request_restart();
+			mainui_request_quit();
+		}
+		mu_label(ctx, msg);
+		return;
+	}
+	if (state == UPDATE_INSTALL_WORKING){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
+		mu_label(ctx, msg);
+		return;
+	}
+	if (supported){
+		mu_layout_row(ctx, 3, (int[]){ mui_button_width("INSTALL IT NOW"), mui_button_width("RELEASE PAGE"), -1 }, 24);
+		if (mu_button(ctx, "INSTALL IT NOW")){ update_install_start(update_check_newer()); }
+		if (mu_button(ctx, "RELEASE PAGE")){ mainui_open_url(REMOTE_RELEASES_PAGE); }
+	}else{
+		mu_layout_row(ctx, 2, (int[]){ mui_button_width("GET THE NEW VERSION"), -1 }, 24);
+		if (mu_button(ctx, "GET THE NEW VERSION")){ mainui_open_url(REMOTE_RELEASES_PAGE); }
+	}
+	mu_label(ctx, (state == UPDATE_INSTALL_FAILED) ? msg : "");
+}
+
 static boole mui_online_needs_game(netplay_relay_room_entry_t const *e, uint32 loaded_crc)
 {
 	return ((e->rom_crc != 0U) && (e->rom_crc != loaded_crc)) ? TRUE : FALSE;
@@ -4700,9 +4734,8 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			/* Most players move to the newest release, and other versions do not see each other's matches. */
 			snprintf(line, sizeof(line), "CUEX %s IS OUT: MOST PLAYERS MAY BE ON IT", update_check_newer());
 			mu_label(ctx, line);
-			if (mu_button(ctx, "GET THE NEW VERSION")){
-				mainui_open_url(REMOTE_RELEASES_PAGE);
-			}
+			mui_update_controls(ctx);
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		}
 		if (mui_quick_status_shown()){
 			mui_quick_status_line(ctx);   /* in place of the list's status */
@@ -5666,6 +5699,16 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "CHECK FOR UPDATES AT START", &state)){
 				mainui_set_check_for_updates(state ? TRUE : FALSE);
 			}
+#ifdef ENABLE_NETPLAY /* the update check and installer come with netplay */
+			if (update_check_newer()[0] != 0){
+				char line[96];
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				snprintf(line, sizeof(line), "CUEX %s IS OUT (THIS IS %s)", update_check_newer(), VER_NAME);
+				mu_label(ctx, line);
+				mui_update_controls(ctx);
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			}
+#endif
 #endif
 #ifdef ENABLE_GUI_VKEYBOARD
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);

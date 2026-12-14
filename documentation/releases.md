@@ -120,6 +120,33 @@ absolute SavePath/ROM/screenshot paths when retaining existing external data.
 No old save directories are moved or deleted. The nested-state compatibility
 fallback described in `preference-persistence.md` still applies.
 
+## Updates
+
+At start, CUEX asks GitHub for the newest release. **CONFIG > GUI > CHECK FOR
+UPDATES AT START** turns this off. Headless runs and development builds never
+ask. When a newer release is out, CUEX says so. **CONFIG > GUI** and the
+lobby then show **INSTALL IT NOW** where this copy can update itself, and
+**GET THE NEW VERSION** (the release page) where it can't.
+
+**INSTALL IT NOW** downloads the package from that release over https. It
+checks the package against the release's `SHA256SUMS` file, and changes nothing
+if they differ or the download fails. Then it installs the package:
+
+- **Linux AppImage:** the AppImage file is replaced (through a symlink too). The
+  running copy keeps working, and **RESTART CUEX** starts the new one with the
+  same arguments. This needs a folder you can write to.
+- **Windows package:** the program files in the package's folder are replaced.
+  `config.cfg`, existing theme files, and everything the package doesn't carry
+  (ROMs, saves, screenshots) are kept. Files in use can't be overwritten, so
+  each replaced file is renamed to `*.old`, and the next start deletes them
+  along with the `update` folder. If any file can't be moved, all of them are
+  put back. Unpacking uses the `tar` that comes with Windows 10 and later. A
+  copy installed where you can't write, such as Program Files, uses the release
+  page instead.
+- **macOS, Linux tarballs, handhelds and the browser** use the release page
+  (macOS packages are not signed, so replacing one would trip Gatekeeper). The
+  lobby site keeps its browser emulator current.
+
 ## Building packages locally
 
 Use separate object directories for platforms/profiles. Set `VER_DATE` to the
