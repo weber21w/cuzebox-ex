@@ -68,6 +68,90 @@ auint netplay_quick_age_s(void)
 	return (now > nq.changed) ? (auint)(now - nq.changed) : 0U;
 }
 
+/* Sharing a match replay. */
+static struct{
+	int	state;
+	char	status[192];
+	char	url[256];
+#ifdef NQ_LIBRARY
+	SDL_Thread*	thread;
+	SDL_atomic_t	done;
+	boole	ok;
+	char	base[256];
+	char	path[REMOTE_ROMS_PATH_CAP];
+	char	wurl[256];
+	char	wstatus[192];
+#endif
+} ns;
+
+int netplay_share_state(void){ return ns.state; }
+char const* netplay_share_status(void){ return ns.status; }
+char const* netplay_share_url(void){ return ns.url; }
+
+#ifdef NQ_LIBRARY
+static int SDLCALL ns_worker(void *arg)
+{
+	(void)arg;
+	ns.ok = remote_replay_share(ns.base, ns.path, ns.wurl, sizeof(ns.wurl), ns.wstatus, sizeof(ns.wstatus));
+	SDL_AtomicSet(&ns.done, 1);
+	return 0;
+}
+#endif
+
+boole netplay_share_replay(char const *lobby_server, char const *path)
+{
+	if (ns.state == NETPLAY_SHARE_BUSY){ return FALSE; }
+	ns.url[0] = 0;
+	if ((path == NULL) || (path[0] == 0)){
+		ns.state = NETPLAY_SHARE_FAILED;
+		snprintf(ns.status, sizeof(ns.status), "PICK A MATCH REPLAY TO SHARE");
+		return FALSE;
+	}
+#ifdef NQ_LIBRARY
+	netplay_quick_library(lobby_server, ns.base, sizeof(ns.base));
+	snprintf(ns.path, sizeof(ns.path), "%s", path);
+	ns.wurl[0] = 0;
+	ns.wstatus[0] = 0;
+	SDL_AtomicSet(&ns.done, 0);
+	ns.thread = SDL_CreateThread(ns_worker, "CUzeboxEX share", NULL);
+	if (ns.thread == NULL){
+		ns.state = NETPLAY_SHARE_FAILED;
+		snprintf(ns.status, sizeof(ns.status), "COULD NOT START THE UPLOAD");
+		return FALSE;
+	}
+	ns.state = NETPLAY_SHARE_BUSY;
+	snprintf(ns.status, sizeof(ns.status), "SHARING THE REPLAY ON %s", ns.base);
+	return TRUE;
+#else
+	(void)lobby_server;
+	ns.state = NETPLAY_SHARE_FAILED;
+	snprintf(ns.status, sizeof(ns.status), "THIS BUILD CANNOT SHARE REPLAYS");
+	return FALSE;
+#endif
+}
+
+static void ns_tick(void)
+{
+#ifdef NQ_LIBRARY
+	if ((ns.state != NETPLAY_SHARE_BUSY) || (ns.thread == NULL) || (SDL_AtomicGet(&ns.done) == 0)){ return; }
+	SDL_WaitThread(ns.thread, NULL);
+	ns.thread = NULL;
+	if (!ns.ok){
+		ns.state = NETPLAY_SHARE_FAILED;
+		snprintf(ns.status, sizeof(ns.status), "COULD NOT SHARE THE REPLAY: %s", ns.wstatus);
+		return;
+	}
+	snprintf(ns.url, sizeof(ns.url), "%s", ns.wurl);
+	ns.state = NETPLAY_SHARE_DONE;
+	if (SDL_SetClipboardText(ns.url) == 0){
+		snprintf(ns.status, sizeof(ns.status), "LINK COPIED: %s", ns.url);
+	}else{
+		snprintf(ns.status, sizeof(ns.status), "SHARED: %s", ns.url);
+	}
+	print_message("Netplay: shared the match replay %s: %s\n", ns.path, ns.url);
+#endif
+}
+
 boole netplay_quick_has_library(void)
 {
 #ifdef NQ_LIBRARY
@@ -403,6 +487,7 @@ void netplay_quick_tick(void)
 	netplay_relay_room_entry_t const *e;
 	uint32 crc = 0U;
 #endif
+	ns_tick();
 	nq_rematch_tick();
 #ifdef NQ_LIBRARY
 	if ((nq.state != NETPLAY_QUICK_BUSY) || (nq.thread == NULL) || (SDL_AtomicGet(&nq.done) == 0)) return;
@@ -447,6 +532,7 @@ boole netplay_quick_start(char const *lobby_server, char const *room_code)
 
 void netplay_quick_tick(void)
 {
+	ns_tick();
 }
 
 boole netplay_quick_rematch(void)

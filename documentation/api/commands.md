@@ -631,6 +631,20 @@ now (see [../netplay.md](../netplay.md#rankings)), for testing.
 {"ok":1,"playing":1,"frame":2400,"frames":2512,"save":1,"spectate":"watching","room":"HZ7JSC","allow_spectators":1,"spectators":0,"status":"WATCHING HOSTA VS GUESTB LIVE"}
 ```
 
+### `MATCH_REPLAY SHARE <path>|SHARED`
+
+`SHARE` uploads a match replay to the lobby's site (`https://<lobby host>`, or
+the site `NETPLAY_LOBBY LIBRARY` set) in the background, for a link that plays
+it in the browser emulator; the GUI's **SHARE A REPLAY** does the same and
+copies the link. It fails at once while another share is running, or in a build
+without downloads. `SHARED` tells how it went: `state` is `idle`, `busy`,
+`done` or `failed`, `url` the link once done, and `status` the line the GUI
+shows (the site's reason when it refused the replay).
+
+```text
+{"ok":1,"state":"done","url":"https://uzenet.us/emu_lobby/?replay=k7m2p9xq4t","status":"LINK COPIED: https://uzenet.us/emu_lobby/?replay=k7m2p9xq4t"}
+```
+
 ## Netplay
 
 ### `NETPLAY_STATUS`
