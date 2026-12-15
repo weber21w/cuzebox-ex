@@ -89,6 +89,7 @@ typedef struct{
 	auint	age_s;
 	boole	in_progress;
 	boole	watchable;	/* its host streams it: spectators can watch */
+	auint	watchers;	/* how many watch it now (0 from relays that don't say) */
 	char	note[NETPLAY_LOBBY_NOTE_LEN + 1U];
 } netplay_relay_room_entry_t;
 

@@ -3594,8 +3594,8 @@ static void api_handle_netplay_lobby(char* rest)
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].emu_version);
 			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"note\":\"");
 			api_json_escape_append(buf, sizeof(buf), &pos, entries[i].note);
-			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u,\"in_progress\":%u,\"watchable\":%u}",
-				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s, (unsigned)entries[i].in_progress, (unsigned)entries[i].watchable);
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"age_s\":%u,\"in_progress\":%u,\"watchable\":%u,\"watchers\":%u}",
+				(unsigned)entries[i].rom_crc, (unsigned)entries[i].age_s, (unsigned)entries[i].in_progress, (unsigned)entries[i].watchable, (unsigned)entries[i].watchers);
 		}
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
 		api_queue_json(buf);

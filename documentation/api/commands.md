@@ -619,7 +619,9 @@ watching, `STATUS` also gives `spectate` (`connecting`, `waiting`,
 `catching_up` or `watching`; `none` otherwise) and `room`, and `status` ends
 with `THE MATCH ENDED (m:ss)`. `SPECTATORS` sets whether others may watch the
 public matches hosted here (`AllowSpectators`); `STATUS` gives it as
-`allow_spectators`, and `spectators`, how many watch the match being hosted.
+`allow_spectators`, and `spectators`, how many watch the netplay match being
+played here (both players get it from lobby servers that send it; from older
+ones, only the host does).
 `STATUS` also gives `result` (the netplay match's last result: 1 = player 1
 won, 2 = player 2, 3 = draw, 0 = none) and `result_frame`.
 `MATCH_REPLAY RESULT 1|2|3` acts as if the game gave the match result hint
@@ -661,10 +663,11 @@ players from `OFFSET` (0 = the top). Waits up to 1.5 seconds for the lobby.
 
 Lists matches waiting for a player on a compatible version, of the loaded ROM
 unless `ALL` is given. `WATCH` lists instead the matches being played that can
-be watched, of any game. Waits up to 1.5 seconds for the lobby.
+be watched, of any game, with `watchers`, how many watch each (0 from lobby
+servers that don't say). Waits up to 1.5 seconds for the lobby.
 
 ```text
-{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.12.1+CDE0CED6","note":"best of 3","rom_crc":"69B24B1D","age_s":4,"in_progress":0,"watchable":0}]}
+{"ok":1,"total":1,"status":"1 MATCH WAITING ON uzenet.us","matches":[{"code":"HZ7JSC","host":"Player","title":"Barbarian","version":"v2026.12.12.1+CDE0CED6","note":"best of 3","rom_crc":"69B24B1D","age_s":4,"in_progress":0,"watchable":0,"watchers":0}]}
 ```
 
 ### `NETPLAY_LOBBY NOTE [TEXT]`

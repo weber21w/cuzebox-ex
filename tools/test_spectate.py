@@ -7,7 +7,8 @@ github.com/weber21w/uzenet-main), B joins, and both play it with scripted pads
 (so it starts behind and must catch up). Then:
 
   - the lobby lists the match as one that can be watched;
-  - the host hears that one spectator is watching;
+  - both players hear that one spectator is watching, and the lobby list says
+    so (only the host, with --old-relay);
   - C catches up and watches live, a little behind the players;
   - when the players leave, C plays to the end of what was played, without
     differing from the host's fingerprints, and its length matches the host's
@@ -40,6 +41,8 @@ def main():
     ap.add_argument("--late", type=float, default=12.0, help="seconds into the match the spectator starts")
     ap.add_argument("--port", type=int, default=43831, help="lobby port; API ports follow 47031..47033")
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
+    ap.add_argument("--old-relay", action="store_true",
+                    help="a relay from before watcher counts: only the host hears how many watch")
     args = ap.parse_args()
     emulator, rom = os.path.abspath(args.emulator), os.path.abspath(args.rom)
     work = tempfile.mkdtemp(prefix="cuex-spectate-")
@@ -94,6 +97,7 @@ def main():
         states = set()
         behind = []
         spectators = 0
+        guest_spectators = 0
         while time.time() - t0 < args.seconds:
             a.cmd("SET_INPUT 0 %d %d" % (rnd.choice(pads), rnd.randint(3, 25)))
             b.cmd("SET_INPUT 1 %d %d" % (rnd.choice(pads), rnd.randint(3, 25)))
@@ -109,11 +113,17 @@ def main():
                     np = a.cmd("NETPLAY_STATUS")
                     behind.append((np.get("runtime", {}).get("frame", 0), st.get("frame", 0)))
                 spectators = max(spectators, a.cmd("MATCH_REPLAY STATUS").get("spectators", 0))
+                guest_spectators = max(guest_spectators, b.cmd("MATCH_REPLAY STATUS").get("spectators", 0))
             time.sleep(rnd.uniform(0.1, 0.4))
         matches = (listed or {}).get("matches", [])
         check(any(m.get("code") == code and m.get("watchable") and m.get("in_progress") for m in matches),
               "the lobby lists the match to watch: %s" % [(m.get("code"), m.get("watchable")) for m in matches])
         check(spectators == 1, "the host hears of %d spectator(s)" % spectators)
+        if not args.old_relay:
+            check(guest_spectators == 1, "the guest hears of %d spectator(s)" % guest_spectators)
+            relisted = c.cmd("NETPLAY_LOBBY LIST WATCH").get("matches", [])
+            check([m.get("watchers") for m in relisted if m.get("code") == code] == [1],
+                  "the lobby list says 1 watching: %s" % [(m.get("code"), m.get("watchers")) for m in relisted])
         check("catching_up" in states and "watching" in states, "the spectator caught up, then watched: %s" % sorted(s for s in states if s))
         lag = [(h - s) / 60.0 for h, s in behind[-10:] if h]
         print("spectator behind the host by (s):", ["%.1f" % x for x in lag])

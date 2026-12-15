@@ -4791,7 +4791,12 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			mu_label(ctx, line);
 			snprintf(line, sizeof(line), "HOST %s", w->host_name[0] ? w->host_name : "PLAYER");
 			mu_label(ctx, line);
-			mu_label(ctx, "BEING PLAYED");
+			if (w->watchers != 0U){
+				snprintf(line, sizeof(line), "%u WATCHING", (unsigned)w->watchers);
+				mu_label(ctx, line);
+			}else{
+				mu_label(ctx, "BEING PLAYED");
+			}
 			mu_push_id(ctx, w->room_code, (int)strlen(w->room_code));
 			if (mu_button(ctx, "WATCH")) mui_online_watch_match(w->room_code);
 			mu_pop_id(ctx);
@@ -8139,6 +8144,10 @@ static void mui_build_netplay_status_window(mu_Context* ctx)
 				snprintf(buf, sizeof(buf), "WAITING FOR RELAY PEER");
 			}
 			mu_label(ctx, buf);
+			if (st.connected && (netplay_stream_spectators() != 0U)){
+				snprintf(buf, sizeof(buf), "%u WATCHING", (unsigned)netplay_stream_spectators());
+				mu_label(ctx, buf);
+			}
 		}
 		snprintf(buf, sizeof(buf), "HELLO %u/%u   CAPS %u",
 				(unsigned)st.hello_sent, (unsigned)st.hello_acked, (unsigned)st.caps_sent);
