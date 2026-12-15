@@ -412,6 +412,17 @@ boole netplay_is_connected(void)
 	return FALSE;
 }
 
+auint netplay_peer_quiet_ms(char *name, auint name_size)
+{
+	if ((name != NULL) && (name_size != 0U)){ name[0] = 0; }
+	return 0U;
+}
+
+auint netplay_rejoin_wait_ms(void)
+{
+	return 0U;
+}
+
 void netplay_get_status(netplay_status_t *status)
 {
 	if (status != NULL){
@@ -865,6 +876,12 @@ typedef struct{
 #define NETPLAY_LABEL_SEND_MS	500U
 #define NETPLAY_CONNECT_TIMEOUT_MS	5000U
 #define NETPLAY_PEER_TIMEOUT_MS	5000U
+/* During a match a silent peer may come back (a dropped connection, a new
+** network): wait this long for it. The relay keeps its seat 35 s. */
+#define NETPLAY_REJOIN_WAIT_MS	30000U
+/* Silent this long during a match: a direct path is given up for the relay
+** (the peer may have moved), and direct probing starts again. */
+#define NETPLAY_REJOIN_RELAY_MS	1500U
 #define NETPLAY_HELLO_RETRY_MS	750U
 #define NETPLAY_RELAY_REQ_RETRY_MS	1000U
 #define NETPLAY_RELAY_HEARTBEAT_MS	3000U
@@ -4318,6 +4335,17 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 				netplay_state.relay_peer_direct_allowed = ((info.flags & UZRL_FLAG_ALLOW_DIRECT) != 0U) ? TRUE : FALSE;
 				netplay_state.relay_peer_relay_allowed = ((info.flags & UZRL_FLAG_ALLOW_RELAY) != 0U) ? TRUE : FALSE;
 				if (netplay_decode_relay_peer_endpoint(payload, plen, &peer_addr, &peer_len, &direct_ok)){
+					if (netplay_state.session_started && netplay_state.peer_valid &&
+					    (!netplay_addr_equal((struct sockaddr const*)&(netplay_state.peer_addr), netplay_state.peer_addr_len, (struct sockaddr const*)&peer_addr, peer_len))){
+						/* Mid-match: one of us came back from another address. Play
+						** through the relay until a new direct path is punched. */
+						print_message("Netplay: peer endpoint changed during the match\n");
+						if (netplay_state.relay_peer_relay_allowed && netplay_cfg.relay_allow_relay){
+							netplay_state.relay_direct_established = FALSE;
+							netplay_state.relay_punch_ok_sent = FALSE;
+						}
+						netplay_state.relay_last_punch_send_ms = 0U;
+					}
 					netplay_store_peer((struct sockaddr const*)&peer_addr, peer_len);
 				}else{
 					netplay_state.peer_valid = FALSE;
@@ -5865,7 +5893,17 @@ void netplay_poll(void)
 		if (netplay_state.last_rx_ms != 0U){
 			uint32 idle = netplay_ms_delta(now, netplay_state.last_rx_ms);
 			if (netplay_state.connected || netplay_state.hello_acked){
-				if (idle >= NETPLAY_PEER_TIMEOUT_MS){
+				if (netplay_state.session_started && (idle >= NETPLAY_REJOIN_RELAY_MS) &&
+				    netplay_state.relay_mode && netplay_state.relay_direct_established &&
+				    netplay_cfg.relay_allow_relay && netplay_state.relay_peer_relay_allowed){
+					/* The direct path went quiet: play through the relay, which
+					** follows the peer to a new address, and punch again. */
+					netplay_state.relay_direct_established = FALSE;
+					netplay_state.relay_punch_ok_sent = FALSE;
+					netplay_state.relay_last_punch_send_ms = 0U;
+					print_message("Netplay: direct path quiet for %u ms, using the relay\n", (unsigned)idle);
+				}
+				if (idle >= (netplay_state.session_started ? NETPLAY_REJOIN_WAIT_MS : NETPLAY_PEER_TIMEOUT_MS)){
 					netplay_drop_connection("peer timed out");
 					return;
 				}
@@ -6011,6 +6049,24 @@ boole netplay_send_device_event(auint frame, rollback_device_event_t const *ev)
 boole netplay_is_connected(void)
 {
 	return netplay_state.connected && netplay_state.hello_acked && netplay_state.compat_ok && netplay_state.session_started;
+}
+
+auint netplay_peer_quiet_ms(char *name, auint name_size)
+{
+	uint32 idle;
+	if ((name != NULL) && (name_size != 0U)){
+		snprintf(name, name_size, "%s", netplay_state.peer_name[0] ? netplay_state.peer_name : "THE OTHER PLAYER");
+	}
+	if ((!netplay_state.enabled) || (!netplay_state.session_started) || (netplay_state.last_rx_ms == 0U)){
+		return 0U;
+	}
+	idle = netplay_ms_delta(netplay_now_ms(), netplay_state.last_rx_ms);
+	return (idle >= NETPLAY_REJOIN_RELAY_MS) ? (auint)idle : 0U;
+}
+
+auint netplay_rejoin_wait_ms(void)
+{
+	return NETPLAY_REJOIN_WAIT_MS;
 }
 
 void netplay_get_status(netplay_status_t *status)

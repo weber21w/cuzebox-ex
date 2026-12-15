@@ -304,6 +304,8 @@ static boole             main_gui_pause_owned = FALSE;
 static boole             main_np_session_active = FALSE;
 static boole             main_np_last_predicted = FALSE;
 static boole             main_np_last_stalled = FALSE;
+static boole             main_np_quiet_shown = FALSE;   /* "WAITING FOR" is up */
+static auint             main_np_quiet_last_s = 0U;
 static boole             main_np_last_resim = FALSE;
 static auint             main_np_frame = 0U;
 
@@ -1713,6 +1715,7 @@ static void main_netplay_runtime_reset(void)
 	main_np_session_active = FALSE;
 	main_np_last_predicted = FALSE;
 	main_np_last_stalled = FALSE;
+	main_np_quiet_shown = FALSE;
 	main_np_last_resim = FALSE;
 	main_np_frame = 0U;
 	main_np_local_player = 0U;
@@ -2090,6 +2093,27 @@ static void main_netplay_resim_to_current(void)
 	}
 }
 
+/* The other player went silent (a dropped connection): say who the match is
+** waiting for and how long it still waits, every 5 s and each of the last 5,
+** and when they are back. */
+static void main_netplay_quiet_tick(void)
+{
+	char name[NETPLAY_LOBBY_NAME_LEN + 1U];
+	auint quiet = netplay_peer_quiet_ms(name, sizeof(name));
+	if (quiet != 0U){
+		auint wait = netplay_rejoin_wait_ms();
+		auint left = (wait > quiet) ? ((wait - quiet + 999U) / 1000U) : 0U;
+		if ((!main_np_quiet_shown) || ((left != main_np_quiet_last_s) && (((left % 5U) == 0U) || (left < 5U)))){
+			main_system_alert("WAITING FOR %s... %u S", name, (unsigned)left);
+			main_np_quiet_last_s = left;
+		}
+		main_np_quiet_shown = TRUE;
+	}else if (main_np_quiet_shown){
+		main_np_quiet_shown = FALSE;
+		main_system_alert("%s IS BACK", name);
+	}
+}
+
 static boole main_netplay_prepare_live_frame(void)
 {
 	rollback_prepare_t prep;
@@ -2102,6 +2126,7 @@ static boole main_netplay_prepare_live_frame(void)
 		raw_buttons[i] = main_np_physical_buttons[i];
 	}
 
+	main_netplay_quiet_tick();
 	main_netplay_resim_to_current();
 	rollback_process_remote_queue();
 

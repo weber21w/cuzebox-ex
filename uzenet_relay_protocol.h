@@ -317,6 +317,12 @@ typedef struct {
 #pragma pack(pop)
 
 /*
+ * Dropped connections. A client's session id (assigned_session_id_be) is its
+ * seat: the relay takes packets carrying it from any address as that client's.
+ * In a match being played (both seats taken) it keeps a silent player's seat
+ * for 35 s, not 15, and when a seated player's packets come from a new
+ * address, it sends PEER_INFO again to both players with the new endpoints.
+ *
  * The first fields are kept compatible with the original IPv4-only layout.
  * For IPv4 peers, peer_ipv4_be / peer_port_be remain valid legacy fields.
  * For IPv6 peers, peer_ipv4_be is zero, peer_port_be remains valid, and the

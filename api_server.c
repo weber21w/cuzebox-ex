@@ -3529,8 +3529,12 @@ static void api_handle_netplay_status(void)
 	api_json_escape_append(buf, sizeof(buf), &pos, st.peer_name);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"rom_crc\":\"%08X\",\"peer_rom_crc\":\"%08X",
 		(unsigned)st.rom_crc, (unsigned)st.peer_rom_crc);
+	/* During a match: the peer has been silent this long (0 below 1.5 s); the
+	** match waits rejoin_wait_ms for it to come back before ending. */
+	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"peer_quiet_ms\":%u,\"rejoin_wait_ms\":%u",
+		(unsigned)netplay_peer_quiet_ms(NULL, 0U), (unsigned)netplay_rejoin_wait_ms());
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
-		"\",\"runtime\":{\"active\":%u,\"predicted\":%u,\"stalled\":%u,\"resim_applied\":%u,\"frame\":%u,\"rollback_window\":%u,\"input_delay\":%u,\"resim_from\":%u,\"resim_to\":%u}}",
+		",\"runtime\":{\"active\":%u,\"predicted\":%u,\"stalled\":%u,\"resim_applied\":%u,\"frame\":%u,\"rollback_window\":%u,\"input_delay\":%u,\"resim_from\":%u,\"resim_to\":%u}}",
 		(unsigned)rt.active, (unsigned)rt.predicted_any, (unsigned)rt.stalled, (unsigned)rt.resim_applied,
 		(unsigned)rt.frame, (unsigned)rt.rollback_window, (unsigned)rt.input_delay,
 		(unsigned)rt.resim_from_frame, (unsigned)rt.resim_to_frame);

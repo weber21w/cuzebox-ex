@@ -335,6 +335,11 @@ void	netplay_resend_inputs(void);
 auint	netplay_pace(auint frame);
 boole	netplay_send_device_event(auint frame, rollback_device_event_t const *ev);
 boole	netplay_is_connected(void);
+/* During a match: how long the peer has been silent, once it is long enough
+** to show (0 otherwise), and its name. The match waits netplay_rejoin_wait_ms()
+** for it to come back (a dropped connection, a new network) before ending. */
+auint	netplay_peer_quiet_ms(char *name, auint name_size);
+auint	netplay_rejoin_wait_ms(void);
 void	netplay_get_status(netplay_status_t *status);
 
 void	netplay_lobby_get_status(netplay_lobby_status_t *status);
