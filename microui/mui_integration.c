@@ -238,6 +238,7 @@ static boole mui_window_seen_frame[MUI_WIN_COUNT];
 #define MUI_FILE_TARGET_IDENTITY_KEY 9
 #define MUI_FILE_TARGET_IDENTITY_CA 10
 #define MUI_FILE_TARGET_MATCH_REPLAY 11
+#define MUI_FILE_TARGET_SHARE_REPLAY 12
 
 
 static char  mui_cfg_rom_path[MUI_CFG_PATH_CAP];
@@ -4297,6 +4298,15 @@ static void mui_apply_pending_file_change(void)
 			}
 #endif
 			break;
+		case MUI_FILE_TARGET_SHARE_REPLAY:
+#ifdef ENABLE_NETPLAY
+			{
+				netplay_config_t cfg;
+				netplay_get_config(&cfg);
+				(void)netplay_share_replay(cfg.lobby_server, mui_pending_file_apply);
+			}
+#endif
+			break;
         case MUI_FILE_TARGET_IDENTITY_CERT:
         case MUI_FILE_TARGET_IDENTITY_KEY:
         case MUI_FILE_TARGET_IDENTITY_CA:
@@ -4945,11 +4955,17 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 		mu_label(ctx, line);
 		if (mu_button(ctx, "STOP REPLAY")){ mainui_match_replay_stop(); }
 	}else{
-		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("SAVE EACH MATCH"), mui_button_width("WATCH A REPLAY") }, 24);
+		boole sharing = (netplay_share_state() == NETPLAY_SHARE_BUSY) ? TRUE : FALSE;
+		mu_layout_row(ctx, 3, (int[]){ mui_checkbox_width("SAVE EACH MATCH"), mui_button_width("WATCH A REPLAY"), mui_button_width("SHARE A REPLAY") }, 24);
 		if (mu_checkbox(ctx, "SAVE EACH MATCH", &save)){ mainui_set_save_match_replays(save ? TRUE : FALSE); }
 		if (mu_button_ex(ctx, "WATCH A REPLAY", 0, st->enabled ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "WATCH A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
+		}
+		/* Uploads one to the lobby's site, for a link that plays it in a browser. */
+		if (mu_button_ex(ctx, "SHARE A REPLAY", 0, (sharing || !netplay_quick_has_library()) ? MU_OPT_NOINTERACT : 0)){
+			mui_pending_file_target = MUI_FILE_TARGET_SHARE_REPLAY;
+			mui_filedialog_open(&mui_cfg_file_dialog, "SHARE A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
 		}
 		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("OTHERS MAY WATCH MY PUBLIC MATCHES"), -1 }, 24);
 		if (mu_checkbox(ctx, "OTHERS MAY WATCH MY PUBLIC MATCHES", &watchers)){ mainui_set_allow_spectators(watchers ? TRUE : FALSE); }
@@ -4963,6 +4979,10 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 	if (mainui_match_replay_status()[0] != 0){
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_text(ctx, mainui_match_replay_status());
+	}
+	if (netplay_share_state() != NETPLAY_SHARE_IDLE){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_text(ctx, netplay_share_status());
 	}
 }
 

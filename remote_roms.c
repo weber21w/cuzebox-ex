@@ -109,6 +109,14 @@ boole remote_sha256_file(char const* path, char hash[65])
 	return FALSE;
 }
 
+boole remote_replay_share(char const* base_url, char const* path, char* url, auint url_size, char* status, auint status_size)
+{
+	(void)base_url; (void)path;
+	if ((url != NULL) && (url_size != 0U)){ url[0] = 0; }
+	if ((status != NULL) && (status_size != 0U)){ snprintf(status, status_size, "THIS BUILD CANNOT SHARE REPLAYS"); }
+	return FALSE;
+}
+
 void remote_roms_init(void)
 {
 	memset(&remote_state, 0, sizeof(remote_state));
@@ -438,6 +446,64 @@ static boole remote_http_download(char const* url, char const* out_path)
 	return remote_http_download_ex(url, out_path, FALSE);
 }
 
+static size_t remote_curl_read_file(char* buf, size_t size, size_t nmemb, void* userdata)
+{
+	return fread(buf, size, nmemb, (FILE*)userdata);
+}
+
+/* POSTs a file as application/octet-stream; the reply, whatever its HTTP
+** status, in out and *code. FALSE only when no reply came. */
+static boole remote_http_upload(remote_mem_t* out, long* code, char const* url, char const* path, long size, boole https_only)
+{
+	CURL* curl;
+	CURLcode rc;
+	FILE* f;
+	struct curl_slist* hdr = NULL;
+	char errbuf[CURL_ERROR_SIZE];
+	out->data = NULL;
+	out->size = 0U;
+	out->cap = 0U;
+	*code = 0;
+	f = fopen(path, "rb");
+	if (f == NULL){ return FALSE; }
+	curl = curl_easy_init();
+	if (curl == NULL){ fclose(f); return FALSE; }
+	errbuf[0] = 0;
+	hdr = curl_slist_append(hdr, "Content-Type: application/octet-stream");
+	hdr = curl_slist_append(hdr, "Expect:");
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_POST, 1L);
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr);
+	curl_easy_setopt(curl, CURLOPT_READFUNCTION, remote_curl_read_file);
+	curl_easy_setopt(curl, CURLOPT_READDATA, f);
+	curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, "CUzeboxEX-RemoteRoms/1.0");
+	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+	if (https_only){
+#if LIBCURL_VERSION_NUM >= 0x075500
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+#else
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+	}
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, remote_curl_write_mem);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+	rc = curl_easy_perform(curl);
+	if (rc == CURLE_OK){
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, code);
+	}else{
+		remote_set_status("HTTP failed: %s", errbuf[0] ? errbuf : curl_easy_strerror(rc));
+		remote_mem_free(out);
+	}
+	curl_easy_cleanup(curl);
+	curl_slist_free_all(hdr);
+	fclose(f);
+	return (rc == CURLE_OK) ? TRUE : FALSE;
+}
+
 #else
 
 static boole remote_shell_quote(char* dst, auint cap, char const* src)
@@ -560,6 +626,31 @@ static boole remote_http_download_ex(char const* url, char const* out_path, bool
 static boole remote_http_download(char const* url, char const* out_path)
 {
 	return remote_http_download_ex(url, out_path, FALSE);
+}
+
+/* POSTs a file as application/octet-stream; the reply, whatever its HTTP
+** status, in out and *code (curl prints the status after the body). FALSE
+** only when no reply came. */
+static boole remote_http_upload(remote_mem_t* out, long* code, char const* url, char const* path, long size, boole https_only)
+{
+	char qurl[2048];
+	char at[2048];
+	char qat[2112];
+	char cmd[4608];
+	char* nl;
+	(void)size;
+	*code = 0;
+	snprintf(at, sizeof(at), "@%s", path);
+	if (!remote_shell_quote(qurl, sizeof(qurl), url) || !remote_shell_quote(qat, sizeof(qat), at)){ return FALSE; }
+	snprintf(cmd, sizeof(cmd), "curl %s--silent --show-error --max-time 120 -H \"Content-Type: application/octet-stream\" -H \"Expect:\" --data-binary %s -w \"\\n%%{http_code}\" %s 2>&1",
+		https_only ? REMOTE_CURL_HTTPS_ONLY : "", qat, qurl);
+	if (!remote_http_command(out, cmd) || (out->data == NULL)){ return FALSE; }
+	nl = strrchr(out->data, '\n');
+	if (nl == NULL){ remote_mem_free(out); return FALSE; }
+	*code = strtol(nl + 1, NULL, 10);
+	*nl = 0;
+	out->size = (size_t)(nl - out->data);
+	return TRUE;
 }
 
 #endif
@@ -1139,6 +1230,64 @@ boole remote_download_https(char const* url, char const* path)
 	remove(path);
 	if (remote_http_download_ex(url, path, TRUE)){ return TRUE; }
 	remove(path);
+	return FALSE;
+}
+
+boole remote_replay_share(char const* base_url, char const* path, char* url, auint url_size, char* status, auint status_size)
+{
+	char post[600];
+	char link[256];
+	char err[160];
+	unsigned char magic[8];
+	remote_mem_t mem;
+	long size;
+	long code = 0;
+	size_t n;
+	FILE* f;
+	if ((url != NULL) && (url_size != 0U)){ url[0] = 0; }
+	if (base_url == NULL){ base_url = "https://uzenet.us"; }
+	if (!remote_library_url_ok(base_url)){
+		remote_copy_status(status, status_size, "REPLAYS ARE SHARED OVER HTTPS, NOT %s", base_url);
+		return FALSE;
+	}
+	f = (path != NULL) ? fopen(path, "rb") : NULL;
+	if (f == NULL){
+		remote_copy_status(status, status_size, "COULD NOT OPEN %s", (path != NULL) ? path : "THE REPLAY");
+		return FALSE;
+	}
+	n = fread(magic, 1U, sizeof(magic), f);
+	fseek(f, 0L, SEEK_END);
+	size = ftell(f);
+	fclose(f);
+	if ((n != sizeof(magic)) || (memcmp(magic, "CUEXMRP", 8U) != 0)){
+		remote_copy_status(status, status_size, "NOT A MATCH REPLAY (.CMR)");
+		return FALSE;
+	}
+	if ((size <= 0L) || ((unsigned long)size > REMOTE_REPLAY_MAX_BYTES)){
+		remote_copy_status(status, status_size, "THE REPLAY IS TOO LONG TO SHARE (%lu KB AT MOST)", REMOTE_REPLAY_MAX_BYTES / 1024UL);
+		return FALSE;
+	}
+	n = strlen(base_url);
+	while ((n > 0U) && (base_url[n - 1U] == '/')){ n--; }
+	snprintf(post, sizeof(post), "%.*s/api/replays", (int)n, base_url);
+	remote_state.status[0] = 0;
+	if (!remote_http_upload(&mem, &code, post, path, size, remote_library_https(base_url))){
+		remote_copy_status(status, status_size, "COULD NOT REACH %.*s%s%s", (int)n, base_url,
+			remote_state.status[0] ? ": " : "", remote_state.status);
+		return FALSE;
+	}
+	if ((code == 201) && (mem.data != NULL) && remote_json_find_value(mem.data, "url", link, sizeof(link), NULL) && (link[0] == '/')){
+		if ((url != NULL) && (url_size != 0U)){ snprintf(url, url_size, "%.*s%s", (int)n, base_url, link); }
+		remote_copy_status(status, status_size, "SHARED");
+		remote_mem_free(&mem);
+		return TRUE;
+	}
+	if ((mem.data != NULL) && remote_json_find_value(mem.data, "error", err, sizeof(err), NULL)){
+		remote_copy_status(status, status_size, "%s", err);
+	}else{
+		remote_copy_status(status, status_size, "THE SITE REFUSED THE REPLAY (HTTP %ld)", code);
+	}
+	remote_mem_free(&mem);
 	return FALSE;
 }
 

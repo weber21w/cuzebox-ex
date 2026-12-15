@@ -387,6 +387,8 @@ FLAG_WEB_NETPLAY?=0
 WEB_EXPORTS=_main,_mainui_load_rom_file,_mainui_get_current_rom_name,_mainui_debug_is_paused,_mainui_debug_set_paused,_mainui_debug_step_frame,_main_web_save,_main_web_frame_count,_main_web_speed_state,_mainui_get_audio_source_freq_hz
 ifneq ($(FLAG_WEB_NETPLAY),0)
 WEB_EXPORTS:=$(WEB_EXPORTS),_netplay_web_host,_netplay_web_join,_netplay_web_set_name,_netplay_web_ready,_netplay_web_start,_netplay_web_leave,_netplay_web_status
+# Watching a shared match replay on the lobby page.
+WEB_EXPORTS:=$(WEB_EXPORTS),_mainui_match_replay_play,_mainui_match_replay_active,_mainui_match_replay_stop,_mainui_match_replay_status
 endif
 LINKB+= -sEXPORTED_FUNCTIONS=$(WEB_EXPORTS)
 ENABLE_VCAP=0

@@ -2312,6 +2312,8 @@ static void api_handle_input_movie(char* rest)
  * MATCH_REPLAY SAVE [0|1]    whether netplay matches are saved to replays/
  * MATCH_REPLAY WATCH <code>  watch the lobby match with this room code live
  * MATCH_REPLAY SPECTATORS [0|1]  whether others may watch the public matches hosted here
+ * MATCH_REPLAY SHARE <path>  upload a replay to the lobby's site for a link (in the background)
+ * MATCH_REPLAY SHARED        how that went: state idle/busy/done/failed, url, status
  */
 static void api_handle_match_replay(char* rest)
 {
@@ -2368,7 +2370,26 @@ static void api_handle_match_replay(char* rest)
 		api_reply_ok_simple(NULL);
 		return;
 	}
-	api_reply_error("MATCH_REPLAY PLAY <path> / STOP / STATUS / SAVE [0|1]");
+	if (!api_stricmp(sub, "SHARE") && (rest != NULL)){
+		netplay_config_t cfg;
+		netplay_get_config(&cfg);
+		api_trim(rest);
+		if (!netplay_share_replay(cfg.lobby_server, rest)){ api_reply_error(netplay_share_status()); return; }
+		api_reply_ok_simple(NULL);
+		return;
+	}
+	if (!api_stricmp(sub, "SHARED")){
+		static char const *const share_names[] = { "idle", "busy", "done", "failed" };
+		int s = netplay_share_state();
+		pos += (auint)snprintf(buf, sizeof(buf), "{\"ok\":1,\"state\":\"%s\",\"url\":\"", share_names[((s >= 0) && (s <= 3)) ? s : 0]);
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_share_url());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"status\":\"");
+		api_json_escape_append(buf, sizeof(buf), &pos, netplay_share_status());
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\"}");
+		api_queue_json(buf);
+		return;
+	}
+	api_reply_error("MATCH_REPLAY PLAY <path> / STOP / STATUS / SAVE [0|1] / SHARE <path> / SHARED");
 }
 
 static void api_handle_screenshot(char* rest)

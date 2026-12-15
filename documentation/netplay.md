@@ -207,6 +207,16 @@ stops the replay, and it pauses at the end. Scripts use
 `MATCH_REPLAY PLAY <path>|STOP|STATUS|SAVE [0|1]` (see [api/commands.md](api/commands.md)).
 The file format is in [match-replay-format.md](match-replay-format.md).
 
+**SHARE A REPLAY** uploads a replay to the lobby's site (uzenet.us) and copies
+a link to the clipboard, such as `https://uzenet.us/emu_lobby/?replay=k7m2p9xq4t`.
+The link plays the match in the browser emulator on the lobby page, which loads
+the game from the site's game library by its CRC, or asks for the watcher's own
+copy. The browser emulator can play replays from its own CUEX version only;
+others can download the file there and watch it in CUEX. Shared replays are
+kept 90 days (longer for players signed in on the site) and may be 4 MB at
+most. Builds without downloads cannot share. Scripts use
+`MATCH_REPLAY SHARE <path>` and `MATCH_REPLAY SHARED`.
+
 ## Watching matches live
 
 Public lobby matches can be watched while they are played. **Browse Games**

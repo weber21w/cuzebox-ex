@@ -75,4 +75,12 @@ boole		remote_download_https(char const* url, char const* path);
 /* The SHA-256 of a file as 64 lower-case hex digits; FALSE if unreadable or in a build without downloads. */
 boole		remote_sha256_file(char const* path, char hash[65]);
 
+/* Shares a match replay (.cmr) on a UzeNet site: uploads it to
+** <base_url>/api/replays (an address remote_library_url_ok() takes) and puts
+** the address to watch it at in url ("https://uzenet.us/emu_lobby/?replay=...").
+** FALSE with the reason in status, also in a build without downloads.
+** No GUI calls: may run on a worker thread. */
+#define REMOTE_REPLAY_MAX_BYTES	(4UL * 1024UL * 1024UL)
+boole		remote_replay_share(char const* base_url, char const* path, char* url, auint url_size, char* status, auint status_size);
+
 #endif

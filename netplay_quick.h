@@ -44,6 +44,22 @@ boole		netplay_quick_set_library(char const *base_url);
 void		netplay_quick_library(char const *lobby_server, char *out, auint out_size);
 
 /*
+** Sharing a match replay: uploads a .cmr to the library's site
+** (<site>/api/replays) on a worker thread, for a link that plays it in the
+** browser emulator on the lobby page. netplay_quick_tick() finishes it and
+** copies the link to the clipboard.
+*/
+#define NETPLAY_SHARE_IDLE	0
+#define NETPLAY_SHARE_BUSY	1
+#define NETPLAY_SHARE_DONE	2	/* netplay_share_url() is the link */
+#define NETPLAY_SHARE_FAILED	3	/* see netplay_share_status() */
+/* FALSE when it cannot start (busy, or a build without downloads; see the status). */
+boole		netplay_share_replay(char const *lobby_server, char const *path);
+int		netplay_share_state(void);
+char const*	netplay_share_status(void);
+char const*	netplay_share_url(void);
+
+/*
 ** Rematch: after a match through a relay ends, both players can ask for
 ** another. The host reopens the same room code, unlisted, with the game it
 ** has loaded; the guest keeps trying to join that code for a minute. So it
