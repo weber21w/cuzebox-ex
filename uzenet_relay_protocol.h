@@ -50,7 +50,11 @@ enum {
 enum {
 	UZRL_LOBBY_LIST_INCLUDE_FULL = 0x01,
 	/* Only matches being played that can be watched. */
-	UZRL_LOBBY_LIST_WATCHABLE    = 0x02
+	UZRL_LOBBY_LIST_WATCHABLE    = 0x02,
+	/* After the entries, one byte per entry: how many are watching it (0..255).
+	 * Relays from before this flag ignore it and send the entries only, so a
+	 * client reads the bytes only when the payload is long enough for them. */
+	UZRL_LOBBY_LIST_WATCHERS     = 0x04
 };
 
 enum {
@@ -370,9 +374,14 @@ typedef struct {
 #pragma pack(pop)
 
 #pragma pack(push, 1)
+/* HEARTBEAT_ACK. watchers_be (added later; older relays send the first 8
+ * bytes only): how many are watching the room's match stream right now, so
+ * both players can show it. */
 typedef struct {
 	uint32_t echo_tag_be;
 	uint32_t server_time_ms_be;
+	uint16_t watchers_be;
+	uint8_t reserved[2];
 } uzrl_heartbeat_ack_t;
 #pragma pack(pop)
 

@@ -4212,8 +4212,29 @@ void netplay_stream_end(void)
 	netplay_stream_free();
 }
 
+/* How many watch this match, from the relay's heartbeat replies (both
+** players get them); relays from before that count only tell the host,
+** in its stream acks. */
+static auint  netplay_relay_watchers;
+static uint32 netplay_relay_watchers_ms;
+static boole  netplay_relay_watchers_known;
+
+static void netplay_relay_handle_heartbeat_ack(uint8 const *payload, auint plen)
+{
+	uzrl_heartbeat_ack_t ack;
+	if (plen < sizeof(ack)){ return; } /* An older relay: no count */
+	memcpy(&ack, payload, sizeof(ack));
+	netplay_relay_watchers = ntohs(ack.watchers_be);
+	netplay_relay_watchers_ms = netplay_now_ms();
+	netplay_relay_watchers_known = TRUE;
+}
+
 auint netplay_stream_spectators(void)
 {
+	if (netplay_relay_watchers_known && (netplay_state.relay_session_id != 0U) &&
+	    (netplay_ms_delta(netplay_now_ms(), netplay_relay_watchers_ms) < (3U * NETPLAY_RELAY_HEARTBEAT_MS))){
+		return netplay_relay_watchers;
+	}
 	return netplay_stream.on ? netplay_stream.spectators : 0U;
 }
 
@@ -4337,6 +4358,7 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 			netplay_drop_connection("peer left relay room");
 			return;
 		case UZRLT_HEARTBEAT_ACK:
+			netplay_relay_handle_heartbeat_ack(payload, (auint)plen);
 			break;
 		case UZRLT_STREAM_ACK:
 			netplay_stream_handle_ack(payload, plen);
@@ -4957,7 +4979,7 @@ static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc,
 	memset(&req, 0, sizeof(req));
 	req.app_id_be = htonl(rom_crc);
 	req.limit = (uint8)((max_entries > UZRL_LOBBY_LIST_MAX) ? UZRL_LOBBY_LIST_MAX : max_entries);
-	req.flags = flags;
+	req.flags = (uint8)(flags | UZRL_LOBBY_LIST_WATCHERS);
 	strncpy(req.emu_version, netplay_version_name(), sizeof(req.emu_version) - 1U);
 	memcpy(buf, &hdr, sizeof(hdr));
 	memcpy(buf + sizeof(hdr), &req, sizeof(req));
@@ -5001,10 +5023,16 @@ static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc,
 		if ((hdr.type == UZRLT_LOBBY_LIST) && (plen >= offsetof(uzrl_lobby_list_resp_t, entries))){
 			uzrl_lobby_list_resp_t resp;
 			auint count;
+			auint sent;
+			uint8 const *watchers;
 			memset(&resp, 0, sizeof(resp));
 			memcpy(&resp, buf + sizeof(hdr), (plen < sizeof(resp)) ? plen : sizeof(resp));
 			count = resp.count;
 			if (count > (plen - offsetof(uzrl_lobby_list_resp_t, entries)) / sizeof(uzrl_lobby_entry_t)) count = (auint)((plen - offsetof(uzrl_lobby_list_resp_t, entries)) / sizeof(uzrl_lobby_entry_t));
+			sent = count;
+			/* Watcher counts follow the entries; relays from before them send none. */
+			watchers = buf + sizeof(hdr) + offsetof(uzrl_lobby_list_resp_t, entries) + sent * sizeof(uzrl_lobby_entry_t);
+			if ((sent == 0U) || (plen < (offsetof(uzrl_lobby_list_resp_t, entries) + sent * (sizeof(uzrl_lobby_entry_t) + 1U)))){ watchers = NULL; }
 			if (count > max_entries) count = max_entries;
 			for (auint i = 0U; i < count; ++i){
 				uzrl_lobby_entry_t const *e = &resp.entries[i];
@@ -5024,6 +5052,7 @@ static boole netplay_lobby_fetch_flags(char const *lobby_server, uint32 rom_crc,
 				o->is_public = ((e->flags & UZRL_FLAG_PUBLIC_ROOM) != 0U) ? TRUE : FALSE;
 				o->in_progress = ((e->flags & UZRL_FLAG_IN_PROGRESS) != 0U) ? TRUE : FALSE;
 				o->watchable = ((e->flags & UZRL_FLAG_SPECTATE) != 0U) ? TRUE : FALSE;
+				o->watchers = (watchers != NULL) ? watchers[i] : 0U;
 				memcpy(o->note, e->note, NETPLAY_LOBBY_NOTE_LEN);
 				o->note[NETPLAY_LOBBY_NOTE_LEN] = 0;
 			}
