@@ -360,8 +360,16 @@ ifeq ($(TSYS),emscripten)
 # Browser-native SDL2/MicroUI build. Native servers and OS backends stay absent.
 # Browser UART/GPIO is supplied by its separate web overlay. Keep its existing
 # AVR feature combination unless the browser builder explicitly selects one.
+# A netplay build (FLAG_WEB_NETPLAY=1) plays desktop builds, so it must emulate
+# the same machine: it clocks Timer1 as they do (Make_config.mk). Without it
+# every browser match fell out of step at its first fingerprint, and replays
+# recorded on the desktop differed when watched in the browser.
 ifeq ($(origin FLAG_AVR_TIMER1_CLOCK),file)
+ifneq ($(filter-out 0,$(FLAG_WEB_NETPLAY)),)
+FLAG_AVR_TIMER1_CLOCK:=1
+else
 FLAG_AVR_TIMER1_CLOCK:=0
+endif
 endif
 ifeq ($(origin FLAG_AVR_GPIO),file)
 FLAG_AVR_GPIO:=0
