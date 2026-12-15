@@ -90,7 +90,10 @@ uzenet-relay. In this build:
 
 - play goes through the relay only (no direct UDP hole punching);
 - ROMs are not sent or received, so both players load the same game;
-- **Browse Games** is unavailable; the page lists the lobby instead.
+- **Browse Games** is unavailable; the page lists the lobby instead;
+- Timer1 is clocked as in desktop builds (`FLAG_AVR_TIMER1_CLOCK=1`), so the
+  browser emulates the same machine as its opponent; plain browser builds keep
+  it off.
 
 The page calls these exports with `Module.ccall`: `netplay_web_host(lobby,
 title, note)`, `netplay_web_join(lobby, code)`, `netplay_web_set_name(name)`,
