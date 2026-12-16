@@ -501,6 +501,8 @@ player with an older release the match still ends after 5 s.
 `NETPLAY_STATUS` reports `peer_quiet_ms` (0 until 1.5 s of silence) and
 `rejoin_wait_ms`. `tools/test_netplay_rejoin.py` tests this end to end.
 
+The browser emulator does the same. If the relay stops answering it opens a new connection, about 3 to 6 seconds after the old one went dead, and keeps trying until the 30 seconds are up.
+
 ### "The music seems behind after a stall"
 
 That is a known consequence of audio not being truly rollback-safe.
