@@ -480,6 +480,27 @@ That is expected behavior in a rollback-oriented model.
 
 The local side may predict ahead until it reaches the rollback window. After that it waits for missing remote input.
 
+### "The other player's connection dropped"
+
+A match doesn't end the moment the other player goes quiet. After 1.5 s the
+screen says **WAITING FOR** their name, with how long it still waits, and the
+game holds where it is. If they come back within 30 s, from the same address
+or a new one (Wi-Fi to mobile data, a restarted router), the screen says
+**IS BACK** and the match goes on where it stopped. Inputs missed meanwhile
+are sent again, and if the games still came apart, the usual desync repair
+fixes it. After 30 s the match ends as before.
+
+A match playing over a direct path moves to the lobby server once the other
+player has been quiet 1.5 s (the lobby server follows a player to a new
+address), and direct punching starts again. When the lobby server sees a
+player come back from a new address, it tells both emulators, so the new
+direct path can be found. The lobby server keeps a quiet player's place in a
+match for 35 s. An older lobby server keeps it for 15 s, and against a
+player with an older release the match still ends after 5 s.
+
+`NETPLAY_STATUS` reports `peer_quiet_ms` (0 until 1.5 s of silence) and
+`rejoin_wait_ms`. `tools/test_netplay_rejoin.py` tests this end to end.
+
 ### "The music seems behind after a stall"
 
 That is a known consequence of audio not being truly rollback-safe.

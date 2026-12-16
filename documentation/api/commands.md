@@ -651,7 +651,10 @@ shows (the site's reason when it refused the replay).
 
 Connection, lobby and session state as JSON, including `room_code` (the relay
 room), `peer_name`, and the CRCs of the loaded game and the other player's
-(`rom_crc`, `peer_rom_crc`).
+(`rom_crc`, `peer_rom_crc`). During a match, `peer_quiet_ms` is how long the
+other player has been silent (0 until 1.5 s), and `rejoin_wait_ms` is how
+long the match waits for them to come back before it ends (see "The other
+player's connection dropped" in [../netplay.md](../netplay.md)).
 
 ### `NETPLAY_LOBBY SERVER [HOST[:PORT]]`
 
