@@ -757,6 +757,7 @@ typedef struct{
 	uint32	last_rx_ms;
 	uint32	last_hello_send_ms;
 	uint32	relay_last_heartbeat_ms;
+	boole	relay_heartbeat_unanswered;	/* Nothing from the relay since the last one */
 	uint32	relay_last_req_send_ms;
 	uint32	relay_last_punch_send_ms;
 	char	last_notice[128];
@@ -4298,6 +4299,7 @@ static void netplay_handle_relay_packet(uint8 const *buf, auint got, struct sock
 	if ((netplay_state.relay_addr_len != 0U) && (!netplay_addr_equal((struct sockaddr const*)&(netplay_state.relay_addr), netplay_state.relay_addr_len, from, from_len))){
 		return;
 	}
+	netplay_state.relay_heartbeat_unanswered = FALSE;
 	switch (hdr.type){
 		case UZRLT_ROOM_CREATED:
 		case UZRLT_ROOM_JOINED:
@@ -4529,6 +4531,7 @@ void netplay_reset(void)
 	netplay_state.last_rx_ms = 0U;
 	netplay_state.last_hello_send_ms = 0U;
 	netplay_state.relay_last_heartbeat_ms = 0U;
+	netplay_state.relay_heartbeat_unanswered = FALSE;
 	netplay_state.relay_last_req_send_ms = 0U;
 	netplay_state.relay_last_punch_send_ms = 0U;
 	memset(netplay_state.local_input_hist, 0, sizeof(netplay_state.local_input_hist));
@@ -5824,6 +5827,26 @@ void netplay_disconnect(void)
 	netplay_reset();
 }
 
+#ifdef TARGET_EMSCRIPTEN
+#include <emscripten.h>
+/*
+ * Emscripten opens a new WebSocket on the next send once the old one is closed.
+ * When the network is lost (Wi-Fi off, a new address) the browser can go on
+ * calling a dead one open for minutes, so forget it here. The relay answers
+ * every heartbeat, and knows the player by session id on the new connection.
+ */
+EM_JS(void, netplay_web_drop_connection, (int fd), {
+	var sock = SOCKFS.getSocket(fd);
+	if (!sock) return;
+	Object.values(sock.peers).forEach(function (peer) {
+		var ws = peer.socket;
+		ws.onopen = ws.onclose = ws.onmessage = ws.onerror = null;
+		try { ws.close(); } catch (e) {}
+		SOCKFS.websocket_sock_ops.removePeer(sock, peer);
+	});
+})
+#endif
+
 void netplay_poll(void)
 {
 	uint8 buf[1600];
@@ -5877,8 +5900,15 @@ void netplay_poll(void)
 			}
 		}
 		if ((netplay_state.relay_session_id != 0U) && ((netplay_state.relay_last_heartbeat_ms == 0U) || (netplay_ms_delta(now, netplay_state.relay_last_heartbeat_ms) >= NETPLAY_RELAY_HEARTBEAT_MS))){
+#ifdef TARGET_EMSCRIPTEN
+			if (netplay_state.relay_heartbeat_unanswered){
+				print_message("Netplay: no answer from the relay, opening a new connection\n");
+				netplay_web_drop_connection((int)netplay_state.sock);
+			}
+#endif
 			(void)netplay_send_relay_heartbeat();
 			netplay_state.relay_last_heartbeat_ms = now;
+			netplay_state.relay_heartbeat_unanswered = TRUE;
 		}
 		netplay_stream_pump(now, FALSE);
 		if (netplay_state.relay_direct_candidate && (!netplay_state.relay_direct_established) && (netplay_state.peer_addr_len != 0U)){
@@ -6471,7 +6501,9 @@ EMSCRIPTEN_KEEPALIVE char const *netplay_web_status(void)
 		st.connected ? 1U : 0U, st.lobby_is_host ? 1U : 0U, st.lobby_local_ready ? 1U : 0U,
 		st.lobby_peer_ready ? 1U : 0U, st.session_started ? 1U : 0U, (unsigned)st.ping_smoothed_ms);
 	netplay_web_json_str(&pos, st.relay_room_code);
-	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"peer_name\":");
+	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos,
+		",\"peer_quiet_ms\":%u,\"rejoin_wait_ms\":%u,\"peer_name\":",
+		(unsigned)netplay_peer_quiet_ms(NULL, 0U), (unsigned)netplay_rejoin_wait_ms());
 	netplay_web_json_str(&pos, st.peer_name);
 	pos += (auint)snprintf(netplay_web_status_buf + pos, sizeof(netplay_web_status_buf) - pos, ",\"local_name\":");
 	netplay_web_json_str(&pos, st.local_name);
