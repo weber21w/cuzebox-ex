@@ -1,5 +1,7 @@
 #include "un_client.h"
 #include "un_recovery.h"
+#include "un_snapshot.h"
+#include "un_jnb_arena.h"
 #include <string.h>
 void uc_rtt(UrLink *link,uint32_t elapsed) {
     uint16_t value=elapsed>65535?65535:(uint16_t)elapsed;
@@ -62,11 +64,27 @@ int uc_ticket(UrClient *c,const uint8_t t[68],uint32_t now) {
 }
 int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
     uint32_t frame;
-    if(c->state<UC_BINDING || c->state>UC_READY || n<48 || (n>48 && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
+    if(c->state<UC_BINDING || c->state>UC_READY || n<48 || (n>48 && !(un_snapshot_arena(c->config) && p[4]==UN_JNB_ARENA_STATE && n==56) && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
        p[5]!=c->peer || (p[23]&63)!=c->history.width ||
        !ur_open(p,n,c->key,UR_IS_OOB(p[4])?7:1,c->match,UR_IS_OOB(p[4])?&c->oob.replay:&c->replay))return 0;
     frame=ur_get32(p+18);c->last_rx=now;
     switch(p[4]){
+    case UN_JNB_ARENA_STATE:{
+        if(!un_snapshot_arena(c->config) || n!=56 || p[22] || p[23]!=65 ||
+           ((uint16_t)p[24]|((uint16_t)p[25]<<8))!=c->lobby.epoch)return 0;
+        uint8_t record[14];
+        if(!un_snapshot_unpack(record,p+26))return 0;
+        unsigned car=record[0];
+        if(frame<=c->snapshots.received[car])return 1;
+        c->snapshots.received[car]=frame;
+        if(c->snapshots.unread&(1u<<car))c->metrics.replaced++;
+        if(!(c->snapshots.valid&(1u<<car)))c->snapshots.stream_scan|=1u<<car;
+        memcpy(c->snapshots.data[car],record,14);
+        memcpy(c->snapshots.data[car+8],p+37,3);
+        c->snapshots.valid|=1u<<car;c->snapshots.unread|=1u<<car;
+        c->metrics.received_at[car]=now;
+        break;
+    }
     case UR_RECOVERY_STATUS:{
         uint16_t gen=(uint16_t)p[28]|((uint16_t)p[29]<<8);
         if(!un_recovery_enabled(c->config) || !gen || p[24]>15 || p[25]>15 ||
@@ -104,6 +122,15 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
            (p[24]&p[25]) || p[26]>2 || (p[27]&~p[24]))return 0;
         if(ur_get32(p+14)<=c->lobby.roster_seq)return 1;
         c->lobby.roster_seq=ur_get32(p+14);
+        if(un_snapshot_arena(c->config) && c->lobby.epoch!=((uint16_t)p[28]|((uint16_t)p[29]<<8))){
+            /* Fence delayed state/input and discard reliable lanes owned by
+             * departed occupants before a seat is reused. Keep anti-replay. */
+            UrReplay replay=c->oob.replay;uint32_t seq=c->oob.seq;
+            memset(&c->oob,0,sizeof c->oob);c->oob.replay=replay;c->oob.seq=seq;
+            for(unsigned i=0;i<4;i++)c->oob.peer[i].mask=1u<<i;
+            memset(c->snapshots.pending,0,sizeof c->snapshots.pending);
+            c->snapshots.unread=0;
+        }
         if(c->protocol==UR_PROFILE_READYSTART){
             if(p[25] || (p[26]!=0 && p[26]!=2) || !(p[24]&c->history.local) ||
                (c->lobby.phase==2 && (p[24]!=c->lobby.active || p[26]!=2))){uc_fail(c,7);return 0;}
@@ -230,7 +257,7 @@ int uc_next(UrClient *c,uint32_t now,uint8_t p[48]) {
     unsigned i,pass;
     if(c->state==UC_TICKET){if(now-c->born>10000)uc_fail(c,10);return 0;}
     if(c->state<UC_BINDING || c->state>UC_READY)return 0;
-    if(now-c->last_rx>(un_recovery_enabled(c->config)?25000u:15000u) || (c->protocol!=UR_PROFILE_LIVE && now-c->born>=c->lease_ms)){uc_fail(c,11);return 0;}
+    if(now-c->last_rx>(un_recovery_enabled(c->config)?25000u:15000u) || (c->protocol!=UR_PROFILE_LIVE && !un_snapshot_arena(c->config) && now-c->born>=c->lease_ms)){uc_fail(c,11);return 0;}
     if(now-c->last_tx<1)return 0;
     if(c->state>=UC_WAITING && now-c->last_rx>=1000){
         c->state=UC_BINDING;c->challenged=0;c->last_tx=now-250;
@@ -247,6 +274,16 @@ int uc_next(UrClient *c,uint32_t now,uint8_t p[48]) {
             uint8_t data[8]={1,c->recovery.ack,c->recovery.ack>>8};
             c->recovery.ack_at=now;c->recovery.dirty=0;
             return uc_packet(c,p,UR_RECOVERY_REQUEST,0,0,c->history.width,data,now);
+        }
+        if(un_snapshot_arena(c->config)){
+            for(unsigned car=0;car<4;car++)if(c->snapshots.pending[car]){
+                if(c->history.local!=(1u<<car)){uc_fail(c,7);return 0;}
+                uint8_t data[8]={c->lobby.epoch,c->lobby.epoch>>8,c->snapshots.data[car+4][10]&7u};
+                if(c->live.next==UINT32_MAX){uc_fail(c,9);return 0;}
+                c->snapshots.pending[car]=0;
+                return uc_packet(c,p,UR_INPUT,++c->live.next,c->history.local,c->history.width,data,now);
+            }
+            return now-c->last_tx>=250?uc_packet(c,p,UR_PING,0,0,c->history.width,0,now):0;
         }
         if(c->protocol==UR_PROFILE_LIVE){
             if(c->lobby.waiting && now-c->release_at>=100){

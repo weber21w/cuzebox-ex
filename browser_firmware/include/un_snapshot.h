@@ -7,8 +7,15 @@
 #define UN_SNAPSHOT_BYTES 11u
 /* Separate match options fence the Jump'n Bump owner/input stream from its
  * older chat-based rooms. RCF1's codec and session behavior are unchanged. */
+/* Server-authoritative arenas use separate compatibility/config bytes. */
+static inline uint8_t un_snapshot_arena(const uint8_t *config){
+    return !memcmp(config,"JNBBOT01",8) && config[8]==76 &&
+        !(config[9]|config[10]|config[11]) && config[12]=='J' &&
+        config[13]=='B' && config[14]==2 && !config[15] &&
+        config[16]==1 && config[17]==4 && config[18]==33;
+}
 static inline uint8_t un_snapshot_jnb(const uint8_t *config){
-    return !memcmp(config,"JNBBOT01",8) && config[12]=='J' && config[13]=='B' && config[14]==1 && !config[15];
+    return un_snapshot_arena(config) || (!memcmp(config,"JNBBOT01",8) && config[12]=='J' && config[13]=='B' && config[14]==1 && !config[15]);
 }
 static inline uint8_t un_snapshot_enabled(const uint8_t *config){return !memcmp(config,"RCF1SNP2",8) || un_snapshot_jnb(config);}
 /* These match options isolate the new timed format from existing v1 rooms. */

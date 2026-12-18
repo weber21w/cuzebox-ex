@@ -1,7 +1,10 @@
 #include "un_client.h"
 #include <string.h>
 void up_begin(UrClient *c,uint32_t frame,uint32_t now){
-    UrPace *p=&c->pace;memset(p,0,sizeof(*p));p->active=1;p->frame=frame;
+    /* Pacing may restart without changing the authenticated peer session.
+     * Preserve nonce uniqueness so an old reply cannot match a new probe. */
+    UrPace *p=&c->pace;uint32_t serial=p->serial;memset(p,0,sizeof(*p));
+    p->serial=serial;p->active=1;p->frame=frame;
     p->born=p->advanced_at=now;p->correct_at=now-250;p->last_tx=now-5;p->period=17*256;
     for(unsigned i=0;i<4;i++)p->peer[i].send_at=now-UP_INTERVAL_MS;
 }
@@ -102,7 +105,7 @@ int up_next(UrClient *c,uint32_t now,uint8_t packet[48],uint8_t destination[6]){
         }else{
             if(!v->token || now-v->sent_at>=UP_STALE_MS){
                 if(p->serial==UINT32_MAX){uc_fail(c,9);return 0;}
-                v->token=++p->serial;v->sent_frame=p->frame;v->sent_at=now;v->retries=0;
+                v->token=++p->serial;v->sent_frame=p->frame;v->sent_at=now;v->retries=0;v->direct=1;
             }else if(v->retries<255)v->retries++;
             v->send_at=now;frame=v->sent_frame;ur_put32(payload,v->token);
         }
@@ -114,6 +117,7 @@ int up_next(UrClient *c,uint32_t now,uint8_t packet[48],uint8_t destination[6]){
             return ur_seal(packet,remote->key,2+c->peer,c->match,c->peer,
                 response?UD_PACE_REPLY:UD_PACE,++remote->seq,frame,c->history.local,c->history.width,payload);
         }
+        if(!response)v->direct=0;
         if(c->seq==UINT32_MAX){uc_fail(c,9);return 0;}
         memcpy(destination,c->endpoint,6);
         return ur_seal(packet,c->key,0,c->match,c->peer,response?UR_PACE_REPLY:UR_PACE,

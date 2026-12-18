@@ -1,6 +1,7 @@
 #ifndef UN_RELAY_H
 #define UN_RELAY_H
 #include <stdint.h>
+#include "un_jnb_arena.h"
 #include <stddef.h>
 #define UR_WINDOW 64
 #define UR_PACKET 48

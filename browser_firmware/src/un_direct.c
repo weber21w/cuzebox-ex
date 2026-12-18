@@ -1,4 +1,5 @@
 #include "un_client.h"
+#include "un_snapshot.h"
 #include "un_recovery.h"
 #include <string.h>
 void ud_reset_peer(UrClient *c,unsigned peer){
@@ -16,6 +17,7 @@ void ud_reset_peer(UrClient *c,unsigned peer){
 /* Pair-specific keys arrive only over the existing authenticated TLS stream.
  * Direction domain (2+sender) and the match ID bind every peer packet. */
 int ud_offer(UrClient *c,const uint8_t t[68],uint32_t now) {
+    if(un_snapshot_arena(c->config))return 0;
     if(un_recovery_enabled(c->config))return 0;
     if(c->protocol==UR_PROFILE_LIVE || c->protocol<UR_PROFILE || c->state<UC_BINDING || c->state>UC_READY || memcmp(t,"UNCP",4) || t[4]!=1 || t[5] ||
        t[6]>=4 || t[6]==c->peer || t[7]!=c->peer || memcmp(t+8,c->match,8) || t[17]!=c->history.width ||
@@ -58,7 +60,13 @@ int ud_receive(UrClient *c,const uint8_t *packet,size_t n,const uint8_t source[6
     if(type==UD_OOB || type==UD_OOB_ACK){
         return uo_receive(c,packet[5],p->mask,type==UD_OOB_ACK,token,packet+24,now);
     }else if(type==UD_PACE || type==UD_PACE_REPLY){
-        return up_receive(c,packet[5],p->mask,type==UD_PACE_REPLY,token,packet+24,now);
+        UpPeer *v=&c->pace.peer[packet[5]];
+        int proof=type==UD_PACE_REPLY && v->direct && now-v->sent_at<300;
+        int accepted=up_receive(c,packet[5],p->mask,type==UD_PACE_REPLY,token,packet+24,now);
+        /* Incoming data alone cannot prove the outbound path. up_receive
+         * additionally verifies the live nonce/echo and consumes it once. */
+        if(accepted && proof)p->last_ok=now;
+        return accepted;
     }else if(type==UD_PUNCH){
         /* At most one pending equal-size reply; no immediate network work in
          * receive context. Validate a changed endpoint before using it. */
@@ -66,6 +74,7 @@ int ud_receive(UrClient *c,const uint8_t *packet,size_t n,const uint8_t source[6
         if(memcmp(source,p->candidate,6)){memcpy(p->candidate,source,6);p->token=0;p->send_at=now-100;}
     }else if(type==UD_PONG){
         if(p->send_at==p->probe_at)uc_rtt(&p->link,now-p->probe_at);
+        if(memcmp(p->address,source,6))c->pace.peer[packet[5]].direct=0;
         memcpy(p->address,source,6);p->active=1;p->last_ok=now;p->token=0;
     }else if(c->state==UC_READY){
         if(!ur_merge_packet(&c->history,packet)){uc_fail(c,7);return 0;}
