@@ -89,10 +89,18 @@ The debugger page includes:
 - pause/run/reset, frame stepping and instruction step-into/over/out
 - run-to address
 - AVR registers with changed-value highlighting and register editing
-- ELF/DWARF source following and source-line breakpoints
+- ELF/DWARF source following and source-line breakpoints: clicking a line
+  number toggles a breakpoint (`SOURCE_BREAK ... TOGGLE`) and lines with one
+  carry a red dot
 - disassembly and instruction breakpoints
 - raw stack and heuristic call stack
-- breakpoint and read/write watchpoint management
+- breakpoint and read/write watchpoint management; the breakpoint list
+  (`BREAK LIST ... SOURCE`) shows each breakpoint's source file and line, and
+  clicking it opens that line in the source view
+- a live framebuffer panel showing `/api/framebuffer.bmp` (the game picture
+  without HUD) at 1 to 10 captures per second, with a BMP download link
+- a "Run N" toolbar button that runs the given number of frames
+  (`RUN_FRAMES`) and then refreshes the framebuffer
 - opt-in SRAM/I/O memory-access history with cycle, raster position, PC, address and value
 - persistent browser-side value-watch layout, with all values read via API
 - SRAM, I/O, EEPROM and SPI RAM editing; Flash is read-only
