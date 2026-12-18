@@ -59,6 +59,8 @@ jobs:
           _obj_/rollback_regression
           gcc -Wall -I. tests/netplay/pace_regression.c -o _obj_/pace_regression
           _obj_/pace_regression
+          gcc -Wall -I. $(sdl2-config --cflags) tests/spir_reset_regression.c cu_spir.c -o _obj_/spir_reset_regression
+          _obj_/spir_reset_regression
       - name: Build full application
         run: make -j2
       - name: Development validation
@@ -122,6 +124,7 @@ jobs:
           python3 tools/test_debug_elf_bounds.py
           node tests/gui/web_source_step_regression.js
           python3 tools/test_source_step_api.py ./cuzebox
+          python3 tools/test_debugger_api_extras.py ./cuzebox
       - name: CPU interrupt, EEPROM, Timer1 and Timer2 regressions
         run: make -j2 TSYS=linux -f tests/preferences/Makefile interrupt-test timer1-test hardware-test timer2-test
       - name: Writable SD and bootloader regressions

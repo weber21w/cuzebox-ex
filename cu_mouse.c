@@ -32,6 +32,7 @@ uint8 cu_mouse_enabled;
 sint32 cu_mouse_dx, cu_mouse_dy;
 uint8 cu_mouse_buttons;
 uint8 cu_mouse_scale;
+static boole cu_mouse_trap_host_cursor;
 
 void cu_adjust_mouse_scale(){ /* TODO replace the implementation in main.c, */
 /* TODO have keyboard ctrl+alt+m toggle mouse sensitivity */
@@ -147,4 +148,14 @@ void  cu_mouse_get_position(sint32 *mx, sint32 *my){
 void cu_mouse_set_position(sint32 mx, sint32 my){
  cu_mouse_dx = mx;
  cu_mouse_dy = my;
+}
+
+
+boole cu_mouse_get_trap_host_cursor(void){
+ return cu_mouse_trap_host_cursor;
+}
+
+
+void cu_mouse_set_trap_host_cursor(boole val){
+ cu_mouse_trap_host_cursor = val ? TRUE : FALSE;
 }

@@ -90,4 +90,12 @@ auint  cu_mouse_get_scale(void);
 */
 void  cu_mouse_set_scale(uint8 val);
 
+/*
+** Keep the host cursor inside the window (relative mouse mode) while an
+** emulated SNES mouse is active. Applied by ginput_update_host_cursor().
+*/
+boole cu_mouse_get_trap_host_cursor(void);
+void  cu_mouse_set_trap_host_cursor(boole val);
+
+
 #endif /* MOUSE_H */

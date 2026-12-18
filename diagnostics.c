@@ -54,8 +54,14 @@ static uint64_t checkpoint_frame[2],checkpoint_execution[2],checkpoint_inputs[2]
 static uint64_t last_frame=UINT64_MAX;
 static char directory[1024],last_bundle[1280],status[160]="Disabled.";
 static char last_warning[160]="No warnings recorded.";
+/* Stack probe: lowest SP reached. Host-side only, like everything here. */
+static boole probe_on,probe_pair,probe_prev_valid;
+static unsigned probe_prev_pc,probe_min=0x10FFU,probe_min_pc,probe_min_cycle,probe_raw_min=0x10FFU,probe_pairs;
+static uint64_t probe_samples;
 
-static void update_gate(void) { diagnostics_gate=enabled||diagnostics_recording; }
+/* The stack probe rides on the same gate as the warnings, so with all three
+** off the CPU loop pays nothing beyond the existing DIAG_CALL test. */
+static void update_gate(void) { diagnostics_gate=enabled||diagnostics_recording||probe_on; }
 boole diagnostics_enabled(void) { return enabled; }
 boole diagnostics_pending(void) { return pending; }
 char const *diagnostics_status(void) { return status; }
@@ -89,7 +95,7 @@ void diagnostics_event(unsigned kind,unsigned detail)
 {
  cu_state_cpu_t *cpu;
  diagnostic_event event;
- if(!diagnostics_gate || pending || kind>=DIAG_KIND_COUNT) return;
+ if(!(enabled||diagnostics_recording) || pending || kind>=DIAG_KIND_COUNT) return;
  if(!(warning_mask & (1U<<kind)) && !(diagnostics_recording && (trigger_mask & (1U<<kind)))) return;
  cpu=cu_avr_get_state();
  memset(&event,0,sizeof(event));
@@ -109,10 +115,47 @@ void diagnostics_event(unsigned kind,unsigned detail)
  } else { event.sequence=event_count; events[event_count++%EVENT_CAP]=event; }
  if(diagnostics_recording && (trigger_mask & (1U<<kind))) { trigger=event; pending=TRUE; }
 }
+/* Called before each instruction, so SP is the result of the previous one,
+** whose PC is probe_prev_pc. Compilers set SP with OUT SPH then OUT SPL
+** (with SREG restored between); the half-written SP in that window is not
+** a real stack depth, so samples between an SPH and the next SPL write are
+** kept out of the minimum (they still count toward raw_minimum_sp). */
+static void probe_sample(cu_state_cpu_t const *cpu,unsigned pc)
+{
+ unsigned sp=cpu->iors[CU_IO_SPL] | ((unsigned)cpu->iors[CU_IO_SPH]<<8);
+ if(probe_prev_valid) {
+  unsigned prev=probe_prev_pc,word=cpu->crom[prev*2U] | ((unsigned)cpu->crom[prev*2U+1U]<<8),port=0U;
+  if((word&0xF800U)==0xB800U) port=0x20U+(word&0x0FU)+((word>>5)&0x30U);      /* OUT A,Rr */
+  else if((word&0xFE0FU)==0x9200U && prev<0x7FFFU)                            /* STS k,Rr */
+   port=cpu->crom[prev*2U+2U] | ((unsigned)cpu->crom[prev*2U+3U]<<8);
+  if(port==CU_IO_SPH) { probe_pair=TRUE; probe_pairs++; }
+  else if(port==CU_IO_SPL) probe_pair=FALSE;
+ }
+ if(sp<probe_raw_min) probe_raw_min=sp;
+ if(!probe_pair && sp>=0x100U && sp<probe_min) {
+  probe_min=sp; probe_min_pc=probe_prev_valid?probe_prev_pc:pc; probe_min_cycle=cpu->cycle;
+ }
+ probe_prev_pc=pc; probe_prev_valid=TRUE; probe_samples++;
+}
+void diagnostics_stack_probe(boole reset,boole enable)
+{
+ if(reset) {
+  probe_pair=probe_prev_valid=FALSE;
+  probe_min=probe_raw_min=0x10FFU; probe_min_pc=probe_min_cycle=probe_pairs=0U; probe_samples=0U;
+ }
+ if(enable!=probe_on) probe_prev_valid=FALSE;
+ probe_on=enable; update_gate();
+}
+void diagnostics_stack_probe_json(char *reply,unsigned capacity)
+{
+ snprintf(reply,capacity,"{\"ok\":1,\"enabled\":%u,\"minimum_sp\":%u,\"word_pc\":%u,\"cycle\":%u,\"instructions\":%llu,\"sph_pairs\":%u,\"raw_minimum_sp\":%u}",
+  probe_on?1U:0U,probe_min,probe_min_pc,probe_min_cycle,(unsigned long long)probe_samples,probe_pairs,probe_raw_min);
+}
 void diagnostics_instruction(unsigned pc)
 {
  cu_state_cpu_t *cpu=cu_avr_get_state();
  instruction_pc=pc; instruction_valid=TRUE;
+ if(probe_on) probe_sample(cpu,pc);
  if(!diagnostics_recording || pending) return;
  instruction_record *r=&instructions[instruction_count++%EXEC_CAP];
  r->pc=pc; r->cycle=cpu->cycle;

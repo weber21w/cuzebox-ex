@@ -65,6 +65,10 @@
 #define PREVS_WIDTH            CLASSIC_PREVS_WIDTH
 
 
+#if (FRAME_GAME_IMAGE_W != ROW_PIXELS) || (FRAME_GAME_IMAGE_H != RPULSE_NO)
+#error "frame.h game image size must match ROW_PIXELS x RPULSE_NO"
+#endif
+
 /* Previous frame storage (Uzebox cycles & palette) */
 static uint8  frame_prev[RPULSE_NO * PREVS_WIDTH];
 
@@ -424,6 +428,33 @@ static void frame_line32_raw(uint32* dest,
   sp = off + frame_raw_xmap[dp];
   dest[dp] = pal[src[sp]];
  }
+}
+
+boole frame_capture_game_image(uint32** pixels,auint* width,auint* height)
+{
+ uint32 const* pal=guicore_getpalette();
+ auint x,y,bank=0U;
+ boole any=FALSE;
+ uint32* out;
+ if(!pixels||!width||!height)return FALSE;
+ *pixels=NULL;*width=*height=0U;
+ /* Interlaced pictures: take field 0 when it is complete, else field 1. */
+ if(frame_shot_valid[0]){bank=frame_shot_front[0];any=TRUE;}
+ else if(frame_shot_valid[1]){bank=frame_shot_front[1];any=TRUE;}
+ out=(uint32*)malloc((size_t)ROW_PIXELS*RPULSE_NO*sizeof(*out));
+ if(!out)return FALSE;
+ frame_init_raw_xmap();
+ for(y=0U;y<RPULSE_NO;y++){
+  uint32* dst=out+y*ROW_PIXELS;
+  if(any&&frame_shot_seen[bank][y]){
+   uint8 const* src=frame_shot_rows[bank]+y*ROW_ACTIVE_CYCLES;
+   for(x=0U;x<ROW_PIXELS;x++)dst[x]=pal[src[frame_raw_xmap[x]]];
+  }else{
+   for(x=0U;x<ROW_PIXELS;x++)dst[x]=pal[0];
+  }
+ }
+ *pixels=out;*width=ROW_PIXELS;*height=RPULSE_NO;
+ return TRUE;
 }
 
 static void frame_line32_classic(uint32* dest,

@@ -61,9 +61,13 @@ static void web_at_byte(uint8 value){
            !strcmp(web_at_line,"AT+UART_CUR=57600,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=115200,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=223460,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=223722,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=298295,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=9600,8,1,0,0") ||
            (web_radio && (!strcmp(web_at_line,"AT+F=3FFE") ||
                           !strcmp(web_at_line,"AT+UART_CUR=447443,8,1,0,0")))))web_at_reply("\r\nOK\r\n");
+        else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSTAMAC?"))
+            web_at_reply("\r\n+CIPSTAMAC:\"02:55:4e:4f:53:01\"\r\nOK\r\n");
         else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSEND")){
             web_at_reply("\r\nOK\r\n>");web_passthrough=1;
         }
@@ -185,4 +189,46 @@ EMSCRIPTEN_KEEPALIVE unsigned web_uart_diagnostic(void){
 }
 EMSCRIPTEN_KEEPALIVE unsigned web_read_sram(unsigned address){
     return cu_avr_get_state()->sram[address&4095];
+}
+#include "cu_spir.h"
+EMSCRIPTEN_KEEPALIVE unsigned web_read_spiram(unsigned address){
+    cu_state_spir_t *state=cu_spir_get_state();
+    return address<state->size?state->ram[address]:255;
+}
+
+/* Dedicated browser combined input (UzenetBrowser cartridge): pad and mouse
+ * share P1's 32-bit SuperMouse32 packet; the stock UzeBus keyboard stays on
+ * P2. The cartridge opts in by writing 0xB3 to GPIOR0 (iors[0x3e]); until
+ * then web_browser_inputs() returns 0 and the frontend retries next frame.
+ * Firmware still reads real GPIO. */
+#include "cu_kbd.h"
+#include "cu_mouse.h"
+#include "cu_multitap.h"
+#include "cu_vdev.h"
+static auint web_browser_device=CU_VDEV_INVALID;
+EMSCRIPTEN_KEEPALIVE int web_browser_inputs(void){
+    cu_vdev_t *v;
+    auint i;
+    if(cu_avr_get_state()->iors[0x3e]!=0xb3)return 0;
+    cu_mouse_set_enabled(0);cu_kbd_set_enabled(1);
+    if(web_browser_device!=CU_VDEV_INVALID)cu_vdev_delete(web_browser_device);
+    web_browser_device=cu_vdev_create(CU_VDEV_TYPE_SUPERMOUSE32,"Browser pad and mouse");
+    if(web_browser_device==CU_VDEV_INVALID)return 0;
+    v=cu_vdev_get_mut(web_browser_device);
+    v->low16=0xc000;
+    cu_vdev_set_binding(web_browser_device,0,CU_VDEV_HOST_MOUSE,0,CU_VDEV_BIND_BUTTONS|CU_VDEV_BIND_AXES);
+    cu_vdev_set_binding(web_browser_device,1,CU_VDEV_HOST_GAMECONTROLLER,0,CU_VDEV_BIND_BUTTONS);
+    /* Host mouse left/right land in bits 12/13 of the low word. */
+    for(i=0;i<CU_VDEV_REMAP_SLOTS;i++)v->binding[0].map_low16[i]=0;
+    v->binding[0].map_low16[0]=0x1000;v->binding[0].map_low16[1]=0x2000;
+    cu_multitap_set_tap_present(0,0);cu_multitap_set_active_slot(0,0);
+    cu_multitap_set_slot_vdev(0,0,web_browser_device);
+    return 1;
+}
+EMSCRIPTEN_KEEPALIVE void web_browser_pad(unsigned buttons){
+    cu_vdev_t *v=cu_vdev_get_mut(web_browser_device);
+    if(v)v->low16=0xc000|(buttons&0x0fff);
+}
+EMSCRIPTEN_KEEPALIVE void web_browser_key_scan(unsigned scan){
+    cu_kbd_debug_enqueue_port_byte(1,(uint8)scan);
 }

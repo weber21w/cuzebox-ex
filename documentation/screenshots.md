@@ -5,6 +5,15 @@ to the screenshot shortcut, automatic `SCREENSHOT` files, default
 `SCREENSHOT_CAPTURE` API output, and Tools > Screenshot with Include GUI off.
 The web tools download PNG with `image/png` and a `.png` filename.
 
+## Fixed-size framebuffer for tests
+
+`FRAMEBUFFER_CAPTURE` (API) and `/api/framebuffer.bmp` (web) give a fixed
+624x225 24-bit BMP made from the same cycle capture described below, sampled
+with the display's 624-pixel mapping. It ignores the screenshot settings and
+never has HUD, messages, filters or JAMMA rotation, so two captures of the
+same emulated frame are byte-identical. See the
+[command reference](api/commands.md#framebuffer_capture).
+
 ## Cycle capture
 
 `frame.c` retains palette indices from the latest completed field, before

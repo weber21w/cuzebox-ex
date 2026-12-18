@@ -61,6 +61,7 @@ static int snapshot_index(const uint8_t *v){
 static int snapshot_owner(const UrClient *c,const uint8_t *v,uint8_t source){
     int index=snapshot_index(v);uint8_t car=1u<<(v[0]&3u);
     if(index<0)return 0;
+    if(un_snapshot_arena(c->config))return index<4 && source==car && source==c->history.local;
     if(un_snapshot_jnb(c->config))return index<4 && (source==1u || source==car);
     unsigned host=un_recovery_enabled(c->config)?(c->lobby.host<4?1u<<c->lobby.host:0):1u;
     return source==(index>=8?host:((c->lobby.active&car)?car:host));
@@ -71,12 +72,12 @@ static void snapshot_store(UrClient *c,const uint8_t *v,int local,uint32_t now){
         unsigned car=v[0]&3u;
         /* Host world records and client input records must never overwrite
          * each other's retained slots, even for the same controlled rabbit. */
-        index=car+((local?(c->history.local!=1u):(c->history.local==1u))?4u:0u);
+        index=car+((un_snapshot_arena(c->config)?local:(local?(c->history.local!=1u):(c->history.local==1u)))?4u:0u);
         bit=1u<<index;
         if(local){c->metrics.captures++;if(c->snapshots.pending[car])c->metrics.replaced++;}
         else{if(c->snapshots.unread&bit)c->metrics.replaced++;c->metrics.received_at[car]=now;}
         memcpy(c->snapshots.data[index],v,14);c->snapshots.valid|=bit;
-        if(local)c->snapshots.pending[car]=c->history.local==1u?(c->lobby.active&14u):1u;
+        if(local)c->snapshots.pending[car]=un_snapshot_arena(c->config)?128u:c->history.local==1u?(c->lobby.active&14u):1u;
         else c->snapshots.unread|=bit;
         return;
     }
@@ -213,6 +214,17 @@ static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
     e->input_dirty=0;e->input_at=now;c->metrics.input_events++;
     un_send(UN_INPUT_FRAME,p,n);return 1;
 }
+/* Format current-occupant score and KPH on the ESP/browser, avoiding AVR
+ * division and persistent SRAM. Six pairs of 3x5 glyphs fit beside each icon. */
+static void arena_text(const UrClient *c,unsigned car,uint8_t text[12]){
+    const uint8_t *stats=c->snapshots.data[car+8];
+    unsigned kills=c->snapshots.data[car][11]|((unsigned)stats[2]<<8);
+    if(kills>=1000){text[0]=text[1]=text[2]='9';text[3]='+';}
+    else{text[0]='0'+kills/100;text[1]='0'+(kills/10)%10;text[2]='0'+kills%10;text[3]=' ';}
+    text[4]='K';text[5]='P';text[6]='H';
+    unsigned kph=stats[0]|((unsigned)stats[1]<<8);
+    for(unsigned digit=0;digit<5;digit++){text[11-digit]='0'+kph%10;kph/=10;}
+}
 /* Called only with an empty platform TX slot. One bounded frame is staged;
  * fresh states replace pending values while PA7 holds that frame paused. */
 static uint8_t snapshot_stream_service(UnEndpoint *e,UrClient *c,uint32_t now){
@@ -244,7 +256,7 @@ static uint8_t snapshot_stream_service(UnEndpoint *e,UrClient *c,uint32_t now){
     unsigned n=2;
     for(unsigned k=0;k<4 && n<24;k++){
         unsigned car=(c->snapshots.read_scan+k)&3u;
-        unsigned index=car+((un_snapshot_jnb(c->config) && c->history.local==1u)?4u:0u);
+        unsigned index=car+((un_snapshot_jnb(c->config) && !un_snapshot_arena(c->config) && c->history.local==1u)?4u:0u);
         if(!(c->snapshots.unread&(1u<<index)))continue;
         if(e->snapshot_stream==2){
             ur_put32(payload+2,c->snapshots.captured[car]);
@@ -260,6 +272,19 @@ static uint8_t snapshot_stream_service(UnEndpoint *e,UrClient *c,uint32_t now){
         if(un_recovery_enabled(c->config))c->recovery.forwarded|=1u<<car;
         c->snapshots.unread&=(uint16_t)~(1u<<index);
         if(e->snapshot_stream==2)break;
+    }
+    if(un_snapshot_arena(c->config)){
+        if(now-c->snapshots.sent_at[0]>=1000u){
+            c->snapshots.sent_at[0]=now;c->snapshots.stream_scan=15;
+        }
+        if(n==2 && c->snapshots.stream_scan){
+            for(unsigned car=0;car<4;car++)if(c->snapshots.stream_scan&(1u<<car)){
+                c->snapshots.stream_scan&=(uint8_t)~(1u<<car);
+                if(!(c->snapshots.valid&(1u<<car)))continue;
+                payload[2]=254;payload[3]=car;arena_text(c,car,payload+4);
+                un_send(type,payload,16);return 1;
+            }
+        }
     }
     if(n==2 && (uint32_t)(now-e->snapshot_at)<1000u)return 0;
     c->snapshots.read_scan=(c->snapshots.read_scan+1u)&3u;e->snapshot_at=now;
@@ -314,6 +339,12 @@ static void join_ring_write(UrClient *c,unsigned offset,const uint8_t *src,unsig
     if(n>count)n=count;
     memcpy(c->join.data+at,src,n);memcpy(c->join.data,src+n,count-n);
 }
+static void join_notice(UnEndpoint *e,const UrClient *c){
+    e->reply[1]=UE_JOINING;e->reply[2]=c->history.local==uc_join_host(c)?1:2;e->reply_n=3;
+    if(c->config[17]==4)e->reply[e->reply_n++]=c->lobby.active;
+    if(UR_REJOIN_CONFIG(c->config))e->reply[e->reply_n++]=uc_join_host(c);
+    e->join_epoch=c->lobby.epoch;
+}
 static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     if(c->join.reset && !c->join.primed){
         e->frame=c->join.base;e->granted=e->sampled=0;
@@ -321,7 +352,7 @@ static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     }
     for(unsigned peer=0;peer<4;peer++)if(uo_pending(c)&(1u<<peer)){
         UoPeer *v=c->oob.peer+peer;
-        if(c->history.local!=1 && v->mask==1 &&
+        if(c->history.local!=uc_join_host(c) && v->mask==uc_join_host(c) &&
            v->rx_channel==0xcf && v->rx_total>6){
             unsigned offset=v->data[0]|((unsigned)v->data[1]<<8);
             unsigned total=v->data[2]|((unsigned)v->data[3]<<8);
@@ -341,14 +372,15 @@ static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
         }
         (void)uo_ack(c,peer,v->rx_id);
     }
-    if(c->history.local==1 && c->join.total && c->join.sent<c->join.total && c->join.sent<c->join.used &&
+    if(c->history.local==uc_join_host(c) && !(c->lobby.active&~uc_join_host(c)))c->join.sent=c->join.used;
+    if(c->history.local==uc_join_host(c) && (c->lobby.active&~uc_join_host(c)) && c->join.total && c->join.sent<c->join.total && c->join.sent<c->join.used &&
        !c->oob.pending && c->oob.uploaded==c->oob.total){
         unsigned offset=c->join.sent,n=c->join.used-offset;if(n>122)n=122;
         uint16_t id=c->oob.id+1;
         if(!id){uc_fail(c,9);return;}
         uint8_t message[128]={offset,offset>>8,c->join.total,c->join.total>>8,c->lobby.epoch,c->lobby.epoch>>8};
         join_ring_read(c,offset,message+6,n);
-        uint8_t request[24]={id,id>>8,c->lobby.active&~1u,0xcf,n+6,0};
+        uint8_t request[24]={id,id>>8,c->lobby.active&~uc_join_host(c),0xcf,n+6,0};
         for(unsigned pos=0;pos<n+6;){
             unsigned count=n+6-pos;if(count>18)count=18;
             request[5]=pos;memcpy(request+6,message+pos,count);
@@ -369,13 +401,24 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
         e->reply[1]=UE_OK;e->reply[2]=2;e->reply[3]=16;
         e->reply[4]=(uint8_t)UE_JOIN_STREAM_MAX;e->reply[5]=UE_JOIN_STREAM_MAX>>8;e->reply_n=6;return;
     }
+    /* Opt-in application gate for four-seat admission. Negotiate before the
+     * first EXCHANGE; legacy games retain automatic admission. */
+    if(n==3 && p[0]==253 && p[1]==255 && p[2]<=1 &&
+       c->protocol==UR_PROFILE_DROPIN && c->config[17]==4 &&
+       c->state==UC_READY && c->history.local==1){
+        if(c->join.want || (c->join.reset && c->join.primed!=2))return;
+        e->join_gate=1+p[2];e->reply[1]=UE_OK;return;
+    }
     if(c->protocol!=UR_PROFILE_DROPIN || !c->join.reset || n<2){error(e,UE_BAD_REQUEST);return;}
+    if(UR_REJOIN_CONFIG(c->config) && e->join_epoch!=c->lobby.epoch){
+        join_notice(e,c);return;
+    }
     unsigned offset=p[0]|((unsigned)p[1]<<8);
     if(offset==65534u && n==4){
         unsigned total=p[2]|((unsigned)p[3]<<8);
         /* v2: receivers can opt into a bounded stream before its length is
          * known. The first authenticated host record fixes that length. */
-        if(total==65535u && c->history.local!=1){
+        if(total==65535u && c->history.local!=uc_join_host(c)){
             if(!c->join.total)c->join.total=65535u;
         }else{
             if(!total || total>UE_JOIN_STREAM_MAX || (total&15) ||
@@ -385,15 +428,15 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
         e->reply[1]=UE_OK;
     }else if(offset==65535u && n==4){
         unsigned total=p[2]|((unsigned)p[3]<<8);
-        unsigned used=c->history.local==1?c->join.used:c->join.received;
+        unsigned used=c->history.local==uc_join_host(c)?c->join.used:c->join.received;
         if(!total || total>UE_JOIN_STREAM_MAX || used!=total ||
            (c->join.total && c->join.total!=total) ||
-           (total>sizeof c->join.data && c->history.local!=1 && c->join.read!=total)){error(e,UE_BAD_REQUEST);return;}
+           (total>sizeof c->join.data && c->history.local!=uc_join_host(c) && c->join.read!=total)){error(e,UE_BAD_REQUEST);return;}
         c->join.total=total;
         if(c->lobby.phase==2 && c->join.primed==2)e->reply[1]=UE_OK;
         else c->join.ready=1;
     }else if(c->lobby.phase!=1)error(e,UE_BAD_REQUEST);
-    else if(c->history.local==1 && n>2 && n<=18){
+    else if(c->history.local==uc_join_host(c) && n>2 && n<=18){
         unsigned count=n-2,stream=c->join.total>sizeof c->join.data;
         if(offset+count>(stream?c->join.total:sizeof c->join.data) || offset>c->join.used ||
            (offset<c->join.used && ((stream && offset<c->join.sent) || offset+count>c->join.used)))error(e,UE_BAD_REQUEST);
@@ -402,7 +445,7 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
             uint8_t previous[16];join_ring_read(c,offset,previous,count);
             if(memcmp(previous,p+2,count))error(e,UE_BAD_REQUEST);else e->reply[1]=UE_OK;
         }else{join_ring_write(c,offset,p+2,count);c->join.used+=count;e->reply[1]=UE_OK;}
-    }else if(c->history.local!=1 && n==2){
+    }else if(c->history.local!=uc_join_host(c) && n==2){
         unsigned stream=c->join.total>sizeof c->join.data;
         if(offset>(stream?c->join.total:sizeof c->join.data)-16 || (stream && offset!=c->join.read))error(e,UE_BAD_REQUEST);
         else if(c->join.received>=offset+16){
@@ -413,8 +456,9 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
 }
 void ue_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     if(e->cancelling)return;
-    if(!e->configured || c->state!=UC_READY || c->protocol==UR_PROFILE_LIVE)return;
+    if(!e->configured || c->state!=UC_READY || (c->protocol==UR_PROFILE_LIVE || un_snapshot_arena(c->config)))return;
     if(c->protocol==UR_PROFILE_READYSTART && !c->lobby.active)return;
+    if(c->protocol==UR_PROFILE_DROPIN && !(c->lobby.active&c->history.local))return;
     if(c->protocol==UR_PROFILE_DROPIN)join_tick(e,c,now);
     if(!c->services.active){
         us_begin(c,e->policy,e->delay,e->window,now);
@@ -434,7 +478,7 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
     }
     if(c->protocol==UR_PROFILE_READYSTART && c->lobby.phase!=2)return;
     if(c->protocol>=UR_PROFILE_LOBBY && !(c->lobby.active&c->history.local))return;
-    if(c->protocol==UR_PROFILE_LIVE){e->running=1;goto ready_reply;}
+    if(c->protocol==UR_PROFILE_LIVE || un_snapshot_arena(c->config)){e->running=1;goto ready_reply;}
     ue_tick(e,c,now);
     if(ending(e,c,now))return;
     if(c->services.failure){error(e,c->services.failure);return;}
@@ -450,6 +494,7 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
 ready_reply:
     e->reply[1]=UE_OK;e->reply[2]=c->history.local;e->reply[3]=c->protocol>=UR_PROFILE_LOBBY?c->lobby.active:c->history.all;
     e->reply[4]=c->history.width;memcpy(e->reply+5,c->seed,4);e->reply_n=9;
+    if(UR_REJOIN_CONFIG(c->config))e->reply[e->reply_n++]=uc_join_host(c);
 }
 /* Display formatting never modifies the stored profile or session name. */
 static uint8_t display_char(const UnEndpoint *e,uint8_t ch){
@@ -558,14 +603,13 @@ static void exchange(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_
         e->frame++;up_advance(c,e->frame,now);e->granted=e->sampled=0;
     }
     if(c->protocol==UR_PROFILE_DROPIN){
-        if(c->history.local==1 && c->lobby.pending && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
+        if(c->history.local==uc_join_host(c) && (c->lobby.pending || c->lobby.fence) && e->join_gate!=1 && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
             if(e->frame>=0xffffff80UL){error(e,UE_EXHAUSTED);return;}
             c->join.want=1;c->join.base=e->frame+64;
         }
         if(c->join.want || (c->join.reset && c->join.primed!=2)){
             if(c->join.reset && c->lobby.phase==1){
-                e->reply[1]=UE_JOINING;e->reply[2]=c->history.local==1?1:2;e->reply_n=3;
-                if(c->config[17]==4)e->reply[e->reply_n++]=c->lobby.active;
+                join_notice(e,c);
             }
             return;
         }
@@ -752,6 +796,10 @@ static void burst(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t 
     else error(e,UE_BAD_REQUEST);
 }
 static void chat_read(UnEndpoint *e,UrClient *c){
+    if(un_snapshot_arena(c->config) && e->read_peer<4 &&
+       (!c->oob.peer[e->read_peer].rx_used || c->oob.peer[e->read_peer].rx_id!=e->read_id)){
+        e->read_peer=4;e->read_offset=e->read_count=0;
+    }
     uint8_t in[3]={e->read_peer,e->read_offset,14},out[24];
     unsigned n=uo_read(c,in,out);
     if(!n){error(e,UE_BACKEND);return;}
@@ -966,6 +1014,13 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
             if(!result)error(e,UE_BAD_REQUEST);
             else if(result==1){e->chat_writing=c->oob.uploaded==c->oob.total?0:2;e->reply[1]=UE_OK;}
         }else if(op==UE_CHAT_READ && !n)chat_read(e,c);
+        else if(op==UE_CHAT_NEXT && !n && un_snapshot_arena(c->config) &&
+                (e->read_peer>=4 || !e->read_count || !c->oob.peer[e->read_peer].rx_used ||
+                 c->oob.peer[e->read_peer].rx_id!=e->read_id)){
+            /* A membership fence may have discarded the old occupant's lane.
+             * An already queued acknowledgement must not end gameplay. */
+            e->read_peer=4;e->read_offset=e->read_count=0;e->reply[1]=UE_OK;
+        }
         else if(op==UE_CHAT_NEXT && !n && e->read_count){
             /* Only NEXT acknowledges a displayed/stored chunk. Merely reading
              * another game reply cannot consume chat. Cached retries are safe. */

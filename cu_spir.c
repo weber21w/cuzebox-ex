@@ -113,6 +113,7 @@ void  cu_spir_reset(auint cycle)
 {
  uint8 *saved_ram   = spir_state.ram;
  auint  saved_alloc = spir_state.alloc_bytes;
+ auint  saved_size  = spir_state.size;
 
  memset(&spir_state, 0, sizeof(spir_state));
 
@@ -124,8 +125,9 @@ void  cu_spir_reset(auint cycle)
  spir_state.state     = STAT_IDLE;
  spir_state.page_size = 32;       /* Default for all chip types */
 
- /* visible size = what we actually have (may be 0 before set_size) */
- spir_state.size = saved_alloc;
+ /* Reset preserves configured capacity, including disabled RAM. Heap
+ ** allocation may be larger after switching from a larger chip. */
+ spir_state.size = saved_size;
 
  spir_recompute_masks();
 

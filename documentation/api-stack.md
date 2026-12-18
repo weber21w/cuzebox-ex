@@ -34,3 +34,46 @@ STACK 48
 CALLSTACK 12
 DISASM PC 8
 ```
+
+## Lowest stack pointer (`STACK_PROBE`)
+
+```text
+STACK_PROBE [STATUS]
+STACK_PROBE ON
+STACK_PROBE CLEAR
+STACK_PROBE OFF
+```
+
+`STACK_PROBE ON` (or `CLEAR`, which is the same) restarts the record and
+samples SP before every instruction from then on. `STACK_PROBE` or
+`STACK_PROBE STATUS` reports it; `OFF` stops sampling and keeps the result.
+The probe is debugger-build only and does not reset with the ROM; issue
+`STACK_PROBE CLEAR` (followed by `MCU_RESET` if the start-up code matters)
+before the run you want to measure.
+
+```json
+{"ok":1,"enabled":1,"minimum_sp":4289,"word_pc":5807,"cycle":2448879,
+ "instructions":33214223,"sph_pairs":1,"raw_minimum_sp":4289}
+```
+
+- `minimum_sp`: lowest SP seen (0x10FF until the stack has been used). The
+  free SRAM below the stack is `minimum_sp` minus the top of the data and heap.
+- `word_pc`: word address of the instruction that produced that SP (a push,
+  call, interrupt entry or SP write).
+- `cycle`: CPU cycle when it was seen.
+- `instructions`: instructions sampled.
+- `sph_pairs`: writes to SPH (`OUT` or `STS`) seen.
+- `raw_minimum_sp`: lowest SP including the samples left out of
+  `minimum_sp`, described below.
+
+Code that changes SP writes SPH first and SPL second, so between the two
+writes SP is half old and half new. Samples taken after an SPH write and
+before the next SPL write are left out of `minimum_sp`, as are values below
+0x100 (the I/O area, only seen before start-up code sets SP). `raw_minimum_sp`
+keeps them, for comparison.
+
+Sampling runs in `diagnostics_instruction()`, behind the `diagnostics_gate`
+test the CPU loop already makes for the hardware diagnostics (`DIAG_CALL`).
+With the probe, the warnings and the recorder all off, the CPU loop has no
+extra work; with the probe on, each instruction pays for one call and a short
+SP comparison. Non-debugger builds do not contain it.

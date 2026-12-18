@@ -33,6 +33,9 @@
 #include "cu_ctr.h"
 #include "cu_kbd.h"
 #include "cu_mouse.h"
+#include "cu_gun.h"
+#include "cu_multitap.h"
+#include "cu_vdev.h"
 
 extern auint guicore_getflags(void);
 extern SDL_Window*   guicore_window;
@@ -978,6 +981,108 @@ void ginput_host_consume_mouse_delta(sint32* dx, sint32* dy)
  if (dy != NULL){ *dy = sy; }
  ginput_host_mouse_dx -= sx * div;
  ginput_host_mouse_dy -= sy * div;
+}
+
+#if !defined(__EMSCRIPTEN__) && !defined(TARGET_EMSCRIPTEN) && !defined(USE_SDL1)
+typedef enum{
+ GINPUT_CURSOR_DEFAULT = 0,
+ GINPUT_CURSOR_GUN,
+ GINPUT_CURSOR_MOUSE,
+ GINPUT_CURSOR_MOUSE_TRAP
+}ginput_cursor_mode_t;
+
+/* 14x14 red crosshair with a 2x2 hole in the middle, hotspot at its centre */
+#define GINPUT_GUN_CURSOR_W 14
+#define GINPUT_GUN_CURSOR_H 14
+static ginput_cursor_mode_t ginput_cursor_mode = GINPUT_CURSOR_DEFAULT;
+static SDL_Cursor* ginput_gun_cursor = NULL;
+static boole ginput_gun_cursor_tried = FALSE;
+
+static SDL_Cursor* ginput_get_gun_cursor(void)
+{
+ static uint32 pix[GINPUT_GUN_CURSOR_W * GINPUT_GUN_CURSOR_H];
+ SDL_Surface* surf;
+ int x;
+ int y;
+
+ if (ginput_gun_cursor_tried){ return ginput_gun_cursor; }
+ ginput_gun_cursor_tried = TRUE;
+ for (y = 0; y < GINPUT_GUN_CURSOR_H; y++){
+  for (x = 0; x < GINPUT_GUN_CURSOR_W; x++){
+   boole vert = ((x == 6) || (x == 7)) && (y != 6) && (y != 7);
+   boole horz = ((y == 6) || (y == 7)) && (x != 6) && (x != 7);
+   pix[(y * GINPUT_GUN_CURSOR_W) + x] = (vert || horz) ? 0xFFFF0000U : 0x00000000U;
+  }
+ }
+ surf = SDL_CreateRGBSurfaceFrom(pix, GINPUT_GUN_CURSOR_W, GINPUT_GUN_CURSOR_H, 32,
+                                 GINPUT_GUN_CURSOR_W * 4,
+                                 0x00FF0000U, 0x0000FF00U, 0x000000FFU, 0xFF000000U);
+ if (surf != NULL){
+  ginput_gun_cursor = SDL_CreateColorCursor(surf, (GINPUT_GUN_CURSOR_W / 2) - 1, (GINPUT_GUN_CURSOR_H / 2) - 1);
+  SDL_FreeSurface(surf);
+ }
+ return ginput_gun_cursor; /* NULL if the platform has no color cursors */
+}
+
+/* Light gun or SNES mouse fed by the host mouse on a connected vdev slot */
+static void ginput_scan_vdev_pointers(boole* gun, boole* mouse)
+{
+ auint port;
+ auint slot;
+ auint b;
+
+ for (port = 0U; port < 2U; port++){
+  auint slots = cu_multitap_get_tap_present(port) ? CU_MULTITAP_MAX_SLOTS : 1U;
+  for (slot = 0U; slot < slots; slot++){
+   cu_vdev_t const* v = cu_vdev_get(cu_multitap_get_slot_vdev(port, slot));
+   if ((v == NULL) || (v->type != CU_VDEV_TYPE_SUPERMOUSE32)){ continue; }
+   if ((v->options & CU_VDEV_OPT_LIGHT_SENSE) != 0U){ *gun = TRUE; continue; }
+   for (b = 0U; b < CU_VDEV_MAX_BINDINGS; b++){
+    if ((v->binding[b].type == CU_VDEV_HOST_MOUSE) &&
+        ((v->binding[b].flags & CU_VDEV_BIND_AXES) != 0U)){ *mouse = TRUE; }
+   }
+  }
+ }
+}
+#endif
+
+void ginput_update_host_cursor(boole gui_open)
+{
+#if !defined(__EMSCRIPTEN__) && !defined(TARGET_EMSCRIPTEN) && !defined(USE_SDL1)
+ ginput_cursor_mode_t mode = GINPUT_CURSOR_DEFAULT;
+ boole gun = FALSE;
+ boole mouse = FALSE;
+
+ if (!gui_open){
+  gun = (cu_gun_any_enabled() != 0U);
+  mouse = (cu_mouse_get_enabled() != 0U);
+  ginput_scan_vdev_pointers(&gun, &mouse);
+  if (gun){
+   mode = GINPUT_CURSOR_GUN; /* The gun aims with the absolute pointer */
+  }else if (mouse){
+   mode = cu_mouse_get_trap_host_cursor() ? GINPUT_CURSOR_MOUSE_TRAP : GINPUT_CURSOR_MOUSE;
+  }
+ }
+ if (mode == ginput_cursor_mode){ return; }
+
+ if (ginput_cursor_mode == GINPUT_CURSOR_MOUSE_TRAP){
+  (void)SDL_SetRelativeMouseMode(SDL_FALSE);
+ }
+ if (mode == GINPUT_CURSOR_GUN){
+  SDL_Cursor* cur = ginput_get_gun_cursor();
+  SDL_SetCursor((cur != NULL) ? cur : SDL_GetDefaultCursor());
+  (void)SDL_ShowCursor(SDL_ENABLE);
+ }else{
+  SDL_SetCursor(SDL_GetDefaultCursor());
+  (void)SDL_ShowCursor((mode == GINPUT_CURSOR_DEFAULT) ? SDL_ENABLE : SDL_DISABLE);
+ }
+ if (mode == GINPUT_CURSOR_MOUSE_TRAP){
+  (void)SDL_SetRelativeMouseMode(SDL_TRUE);
+ }
+ ginput_cursor_mode = mode;
+#else
+ (void)gui_open;
+#endif
 }
 
 /*

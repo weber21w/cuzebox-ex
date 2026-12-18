@@ -1,6 +1,7 @@
 #ifndef UN_RELAY_H
 #define UN_RELAY_H
 #include <stdint.h>
+#include "un_jnb_arena.h"
 #include <stddef.h>
 #define UR_WINDOW 64
 #define UR_PACKET 48
@@ -14,6 +15,10 @@
  * additionally opt into repeated admissions; the original wire format stays. */
 #define UR_DROPIN_CONFIG(c) ((c)[16]==1 && ((c)[17]==2 || (c)[17]==4) && \
     ((c)[18]&UR_WIDTH_FLAGS)==UR_DROPIN && ((c)[18]&15)>=1 && ((c)[18]&15)<=4)
+/* Explicit room-key opt-in; ordinary profile 9 retains its original contract.
+ * RJ01 enables departure fences, host election and 60-second seat reservations. */
+#define UR_REJOIN_CONFIG(c) (UR_DROPIN_CONFIG(c) && (c)[17]==4 && \
+    (c)[12]=='R' && (c)[13]=='J' && (c)[14]=='0' && (c)[15]=='1')
 #define UR_READYSTART (UR_LOBBY|UR_DROPIN) /* Initial ready lobby, then frozen lockstep. */
 #define UR_PROFILE_READYSTART 10
 #define UR_PROFILE_LIVE 11

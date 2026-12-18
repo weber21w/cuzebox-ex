@@ -26,7 +26,7 @@ int main(int argc,char**argv){unsigned p=(argc>1)?(unsigned)strtoul(argv[1],0,0)
 def free_port():
  s=socket.socket();s.bind(('127.0.0.1',0));p=s.getsockname()[1];s.close();return p
 class FakeAPI(threading.Thread):
- def __init__(self,port): super().__init__(daemon=True);self.port=port;self.stop=False;self.s=None;self.mem=bytes((i*7+3)&255 for i in range(4096));self.screenshot=b'BM'+bytes(range(64));self.loaded_path=None;self.loaded_bytes=None;self.rom_dir='.'
+ def __init__(self,port): super().__init__(daemon=True);self.port=port;self.stop=False;self.s=None;self.mem=bytes((i*7+3)&255 for i in range(4096));self.screenshot=b'BM'+bytes(range(64));self.loaded_path=None;self.loaded_bytes=None;self.rom_dir='.';self.framebuffer=b'';self.framebuffer_cleared=0
  def run(self):
   s=socket.socket();self.s=s;s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',self.port));s.listen();s.settimeout(.1)
   while not self.stop:
@@ -58,6 +58,11 @@ class FakeAPI(threading.Thread):
     elif cmd.startswith('SCREENSHOT_READ '):
      _,a,n=cmd.split();a=int(a,0);n=int(n,0);vals=list(self.screenshot[a:a+n]);c.sendall((json.dumps({'ok':1,'offset':a,'len':len(vals),'values':vals},separators=(',',':'))+'\n').encode())
     elif cmd=='SCREENSHOT_CLEAR': c.sendall(b'{"ok":1}\n')
+    elif cmd=='FRAMEBUFFER_CAPTURE':
+     self.framebuffer=b'BM'+bytes((i*11)&255 for i in range(6000));c.sendall((json.dumps({'ok':1,'size':len(self.framebuffer),'width':624,'height':225,'format':'bmp24','kind':'framebuffer'},separators=(',',':'))+'\n').encode())
+    elif cmd.startswith('FRAMEBUFFER_READ '):
+     _,a,n=cmd.split();a=int(a,0);n=int(n,0);vals=list(self.framebuffer[a:a+n]);c.sendall((json.dumps({'ok':1,'offset':a,'len':len(vals),'values':vals},separators=(',',':'))+'\n').encode())
+    elif cmd=='FRAMEBUFFER_CLEAR': self.framebuffer_cleared+=1;c.sendall(b'{"ok":1}\n')
     elif cmd.startswith('VIDEO_BEAM'):
      vals=[i&255 for i in range(1820)];c.sendall((json.dumps({'ok':1,'cycle':321,'valid_cycles':321,'line_cycles':1820,'hsync_cycles':136,'active_begin':299,'active_cycles':1440,'active_end':1739,'pulse_counter':41,'last_completed_pulse':40,'start':0,'count':1820,'pixels':vals},separators=(',',':'))+'\n').encode())
     else: c.sendall(b'{"ok":0,"error":"test"}\n')
@@ -94,6 +99,12 @@ def main():
    c=http.client.HTTPConnection('127.0.0.1',hp,timeout=4);c.request('GET','/api/screenshot-download?name=shot.bmp');r=c.getresponse();shot=r.read();hdr=r.getheader('Content-Disposition');c.close();assert r.status==200 and shot==b'BM'+bytes(range(64)) and 'shot.bmp' in (hdr or '') and r.getheader('Content-Type')=='image/bmp'
    c=http.client.HTTPConnection('127.0.0.1',hp,timeout=4);c.request('GET','/api/screenshot-download');r=c.getresponse();shot=r.read();hdr=r.getheader('Content-Disposition');c.close();assert r.status==200 and shot.startswith(b'\x89PNG\r\n\x1a\n') and 'screenshot.png' in (hdr or '') and r.getheader('Content-Type')=='image/png'
    assert json.loads(r.getheader('X-CUEX-Capture-Metadata'))=={'schema':'cuex-shot-1','path':'cycle','width':4,'height':4}
+   # Framebuffer: inline for a live <img>, or as an attachment; both clear the API buffer after.
+   c=http.client.HTTPConnection('127.0.0.1',hp,timeout=4);c.request('GET','/api/framebuffer.bmp?t=1');r=c.getresponse();fb=r.read();c.close();assert r.status==200 and fb==api.framebuffer and r.getheader('Content-Type')=='image/bmp' and r.getheader('Content-Disposition') is None and r.getheader('X-CUzeboxEX-Image-Size')=='624x225'
+   c=http.client.HTTPConnection('127.0.0.1',hp,timeout=4);c.request('GET','/api/framebuffer-download?name=fb.bmp');r=c.getresponse();fb=r.read();hdr=r.getheader('Content-Disposition');c.close();assert r.status==200 and fb==api.framebuffer and 'fb.bmp' in (hdr or '')
+   end=time.time()+2
+   while api.framebuffer_cleared<2 and time.time()<end:time.sleep(.02)
+   assert api.framebuffer_cleared==2
 
    # Browser ROM upload accepts binary bodies (including NULs), stores a persistent
    # copy, then asks the ordinary API to load the resulting path.

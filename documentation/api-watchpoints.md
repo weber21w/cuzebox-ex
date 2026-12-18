@@ -14,6 +14,7 @@ in the memory-access path at all.
 
 ```text
 WATCH SET <SLOT> <SRAM|IO> <R|W|RW> <START> [END]
+WATCH VALUE <SLOT> <VALUE|OFF>
 WATCH CLEAR <SLOT|ALL>
 WATCH LIST
 WATCH HIT [CLEAR]
@@ -32,6 +33,12 @@ Modes:
 - `R`: break/report reads
 - `W`: break/report writes
 - `RW`: break/report both reads and writes
+
+`WATCH VALUE` adds a byte-value filter to an armed slot: the slot fires only
+when the byte read or written equals the value. `WATCH VALUE <SLOT> OFF`, or
+clearing the slot, removes it. The filter is checked only after the region,
+mode and address of a slot match, inside the already-gated watchpoint scan, so
+it costs nothing while no watchpoint is armed.
 
 ## Example
 

@@ -32,7 +32,7 @@ int ur_open(const uint8_t *p,size_t n,const uint8_t key[32],uint8_t domain,
        memcmp(p,"UNR2",4) || memcmp(p+6,match,8))return 0;
     if(UR_IS_OOB(p[4])){
         if(n!=(UR_IS_OOB_DATA(p[4])?UR_PACKET_MAX:UR_PACKET))return 0;
-    }else if(n>UR_PACKET && ((p[4]!=UR_INPUT && p[4]!=UR_INPUT_DIRECT && p[4]!=UR_FRAME && p[4]!=UD_INPUT) ||
+    }else if(n>UR_PACKET && !(p[4]==UN_JNB_ARENA_STATE && n==56 && p[23]==65 && ur_get32(p+18)) && ((p[4]!=UR_INPUT && p[4]!=UR_INPUT_DIRECT && p[4]!=UR_FRAME && p[4]!=UD_INPUT) ||
        ur_get32(p+18)<(p[23]>>6)))return 0;
     if(UR_IS_INPUT(p[4]) && (p[23]&63)>2 && (p[23]>>6))return 0;
     if(!ur_mac(key,domain,p,n-16,tag))return 0;

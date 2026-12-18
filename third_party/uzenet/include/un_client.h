@@ -56,7 +56,7 @@ typedef struct UrClient {
         uint64_t link_seen[4];
     } snapshots;
     struct {
-        uint8_t active,pending,phase,ready,action,waiting,error,host;
+        uint8_t active,pending,phase,ready,action,waiting,error,host,fence;
         uint16_t epoch,expected;
         uint32_t request,ack,sent,roster_seq;
     } lobby;
@@ -78,6 +78,9 @@ typedef struct UrClient {
     UrLink relay;
     uint16_t tx_errors,retries;
 } UrClient;
+static inline uint8_t uc_join_host(const UrClient *c){
+    return UR_REJOIN_CONFIG(c->config)?(uint8_t)(1u<<c->lobby.host):1u;
+}
 void uc_reset(UrClient *c); /* cold initialization: clears diagnostics too */
 void uc_restart(UrClient *c); /* initialized clients only: retain failure */
 void uc_note_failure(UrClient *c,uint8_t source,uint8_t reason,uint8_t peers);

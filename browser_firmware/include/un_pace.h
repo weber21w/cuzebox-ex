@@ -12,6 +12,9 @@ typedef struct {
     int16_t lead; /* filtered signed frame advantage, Q8 */
     uint16_t rtt,jitter; /* progress probe RTT, including relayed paths */
     uint8_t mask,samples,retries,reply_pending;
+    /* Every transmission of this nonce used the same proven direct endpoint.
+     * A relay retry or endpoint change permanently disqualifies this nonce. */
+    uint8_t direct;
 } UpPeer;
 typedef struct {
     UpPeer peer[4];

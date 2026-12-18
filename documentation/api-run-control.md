@@ -17,6 +17,7 @@ RUN_TO <ADDR|PC>
 STEP_INTO
 STEP_OVER
 STEP_OUT
+MCU_RESET [APP]
 ```
 
 `DISASM` returns a bounded JSON list of decoded AVR instructions. `ADDR` may be
@@ -42,6 +43,16 @@ execution. `RUN_TO PC` is accepted but mainly useful as a sanity check.
 as the UI. `STEP_OVER` falls back to a single-instruction step when the current
 instruction is not call-like. `STEP_OUT` requires a return address to be visible
 on the emulated stack.
+
+`MCU_RESET` resets the emulated hardware and pauses at its reset vector while
+retaining self-programmed flash and SPI RAM contents. It cancels pending API
+waits and controller input. The normal reset fuses are preserved, so an Uzebox
+bootloader can run and subsequently load a game from the emulated SD card.
+`MCU_RESET APP` selects application-first reset fuses before resetting; use it
+to test an application's own cold-start path separately from bootloader startup.
+The response reports `rom_file_reloaded: false`, `paused: true`, and
+`application_first`. This differs from `RESET`, which reloads the original ROM
+file. It does not simulate loss of power to external RAM.
 
 ## Examples
 

@@ -59,6 +59,7 @@ typedef struct{
 	boole gui_pause_while_open;
 	boole gui_virtual_keyboard;
 	boole frame_rate_limiter;
+	auint emulation_speed_pct;
 	boole frame_merge;
 	auint area_weighted_mode; /* 0=ROM hint (otherwise off), 1=off, 2=on */
 	auint interlace_mode; /* 0=ROM hint, 1=off, 2=on, 3=detect */
@@ -84,6 +85,7 @@ typedef struct{
 	auint audio_master_volume;
 	boole mouse_enable;
 	auint mouse_scale;
+	boole mouse_trap_cursor;
 	auint filter_pre_mode;
 	auint filter_scale_mode;
 	auint filter_crt_mode;

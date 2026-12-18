@@ -20,6 +20,7 @@
 #include "../cu_vdev.h"
 #include "../cu_ctr.h"
 #include "../cu_kbd.h"
+#include "../cu_mouse.h"
 #include "../cu_haptic.h"
 
 #include "../ginput.h"
@@ -5743,6 +5744,16 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			}
 #endif
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			{
+				/* Slow play: live audio muted, exported video stays normal speed;
+				** netplay and replays always run at 100% (see emulation-speed.md). */
+				static const char* const names[] = { "25%", "50%", "75%", "100%" };
+				auint choice = mainui_get_emulation_speed_pct() / 25U - 1U;
+				if (mui_labeled_choice_popup(ctx, "EMULATION SPEED", "emulation_speed_popup", names[choice], names, 4U, &choice, 224, 112)){
+					mainui_set_emulation_speed_pct((choice + 1U) * 25U);
+				}
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			}
 			state = mainui_get_frame_rate_limiter() ? 1 : 0;
 			if (mu_checkbox(ctx, "FRAME RATE LIMITER", &state)){
 				mainui_set_frame_rate_limiter(state ? TRUE : FALSE);
@@ -5868,6 +5879,11 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				state = mainui_get_mouse_enable() ? 1 : 0;
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
+				}
+				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
+				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
+					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
+					mainui_touch_config();
 				}
 				rval = (mu_Real)mainui_get_mouse_scale();
 				mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 0);
