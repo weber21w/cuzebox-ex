@@ -21,6 +21,7 @@
 #include "cu_ctr.h"
 #include "cu_avr.h"
 #include "cu_ufile.h"
+#include "frame.h"
 #include "audio.h"
 #include "cu_uart.h"
 #ifdef ENABLE_DEBUGGER
@@ -1109,14 +1110,16 @@ static void api_handle_get_state(void)
 {
 	char buf[512];
 	snprintf(buf, sizeof(buf),
-		"{\"ok\":1,\"connected\":1,\"paused\":%u,\"frame\":%u,\"run_frames_remaining\":%u,\"api_enabled\":%u,\"api_port\":%u,\"api_clients\":%u,\"api_max_clients\":%u}",
+		"{\"ok\":1,\"connected\":1,\"paused\":%u,\"frame\":%u,\"run_frames_remaining\":%u,\"api_enabled\":%u,\"api_port\":%u,\"api_clients\":%u,\"api_max_clients\":%u,\"framebuffer_width\":%u,\"framebuffer_height\":%u,\"framebuffer_format\":\"bmp24\"}",
 		(unsigned)(mainui_debug_is_paused() ? 1U : 0U),
 		(unsigned)mainui_get_frame_counter(),
 		(unsigned)api_state.run_frames_remaining,
 		(unsigned)(api_state.enabled ? 1U : 0U),
 		(unsigned)api_active_port(),
 		(unsigned)api_client_count(),
-		(unsigned)API_MAX_CLIENTS);
+		(unsigned)API_MAX_CLIENTS,
+		(unsigned)FRAME_GAME_IMAGE_W,
+		(unsigned)FRAME_GAME_IMAGE_H);
 	api_queue_json(buf);
 }
 
@@ -2551,20 +2554,46 @@ static void api_handle_screenshot_capture(char* rest)
 	api_queue_json(buf);
 }
 
-static void api_handle_screenshot_read(char* rest)
+/* FRAMEBUFFER_CAPTURE: fixed 624 x 225 BMP of the game picture alone (no
+** HUD, messages, filters or rotation), for tests that compare frames. It
+** shares the per-client image buffer with SCREENSHOT_CAPTURE; a capture of
+** either kind replaces the other, and either READ/CLEAR command serves it. */
+static void api_handle_framebuffer_capture(void)
+{
+	uint8* data = NULL;
+	auint size = 0U, width = 0U, height = 0U;
+	char buf[256];
+	api_client_t* client = api_active_client();
+	if (client == NULL){ api_reply_error("No active API client"); return; }
+	api_screenshot_buffer_clear(client);
+	if (!mainui_capture_framebuffer_bmp(&data, &size, &width, &height) || (data == NULL) || (size == 0U)){
+		if (data != NULL){ free(data); }
+		api_reply_error("Failed to capture framebuffer in memory");
+		return;
+	}
+	client->screenshot_data = data;
+	client->screenshot_size = size;
+	client->screenshot_width = width;
+	client->screenshot_height = height;
+	snprintf(buf, sizeof(buf), "{\"ok\":1,\"size\":%u,\"width\":%u,\"height\":%u,\"format\":\"bmp24\",\"kind\":\"framebuffer\",\"frame\":%u}",
+		(unsigned)size, (unsigned)width, (unsigned)height, (unsigned)mainui_get_frame_counter());
+	api_queue_json(buf);
+}
+
+static void api_handle_image_read(char* rest, boole framebuffer)
 {
 	char* tok;
 	auint off, len = API_SCREENSHOT_READ_MAX, i, pos = 0U;
 	char buf[24576];
 	api_client_t* client = api_active_client();
-	if (client == NULL || client->screenshot_data == NULL || client->screenshot_size == 0U){ api_reply_error("No in-memory screenshot"); return; }
-	if (rest == NULL){ api_reply_error("SCREENSHOT_READ needs offset [length]"); return; }
-	tok = api_next_token(&rest); if (tok == NULL){ api_reply_error("SCREENSHOT_READ needs offset"); return; }
+	if (client == NULL || client->screenshot_data == NULL || client->screenshot_size == 0U){ api_reply_error(framebuffer ? "No in-memory framebuffer" : "No in-memory screenshot"); return; }
+	if (rest == NULL){ api_reply_error(framebuffer ? "FRAMEBUFFER_READ needs offset [length]" : "SCREENSHOT_READ needs offset [length]"); return; }
+	tok = api_next_token(&rest); if (tok == NULL){ api_reply_error(framebuffer ? "FRAMEBUFFER_READ needs offset" : "SCREENSHOT_READ needs offset"); return; }
 	off = (auint)strtoul(tok, NULL, 0);
 	tok = api_next_token(&rest); if (tok != NULL){ len = (auint)strtoul(tok, NULL, 0); }
 	if (len == 0U){ len = 1U; }
 	if (len > API_SCREENSHOT_READ_MAX){ len = API_SCREENSHOT_READ_MAX; }
-	if (off >= client->screenshot_size){ api_reply_error("Screenshot offset out of range"); return; }
+	if (off >= client->screenshot_size){ api_reply_error(framebuffer ? "Framebuffer offset out of range" : "Screenshot offset out of range"); return; }
 	if (len > (client->screenshot_size - off)){ len = client->screenshot_size - off; }
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "{\"ok\":1,\"offset\":%u,\"len\":%u,\"values\":[", (unsigned)off, (unsigned)len);
 	for (i = 0U; i < len; ++i){ pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)client->screenshot_data[off + i]); }
@@ -5303,7 +5332,7 @@ static void api_handle_messages(char* rest)
 
 static void api_handle_help(void)
 {
-	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"STACK_PROBE [STATUS]|ON|CLEAR|OFF\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT] [SOURCE]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"PACKET_INPUT <PORT> <PACKET> [16|32]|<PORT> OFF\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",\"RESET\",\"QUIT\"]}");
+	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"STACK_PROBE [STATUS]|ON|CLEAR|OFF\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT] [SOURCE]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"PACKET_INPUT <PORT> <PACKET> [16|32]|<PORT> OFF\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"FRAMEBUFFER_CAPTURE\",\"FRAMEBUFFER_READ <OFFSET> [LEN]\",\"FRAMEBUFFER_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",\"RESET\",\"QUIT\"]}");
 }
 
 static void api_process_command(char* line)
@@ -5511,8 +5540,15 @@ static void api_process_command(char* line)
 	}else if ((strcmp(cmd, "SCREENSHOT_CAPTURE") == 0) || (strcmp(cmd, "screenshot_capture") == 0)){
 		api_handle_screenshot_capture(rest);
 	}else if ((strcmp(cmd, "SCREENSHOT_READ") == 0) || (strcmp(cmd, "screenshot_read") == 0)){
-		api_handle_screenshot_read(rest);
+		api_handle_image_read(rest, FALSE);
 	}else if ((strcmp(cmd, "SCREENSHOT_CLEAR") == 0) || (strcmp(cmd, "screenshot_clear") == 0)){
+		api_screenshot_buffer_clear(api_active_client());
+		api_reply_ok_simple(NULL);
+	}else if (api_stricmp(cmd, "FRAMEBUFFER_CAPTURE") == 0){
+		api_handle_framebuffer_capture();
+	}else if (api_stricmp(cmd, "FRAMEBUFFER_READ") == 0){
+		api_handle_image_read(rest, TRUE);
+	}else if (api_stricmp(cmd, "FRAMEBUFFER_CLEAR") == 0){
 		api_screenshot_buffer_clear(api_active_client());
 		api_reply_ok_simple(NULL);
 #ifdef ENABLE_DEBUGGER

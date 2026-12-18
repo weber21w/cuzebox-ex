@@ -980,6 +980,32 @@ latest completed field, not necessarily the current partial debugger field.
 The complete field definitions, sampling formulas, interlace mapping and
 orientation rules are in [Screenshot interpretation](../screenshots.md#interpreting-screenshots-in-ai-agents).
 
+### `FRAMEBUFFER_CAPTURE`
+
+Captures a fixed 624 by 225 24-bit BMP of the game picture alone, in memory,
+for tests that compare frames. It is made from the same per-field capture
+banks as `SCREENSHOT_CAPTURE`, but always at the display's own 624-pixel
+cycle-to-pixel mapping, whatever `SCREENSHOT_SETTINGS` say: there is no HUD,
+on-screen message, display filter, blending or JAMMA rotation in it. Rows
+without a completed field (after a reset, or a program that outputs no video)
+are palette color 0. Like a screenshot it is the latest completed field
+(field 0 of an interlaced picture), and capturing runs no emulation.
+
+The reply holds `size`, `width` (624), `height` (225), `format` (`bmp24`),
+`kind` (`framebuffer`) and `frame`. `GET_STATE` reports the same size as
+`framebuffer_width`, `framebuffer_height` and `framebuffer_format`.
+
+The framebuffer shares the client's in-memory image buffer with
+`SCREENSHOT_CAPTURE`: capturing either replaces the other.
+
+### `FRAMEBUFFER_READ <OFFSET> [LEN]` / `FRAMEBUFFER_CLEAR`
+
+Read (at most 4096 bytes per request) and release the captured framebuffer;
+they behave as `SCREENSHOT_READ` and `SCREENSHOT_CLEAR`. The embedded web
+server and `tools/cuzebox_web_debugger.py` serve it as
+`/api/framebuffer.bmp` (inline, for a live `<img>`) and
+`/api/framebuffer-download[?name=file.bmp]` (as an attachment).
+
 ### `SCREENSHOT_READ <OFFSET> [LEN]`
 
 Reads bytes from that client's in-memory screenshot. `LEN` is bounded to 4096

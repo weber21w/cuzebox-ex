@@ -217,6 +217,9 @@ boole mainui_save_screenshot_file(char const* path);
 /* Capture the current CUzeboxEX display as a complete 24-bit BMP in memory.
 ** The caller owns *out_data and must free() it. */
 boole mainui_capture_screenshot_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height);
+/* 624 x 225 BMP of the game picture alone (no HUD, messages or filters),
+** from the latest completed field. Used by FRAMEBUFFER_CAPTURE. */
+boole mainui_capture_framebuffer_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height);
 /* Default game-only PNG, using the saved bypass-filters policy. Caller frees. */
 boole mainui_capture_screenshot_png(uint8** out_data, auint* out_size, auint* out_width, auint* out_height);
 void mainui_get_netplay_runtime(mainui_netplay_runtime_t* out);

@@ -4099,17 +4099,14 @@ static void main_bmp_put32(uint8* p, uint32 v)
 	p[3] = (uint8)((v >> 24) & 0xFFU);
 }
 
-boole mainui_capture_screenshot_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height)
+/* Encodes w x h native pixels as a 24-bit BMP and frees pixels. */
+static boole main_encode_bmp24(uint32* pixels, auint w, auint h, uint8** out_data, auint* out_size, auint* out_width, auint* out_height)
 {
 	guicore_pixfmt_t pixfmt;
-	uint32* pixels;
 	uint8* bmp;
-	auint w, h, pitch, row_bytes, image_bytes, total;
+	auint pitch, row_bytes, image_bytes, total;
 	auint x, y;
-	if ((out_data == NULL) || (out_size == NULL)){ return FALSE; }
-	*out_data = NULL;
-	*out_size = 0U;
-	if (!guicore_capture_pixels(&pixels, &w, &h)){ return FALSE; }
+	if ((w == 0U) || (h == 0U)){ free(pixels); return FALSE; }
 	pitch = w;
 	row_bytes = ((w * 3U) + 3U) & ~3U;
 	image_bytes = row_bytes * h;
@@ -4146,6 +4143,28 @@ boole mainui_capture_screenshot_bmp(uint8** out_data, auint* out_size, auint* ou
 	if (out_width != NULL){ *out_width = w; }
 	if (out_height != NULL){ *out_height = h; }
 	return TRUE;
+}
+
+boole mainui_capture_screenshot_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height)
+{
+	uint32* pixels;
+	auint w, h;
+	if ((out_data == NULL) || (out_size == NULL)){ return FALSE; }
+	*out_data = NULL;
+	*out_size = 0U;
+	if (!guicore_capture_pixels(&pixels, &w, &h)){ return FALSE; }
+	return main_encode_bmp24(pixels, w, h, out_data, out_size, out_width, out_height);
+}
+
+boole mainui_capture_framebuffer_bmp(uint8** out_data, auint* out_size, auint* out_width, auint* out_height)
+{
+	uint32* pixels;
+	auint w, h;
+	if ((out_data == NULL) || (out_size == NULL)){ return FALSE; }
+	*out_data = NULL;
+	*out_size = 0U;
+	if (!frame_capture_game_image(&pixels, &w, &h)){ return FALSE; }
+	return main_encode_bmp24(pixels, w, h, out_data, out_size, out_width, out_height);
 }
 
 boole mainui_get_config_dirty(void)

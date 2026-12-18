@@ -76,6 +76,12 @@ The Controls page also offers a browser screenshot download. It uses
 constructed and streamed entirely in memory with no transient host file. The
 existing native/host screenshot action remains available separately.
 
+`/api/framebuffer.bmp` and `/api/framebuffer-download` serve
+`FRAMEBUFFER_CAPTURE`, a 624x225 BMP of the game picture without HUD or
+filters, the same way: `FRAMEBUFFER_CAPTURE` plus bounded `FRAMEBUFFER_READ`
+requests, then `FRAMEBUFFER_CLEAR`. The first is sent inline for the
+debugger's live framebuffer panel, the second as a download.
+
 ## Debugger page
 
 The debugger page includes:
