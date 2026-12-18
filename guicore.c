@@ -29,6 +29,7 @@
 
 #include "guicore.h"
 #include "cu_ufile.h"
+#include "ginput.h"
 #ifdef ENABLE_DISPLAY_FILTERS
 #include "filters.h"
 #endif
@@ -2017,6 +2018,12 @@ void guicore_update(boole drop)
  auint   offy;
  void*   pixels;
  int     pitch;
+
+#ifdef ENABLE_MICROUI
+ ginput_update_host_cursor(mui_is_open());
+#else
+ ginput_update_host_cursor(FALSE);
+#endif
 
  if (drop){ return; }
 

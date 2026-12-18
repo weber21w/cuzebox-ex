@@ -85,6 +85,7 @@ typedef struct{
 	auint audio_master_volume;
 	boole mouse_enable;
 	auint mouse_scale;
+	boole mouse_trap_cursor;
 	auint filter_pre_mode;
 	auint filter_scale_mode;
 	auint filter_crt_mode;

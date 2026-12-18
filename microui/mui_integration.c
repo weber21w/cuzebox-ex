@@ -20,6 +20,7 @@
 #include "../cu_vdev.h"
 #include "../cu_ctr.h"
 #include "../cu_kbd.h"
+#include "../cu_mouse.h"
 #include "../cu_haptic.h"
 
 #include "../ginput.h"
@@ -5878,6 +5879,11 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				state = mainui_get_mouse_enable() ? 1 : 0;
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
+				}
+				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
+				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
+					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
+					mainui_touch_config();
 				}
 				rval = (mu_Real)mainui_get_mouse_scale();
 				mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 0);

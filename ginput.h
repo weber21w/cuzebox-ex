@@ -119,5 +119,9 @@ boole ginput_host_get_gui_capture(auint* index);
 auint ginput_host_get_keyboard_buttons(void);
 void  ginput_host_get_mouse_buttons(auint* buttons);
 void  ginput_host_consume_mouse_delta(sint32* dx, sint32* dy);
+/* Host cursor follows the emulated pointing device: a red crosshair while a
+** light gun is active, hidden (and optionally trapped) while a SNES mouse is.
+** The normal cursor returns whenever the GUI overlay is open. Call per frame. */
+void  ginput_update_host_cursor(boole gui_open);
 
 #endif

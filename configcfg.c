@@ -179,6 +179,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->audio_master_volume = 100U;
 	cfg->mouse_enable = FALSE;
 	cfg->mouse_scale = 0U;
+	cfg->mouse_trap_cursor = FALSE;
 	cfg->filter_pre_mode = FILTER_PRE_NONE;
 	cfg->filter_scale_mode = FILTER_SCALE_NONE;
 	cfg->filter_crt_mode = FILTER_CRT_NONE;
@@ -383,6 +384,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "#                11=bumpmap, 12=lucid, 13=heatwave, 14=scan12\n");
 	fprintf(f, "MouseEnable=%u\n", cfg->mouse_enable ? 1U : 0U);
 	fprintf(f, "MouseScale=%u\n", (unsigned)cfg->mouse_scale);
+	fprintf(f, "MouseTrapCursor=%u\n", cfg->mouse_trap_cursor ? 1U : 0U);
 	fprintf(f, "FilterPreMode=%u\n", (unsigned)cfg->filter_pre_mode);
 	fprintf(f, "FilterScaleMode=%u\n", (unsigned)cfg->filter_scale_mode);
 	fprintf(f, "FilterCrtMode=%u\n", (unsigned)cfg->filter_crt_mode);
@@ -653,6 +655,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->mouse_enable = appcfg_parse_bool(val, cfg->mouse_enable);
 		}else if (strcmp(key, "MouseScale") == 0){
 			cfg->mouse_scale = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "MouseTrapCursor") == 0){
+			cfg->mouse_trap_cursor = appcfg_parse_bool(val, cfg->mouse_trap_cursor);
 		}else if (strcmp(key, "FilterPreMode") == 0){
 			cfg->filter_pre_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "FilterScaleMode") == 0){
