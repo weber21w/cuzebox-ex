@@ -152,6 +152,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->gui_gamepad_speed_pct = 50U;
 	cfg->gui_pause_while_open = TRUE;
 	cfg->frame_rate_limiter = TRUE;
+	cfg->emulation_speed_pct = 100U;
 #ifdef ENABLE_GUI_VKEYBOARD
  #if FLAG_GUI_VKEYBOARD_DEFAULT
 	cfg->gui_virtual_keyboard = TRUE;
@@ -267,6 +268,7 @@ void appcfg_defaults(app_config_t* cfg)
 	if (cfg->tv_sync_strength > 100U){ cfg->tv_sync_strength = 100U; }
 	if (cfg->tv_sync_recovery < 25U){ cfg->tv_sync_recovery = 25U; }
 	if (cfg->tv_sync_recovery > 800U){ cfg->tv_sync_recovery = 800U; }
+	if (cfg->emulation_speed_pct != 25U && cfg->emulation_speed_pct != 50U && cfg->emulation_speed_pct != 75U && cfg->emulation_speed_pct != 100U){ cfg->emulation_speed_pct = 100U; }
 	if (cfg->gui_gamepad_speed_pct < 10U){ cfg->gui_gamepad_speed_pct = 10U; }
 	if (cfg->gui_gamepad_speed_pct > 200U){ cfg->gui_gamepad_speed_pct = 200U; }
 	for (i = 0U; i < CU_VDEV_MAX; i++){
@@ -330,6 +332,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "GuiGamepadSpeed=%u\n", (unsigned)cfg->gui_gamepad_speed_pct);
 	fprintf(f, "GuiPauseWhileOpen=%u\n", cfg->gui_pause_while_open ? 1U : 0U);
 	fprintf(f, "GuiVirtualKeyboard=%u\n", cfg->gui_virtual_keyboard ? 1U : 0U);
+	fprintf(f, "EmulationSpeed=%u\n", cfg->emulation_speed_pct);
 	fprintf(f, "FrameRateLimiter=%u\n", cfg->frame_rate_limiter ? 1U : 0U);
 	fprintf(f, "FrameMerge=%u\n", cfg->frame_merge ? 1U : 0U);
 	fprintf(f, "# InterlaceMode: 0=ROM hint, 1=off, 2=on, 3=detect; presentation: 0=hint, 1=field, 2=weave\n");
@@ -598,6 +601,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->gui_virtual_keyboard = appcfg_parse_bool(val, cfg->gui_virtual_keyboard);
 		}else if (strcmp(key, "FrameRateLimiter") == 0){
 			cfg->frame_rate_limiter = appcfg_parse_bool(val, cfg->frame_rate_limiter);
+		}else if (strcmp(key, "EmulationSpeed") == 0){
+			cfg->emulation_speed_pct = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "FrameMerge") == 0){
 			cfg->frame_merge = appcfg_parse_bool(val, cfg->frame_merge);
 		}else if (strcmp(key, "AreaWeightedMode") == 0){
@@ -921,6 +926,7 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if (cfg->tv_sync_strength > 100U){ cfg->tv_sync_strength = 100U; }
 	if (cfg->tv_sync_recovery < 25U){ cfg->tv_sync_recovery = 25U; }
 	if (cfg->tv_sync_recovery > 800U){ cfg->tv_sync_recovery = 800U; }
+	if (cfg->emulation_speed_pct != 25U && cfg->emulation_speed_pct != 50U && cfg->emulation_speed_pct != 75U && cfg->emulation_speed_pct != 100U){ cfg->emulation_speed_pct = 100U; }
 	if (cfg->gui_gamepad_speed_pct < 10U){ cfg->gui_gamepad_speed_pct = 10U; }
 	if (cfg->gui_gamepad_speed_pct > 200U){ cfg->gui_gamepad_speed_pct = 200U; }
 	if (cfg->netplay_relay_port == 0U){ cfg->netplay_relay_port = 43810U; }

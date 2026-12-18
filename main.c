@@ -193,6 +193,7 @@ static auint main_t5_cc;
 
 /* Request for discarding frame limitation */
 static boole main_nolimit = FALSE;
+static auint main_speed_phase = 0U;
 static boole main_headless = FALSE;
 #ifdef TARGET_RGB30
 static volatile sig_atomic_t main_handheld_quit = 0;
@@ -1358,7 +1359,7 @@ static void main_cfg_apply_runtime(void)
 	cu_avr_set_tv_sync_recovery(main_cfg.tv_sync_recovery);
 	cu_avr_set_tv_sync_strength(main_cfg.tv_sync_strength);
 	frame_invalidate_merge();
-	main_nolimit = main_headless ? main_unthrottled : (!main_cfg.frame_rate_limiter);
+	main_nolimit = main_headless ? main_unthrottled : (!main_cfg.frame_rate_limiter && main_cfg.emulation_speed_pct == 100U);
 	main_audio_freqscale = (main_cfg.audio_freqscale && main_cfg.frame_rate_limiter);
 	audio_output_rate_set(main_cfg.audio_output_rate);
 	audio_latency_set(main_cfg.audio_latency);
@@ -3491,6 +3492,23 @@ void mainui_set_recent_roms_frozen(boole frozen)
 	main_cfg_save_immediate();
 }
 
+void mainui_reset_mcu(boole application_first)
+{
+ /* Keep self-programmed flash and the mounted external media intact. The
+ ** normal ROM Reset command intentionally reloads the original file. */
+ if (application_first){ cu_avr_autofuse(FALSE); }
+ main_avr_reset();
+ main_netplay_runtime_reset();
+ main_t5_cc = cu_avr_getcycle();
+ audio_reset();
+ textgui_reset();
+ main_ispause = TRUE;
+ main_isadvfr = FALSE;
+#ifdef ENABLE_DEBUGGER
+ mainui_debug_nav_clear();
+#endif
+}
+
 void mainui_reset_rom(void)
 {
 #ifdef ENABLE_DEBUGGER
@@ -4199,6 +4217,29 @@ void mainui_set_gui_virtual_keyboard(boole enable)
 	main_cfg.gui_virtual_keyboard = enable;
 	main_system_message(enable ? "VIRTUAL KEYBOARD ENABLED" : "VIRTUAL KEYBOARD DISABLED");
 	main_cfg_mark_dirty();
+}
+
+auint mainui_get_emulation_speed_pct(void){ return main_cfg.emulation_speed_pct; }
+
+auint mainui_get_effective_emulation_speed_pct(void)
+{
+ /* Netplay and deterministic movie replay retain their normal pacing. Fast
+  * loading and explicitly unthrottled headless runs bypass slow play too. */
+ if (main_np_session_active || main_rpl_active() || main_acceleration_active || (main_headless && main_unthrottled)) return 100U;
+#ifdef ENABLE_ICAP
+ if (capture_is_replaying()) return 100U;
+#endif
+ return main_cfg.emulation_speed_pct;
+}
+
+void mainui_set_emulation_speed_pct(auint percent)
+{
+ if (percent != 25U && percent != 50U && percent != 75U && percent != 100U) return;
+ if (main_cfg.emulation_speed_pct == percent) return;
+ main_cfg.emulation_speed_pct = percent;
+ main_speed_phase = 0U;
+ main_system_message("EMULATION SPEED %u%% (VIDEO EXPORT STAYS NORMAL)", (unsigned)percent);
+ main_cfg_apply_runtime_later();
 }
 
 void mainui_set_frame_rate_limiter(boole enable)
@@ -8807,6 +8848,17 @@ static void main_loop(void)
  }
 
  if (!main_ispause){
+  auint play_speed = mainui_get_effective_emulation_speed_pct();
+  /* The outer loop stays at 60 Hz for GUI/input handling. Only emulated
+   * frames are gated; skipped host ticks never enter input/video capture. */
+  main_speed_phase += play_speed;
+  if (!main_isadvfr && main_speed_phase < 100U){
+   audio_sendframe(NULL,262U);
+   guicore_update(FALSE);
+   main_cfg_apply_runtime_pending();
+   return;
+  }
+  main_speed_phase %= 100U;
 
   /* API inputs first: in a netplay match they are this player's pads. */
   api_server_frame_begin();
@@ -8882,7 +8934,7 @@ static void main_loop(void)
 #endif
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
-   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+   audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());
   }
   guicore_update(fdrop);
   main_cfg_apply_runtime_pending();
@@ -8919,7 +8971,7 @@ static void main_loop(void)
 #endif
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
-   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+   audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());
   }
   guicore_update(fdrop);
   main_cfg_apply_runtime_pending();
@@ -8936,6 +8988,7 @@ static void main_loop(void)
 
  }else{
 
+  main_speed_phase = 0U;
   audio_sendframe(NULL, 262U);
   guicore_update(FALSE);
 	 main_cfg_apply_runtime_pending();
@@ -9109,7 +9162,7 @@ int main (int argc, char** argv)
                       main_cli_api_port ? main_cli_api_port : main_cfg.api_server_port);
  web_server_configure(!main_headless && main_cfg.api_server, WEB_SERVER_DEFAULT_PORT, api_server_get_port());
  main_fmerge = (main_cfg.frame_merge && main_cfg_render_allows_frame_merge());
- main_nolimit = main_headless ? main_unthrottled : (!main_cfg.frame_rate_limiter);
+ main_nolimit = main_headless ? main_unthrottled : (!main_cfg.frame_rate_limiter && main_cfg.emulation_speed_pct == 100U);
  main_audio_freqscale = (main_cfg.audio_freqscale && main_cfg.frame_rate_limiter);
  audio_output_rate_set(main_cfg.audio_output_rate);
  audio_latency_set(main_cfg.audio_latency);

@@ -250,7 +250,7 @@ sint32 cu_esp_udp_send_resolve_async_start(uint32 sock, const char *host, uint16
 #endif
 
 /* ------------------------------------------------------------------------- */
-/* Escape guard time (real ESP uses ~1s before and after "+++")               */
+/* Post-escape guard time; pre-escape timing is profile-specific in cu_uart.c */
 /* ------------------------------------------------------------------------- */
 #define CU_ESP_ESCAPE_GUARD_CYCLES	(ESP_UZEBOX_CORE_FREQUENCY)	/* 1 second */
 
