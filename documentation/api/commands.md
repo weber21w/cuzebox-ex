@@ -626,6 +626,23 @@ Sets a controller override for a fixed number of frames.
 
 Clears a player override.
 
+### `PACKET_INPUT <PORT> <PACKET> [16|32]` / `PACKET_INPUT <PORT> OFF`
+
+Latches a raw controller packet into slot 0 of port 0 or 1, through the same
+packet override that input movies use. Unlike `SET_INPUT` it can send 32-bit
+packets, so a test can drive an SNES mouse as well as a pad. Bits are
+active-high, in shift order (bit 0 is shifted out first); the default width
+is 16 bits, and 16-bit packets must fit in 16 bits. The packet stays latched
+until `PACKET_INPUT <PORT> OFF`, and it overrides `SET_INPUT`, the keyboard
+and host controllers on that slot.
+
+```text
+PACKET_INPUT 0 0x0456          -> joypad1_status_lo = 0x0456
+PACKET_INPUT 0 0xBEEF8001 32   -> lo = 0x8001; the kernel's mouse read stores
+                                  the upper 16 bits bit-reversed (0xF77D)
+PACKET_INPUT 0 OFF
+```
+
 ### `QUEUE_INPUT <player> <mask> <frames> [mask frames]...`
 
 Queues a short scripted input sequence.
