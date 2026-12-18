@@ -60,6 +60,13 @@ boole frame_capture_cycle_pixels_ex(uint32** pixels,auint* width,auint* height,a
 /* Bounds in pulse-counter rows; a reset/no completed field has valid=FALSE. */
 void frame_capture_geometry(auint* first_row,auint* rows,boole* valid,boole* interlaced);
 void frame_capture_reset(void);
+/* Fixed 624 x 225 image of the latest completed field: the game picture only,
+ * with no HUD, messages, filters or JAMMA rotation, sampled with the display's
+ * cycle-to-pixel map. Rows without a completed field are palette color 0.
+ * The caller owns the returned native-pixel-format buffer. */
+#define FRAME_GAME_IMAGE_W 624U
+#define FRAME_GAME_IMAGE_H 225U
+boole frame_capture_game_image(uint32** pixels,auint* width,auint* height);
 
 
 /*

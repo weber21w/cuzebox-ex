@@ -52,6 +52,13 @@ Expected use:
 - verify the right ROM is loaded before starting a test
 - report title or CRC information
 
+`crc32` is the CRC of the ROM as loaded. `live_flash_crc32` and
+`live_boot_crc32` are computed from the emulated flash as it is now: the
+first is the 60K application area (`0x0000`-`0xEFFF`), the second the 4K boot
+section (`0xF000`-`0xFFFF`). They change when a bootloader or self-programming
+code (`SPM`) rewrites flash, so a test can confirm that a flashing tool wrote
+what it should, or that the boot section survived.
+
 ### `GET_STATE`
 
 Returns high-level emulator state.
@@ -251,6 +258,17 @@ address, instruction length, raw program words, and formatted debugger text.
 Returns raw bytes beginning at `SP + 1`. The default is 32 bytes and the
 maximum is 128.
 
+### `STACK_PROBE [STATUS]|ON|CLEAR|OFF`
+
+Records the lowest stack pointer reached, with the word PC of the instruction
+that produced it and the CPU cycle. `ON` or `CLEAR` restarts the record and
+enables sampling, `OFF` stops sampling and keeps the result, and `STATUS` (or
+no argument) reads it. Samples between a write to SPH and the following write
+to SPL are left out, because SP is half-updated there. Replies hold `enabled`,
+`minimum_sp`, `word_pc`, `cycle`, `instructions`, `sph_pairs` and
+`raw_minimum_sp` (the minimum including the left-out samples). Debugger builds
+only; costs nothing while off. See [api-stack.md](../api-stack.md).
+
 ### `CALLSTACK [COUNT]`
 
 Returns a best-effort call chain by scanning stack byte pairs and validating
@@ -297,7 +315,9 @@ response.
 
 ### `READ_MEM <REGION> <ADDR> [LEN]`
 
-Reads bytes from a memory region.
+Reads bytes from a memory region. The reply holds `addr`, `len`, `frame` (the
+emulated frame counter when the bytes were read, as in `GET_STATE`) and
+`values`.
 
 Known regions currently include:
 
@@ -404,10 +424,13 @@ address interval. Returns `mapped:0` when the address has no source row.
 Reads source text through the CUzeboxEX API. The web server does not bypass the
 API to read source files. `COUNT` defaults to 40 and is clamped to 128 lines.
 
-### `SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]`
+### `SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]`
 
 Resolves a source line to an executable AVR word address and sets or clears a
-breakpoint. The response includes the actual resolved line and address.
+breakpoint. `TOGGLE` sets it when that address has no breakpoint and clears
+it when it has one (the web debugger's click-to-toggle markers use this). The
+response includes the actual resolved line and address, and `set` tells which
+way a toggle went.
 
 ## DWARF variables and types
 
@@ -521,10 +544,25 @@ Sets a persistent execute breakpoint.
 
 Clears one persistent breakpoint, or all persistent breakpoints.
 
-### `BREAK LIST [START] [COUNT]`
+### `BREAK LIST [START] [COUNT] [SOURCE]`
 
 Returns persistent breakpoints at or after `START`. `COUNT` defaults to 64 and
 is clamped to 128.
+
+With `SOURCE` (or `SRC`) as the third argument, each entry becomes an object:
+`addr`, `mapped`, and for addresses inside a source row from the loaded ELF,
+`file` (index as in `SOURCE_LIST`), `line`, `column`, `row_addr` (first
+address of that row), `path`, and `source_breakpoint` (1 when the breakpoint
+is on the first address of the row, which is where `SOURCE_BREAK` puts it).
+Without it the reply lists bare addresses, as before; both replies carry
+`source` (0 or 1).
+
+```text
+BREAK LIST 0 10 SOURCE
+{"ok":1,"start":0,"limit":10,"source":1,"breakpoints":[{"addr":16,"mapped":0},
+ {"addr":24102,"mapped":1,"file":1,"line":337,"column":0,"row_addr":24102,
+  "source_breakpoint":1,"path":".../kernel/uzeboxVideoEngineCore.s"}]}
+```
 
 ### `BREAK NEXT [START]`
 
@@ -558,6 +596,21 @@ Arms watchpoint slot `<SLOT>` for reads, writes, or both. Slots are zero-based
 and currently range from 0 to 7. `END` is optional; when omitted, the
 watchpoint covers one byte.
 
+### `WATCH VALUE <SLOT> <VALUE|OFF>`
+
+Restricts an armed slot to accesses of one byte value (0-255): the slot then
+fires only when the byte read or written equals `VALUE`. `OFF` removes the
+filter. Arm the slot with `WATCH SET` or `WATCH GUARD` first; `WATCH CLEAR`
+also removes the filter. `WATCH LIST` reports it as `value` (`null` when
+unfiltered).
+
+```text
+WATCH SET 0 SRAM W 0x0123
+WATCH VALUE 0 0x40
+RESUME
+WATCH HIT CLEAR
+```
+
 ### `WATCH CLEAR <SLOT|ALL>`
 
 Clears one watchpoint slot, or all watchpoints.
@@ -590,6 +643,23 @@ Sets a controller override for a fixed number of frames.
 ### `CLEAR_INPUT <PLAYER>`
 
 Clears a player override.
+
+### `PACKET_INPUT <PORT> <PACKET> [16|32]` / `PACKET_INPUT <PORT> OFF`
+
+Latches a raw controller packet into slot 0 of port 0 or 1, through the same
+packet override that input movies use. Unlike `SET_INPUT` it can send 32-bit
+packets, so a test can drive an SNES mouse as well as a pad. Bits are
+active-high, in shift order (bit 0 is shifted out first); the default width
+is 16 bits, and 16-bit packets must fit in 16 bits. The packet stays latched
+until `PACKET_INPUT <PORT> OFF`, and it overrides `SET_INPUT`, the keyboard
+and host controllers on that slot.
+
+```text
+PACKET_INPUT 0 0x0456          -> joypad1_status_lo = 0x0456
+PACKET_INPUT 0 0xBEEF8001 32   -> lo = 0x8001; the kernel's mouse read stores
+                                  the upper 16 bits bit-reversed (0xF77D)
+PACKET_INPUT 0 OFF
+```
 
 ### `QUEUE_INPUT <player> <mask> <frames> [mask frames]...`
 
@@ -909,6 +979,32 @@ lose cycle detail; AREA/LINEAR blend RGB samples. A cleared cache is black with
 latest completed field, not necessarily the current partial debugger field.
 The complete field definitions, sampling formulas, interlace mapping and
 orientation rules are in [Screenshot interpretation](../screenshots.md#interpreting-screenshots-in-ai-agents).
+
+### `FRAMEBUFFER_CAPTURE`
+
+Captures a fixed 624 by 225 24-bit BMP of the game picture alone, in memory,
+for tests that compare frames. It is made from the same per-field capture
+banks as `SCREENSHOT_CAPTURE`, but always at the display's own 624-pixel
+cycle-to-pixel mapping, whatever `SCREENSHOT_SETTINGS` say: there is no HUD,
+on-screen message, display filter, blending or JAMMA rotation in it. Rows
+without a completed field (after a reset, or a program that outputs no video)
+are palette color 0. Like a screenshot it is the latest completed field
+(field 0 of an interlaced picture), and capturing runs no emulation.
+
+The reply holds `size`, `width` (624), `height` (225), `format` (`bmp24`),
+`kind` (`framebuffer`) and `frame`. `GET_STATE` reports the same size as
+`framebuffer_width`, `framebuffer_height` and `framebuffer_format`.
+
+The framebuffer shares the client's in-memory image buffer with
+`SCREENSHOT_CAPTURE`: capturing either replaces the other.
+
+### `FRAMEBUFFER_READ <OFFSET> [LEN]` / `FRAMEBUFFER_CLEAR`
+
+Read (at most 4096 bytes per request) and release the captured framebuffer;
+they behave as `SCREENSHOT_READ` and `SCREENSHOT_CLEAR`. The embedded web
+server and `tools/cuzebox_web_debugger.py` serve it as
+`/api/framebuffer.bmp` (inline, for a live `<img>`) and
+`/api/framebuffer-download[?name=file.bmp]` (as an attachment).
 
 ### `SCREENSHOT_READ <OFFSET> [LEN]`
 

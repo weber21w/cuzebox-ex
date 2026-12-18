@@ -175,6 +175,9 @@ typedef struct{
 } cu_avr_watchhit_t;
 
 cu_avr_watchpoint_t watchpoint_map[CU_AVR_WATCH_SLOTS];
+/* Optional per-slot value match: the slot fires only for this byte value. */
+static boole         watch_value_enabled[CU_AVR_WATCH_SLOTS];
+static uint8         watch_value[CU_AVR_WATCH_SLOTS];
 static boole         watchpoints_armed = FALSE;
 static boole         cu_debug_mem_active = FALSE;
 cu_avr_watchhit_t    watchpoint_hit;
@@ -1878,6 +1881,7 @@ static void cu_avr_debug_mem_event(auint region, auint flags, auint addr, auint 
   if (wp->enabled == 0U){ continue; }
   if (wp->region != (uint8)region){ continue; }
   if ((wp->flags & flags) == 0U){ continue; }
+  if (watch_value_enabled[i] && (watch_value[i] != (uint8)(value & 0xFFU))){ continue; }
   boole inside=(addr >= wp->start_addr && addr <= wp->end_addr);
   if ((wp->flags & CU_AVR_WATCH_OUTSIDE) ? inside : !inside){ continue; }
   watchpoint_hit.valid = TRUE;
@@ -2672,6 +2676,7 @@ void cu_avr_watchpoints_clear(void)
 {
 #ifdef ENABLE_DEBUGGER
  memset(&watchpoint_map[0], 0, sizeof(watchpoint_map));
+ memset(&watch_value_enabled[0], 0, sizeof(watch_value_enabled));
  cu_avr_watchpoints_refresh();
  memset(&watchpoint_hit, 0, sizeof(watchpoint_hit));
 #endif
@@ -2684,6 +2689,7 @@ void cu_avr_watchpoint_set(auint slot, boole enable, auint region, auint flags, 
  if (slot >= CU_AVR_WATCH_SLOTS){ return; }
  wp = &watchpoint_map[slot];
  wp->enabled = enable ? 1U : 0U;
+ if (!enable){ watch_value_enabled[slot] = FALSE; }
  wp->region = (uint8)(region & 0xFFU);
  wp->flags = (uint8)(flags & (CU_AVR_WATCH_READ | CU_AVR_WATCH_WRITE | CU_AVR_WATCH_OUTSIDE));
  wp->start_addr = (uint32)start_addr;
@@ -2696,6 +2702,29 @@ void cu_avr_watchpoint_set(auint slot, boole enable, auint region, auint flags, 
  cu_avr_watchpoints_refresh();
 #else
  (void)slot; (void)enable; (void)region; (void)flags; (void)start_addr; (void)end_addr;
+#endif
+}
+
+void cu_avr_watchpoint_value(auint slot, boole enable, auint value)
+{
+#ifdef ENABLE_DEBUGGER
+ if (slot >= CU_AVR_WATCH_SLOTS){ return; }
+ watch_value_enabled[slot] = enable;
+ watch_value[slot] = (uint8)(value & 0xFFU);
+#else
+ (void)slot; (void)enable; (void)value;
+#endif
+}
+
+boole cu_avr_watchpoint_get_value(auint slot, auint* out_value)
+{
+#ifdef ENABLE_DEBUGGER
+ if ((slot >= CU_AVR_WATCH_SLOTS) || !watch_value_enabled[slot]){ return FALSE; }
+ if (out_value != NULL){ *out_value = watch_value[slot]; }
+ return TRUE;
+#else
+ (void)slot; (void)out_value;
+ return FALSE;
 #endif
 }
 

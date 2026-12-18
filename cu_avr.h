@@ -210,6 +210,9 @@ uint32 cu_avr_memory_trace_first_seq(void);
 boole cu_avr_memory_trace_get(uint32 seq, cu_avr_memtrace_event_t* out);
 
 void  cu_avr_watchpoints_clear(void);
+/* Restrict a slot to accesses of one byte value (enable FALSE: any value). */
+void  cu_avr_watchpoint_value(auint slot, boole enable, auint value);
+boole cu_avr_watchpoint_get_value(auint slot, auint* out_value);
 void  cu_avr_watchpoint_set(auint slot, boole enable, auint region, auint flags, auint start_addr, auint end_addr);
 boole cu_avr_watchpoint_get(auint slot, boole* out_enable, auint* out_region, auint* out_flags, auint* out_start_addr, auint* out_end_addr);
 boole cu_avr_watchpoint_next(auint start_slot, auint* out_slot);

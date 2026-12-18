@@ -599,9 +599,9 @@ web-network:
 web-debugger-no-browser:
 	$(PYTHON) tools/cuzebox_web_debugger.py --page debugger --no-browser
 
-.PHONY: web-debugger-check debug-source-check debug-dwarf-check api-multiclient-check embedded-web-check sd-timing-check sd-timing-analysis-check sd-stress-check sd-trace-check audio-scope-check audio-debug-check audio-analysis-check debug-timing-check uart-logic-check
+.PHONY: web-debugger-check debugger-api-extras-check debug-source-check debug-dwarf-check api-multiclient-check embedded-web-check sd-timing-check sd-timing-analysis-check sd-stress-check sd-trace-check audio-scope-check audio-debug-check audio-analysis-check debug-timing-check uart-logic-check
 web-debugger-check:
-	$(PYTHON) -m py_compile tools/cuzebox_api.py tools/api_test_runner.py tools/cuzebox_web_debugger.py tools/test_web_debugger_bridge.py tools/test_debug_source.py tools/test_debug_dwarf.py tools/test_api_multiclient.py tools/test_uart_logic_capture.py tools/test_sd_trace.py tools/sd_stress_runner.py tools/test_sd_stress_runner.py tools/test_sd_timing_analysis.py
+	$(PYTHON) -m py_compile tools/cuzebox_api.py tools/api_test_runner.py tools/cuzebox_web_debugger.py tools/test_web_debugger_bridge.py tools/test_debugger_api_extras.py tools/test_debug_source.py tools/test_debug_dwarf.py tools/test_api_multiclient.py tools/test_uart_logic_capture.py tools/test_sd_trace.py tools/sd_stress_runner.py tools/test_sd_stress_runner.py tools/test_sd_timing_analysis.py
 	$(PYTHON) tools/test_web_debugger_bridge.py
 
 # Exercises the host-side ELF/DWARF2-4 line-table reader without SDL.
@@ -631,6 +631,12 @@ sd-trace-check:
 
 embedded-web-check: web_assets.h
 	$(PYTHON) tools/test_embedded_web_server.py
+
+# Drives WATCH VALUE, STACK_PROBE, PACKET_INPUT, BREAK LIST SOURCE, SOURCE_BREAK
+# TOGGLE, FRAMEBUFFER_* and the live flash CRCs on a headless emulator.
+# Add ROM=path/to/game.uze to also check a real game's framebuffer.
+debugger-api-extras-check: $(OUT)
+	$(PYTHON) tools/test_debugger_api_extras.py $(OUT) $(if $(ROM),--rom "$(ROM)")
 
 # Verifies that oscilloscope output capture swaps callbacks only when armed.
 audio-scope-check:

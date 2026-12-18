@@ -43,6 +43,7 @@ typedef int wsock_t;
 #define WEB_LISTEN_RETRY_MS 1000U
 #define WEB_DUMP_MEMORY 0U
 #define WEB_DUMP_SCREENSHOT 1U
+#define WEB_DUMP_FRAMEBUFFER 2U
 
 typedef struct {
 	boole active;
@@ -439,11 +440,31 @@ static void start_screenshot_download(web_client_t* c,char const* query)
 	c->dump_sock=s;c->dump_active=TRUE;c->dump_kind=WEB_DUMP_SCREENSHOT;c->keep_open=TRUE;c->dump_addr=0U;c->dump_remaining=size;c->dump_region[0]=0;
 }
 
+/* /api/framebuffer.bmp (inline, for a live <img>) and /api/framebuffer-download
+** (attachment): the 624 x 225 game picture from FRAMEBUFFER_CAPTURE. */
+static void start_framebuffer_stream(web_client_t* c,char const* query,boole attachment)
+{
+	char name_in[256],name[256],reply[WEB_API_REPLY_CAP],h[1024],disp[320]="";
+	auint size=0U,width=0U,height=0U;
+	wsock_t s;
+	if(!query_value(query,"name",name_in,sizeof(name_in)))snprintf(name_in,sizeof(name_in),"framebuffer.bmp");
+	sanitize_filename(name,sizeof(name),name_in,"framebuffer.bmp");
+	s=api_open_socket();
+	if(s==WSOCK_INVALID){static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
+	if(!api_socket_command(s,"FRAMEBUFFER_CAPTURE",reply,sizeof(reply))||strstr(reply,"\"ok\":1")==NULL||!json_uint(reply,"size",&size)||size==0U){WSOCK_CLOSE(s);static const unsigned char e[]="{\"ok\":0,\"error\":\"framebuffer capture failed\"}";http_reply(c,400,"application/json",e,sizeof(e)-1);return;}
+	json_uint(reply,"width",&width);json_uint(reply,"height",&height);
+	if(attachment)snprintf(disp,sizeof(disp),"Content-Disposition: attachment; filename=\"%s\"\r\n",name);
+	snprintf(h,sizeof(h),"HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %u\r\n%sCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-CUzeboxEX-Image-Size: %ux%u\r\nConnection: close\r\n\r\n",(unsigned)size,disp,(unsigned)width,(unsigned)height);
+	queue_raw(c,h,(auint)strlen(h));
+	c->dump_sock=s;c->dump_active=TRUE;c->dump_kind=WEB_DUMP_FRAMEBUFFER;c->keep_open=TRUE;c->dump_addr=0U;c->dump_remaining=size;c->dump_region[0]=0;
+}
+
 static void finish_dump(web_client_t* c)
 {
 	char reply[256];
 	if(c->dump_sock!=WSOCK_INVALID){
 		if(c->dump_kind==WEB_DUMP_SCREENSHOT)api_socket_command(c->dump_sock,"SCREENSHOT_CLEAR",reply,sizeof(reply));
+		else if(c->dump_kind==WEB_DUMP_FRAMEBUFFER)api_socket_command(c->dump_sock,"FRAMEBUFFER_CLEAR",reply,sizeof(reply));
 		WSOCK_CLOSE(c->dump_sock);c->dump_sock=WSOCK_INVALID;
 	}
 	c->dump_active=FALSE;c->keep_open=FALSE;c->dump_kind=WEB_DUMP_MEMORY;
@@ -453,10 +474,11 @@ static void pump_memory_dump(web_client_t* c)
 {
 	char cmd[128],reply[WEB_API_REPLY_CAP];unsigned char data[WEB_SCREENSHOT_CHUNK];auint ask,n,chunk;
 	if(!c->dump_active||c->tx_len!=0U)return;
-	chunk=(c->dump_kind==WEB_DUMP_SCREENSHOT)?WEB_SCREENSHOT_CHUNK:WEB_DUMP_CHUNK;
+	chunk=((c->dump_kind==WEB_DUMP_SCREENSHOT)||(c->dump_kind==WEB_DUMP_FRAMEBUFFER))?WEB_SCREENSHOT_CHUNK:WEB_DUMP_CHUNK;
 	ask=(c->dump_remaining>chunk)?chunk:c->dump_remaining;
 	if(ask==0U){finish_dump(c);return;}
 	if(c->dump_kind==WEB_DUMP_SCREENSHOT)snprintf(cmd,sizeof(cmd),"SCREENSHOT_READ %u %u",(unsigned)c->dump_addr,(unsigned)ask);
+	else if(c->dump_kind==WEB_DUMP_FRAMEBUFFER)snprintf(cmd,sizeof(cmd),"FRAMEBUFFER_READ %u %u",(unsigned)c->dump_addr,(unsigned)ask);
 	else snprintf(cmd,sizeof(cmd),"READ_MEM %s %u %u",c->dump_region,(unsigned)c->dump_addr,(unsigned)ask);
 	if(!api_socket_command(c->dump_sock,cmd,reply,sizeof(reply))||strstr(reply,"\"ok\":1")==NULL){finish_dump(c);return;}
 	n=parse_mem_values(reply,data,ask);if(n!=ask){finish_dump(c);return;}
@@ -476,6 +498,8 @@ static void handle(web_client_t*c)
 		if(strcmp(uri,"/api/messages")==0){char since[16],cmd[32];static char reply[WEB_API_REPLY_CAP];if(!query_value(query,"since",since,sizeof(since)))since[0]=0;snprintf(cmd,sizeof(cmd),"MESSAGES %lu",strtoul(since,NULL,10));if(api_command(cmd,reply,sizeof(reply)))http_reply(c,200,"application/json; charset=utf-8",(unsigned char*)reply,(auint)strlen(reply));else{static const unsigned char e[]="{\"ok\":0,\"error\":\"CUzeboxEX API unavailable\"}";http_reply(c,200,"application/json; charset=utf-8",e,sizeof(e)-1);}return;}
 		if(strcmp(uri,"/api/memory-dump")==0){start_memory_dump(c,query);return;}
 		if(strcmp(uri,"/api/screenshot-download")==0){start_screenshot_download(c,query);return;}
+		if(strcmp(uri,"/api/framebuffer.bmp")==0){start_framebuffer_stream(c,query,FALSE);return;}
+		if(strcmp(uri,"/api/framebuffer-download")==0){start_framebuffer_stream(c,query,TRUE);return;}
 		a=asset(uri);if(a){http_reply(c,200,a->mime,a->data,a->len);return;}
 		{static const unsigned char nf[]="not found";http_reply(c,404,"text/plain",nf,sizeof(nf)-1);return;}
 	}

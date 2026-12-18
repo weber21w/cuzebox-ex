@@ -205,6 +205,27 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.bridge.command("SCREENSHOT_CLEAR")
 
+    def _framebuffer_stream(self, parsed: urllib.parse.ParseResult, attachment: bool) -> None:
+        """Serve FRAMEBUFFER_CAPTURE (624x225 game picture, no HUD) as a BMP."""
+        qs = urllib.parse.parse_qs(parsed.query); name = self._safe_name(qs.get("name", ["framebuffer.bmp"])[0], "framebuffer.bmp")
+        info = self.bridge.command("FRAMEBUFFER_CAPTURE")
+        if not info.get("ok") or int(info.get("size", 0)) <= 0:
+            self._json({"ok": 0, "error": "framebuffer capture failed"}, HTTPStatus.BAD_REQUEST); return
+        size = int(info["size"]); width = int(info.get("width", 0)); height = int(info.get("height", 0))
+        self.send_response(HTTPStatus.OK); self.send_header("Content-Type", "image/bmp"); self.send_header("Content-Length", str(size))
+        if attachment:
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-CUzeboxEX-Image-Size", f"{width}x{height}"); self.end_headers()
+        try:
+            off = 0
+            while off < size:
+                n = min(4096, size - off); r = self.bridge.command(f"FRAMEBUFFER_READ {off} {n}")
+                vals = r.get("values") if r.get("ok") else None
+                if not isinstance(vals, list) or len(vals) != n: return
+                self.wfile.write(bytes(int(v) & 0xFF for v in vals)); off += n
+        finally:
+            self.bridge.command("FRAMEBUFFER_CLEAR")
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
@@ -236,6 +257,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/screenshot-download":
             self._screenshot_download(parsed)
+            return
+        if parsed.path == "/api/framebuffer.bmp":
+            self._framebuffer_stream(parsed, attachment=False)
+            return
+        if parsed.path == "/api/framebuffer-download":
+            self._framebuffer_stream(parsed, attachment=True)
             return
         if parsed.path.startswith("/static/"):
             rel = parsed.path[len("/static/") :]

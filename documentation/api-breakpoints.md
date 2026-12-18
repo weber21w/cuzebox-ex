@@ -13,7 +13,7 @@ profiler API.
 ```text
 BREAK SET <ADDR>
 BREAK CLEAR <ADDR|ALL>
-BREAK LIST [START] [COUNT]
+BREAK LIST [START] [COUNT] [SOURCE]
 BREAK NEXT [START]
 BREAK TEMP SET <ADDR>
 BREAK TEMP CLEAR
@@ -27,6 +27,24 @@ are masked to the AVR program word-address range.
 
 `BREAK LIST` returns persistent breakpoints at or after `START`. `COUNT`
 defaults to 64 and is clamped to 128 so the API response remains bounded.
+
+With `SOURCE` (or `SRC`) as the third argument, each entry becomes an object:
+`addr`, `mapped`, and for addresses inside a source row from the loaded ELF,
+`file` (index as in `SOURCE_LIST`), `line`, `column`, `row_addr` (first
+address of that row), `path`, and `source_breakpoint` (1 when the breakpoint
+is on the first address of the row, which is where `SOURCE_BREAK` puts it).
+Without it the reply lists bare addresses, as before; both replies carry
+`source` (0 or 1).
+
+```text
+BREAK LIST 0 10 SOURCE
+{"ok":1,"start":0,"limit":10,"source":1,"breakpoints":[{"addr":16,"mapped":0},
+ {"addr":24102,"mapped":1,"file":1,"line":337,"column":0,"row_addr":24102,
+  "source_breakpoint":1,"path":".../kernel/uzeboxVideoEngineCore.s"}]}
+```
+
+`SOURCE_BREAK <FILE_INDEX> <LINE> TOGGLE` flips the breakpoint on the first
+address of a source line; see the [command reference](api/commands.md).
 
 `BREAK NEXT` is a compact query for UI clients that want to jump to the next
 armed breakpoint.
