@@ -61,9 +61,13 @@ static void web_at_byte(uint8 value){
            !strcmp(web_at_line,"AT+UART_CUR=57600,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=115200,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=223460,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=223722,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=298295,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=9600,8,1,0,0") ||
            (web_radio && (!strcmp(web_at_line,"AT+F=3FFE") ||
                           !strcmp(web_at_line,"AT+UART_CUR=447443,8,1,0,0")))))web_at_reply("\r\nOK\r\n");
+        else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSTAMAC?"))
+            web_at_reply("\r\n+CIPSTAMAC:\"02:55:4e:4f:53:01\"\r\nOK\r\n");
         else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSEND")){
             web_at_reply("\r\nOK\r\n>");web_passthrough=1;
         }
@@ -185,4 +189,9 @@ EMSCRIPTEN_KEEPALIVE unsigned web_uart_diagnostic(void){
 }
 EMSCRIPTEN_KEEPALIVE unsigned web_read_sram(unsigned address){
     return cu_avr_get_state()->sram[address&4095];
+}
+#include "cu_spir.h"
+EMSCRIPTEN_KEEPALIVE unsigned web_read_spiram(unsigned address){
+    cu_state_spir_t *state=cu_spir_get_state();
+    return address<state->size?state->ram[address]:255;
 }
