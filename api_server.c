@@ -20,6 +20,7 @@
 #include "update_check.h"
 #include "cu_ctr.h"
 #include "cu_avr.h"
+#include "cu_ufile.h"
 #include "audio.h"
 #include "cu_uart.h"
 #ifdef ENABLE_DEBUGGER
@@ -71,6 +72,9 @@ typedef int api_socket_t;
 #define API_INPUT_QUEUE_CAP 64U
 #define API_MAX_READ_LEN 256U
 #define API_SCREENSHOT_READ_MAX 4096U
+/* ATmega644 flash: 60K application area followed by the 4K boot section. */
+#define API_BOOT_SECTION_START 61440U
+#define API_BOOT_SECTION_SIZE  4096U
 #define API_VIDEO_LINE_CYCLES 1820U
 #define API_VIDEO_HSYNC_CYCLES 136U
 #define API_VIDEO_ACTIVE_BEGIN 299U
@@ -1086,11 +1090,18 @@ static void api_handle_get_rom_info(void)
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"author\":\"");
 	api_json_escape_append(buf, sizeof(buf), &pos, author);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
-		"\",\"year\":%u,\"is_uze\":%u,\"crc32\":%u,\"frame\":%u}",
+		"\",\"year\":%u,\"is_uze\":%u,\"crc32\":%u,\"frame\":%u",
 		(unsigned)mainui_get_current_rom_year(),
 		(unsigned)(mainui_get_current_rom_is_uze() ? 1U : 0U),
 		(unsigned)mainui_get_current_rom_crc32(),
 		(unsigned)mainui_get_frame_counter());
+	/* CRCs of the flash as it is now (self-programming, SPM and bootloaders
+	** may have rewritten it since load): application area, then the 4K boot
+	** section at the top of the ATmega644 flash. */
+	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
+		",\"live_flash_crc32\":%u,\"live_boot_crc32\":%u}",
+		(unsigned)cu_ufile_crc32(cu_avr_get_state()->crom, API_BOOT_SECTION_START),
+		(unsigned)cu_ufile_crc32(cu_avr_get_state()->crom + API_BOOT_SECTION_START, API_BOOT_SECTION_SIZE));
 	api_queue_json(buf);
 }
 
@@ -1447,16 +1458,22 @@ static void api_handle_watch_list(void)
 		auint flags = 0U;
 		auint start_addr = 0U;
 		auint end_addr = 0U;
+		auint value = 0U;
 		(void)cu_avr_watchpoint_get(slot, &enable, &region, &flags, &start_addr, &end_addr);
 		if (!enable){ continue; }
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
-			"%s{\"slot\":%u,\"region\":\"%s\",\"mode\":\"%s\",\"start\":%u,\"end\":%u,\"guard\":%u}",
+			"%s{\"slot\":%u,\"region\":\"%s\",\"mode\":\"%s\",\"start\":%u,\"end\":%u,\"guard\":%u",
 			(emitted == 0U) ? "" : ",",
 			(unsigned)slot,
 			api_watch_region_name(region),
 			api_watch_flags_name(flags),
 			(unsigned)start_addr,
 			(unsigned)end_addr, (unsigned)!!(flags & CU_AVR_WATCH_OUTSIDE));
+		if (cu_avr_watchpoint_get_value(slot, &value)){
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, ",\"value\":%u}", (unsigned)value);
+		}else{
+			pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, ",\"value\":null}");
+		}
 		emitted++;
 		if ((sizeof(buf) - pos) < 160U){ break; }
 	}
@@ -1467,7 +1484,35 @@ static void api_handle_watch_list(void)
 static void api_handle_watch(char* rest)
 {
 	char* tok = api_next_token(&rest);
-	if (tok == NULL){ api_reply_error("WATCH needs SET, CLEAR, LIST, or HIT"); return; }
+	if (tok == NULL){ api_reply_error("WATCH needs SET, GUARD, VALUE, CLEAR, LIST, or HIT"); return; }
+	if (api_stricmp(tok, "VALUE") == 0){
+		/* WATCH VALUE <slot> <value>|OFF: the slot then fires only when the
+		** byte read or written equals value. Set the slot first; clearing or
+		** re-arming it with WATCH CLEAR drops the value filter. */
+		char* stok = api_next_token(&rest);
+		char* vtok = api_next_token(&rest);
+		char* end = NULL;
+		auint slot;
+		unsigned long value = 0UL;
+		boole enable;
+		char buf[128];
+		if ((stok == NULL) || (vtok == NULL)){ api_reply_error("WATCH VALUE needs slot and value or OFF"); return; }
+		slot = (auint)strtoul(stok, NULL, 0);
+		if (slot >= CU_AVR_WATCH_SLOTS){ api_reply_error("Watch slot out of range"); return; }
+		enable = (api_stricmp(vtok, "OFF") != 0);
+		if (enable){
+			value = strtoul(vtok, &end, 0);
+			if ((end == vtok) || (*end != 0) || (value > 255UL)){ api_reply_error("WATCH VALUE must be 0-255 or OFF"); return; }
+		}
+		cu_avr_watchpoint_value(slot, enable, (auint)value);
+		if (enable){
+			snprintf(buf, sizeof(buf), "\"watch_value\":1,\"slot\":%u,\"value\":%u", (unsigned)slot, (unsigned)value);
+		}else{
+			snprintf(buf, sizeof(buf), "\"watch_value\":0,\"slot\":%u,\"value\":null", (unsigned)slot);
+		}
+		api_reply_ok_simple(buf);
+		return;
+	}
 	if ((strcmp(tok, "LIST") == 0) || (strcmp(tok, "list") == 0)){
 		api_handle_watch_list();
 		return;
@@ -1534,7 +1579,7 @@ static void api_handle_watch(char* rest)
 		api_reply_ok_simple(buf);
 		return;
 	}
-	api_reply_error("WATCH command must be SET, CLEAR, LIST, or HIT");
+	api_reply_error("WATCH command must be SET, GUARD, VALUE, CLEAR, LIST, or HIT");
 }
 
 static void api_handle_memory_trace(char* rest)
@@ -1614,9 +1659,10 @@ static void api_handle_read_mem(char* rest)
 	if (addr >= size){ api_reply_error("Address out of range"); return; }
 	if ((addr + len) > size){ len = size - addr; }
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
-		"{\"ok\":1,\"addr\":%u,\"len\":%u,\"values\":[",
+		"{\"ok\":1,\"addr\":%u,\"len\":%u,\"frame\":%u,\"values\":[",
 		(unsigned)addr,
-		(unsigned)len);
+		(unsigned)len,
+		(unsigned)mainui_get_frame_counter());
 	for (i = 0U; i < len; ++i){
 		auint v = api_region_read(region, addr + i);
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)(v & 0xFFU));
@@ -5186,7 +5232,7 @@ static void api_handle_messages(char* rest)
 
 static void api_handle_help(void)
 {
-	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",\"RESET\",\"QUIT\"]}");
+	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",\"RESET\",\"QUIT\"]}");
 }
 
 static void api_process_command(char* line)

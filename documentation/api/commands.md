@@ -52,6 +52,13 @@ Expected use:
 - verify the right ROM is loaded before starting a test
 - report title or CRC information
 
+`crc32` is the CRC of the ROM as loaded. `live_flash_crc32` and
+`live_boot_crc32` are computed from the emulated flash as it is now: the
+first is the 60K application area (`0x0000`-`0xEFFF`), the second the 4K boot
+section (`0xF000`-`0xFFFF`). They change when a bootloader or self-programming
+code (`SPM`) rewrites flash, so a test can confirm that a flashing tool wrote
+what it should, or that the boot section survived.
+
 ### `GET_STATE`
 
 Returns high-level emulator state.
@@ -297,7 +304,9 @@ response.
 
 ### `READ_MEM <REGION> <ADDR> [LEN]`
 
-Reads bytes from a memory region.
+Reads bytes from a memory region. The reply holds `addr`, `len`, `frame` (the
+emulated frame counter when the bytes were read, as in `GET_STATE`) and
+`values`.
 
 Known regions currently include:
 
@@ -557,6 +566,21 @@ are the regions the core can observe directly at access time.
 Arms watchpoint slot `<SLOT>` for reads, writes, or both. Slots are zero-based
 and currently range from 0 to 7. `END` is optional; when omitted, the
 watchpoint covers one byte.
+
+### `WATCH VALUE <SLOT> <VALUE|OFF>`
+
+Restricts an armed slot to accesses of one byte value (0-255): the slot then
+fires only when the byte read or written equals `VALUE`. `OFF` removes the
+filter. Arm the slot with `WATCH SET` or `WATCH GUARD` first; `WATCH CLEAR`
+also removes the filter. `WATCH LIST` reports it as `value` (`null` when
+unfiltered).
+
+```text
+WATCH SET 0 SRAM W 0x0123
+WATCH VALUE 0 0x40
+RESUME
+WATCH HIT CLEAR
+```
 
 ### `WATCH CLEAR <SLOT|ALL>`
 
