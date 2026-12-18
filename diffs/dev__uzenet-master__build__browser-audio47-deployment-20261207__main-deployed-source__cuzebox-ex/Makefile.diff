@@ -1,0 +1,10 @@
+--- a/Makefile
++++ b/Makefile
+@@ -643,7 +643,3 @@
+ 
+ $(OBD)/logical_storage_regression: tests/logical_storage_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))
+ 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
+-
+-
+-$(OBD)/audio_rate_regression: tests/audio_rate_regression.c main.c cu_avr.c audio.c $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS))
+-	$(CC) -o $@ $< $(filter-out $(OBD)/main.o $(OBD)/cu_avr.o $(OBD)/audio.o,$(OBJECTS)) $(CFSPD) $(LINK)

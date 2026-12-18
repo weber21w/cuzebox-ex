@@ -1,0 +1,34 @@
+CUzeBox HSYNC-polled UART / passive TCP endpoint validation
+===========================================================
+
+Architecture checks
+-------------------
+PASS  cu_uart.c unchanged from ESP-preserving source
+PASS  cu_avr.c unchanged from ESP-preserving source
+PASS  no TCP service from endpoint write/read/RX-ready paths
+PASS  no TCP service from state/error/diagnostic getters
+PASS  TCP host service only through cu_esp_endpoint_host_tick()
+PASS  endpoint tick excludes ESP8266 module route
+PASS  no replacement RX/UDRE interrupt implementation
+PASS  TXC0 interrupt remains gated by TXCIE0
+
+Host service
+------------
+PASS  TCP endpoint serviced at frame entry
+PASS  TCP endpoint serviced every 32 completed scanlines
+PASS  endpoint queue operations remain nonblocking and passive
+
+Regression tests
+----------------
+PASS  TCP client/server echo
+PASS  asynchronous client completion
+PASS  server accept and disconnect behavior
+PASS  TCP diagnostics and service-gap logging
+PASS  9600-baud 8N1 timing: 2976 cycles/bit, 29760 cycles/frame
+PASS  source architecture audit
+PASS  frame.c translation-unit compile
+
+Command:
+  tests/serial_link/run.sh
+
+A complete Windows SDL/MinGW executable was not produced in this environment.

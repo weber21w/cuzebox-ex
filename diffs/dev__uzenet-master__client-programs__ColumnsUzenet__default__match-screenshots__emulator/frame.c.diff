@@ -1,0 +1,16 @@
+--- a/frame.c
++++ b/frame.c
+@@ -428,7 +428,7 @@
+ ** of samples within the audio buffer (normally 262).
+ */
+ auint frame_run(boole drop, boole merge)
+-{
++{ drop=FALSE; merge=FALSE;
+  /* Keep host endpoint queues moving independently of AVR UART polling. */
+  cu_esp_endpoint_host_tick();
+  auint           ret;
+@@ -754,3 +754,4 @@
+ {
+  return &(frame_audio[0]);
+ }
++

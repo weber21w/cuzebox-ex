@@ -1,0 +1,11 @@
+--- a/cu_ctr.c
++++ b/cu_ctr.c
+@@ -226,7 +226,7 @@
+ 	}else if (!cu_ctr_build_slot_vdev_state(player, slot, &out, &out_bits)){
+ 		out = ~(uint64_t)0;
+ 		out &= ~((uint64_t)0xFFFFFFFFULL);
+-		out |= (uint64_t)(cu_ctr_mfilt(cu_ctr_buttons[player][slot]) & 0xFFFFFFFFU);
++		out |= (uint64_t)(cu_ctr_buttons[player][slot] & 0xFFFFFFFFU);
+ 		out_bits = 16U;
+ 		if ((slot == 0U) && cu_gun_get_enabled(player)){
+ 			/* Gun data is active-high; controller shift state is low-active. */

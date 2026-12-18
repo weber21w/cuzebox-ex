@@ -1,0 +1,57 @@
+--- a/main.c
++++ b/main.c
+@@ -7061,6 +7061,7 @@
+  auint favg;
+  auint ccur;
+  auint cdif;
++ auint rows;
+  auint fdtmp = main_fdrop;
+  auint afreq;
+  boole fdrop = FALSE;
+@@ -7334,7 +7335,7 @@
+   api_server_frame_begin();
+   if (!main_netplay_cheats_blocked()){ cheats_apply(); }
+ #ifdef ENABLE_VCAP
+-  (void)frame_run(fdrop && (!main_isvcap), main_fmerge && !mainui_get_input_capture_active());
++  rows = frame_run(fdrop && (!main_isvcap), main_fmerge && !mainui_get_input_capture_active());
+   DIAG_CALL(diagnostics_service());
+ #ifdef ENABLE_ICAP
+   if (main_input_capture_active && !capture_frame_end()){
+@@ -7352,14 +7353,11 @@
+    mainui_debug_report_break(main_dbg_break_addr);
+   }
+ #endif
+-  if (!main_acceleration_active){
+-   audio_source_multiplier_set(cu_avr_audio_multiplier());
+-   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+-  }
++  if (!main_acceleration_active){ audio_sendframe(frame_getaudio(), rows); }
+   guicore_update(fdrop);
+   main_cfg_apply_runtime_pending();
+   if (main_isvcap){
+-   avconv_push(frame_getaudio(), frame_getaudio_count());
++   avconv_push(frame_getaudio(), rows);
+   }
+   if (main_np_session_active){
+    main_netplay_restore_physical_inputs();
+@@ -7368,7 +7366,7 @@
+   main_frame_counter++;
+   api_server_frame_end();
+ #else
+-  (void)frame_run(fdrop, main_fmerge && !mainui_get_input_capture_active());
++  rows = frame_run(fdrop, main_fmerge && !mainui_get_input_capture_active());
+   DIAG_CALL(diagnostics_service());
+ #ifdef ENABLE_ICAP
+   if (main_input_capture_active && !capture_frame_end()){
+@@ -7386,10 +7384,7 @@
+    mainui_debug_report_break(main_dbg_break_addr);
+   }
+ #endif
+-  if (!main_acceleration_active){
+-   audio_source_multiplier_set(cu_avr_audio_multiplier());
+-   audio_sendframe(frame_getaudio(), frame_getaudio_count());
+-  }
++  if (!main_acceleration_active){ audio_sendframe(frame_getaudio(), rows); }
+   guicore_update(fdrop);
+   main_cfg_apply_runtime_pending();
+   if (main_np_session_active){

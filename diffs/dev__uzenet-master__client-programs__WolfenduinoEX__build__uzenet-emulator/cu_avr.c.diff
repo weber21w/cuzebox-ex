@@ -1,0 +1,32 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -47,6 +47,7 @@
+ extern auint cu_esp_uzebox_write_ready(auint cycle);
+ extern void cu_esp_uzebox_modify(auint port, auint val, auint cycle);
+ extern void cu_esp_reset_pin(uint8 state, auint cycle);
++extern uint8 cu_uart_pa7(uint8 ddr,uint8 port,uint8 pins,auint cycle);
+ #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
+ extern void cu_uart_debug_logic_capture_set(boole tx_enable, boole rx_enable);
+ #endif
+@@ -827,7 +828,9 @@
+    t2 = cu_hap_process(pio, cio);
+    t0 = cu_ctr_process(pio, cio);
+    t1 = cu_kbd_process(pio, cio);
+-   cpu_state.iors[CU_IO_PINA] = t2|t1|t0;
++   cpu_state.iors[CU_IO_PINA] = cu_uart_pa7(
++       port==CU_IO_DDRA?cval:cpu_state.iors[CU_IO_DDRA],
++       port==CU_IO_PORTA?cval:cpu_state.iors[CU_IO_PORTA],t2|t1|t0,cpu_state.cycle);
+ 
+    cu_spi_cs_set(CU_SPI_CS_RAM, (cio & 0x10U) == 0U, cpu_state.cycle);
+    break;
+@@ -1254,6 +1257,10 @@
+    ret = cpu_state.latch;
+    break;
+ 
++  case CU_IO_PINA:
++   ret=cu_uart_pa7(cpu_state.iors[CU_IO_DDRA],cpu_state.iors[CU_IO_PORTA],cpu_state.iors[CU_IO_PINA],cpu_state.cycle);
++   break;
++
+   case CU_IO_UDR0: /* read a UART byte */
+    ret = cu_esp_uzebox_read(cpu_state.cycle); /* module will do the appropriate thing based on settings and state... */
+    break;

@@ -1,0 +1,10 @@
+--- a/capture.c
++++ b/capture.c
+@@ -508,6 +508,7 @@
+   next_chunk();
+  }else write_chunk("FRAM",b,frame_size);
+  if(capture_failed){capture_finalize();return FALSE;}
++ extern void worldaudit_emit(unsigned); worldaudit_emit(1);
+  if(movie_seeking && capture_frames>=movie_seek_target){movie_seeking=FALSE;capture_status="Replay seek complete.";mainui_debug_set_paused(TRUE);}
+  return TRUE;
+ }

@@ -1,0 +1,26 @@
+--- a/readme.md
++++ b/readme.md
+@@ -459,6 +459,23 @@
+ 
+ These maintenance commands need Python and the corresponding source assets.
+ 
++**Slow-motion gameplay:** in **Config > Video > Emulation Speed**, select
++25%, 50%, 75% or 100%. The preference is saved as `EmulationSpeed`. Slow play
++paces guest frames while keeping the GUI/input loop responsive, and remains
++paced even if the normal frame-rate limiter is switched off. Live sound is
++muted during slow play; the recorder still receives the original guest audio.
++F10 advances exactly one guest frame at every speed. Netplay, input-movie replay,
++fast loading and explicitly unthrottled headless runs use normal effective speed
++without changing your saved preference.
++
++For an easier demo, set 50%, start **Tools > Input Files > RECORD INPUT**, play,
++then stop. Replay that `.cic` with **RECORD VIDEO** checked to export a normal-speed
++MP4 with normal-pitch audio. Direct **DUMP VIDEO** recording while playing slowly
++also exports only guest frames at their normal rate: two minutes at 50% produce
++about one minute of footage. Pauses and idle slow-motion host ticks add no video
++frames. Web Controls expose the same setting; the API uses
++`EMU_SET emulation_speed 25|50|75|100`, with saved/effective values in `EMU_STATUS`.
++
+ With `FLAG_VCAP=1`, use F5 or **DUMP VIDEO** to record. Temporary lossless
+ output is encoded to a 720p H.264/AAC MP4 with `ffmpeg`. **RESET FIRST**
+ starts recording from the first frame after a ROM reset. Failed encoding

@@ -1,0 +1,33 @@
+--- a/browser_firmware/include/un_endpoint.h
++++ b/browser_firmware/include/un_endpoint.h
+@@ -13,7 +13,7 @@
+        UE_BARRIER, UE_END, UE_LOBBY, UE_SNAPSHOT, UE_JOIN, UE_SETTLE,
+        UE_NAME_FORMAT, UE_NAME_MAP, UE_DISPLAY_NAME, UE_COMPACT_STATUS,
+        UE_INPUT_SEND, UE_INPUT_READ, UE_LIVE, UE_LAST_FAILURE, UE_BURST, UE_BURST_ACK,
+-       UE_SNAPSHOT_STREAM, UE_PERFORMANCE, UE_INPUT_STREAM, UE_CAPTURE_TIME };
++       UE_SNAPSHOT_STREAM, UE_PERFORMANCE, UE_INPUT_STREAM, UE_CAPTURE_TIME, UE_SCORES };
+ enum { UE_BURST_REPLAY=1, UE_BURST_INPUT, UE_BURST_LIVE, UE_BURST_SNAPSHOT };
+ #define UE_JOINING 8
+ #define UE_OK 0x80
+@@ -36,9 +36,10 @@
+     uint8_t request[24],reply[24],request_n,reply_n,tag,valid;
+     uint8_t configured,running,granted,sampled,defer,awaiting;
+     uint8_t input_stream,burst_count,cancelling;
++    uint8_t join_gate; /* 0 automatic, 1 closed, 2 application-open */
+     uint8_t snapshot_stream,snapshot_error;
+     uint16_t snapshot_epoch;
+-    uint16_t recovery_reported;
++    uint16_t recovery_reported,join_epoch;
+     uint32_t snapshot_at;
+     uint32_t snapshot_roster_at,snapshot_roster;
+     uint8_t input_duplex,input_error,input_dirty;
+@@ -55,6 +56,9 @@
+     uint8_t name_mode,name_fallback,name_map[95];
+     uint8_t name_read[US_NAME_MAX],name_seat,name_length,name_valid;
+ } UnEndpoint;
++/* Optional asynchronous score backend. Returns up to 22 payload bytes, or
++ * zero when unsupported. Never blocks or writes UART directly. */
++uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]);
+ void ue_reset(UnEndpoint *e);
+ /* Out-of-band cancel: 0 busy, 1 idle/ready for a new tag-1 request, 2 failed. */
+ uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now);

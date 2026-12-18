@@ -1,0 +1,56 @@
+--- a/third_party/uzenet/snapshot.json
++++ b/third_party/uzenet/snapshot.json
+@@ -1,9 +1,9 @@
+ {
+   "source": "uzenet custom-firmware UART v4",
+-  "snapshot_date": "2026-11-22",
++  "snapshot_date": "2026-12-14",
+   "files": {
+     "include/un_relay.h": "035ebabf37921ce738b6bcd3257034589938232128d78258410dfef513572843",
+-    "include/un_snapshot.h": "194c8b70abb1cf0146eabc330ab285e82ff49cef840f61b52d01fcc8ff508735",
++    "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
+     "include/un_scores.h": "8059e4041e2fe6803c4345044e46589de3bd45d48a00438fcdf2c749640f814d",
+     "include/un_recovery.h": "068c02da7b9194abdcedd7ace03223752f17d2de1bf3d499cb44c0fed392f4f5",
+     "include/un_game.h": "cfafce675b9f3b84d98f17b56cbd239d6d4b0501b35a20483829f0d72bef233d",
+@@ -23,17 +23,35 @@
+     "src/un_services.c": "ae9375fb4a009e5f6f63d42c9ccb37b351fb0efa58a357d739403f3bc996a983",
+     "src/un_session.c": "adf38587e5235b722c46a11d0d4d4e3267b3bb1d94021524aa3b6508a99c4de9",
+     "src/un_scores.c": "6ab26292053101ba4332f8a9ea8958b37a91f716641ddc849d2e4597106258a0",
+-    "src/un_oob.c": "407652096546e6a2f1860aa64f039ef90e8f38168031be53f9319df34b47cbf4",
+-    "src/un_direct.c": "d1e80b45d9fced3802becc8c5c3e5583ac706c936f945da5a929d1e7b8f8289f",
+-    "src/un_endpoint.c": "c4debbf43428fb276af1b61874b9d1b85d059bb11e80263e3b681920fc66eb01",
++    "src/un_oob.c": "7eb437ffabc10d5813a45340da955da767e2e022833d6ee0ae76a150c64f2058",
++    "src/un_direct.c": "9fcf4fcefb21a6ba370c392c6376919e75e4ee56a0b42843020ece07568b68c6",
++    "src/un_endpoint.c": "048f235dd0570e9d7d174c651cc9001a7b0c6d75d33cb12608ff25137a8b26ed",
+     "src/un_wire.c": "f0d49c00e9167a00d17d3644b6505d5f0faaff23f9e1b724379446051ba47840",
+-    "src/un_relay.c": "a22d9997d5ca4891fb86be9f800b83ee708cb2cde5ad656cc3ef6cb4be455c51",
++    "src/un_relay.c": "9f9085862c96bd8c6aa42d93752824d762bb6c1c5a447332c63eced2c2234b78",
+     "src/un_pace.c": "b7e7bc43af425461690cea13e9d5a5c9c873b9f9d85bec1473b20feff1c002e1",
+-    "src/un_client.c": "cbf0811461e60011b473c4a9338cd1f8faa1f80cf1456ff0748e4222854662b0",
++    "src/un_client.c": "46d6c820fb920654d60824cc01c6415a0cdad7cd1eb2e59cf8346d5cc7de28c0",
+     "src/un_game.c": "029665d799a2f93ab52e0270ebeeb256bcdae5613cf7198fe09bf8128227c2ba",
+     "src/un_boot_stream.c": "32810a42caddd189a0f020b2eeccba78e3d29346d85013dd02f219bb8b3bd7e1",
+     "src/un_round.c": "66418994575cee6df471c6de906532868801d034949d5e525a169c3e27e6f85e",
+-    "src/un_boot_pace.c": "beeea2ff9f64f78a8085f7991a265c81ccb587f065179c805f6f3fb9e03d465e"
++    "src/un_boot_pace.c": "beeea2ff9f64f78a8085f7991a265c81ccb587f065179c805f6f3fb9e03d465e",
++    "src/un_uart_path.c": "4c9e567a6a52d893624b70e4964d11dea6085e482407dea30a23a1b010675a0f",
++    "src/un_rx_filter.c": "0c9c7691771653da944036ea43b1bcf39cbb1be7072db0cb63d447b68b859420",
++    "src/un_rx_filter_at.c": "8d16a774f7fe876c8db90a226c22786db91165bbec5172b54ec9dc6a12334347",
++    "src/un_rx_path.c": "9d403521a1f200e11d09c252c460d408c627ae016dbc861e88f98763a7e08b08",
++    "src/un_feature_policy.c": "b581c21616a081293f688c99e09cc22bd1a6defd4818289fccfd48d7a3115c43",
++    "include/un_radio_pace.h": "1a540c1c1f93944edc9c2311fdb14f60ff449711555a743f48aad67beebd5239",
++    "include/un_network_policy.h": "f7368ed6513350d611d7ec5846ceb06b24ebf07a560faae874e1a44297500021",
++    "include/un_rx_path.h": "86da82d21de023ddcbc665461be329eb47a4ec48ad54f1d5f7b3df5549a82d5c",
++    "include/un_runtime_trace.h": "34e86ff952609da84975ba70f4660866a08e74ddd00cb89de660ea96af2ff307",
++    "include/un_failure_record.h": "7bf45aced2c9cbbf8dd1e9926583bc6fac70862c068044d84feb3406c0d35aeb",
++    "include/un_uart_path.h": "2a2221bee74eba219d76afd15f12add5a3a3ae83203a7c4ad848b21bb597610c",
++    "include/un_uart_handoff.h": "c1d479a2559d86d860ab3382204ed558938e33cbd49f7098ad3874003aac2c12",
++    "include/un_network_bench.h": "9ec718daa232ae91e5d11be10d358d4f68732224e875c0a611fd33dd0ad56eee",
++    "include/un_rx_filter.h": "9a2e47e8f954625f124da387b1326ccd77586f13b51d88a4bdba12b31974da07",
++    "include/un_startup_trace.h": "9130b33a2c4dd8c7a231eae254e36e55816d615159690807ebdb0d3791013ba4",
++    "include/un_close_record.h": "6aaea179c84dc512b7b0380c752598bd4b017114157a27d1f73dec07707fbf18",
++    "include/un_jnb_arena.h": "a25e27dacaff59a1beaf6a8ce1f89ca1cd8abf992642f9a56b500fd46ad210e0",
++    "include/un_stream_record.h": "006ec4a8a54a1fdfac86177b66d1dcc3cc696896fb76bb1fc3d3be5c0795f5cd"
+   },
+   "hash_format": "sha256-lf"
+ }

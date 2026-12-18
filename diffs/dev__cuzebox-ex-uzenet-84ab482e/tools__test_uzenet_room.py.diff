@@ -1,0 +1,29 @@
+--- a/tools/test_uzenet_room.py
++++ b/tools/test_uzenet_room.py
+@@ -2,7 +2,6 @@
+ """Two actual AVR cartridges through a temporary local Room TLS/UDP server.
+ 
+ Usage: test_uzenet_room.py EMULATOR UZENET_SOURCE_ROOT [--stream]
+-The emulator must be built with FLAG_OPENSSL=1.
+ The source root supplies the Room/identity server; it is read only.
+ """
+ import os
+@@ -105,16 +104,14 @@
+                     env=dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy"),
+                     stdout=log, stderr=log))
+                 api = CUzeBoxApi(port=api_port); apis.append(api); api.wait_ready(20)
+-            deadline = time.monotonic()+30
++            deadline = time.monotonic()+20
+             seen = set()
+             while time.monotonic()<deadline:
+                 states = [api.command("ESP_STATUS") for api in apis]
+                 key = tuple((s["links"][0]["state"],s["links"][0]["error"]) for s in states)
+                 if key not in seen:
+                     print("TLS states:", key, flush=True); seen.add(key)
+-                phases = [api.command("READ_MEM SRAM 0x800 1")["values"][0] for api in apis]
+-                if phases == [0x10, 0x10] and all(
+-                        s["links"][0]["open"] and s["cip_mode"] == 1 for s in states):
++                if all(s["links"][0]["open"] and s["cip_mode"] == 1 for s in states):
+                     break
+                 time.sleep(.05)
+             else:

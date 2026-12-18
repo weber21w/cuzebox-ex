@@ -1,0 +1,11 @@
+--- a/guicore.c
++++ b/guicore.c
+@@ -1334,7 +1334,7 @@
+ boole guicore_setfullscreen(boole enable)
+ {
+ #ifdef HEADLESS
+- unused(enable);
++ (void)enable;
+  return TRUE;
+ #else
+ #ifdef USE_SDL1

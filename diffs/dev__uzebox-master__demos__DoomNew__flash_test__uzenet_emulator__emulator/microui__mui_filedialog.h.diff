@@ -1,0 +1,11 @@
+--- a/microui/mui_filedialog.h
++++ b/microui/mui_filedialog.h
+@@ -28,7 +28,7 @@
+ 	boole                   save_mode;
+ 	mui_filedialog_entry_t* entries;
+ 	int                     entry_count;
+-	int                     list_offset;
++	boole                   reset_scroll;
+ 	char                    last_click_path[MUI_FILEDIALOG_PATH_CAP];
+ } mui_filedialog_t;
+ 

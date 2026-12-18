@@ -1,0 +1,28 @@
+--- a/api_server.c
++++ b/api_server.c
+@@ -771,6 +771,14 @@
+ 	return NULL;
+ }
+ 
++extern void cu_avr_stack_probe(boole reset, auint *out);
++static void api_stack_probe(char *rest){
++ auint v[6];char buf[256];char *tok=api_next_token(&rest);
++ cu_avr_stack_probe(tok && strcmp(tok,"CLEAR")==0,v);
++ snprintf(buf,sizeof(buf),"{\"ok\":1,\"minimum_sp\":%u,\"word_pc\":%u,\"cycle\":%u,\"instructions\":%u,\"sph_pairs\":%u,\"raw_minimum_sp\":%u}",
++ (unsigned)v[0],(unsigned)v[1],(unsigned)v[2],(unsigned)v[3],(unsigned)v[4],(unsigned)v[5]);
++ api_queue_json(buf);
++}
+ static void api_handle_stack(char* rest)
+ {
+ 	mainui_debug_cpu_t cpu;
+@@ -4832,7 +4840,9 @@
+ 		api_handle_write_reg(rest);
+ 	}else if ((strcmp(cmd, "DISASM") == 0) || (strcmp(cmd, "disasm") == 0)){
+ 		api_handle_disasm(rest);
+-	}else if ((strcmp(cmd, "STACK") == 0) || (strcmp(cmd, "stack") == 0)){
++	}else if (strcmp(cmd, "STACK_PROBE") == 0){
++ api_stack_probe(rest);
++ }else if ((strcmp(cmd, "STACK") == 0) || (strcmp(cmd, "stack") == 0)){
+ 		api_handle_stack(rest);
+ 	}else if ((strcmp(cmd, "CALLSTACK") == 0) || (strcmp(cmd, "callstack") == 0)){
+ 		api_handle_callstack(rest);

@@ -1,0 +1,48 @@
+--- a/Makefile
++++ b/Makefile
+@@ -62,6 +62,20 @@
+ OBJECTS += $(OBD)/cu_esp_at.o
+ OBJECTS += $(OBD)/cu_esp_ap.o
+ OBJECTS += $(OBD)/cu_esp_net.o
++OBJECTS += $(OBD)/cu_esp_un.o $(OBD)/cu_esp_un_net.o
++UN_CORE = wire session endpoint services game client direct relay pace oob
++OBJECTS += $(addprefix $(OBD)/un_,$(addsuffix .o,$(UN_CORE)))
++
++# OpenSSL is optional for stock builds. Authenticated UN networking requires it.
++# Override OPENSSL_CFLAGS/OPENSSL_LIBS for a cross compiler.
++FLAG_OPENSSL ?= 0
++ifeq ($(FLAG_OPENSSL),1)
++OPENSSL_CFLAGS ?= $(shell pkg-config --cflags openssl)
++OPENSSL_LIBS ?= $(shell pkg-config --libs openssl)
++CFLAGS += -DENABLE_OPENSSL=1 $(OPENSSL_CFLAGS)
++LINKB += $(OPENSSL_LIBS)
++endif
++
+ OBJECTS += $(OBD)/midi.o
+ OBJECTS += $(OBD)/cu_haptic.o
+ ifeq ($(FLAG_SELFCONT), 0)
+@@ -274,7 +288,7 @@
+ 	$(WINDRES) -i icon.rc -o $@
+ 
+ $(OBD):
+-	mkdir $(OBD)
++	mkdir -p $(OBD)
+ 
+ # bootloader_builtin.h is deliberately checked in.  Do not regenerate it as an
+ # implicit prerequisite of a normal build: CUzeBox's long-standing Windows
+@@ -372,6 +386,15 @@
+ $(OBD)/cu_esp_ap.o: cu_esp_ap.c $(DEPS)
+ 	$(CC) -c $< -o $@ $(CFSPD)
+ 
++$(OBD)/un_%.o: uzenet/un_%.c $(wildcard uzenet/*.h)
++	$(CC) -Iuzenet -c $< -o $@ $(CFSIZ)
++
++$(OBD)/cu_esp_un.o: cu_esp_un.c cu_esp_un.h $(wildcard uzenet/*.h)
++	$(CC) -c $< -o $@ $(CFSPD)
++
++$(OBD)/cu_esp_un_net.o: cu_esp_un_net.c cu_esp_un.h $(wildcard uzenet/*.h) $(DEPS)
++	$(CC) -c $< -o $@ $(CFSPD)
++
+ $(OBD)/cu_esp_net.o: cu_esp_net.c cu_link_net.inc $(DEPS)
+ 	$(CC) -c $< -o $@ $(CFSPD)
+ 

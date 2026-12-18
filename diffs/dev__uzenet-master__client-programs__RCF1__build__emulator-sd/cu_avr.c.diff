@@ -1,0 +1,143 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -81,6 +81,82 @@
+ ** pay the storage cost.
+ */
+ static boole    profiler_enabled = FALSE;
++/* Private emulator fixture, never compiled into the game. Byte arrival is
++ * timed in AVR clocks and continues during masked interrupts. Two hardware
++ * RX slots; PA7 pause deliberately permits the full 13-byte ESP tail. */
++#include <stdio.h>
++static auint np_last_read;
++static unsigned np_active,np_ack,np_w,np_r,np_tw,np_tr,np_count,np_tail,np_low,np_overrun,np_received;
++static uint8 np_in[256],np_out[256],np_fifo[2];
++static auint np_next,np_tx_ready;
++static unsigned np_ready(void){
++ return (cpu_state.iors[CU_IO_DDRA]&128U) && !(cpu_state.iors[CU_IO_PORTA]&128U);
++}
++static auint np_byte_cycles(void){
++ return 10U*(cpu_state.iors[CU_IO_UBRR0L]+((auint)cpu_state.iors[CU_IO_UBRR0H]<<8)+1U)*
++  ((cpu_state.iors[CU_IO_UCSR0A]&2U)?8U:16U);
++}
++static void np_pump(void){
++ auint cycle=cpu_state.cycle,period=np_byte_cycles();unsigned ready=np_ready();
++ if(np_low && !ready)np_tail=13;
++ np_low=ready;
++ if(!(cpu_state.iors[CU_IO_UCSR0B]&16U) || np_r==np_w || (!ready&&!np_tail)){
++  np_next=cycle+period;return;
++ }
++ while((sint32)(cycle-np_next)>=0 && np_r!=np_w && (ready||np_tail)){
++  uint8 b=np_in[np_r++&255U];np_r&=255U;np_received++;
++  if(np_count<2)np_fifo[np_count++]=b;else {np_overrun++;fprintf(stderr,"RX overrun cycle=%u last_read=%u next=%u pc=%u phase=%u\n",cycle,np_last_read,np_next,cpu_state.pc,cpu_state.iors[0x1e]);}
++  if(!ready)np_tail--;
++  np_next+=period;
++ }
++ if(np_r==np_w || (!ready&&!np_tail))np_next=cycle+period;
++}
++static auint np_status(void){
++ np_pump();
++ return ((sint32)(cpu_state.cycle-np_tx_ready)>=0?32U:0U)|
++        (np_count?128U:0U)|(np_overrun?8U:0U);
++}
++static auint np_read(void){
++ np_pump();np_last_read=cpu_state.cycle;if(!np_count)return 255;
++ auint b=np_fifo[0];np_fifo[0]=np_fifo[1];np_count--;return b;
++}
++static void np_write(auint b){
++ np_pump();
++ if(((np_tw+1U)&255U)==np_tr){np_overrun++;return;}
++ np_out[np_tw++&255U]=b;np_tw&=255U;np_tx_ready=cpu_state.cycle+np_byte_cycles();
++}
++int cu_avr_net_probe(unsigned op,unsigned value){
++ if(op==0){
++  np_active=1;np_ack=np_w=np_r=np_tw=np_tr=np_count=np_tail=np_low=np_overrun=np_received=0;
++  np_next=cpu_state.cycle+2480;np_tx_ready=cpu_state.cycle;return 0;
++ }
++ if(op==1){np_ack=value;return 0;}
++ if(op==2){
++  if(((np_w+1U)&255U)==np_r)return -1;
++  np_in[np_w++&255U]=value;np_w&=255U;return 0;
++ }
++ if(op==3){if(np_tr==np_tw)return -1;int b=np_out[np_tr++&255U];np_tr&=255U;return b;}
++ if(op==4)return np_overrun;
++ if(op==5)return (np_w-np_r)&255U;
++ if(op==6)return np_ready();
++ if(op==7)return np_received;
++ return -1;
++}
++
++/* Private stack measurement, entirely outside emulated CPU state/timing. */
++static boole stack_probe_enabled=FALSE, stack_probe_pair=FALSE;
++static auint stack_probe_min=0x10ffU, stack_probe_pc, stack_probe_cycle;
++static auint stack_probe_samples, stack_probe_pairs, stack_probe_raw=0x10ffU;
++void cu_avr_stack_probe(boole reset, auint *out){
++ if(reset){
++  stack_probe_enabled=TRUE;stack_probe_pair=FALSE;
++  stack_probe_min=stack_probe_raw=0x10ffU;
++  stack_probe_pc=stack_probe_cycle=stack_probe_samples=stack_probe_pairs=0U;
++ }
++ out[0]=stack_probe_min;out[1]=stack_probe_pc;out[2]=stack_probe_cycle;
++ out[3]=stack_probe_samples;out[4]=stack_probe_pairs;out[5]=stack_probe_raw;
++}
++
+ static uint32   profiler_hits[32768U];
+ static uint64_t profiler_cycles[32768U];
+ #endif
+@@ -1036,7 +1112,7 @@
+ 
+ 
+   case CU_IO_UDR0:    /* USART0 data */
+-   cu_esp_uzebox_write(cval, cpu_state.cycle); /* module will handle dropping based off UART settings and state... */
++   if(np_active)np_write(cval);else cu_esp_uzebox_write(cval, cpu_state.cycle); /* module will handle dropping based off UART settings and state... */
+ //   cpu_state.usr0_tran = TRUE;
+ //   cpu_state.usr0_end  = WRAP32( cpu_state.cycle + 1304 );
+ //   if ( (WRAP32(cycle_next_event  - cpu_state.cycle)) >
+@@ -1234,6 +1310,11 @@
+  access_io[port] |= CU_MEM_R;
+ 
+  switch (port){
++  case CU_IO_PINA:
++   ret=cpu_state.iors[port];
++   if(np_active)ret=(ret&127U)|((np_ack||np_ready())?0U:128U);
++   break;
++
+ 
+   case CU_IO_SPSR:
+    ret = cu_avr_spi_status(&cpu_state);
+@@ -1255,12 +1336,12 @@
+    break;
+ 
+   case CU_IO_UDR0: /* read a UART byte */
+-   ret = cu_esp_uzebox_read(cpu_state.cycle); /* module will do the appropriate thing based on settings and state... */
++   ret = np_active?np_read():cu_esp_uzebox_read(cpu_state.cycle); /* module will do the appropriate thing based on settings and state... */
+    break;
+ 
+   case CU_IO_UCSR0A: /* UART Rx/Tx ready status */
+    cpu_state.iors[CU_IO_UCSR0A] &= ~((1<<UDRE0) | (1<<RXC0) | (1<<TXC0) | (1<<FE0) | (1<<DOR0) | (1<<UPE0));
+-   cpu_state.iors[CU_IO_UCSR0A] |= cu_esp_uzebox_status(cpu_state.cycle);
++   cpu_state.iors[CU_IO_UCSR0A] |= np_active?np_status():cu_esp_uzebox_status(cpu_state.cycle);
+ 
+    ret = cpu_state.iors[CU_IO_UCSR0A];
+    break;
+@@ -1596,6 +1677,21 @@
+    auint profile_pc = cpu_state.pc & 0x7FFFU;
+    auint profile_cycle = cpu_state.cycle;
+    cu_avr_exec();       /* Note: This inlines as only this single call exists */
++   if(stack_probe_enabled){
++    auint sp=cpu_state.iors[CU_IO_SPL]+((auint)cpu_state.iors[CU_IO_SPH]<<8);
++    auint word=cpu_state.crom[profile_pc*2U]+((auint)cpu_state.crom[profile_pc*2U+1U]<<8);
++    auint port=0U;
++    if((word&0xf800U)==0xb800U)port=0x20U+(word&15U)+((word>>5)&0x30U);
++    else if((word&0xfe0fU)==0x9200U && profile_pc<32767U)
++     port=cpu_state.crom[profile_pc*2U+2U]+((auint)cpu_state.crom[profile_pc*2U+3U]<<8);
++    if(port==CU_IO_SPH){stack_probe_pair=TRUE;stack_probe_pairs++;}
++    if(port==CU_IO_SPL)stack_probe_pair=FALSE;
++    if(sp<stack_probe_raw)stack_probe_raw=sp;
++    if(!stack_probe_pair && sp>=0x100U && sp<stack_probe_min){
++     stack_probe_min=sp;stack_probe_pc=profile_pc;stack_probe_cycle=cpu_state.cycle;
++    }
++    stack_probe_samples++;
++   }
+    if (profiler_enabled){
+     profiler_hits[profile_pc]++;
+     profiler_cycles[profile_pc] += (uint32)(WRAP32(cpu_state.cycle - profile_cycle));

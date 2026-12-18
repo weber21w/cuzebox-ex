@@ -1,0 +1,10 @@
+--- a/configcfg.h
++++ b/configcfg.h
+@@ -112,6 +112,7 @@
+ 	char gui_theme_file[APPCFG_PATH_MAX];
+ 	char  rom_path[APPCFG_PATH_MAX];
+ 	char  screenshot_path[APPCFG_PATH_MAX];
++	boole screenshot_include_gui;
+ 	char  save_path[APPCFG_PATH_MAX];
+ 	char  controllerdb_path[APPCFG_PATH_MAX];
+ 	boole resident_bootloader_enable;

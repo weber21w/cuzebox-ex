@@ -1,0 +1,55 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -2056,6 +2056,43 @@
+ void cu_avr_set_execution_hook(boole (*hook)(auint pc)) { execution_hook=hook; }
+ void cu_avr_cancel_execution_hook(void) { if(execution_hook) execution_hook(0xffffffffU); execution_hook=NULL; }
+ 
++
++/* Read-only World1 recording audit. No emulated memory or time is changed. */
++#include "capture.h"
++static FILE *worldaudit_file;
++static unsigned worldaudit_init;
++static unsigned char worldaudit_points[32768];
++void worldaudit_emit(unsigned kind) {
++ if(!worldaudit_init) {
++  worldaudit_init=1; const char *name=getenv("WORLD1_AUDIT");
++  if(name) worldaudit_file=fopen(name,"wb");
++  worldaudit_points[4595]=2;
++worldaudit_points[4667]=3;
++worldaudit_points[29571]=4;
++worldaudit_points[29717]=5;
++worldaudit_points[6581]=6;
++worldaudit_points[7281]=7;
++worldaudit_points[26499]=8;
++worldaudit_points[1032]=9;worldaudit_points[1574]=10;worldaudit_points[29692]=11;worldaudit_points[28841]=12;
++ }
++ if(!worldaudit_file || !capture_is_replaying()) return;
++ unsigned h[5]={kind,(unsigned)capture_frame_number(),cpu_state.cycle,cpu_state.pc,kind<=3?4096:17};
++ fwrite(h,4,5,worldaudit_file); fwrite(cpu_state.iors,1,32,worldaudit_file);
++ if(kind<=3) fwrite(cpu_state.sram,1,4096,worldaudit_file);
++ else { static const unsigned a[]={3907,3600,3603,3908,3892,3890,3878,3606,3607,4039,4083,3903,4006,4018,4013,3641,3642}; for(unsigned i=0;i<17;i++) fwrite(cpu_state.sram+a[i],1,1,worldaudit_file); }
++
++ if(kind==2) {
++  static unsigned last_area=999,last_phase=999;
++  unsigned area=cpu_state.sram[4039],phase=cpu_state.sram[4089];
++  if(area!=last_area || phase!=last_phase) {
++   last_area=area;last_phase=phase;
++   cu_state_spir_t *spir=cu_spir_get_state();unsigned h2[5]={13,(unsigned)capture_frame_number(),cpu_state.cycle,cpu_state.pc,spir->size};
++   fwrite(h2,4,5,worldaudit_file);fwrite(cpu_state.iors,1,32,worldaudit_file);fwrite(spir->ram,1,spir->size,worldaudit_file);
++  }
++ }
++ if(kind==1)fflush(worldaudit_file);
++}
++
+ auint cu_avr_run(void)
+ {
+  auint ret = 0U;
+@@ -2083,6 +2120,8 @@
+   }
+ #endif
+ #ifdef ENABLE_DEBUGGER
++  if(!worldaudit_init)worldaudit_emit(0);
++  if(worldaudit_file && worldaudit_points[curpc])worldaudit_emit(worldaudit_points[curpc]);
+   if (execution_hook && execution_hook(curpc)){ ret |= CU_BREAK; break; }
+   {
+    auint profile_pc = cpu_state.pc & 0x7FFFU;

@@ -1,0 +1,31 @@
+--- a/tests/gui/video_settings_regression.c
++++ b/tests/gui/video_settings_regression.c
+@@ -30,6 +30,20 @@
+ {
+  mu_Container *cnt;
+  appcfg_defaults(&main_cfg); main_headless = TRUE;
++ CHECK(mainui_get_emulation_speed_pct()==100U, "speed defaults to normal");
++ mainui_set_emulation_speed_pct(25U);
++ CHECK(mainui_get_effective_emulation_speed_pct()==25U, "local slow speed");
++ main_np_session_active=TRUE;
++ CHECK(mainui_get_effective_emulation_speed_pct()==100U, "netplay bypasses slow play");
++ main_np_session_active=FALSE;main_acceleration_active=TRUE;
++ CHECK(mainui_get_effective_emulation_speed_pct()==100U, "fast loading bypasses slow play");
++ main_acceleration_active=FALSE;main_unthrottled=TRUE;
++ CHECK(mainui_get_effective_emulation_speed_pct()==100U, "unthrottled headless bypass");
++ main_unthrottled=FALSE;
++ CHECK(mainui_get_emulation_speed_pct()==25U, "bypasses preserve preference");
++ mainui_set_emulation_speed_pct(17U);
++ CHECK(mainui_get_emulation_speed_pct()==25U, "invalid speed rejected");
++ mainui_set_emulation_speed_pct(100U);
+  CHECK(!mainui_get_area_weighted(), "sampling defaults off");
+  main_rom_is_uze=TRUE; main_rom_head.video=VIDEO_AREA_WEIGHTED | 3U;
+  main_interlace_apply_policy();
+@@ -73,6 +87,7 @@
+  mui_filedialog_init(&mui_cfg_file_dialog);
+  mui_open_config_page(mui_state.ctx, 0); mui_refresh_visibility();
+  draw(560); draw(560);
++ CHECK(visible("EMULATION SPEED"), "game speed control visible");
+  CHECK(visible("SAMPLING"), "sampling dropdown visible");
+  CHECK(visible("PLL RECOVERY %") && visible("PLL SKEW %"), "both PLL controls visible");
+  screenshot("video-settings.bmp", 560);

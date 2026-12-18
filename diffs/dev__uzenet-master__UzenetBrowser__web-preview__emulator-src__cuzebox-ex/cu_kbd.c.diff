@@ -1,0 +1,19 @@
+--- a/cu_kbd.c
++++ b/cu_kbd.c
+@@ -111,6 +111,8 @@
+ 
+ /* Scan codes */
+ const auint cu_kbd_scan_codes[][2] = {
++ {0x76,SDLK_ESCAPE},
++ {0x0b,SDLK_F6},
+  {0x0d,SDLK_TAB},
+  {0x0e,SDLK_BACKQUOTE},
+  {0x11,SDLK_LALT},
+@@ -184,6 +186,7 @@
+ };
+ 
+ const auint cu_kbd_ext_codes[][2] = {
++ {0x14,SDLK_RCTRL},
+  {0x69,SDLK_END},
+  {0x6b,SDLK_LEFT},
+  {0x6b,SDLK_HOME},

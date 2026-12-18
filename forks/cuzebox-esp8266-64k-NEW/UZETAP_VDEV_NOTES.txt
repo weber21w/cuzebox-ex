@@ -1,0 +1,159 @@
+This pass adds backend scaffolding plus a first UI/config path for per-port UzeTap topology and virtual devices.
+
+Added backend:
+- cu_vdev.h / cu_vdev.c
+- tap-present flag per port
+- per-slot virtual-device assignment metadata
+- one-shot probe pending state + probe byte helper (backend only for now)
+- controller latch routing can now source a slot from a packet-type virtual device
+- Shift+F7 toggles tap present on P1
+- Shift+F8 toggles tap present on P2
+- Shift+F9 cycles selected slot on P1
+- Shift+F10 cycles selected slot on P2
+
+Added UI/config path:
+- Config -> Input now has a virtual input topology section
+- P1 / P2 can each toggle tap present
+- Each slot can be assigned a named virtual device
+- Virtual devices can be created, renamed, deleted, and typed as:
+  - Pad16
+  - SuperMouse32
+  - Keyboard
+- SuperMouse32 options exposed in UI:
+  - relative axes
+  - extra digital buttons
+  - light sense (lightgun profile)
+- Haptic capability flag exposed per virtual device
+- Each virtual device exposes up to 2 host-binding entries in UI
+- Host-binding choices are populated from host keyboard, host mouse, and enumerated SDL joystick/controller devices
+- Binding contribution flags exposed in UI:
+  - buttons
+  - axes
+  - trigger
+  - haptic
+
+Current limits of this pass:
+- host bindings are editable metadata only, not yet connected to live SDL input routing
+- keyboard-type virtual devices are topology metadata only in this pass
+- latch-only tap control protocol is not implemented yet
+- armed 5th-byte probe is represented in backend state, but not serialized onto the controller stream yet
+
+Packet routing in this pass:
+- Pad16 and SuperMouse32 virtual devices can generate low-active shift packets
+- if a slot has no assigned virtual device, it falls back to the legacy per-slot controller state
+
+Pass 5:
+- MicroUI DEVICES page now includes a Virtual Input Topology / Virtual Devices editor.
+- Per-port tap-present, active-slot, and per-slot virtual-device assignment are editable in UI.
+- Virtual devices can be created, deleted, renamed, typed, option-flagged, and given up to two host bindings plus haptic output metadata.
+
+
+Pass 6 notes:
+- Virtual-device host bindings are now partially live.
+- Pad16 can now consume button input from bound keyboard or SDL gamecontroller bindings.
+- SuperMouse32 can merge bound controller buttons with bound mouse axis/button input.
+- Light-sense profile currently piggybacks the existing per-port lightgun latch path for bits 12..15.
+- Mouse delta is consumed by the first virtual device that requests bound axes during a read; sharing one host mouse across multiple simultaneously polled packet devices is not yet solved.
+- Keyboard dongle virtual devices remain topology/config objects only; the per-slot keyboard serial path is still pending.
+- Joystick-only host bindings and haptic output routing are still metadata only in this pass.
+
+Pass 7 notes:
+- Added a first latch-only UzeTap control parser in cu_multitap.
+- Implemented protocol currently modeled as:
+  - ARM: 3 latch pulses with CLOCK high and both DATA lines low
+  - ADDRESS: host drives P1/P2 DATA high for the ports it wants to target and keeps those DATA outputs asserted through the command burst
+  - COMMAND: latch pulse count while addressed DATA remains asserted
+      1 = PROBE_NEXT_READ
+      2 = SELECT_SLOT_0
+      3 = SELECT_SLOT_1
+      4 = SELECT_SLOT_2
+      5 = SELECT_SLOT_3
+  - COMMIT: host releases addressed DATA back low while CLOCK is high and LATCH is low
+- Added cycle-based timeout fallback to slot 0 for nonzero selected slots.
+- Added 5th-byte one-shot probe serialization to the next normal controller read.
+- Probe byte currently reports 0xA0 | selected_slot.
+- Probe pending is only cleared once the read actually advances into the 5th byte; aborted reads leave probe pending for the next read.
+
+Known limits of this pass:
+- The tap-control parser is backend only; there is no UI helper yet for emitting the sequence.
+- Keyboard virtual devices are still topology/config objects only; the per-slot keyboard serial path is still pending.
+- I did not compile-test this pass in the container because SDL2 development headers are not installed here.
+
+Pass 8 notes:
+- Keyboard virtual devices are now live per-port serial devices.
+- The old global keyboard dongle state machine was split into reusable per-port sessions, so the selected slot on P1 and/or P2 can now own a keyboard transaction.
+- A selected keyboard virtual device suppresses normal controller-packet output on that port and answers the keyboard dongle start/clock sequence on that port's DATA bit.
+- Legacy direct keyboard behavior on P2 remains available when no tap/keyboard virtual device is occupying that path.
+- Added basic command responses for keyboard virtual devices/direct dongle sessions:
+  - CMD_SEND_KEY
+  - CMD_SEND_END
+  - CMD_SEND_DEVICE_ID -> 0xCC
+  - CMD_SEND_FIRMWARE_REV -> 0x11
+  - CMD_RESET -> 0xFA
+- Host keyboard capture now follows active keyboard sessions instead of only the old global direct-dongle flag.
+
+Known limits of this pass:
+- Keyboard scan-code buffering is still global/shared, so two simultaneously active keyboard sessions will read from the same queue.
+- I did not compile-test this pass in the container because SDL2 development headers are not installed here.
+
+- PROBE_NEXT_READ prepends a one-shot signature byte as byte 1 on the next normal read.
+  Current signature format is 0xA0 | selected_slot.
+- Probe pending is only cleared once the first 8 probe bits have actually been clocked.
+
+Pass 10 changes:
+- Probe-next-read remains byte 1 on the next normal read.
+- Haptic-capable virtual devices now accept a simple per-port serial haptic frame on the selected slot.
+- The serial haptic path uses the same special start condition as the keyboard dongle, but only on slots whose selected virtual device has HAPTIC CAPABLE enabled.
+- Implemented kernel-compatible haptic payload byte: 0b01iiiMm0, with optional trailing 0x01 currently tolerated and ignored.
+- A full 4-byte frame automatically commits and routes rumble to the virtual device's configured haptic host binding(s).
+- While a haptic serial frame is in progress, normal controller packet output on that port is suppressed so the bus is owned by the selected slot device.
+
+
+PASS 12: Shared selected-slot UzeBus session
+- Selected-slot KEYBOARD and HAPTIC devices now use the same UzeBus start condition/session path in cu_ctr.c.
+- Tap control remains separate (latch-only).
+- Legacy direct P2 keyboard fallback remains in cu_kbd.c.
+- Haptic no longer claims its own separate start detector; it only reacts to 01iiiMm0 payload bytes inside the shared session.
+
+PASS 16: Netplay 8-seat groundwork
+- ROLLBACK_MAX_PLAYERS expanded from 4 to 8 so netplay can represent all 4 slots on P1 and all 4 slots on P2.
+- main.c now maps logical netplay seats 0..7 to (port,slot) as:
+  seat 0=P1/S0, 1=P2/S0, 2=P1/S1, 3=P2/S1, 4=P1/S2, 5=P2/S2, 6=P1/S3, 7=P2/S3.
+- Netplay input capture now samples the effective slot packet state instead of only cu_ctr_buttons, so PAD16 and SUPERMOUSE32 packet seats can be fed into rollback using their live vdev packet format.
+- Added per-slot packet override state in cu_ctr so rollback playback can override the effective packet seen by the emulated console while a netplay session is active.
+- Packet override is cleared when netplay stops, so local live host bindings resume.
+
+Known limits of this pass:
+- Keyboard/UzeBus traffic is still not serialized over netplay; this pass only upgrades the packet-seat model to all 8 slots.
+- Mouse/lightgun packet seats can now ride the rollback path as 32-bit packet data, but there is still no separate network channel for keyboard byte queues or generic UzeBus messages.
+- The MicroUI netplay settings/lobby screens were expanded only enough to expose 8 seat/pad labels and ownership bits; they still need polish.
+
+Lightgun cleanup notes
+----------------------
+- A `SuperMouse32` virtual device with the `LIGHT SENSE` option now builds its
+  own gun signature / trigger / light nibble from the current mouse window
+  position, rather than borrowing the old per-port latched gun overlay.
+- This means vdev-backed lightgun packets now capture correctly through the
+  vdev packet path used by netplay seat capture.
+- The legacy direct lightgun path is still present as a fallback when no vdev is
+  assigned, but it is intentionally treated as a single shared mouse / single
+  gun convenience path.
+- For `SuperMouse32` virtual devices with `LIGHT SENSE`, mouse buttons can still
+  populate the normal lower 16-bit packet region, while the gun trigger bit is
+  driven only by a mouse binding carrying the `TRIGGER` flag.
+- The old port-based P1-left / P2-right trigger split was removed; configuring
+  two separate lightgun virtual devices against one host mouse is unsupported.
+
+
+## Low16 remap
+
+Virtual devices now support per-binding low16 remap. For digital bindings, each host source can be mapped to a specific lower-16-bit emulated button bit (or left unmapped). This happens locally before packet generation, so netplay still synchronizes the final packet and does not need to understand the user's local remap choices.
+
+- Save states and rollback checkpoints now append an input-state extension block covering tap topology, controller/UzeBus runtime, keyboard queues, legacy gun state, and the virtual-device library.
+
+
+SuperMouse tuning
+-----------------
+- Per-vdev SuperMouse32 tuning now includes X/Y scale percentage, deadzone, and invert X/Y.
+- Tuning is local to packet generation, so tap routing and netplay still operate on the final emulated packet.
+- Config persistence now also stores per-binding low16 remap tables explicitly.

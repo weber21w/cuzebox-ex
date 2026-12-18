@@ -1,0 +1,36 @@
+--- a/Makefile
++++ b/Makefile
+@@ -210,6 +210,12 @@
+ 	rm -f "$(PORTMASTER_OUT_ZIP)"
+ 	cd "$(PORTMASTER_STAGE_ROOT)" && zip -qr "../$(PORTMASTER_OUT_ZIP)" "$(PORTMASTER_NAME)"
+ 
++.PHONY: rgb30 rgb30-doctor
++rgb30:
++	$(MAKE) TARGET_RGB30=1 all
++rgb30-doctor:
++	$(MAKE) TARGET_RGB30=1 PORTMASTER_DIAG=1 _portmaster-doctor-inner
++
+ portmaster-clean:
+ 	rm -rf "$(PORTMASTER_STAGE_ROOT)" "$(PORTMASTER_OUT_ZIP)"
+ 
+@@ -232,9 +238,9 @@
+ 	@$(MAKE) --no-print-directory 		TARGET_PORTMASTER=1 		PORTMASTER_DIAG=1 		_portmaster-doctor-inner
+ 
+ _portmaster-doctor-inner:
+-	@$(MAKE) --no-print-directory 		TARGET_PORTMASTER=1 		PORTMASTER_DIAG=1 		show-portmaster-config
++	@$(MAKE) --no-print-directory 		TARGET_PORTMASTER=$(TARGET_PORTMASTER) 		PORTMASTER_DIAG=1 		show-portmaster-config
+ 	@echo
+-	@echo "PortMaster / AArch64 build doctor"
++	@echo "Linux AArch64 build doctor"
+ 	@echo "================================"
+ 	@if [ "$(AARCH64_CC_OK)" = "yes" ]; then 		echo "[OK]     compiler found: $(CCOMP)"; 	else 		echo "[MISSING] compiler not found: $(CCOMP)"; 		echo "          install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu"; 	fi
+ 	@if [ "$(PKG_CONFIG_OK)" = "yes" ]; then 		echo "[OK]     pkg-config found: $(PKG_CONFIG)"; 	else 		echo "[MISSING] pkg-config not found: $(PKG_CONFIG)"; 		echo "          install pkg-config or point PKG_CONFIG at a target-aware binary"; 	fi
+@@ -274,7 +280,7 @@
+ 	$(WINDRES) -i icon.rc -o $@
+ 
+ $(OBD):
+-	mkdir $(OBD)
++	mkdir -p $(OBD)
+ 
+ # bootloader_builtin.h is deliberately checked in.  Do not regenerate it as an
+ # implicit prerequisite of a normal build: CUzeBox's long-standing Windows

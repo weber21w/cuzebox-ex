@@ -1,0 +1,47 @@
+--- a/Make_config.mk
++++ b/Make_config.mk
+@@ -44,18 +44,20 @@
+ #   make TARGET_LINUX_AARCH64=1
+ #   make TARGET_PORTMASTER=1 package-portmaster
+ #
+-TSYS=windows_mingw
++TSYS=linux
+ 
+ #
+ # Cross-compile / packaging helper toggles. These are intended to be set on
+ # the make command line rather than edited here permanently.
+ #
+ # TARGET_LINUX_AARCH64=1  -> build a Linux AArch64 binary using CROSS_COMPILE
++# TARGET_RGB30=1         -> standalone AArch64 gameplay preset for ROCKNIX
+ # TARGET_PORTMASTER=1     -> TARGET_LINUX_AARCH64 plus handheld-friendly
+ #                            defaults and PortMaster packaging helpers
+ #
+ TARGET_LINUX_AARCH64?=0
+ TARGET_PORTMASTER?=0
++TARGET_RGB30?=0
+ PORTMASTER_DIAG?=0
+ #
+ # Prefix for a Linux AArch64 cross toolchain, for example:
+@@ -145,7 +147,9 @@
+ FLAG_ICAP=1
+ #
+ #
+-# Should the input replay feature be built in? Note that it is not possible
++# Should input playback be available alongside recording? It does not select
++# a startup replay mode; use Tools > Input Files to choose a capture and play.
++# Note that it is not possible
+ # to have it in the Emscripten build. Requires FLAG_ICAP=1 above.
+ #
+ FLAG_IREP=1
+@@ -312,8 +316,9 @@
+ FLAG_USE_SDL1=0
+ #
+ #
+-# Should anything written to the whisper ports be printed to stdout? Setting
+-# this to 1 will automatically disable all other console output.
++# Print guest whisper-port writes to stdout (0x39: hexadecimal, 0x3A: text).
++# Ordinary emulator logs use their own verbosity setting. Headless builds
++# always retain whisper output, even with this option disabled.
+ #
+ FLAG_PRINTF_WHISPER=1
+ #

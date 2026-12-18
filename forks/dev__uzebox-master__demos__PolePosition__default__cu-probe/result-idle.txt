@@ -1,0 +1,2 @@
+frame=300 steps=258 finished=258 speed=0 timer=00
+CUzebox frames=300 steps=258 finished=258 minSP=1080 bad_sync_frames=0 max_deviation=0 sync_errors=12 steady_sync_errors=0

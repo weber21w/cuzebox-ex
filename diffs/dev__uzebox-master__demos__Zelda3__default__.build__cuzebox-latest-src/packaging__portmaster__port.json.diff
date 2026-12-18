@@ -1,0 +1,23 @@
+--- a/packaging/portmaster/port.json
++++ b/packaging/portmaster/port.json
+@@ -1,10 +1,10 @@
+-{
+-	"version": 2,
+-	"name": "CUzeBox",
+-	"items": [
+-		{
+-			"name": "CUzeBox.sh",
+-			"target": "CUzeBox.sh"
+-		}
+-	]
+-}
++{
++	"version": 2,
++	"name": "CUzeBox",
++	"items": [
++		{
++			"name": "CUzeBox.sh",
++			"target": "CUzeBox.sh"
++		}
++	]
++}

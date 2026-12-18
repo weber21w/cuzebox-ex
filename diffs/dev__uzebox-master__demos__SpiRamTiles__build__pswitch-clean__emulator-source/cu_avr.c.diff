@@ -1,0 +1,78 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -2056,6 +2056,65 @@
+ void cu_avr_set_execution_hook(boole (*hook)(auint pc)) { execution_hook=hook; }
+ void cu_avr_cancel_execution_hook(void) { if(execution_hook) execution_hook(0xffffffffU); execution_hook=NULL; }
+ 
++
++/* Read-only World1 recording audit. No emulated memory or time is changed. */
++#include "capture.h"
++static FILE *worldaudit_file;
++static unsigned worldaudit_init;
++static unsigned char worldaudit_points[32768];
++void worldaudit_emit(unsigned kind) {
++ if(!worldaudit_init) {
++  worldaudit_init=1; const char *name=getenv("WORLD1_AUDIT");
++  if(name) worldaudit_file=fopen(name,"wb");
++  worldaudit_points[4595]=2;
++worldaudit_points[4667]=3;
++worldaudit_points[29571]=4;
++worldaudit_points[29717]=5;
++worldaudit_points[6581]=6;
++worldaudit_points[7281]=7;
++worldaudit_points[26499]=8;
++worldaudit_points[1032]=9;worldaudit_points[1574]=10;worldaudit_points[29692]=11;worldaudit_points[28841]=12;
++ }
++ if(!worldaudit_file || !capture_is_replaying()) return;
++ unsigned h[5]={kind,(unsigned)capture_frame_number(),cpu_state.cycle,cpu_state.pc,kind<=3?4096:17};
++ fwrite(h,4,5,worldaudit_file); fwrite(cpu_state.iors,1,32,worldaudit_file);
++ if(kind<=3) fwrite(cpu_state.sram,1,4096,worldaudit_file);
++ else { static const unsigned a[]={3907,3600,3603,3908,3892,3890,3878,3606,3607,4039,4083,3903,4006,4018,4013,3641,3642}; for(unsigned i=0;i<17;i++) fwrite(cpu_state.sram+a[i],1,1,worldaudit_file); }
++
++ if(kind==2) {
++  static unsigned last_area=999,last_phase=999;
++  unsigned area=cpu_state.sram[4039],phase=cpu_state.sram[4089];
++  if(area!=last_area || phase!=last_phase) {
++   last_area=area;last_phase=phase;
++   cu_state_spir_t *spir=cu_spir_get_state();unsigned h2[5]={13,(unsigned)capture_frame_number(),cpu_state.cycle,cpu_state.pc,spir->size};
++   fwrite(h2,4,5,worldaudit_file);fwrite(cpu_state.iors,1,32,worldaudit_file);fwrite(spir->ram,1,spir->size,worldaudit_file);
++  }
++ }
++ if(kind==1)fflush(worldaudit_file);
++}
++
++/* Private read-only logic-boundary snapshots. No debugger breakpoint or
++ * CPU mutation; fingerprints remain enabled throughout the original replay. */
++#include "savestate.h"
++static void logic_fixture_observe(unsigned pc) {
++ static savestate_blob_t pending={NULL,0U};static unsigned fr0,cy0;
++ static FILE* log;static int init;static const char* dir;
++ static const unsigned targets[]={2359,2635,2658,2663,2669,2686,2690,2699,2706,2712,3735,3736,3737,3738,3739,3740,3741,3742,3743,3744,3745,3746,3747,3749,3750,3751,3752,3753,3754,3755,3757,3758,3759,3760,3761,3762,3763,3765,3766,3767,3768,3769,3770,3771,3772,3773,3774,3907,3916,7026,7296,8079,8084,14139,14182,14228,14254,14278,15689,17753,17769,17771,17772,17778,18051,18979,28956,31904,32653,32798,34755,35951,37783};
++ if(!init){init=1;dir=getenv("LOGIC_FIXTURES");if(dir){char path[2048];snprintf(path,sizeof(path),"%s/capture.jsonl",dir);log=fopen(path,"w");}}
++ if(!dir||!capture_is_replaying())return;
++ unsigned fr=(unsigned)capture_frame_number();int target=0,near=0;
++ for(unsigned i=0;i<sizeof(targets)/sizeof(targets[0]);i++){if(fr==targets[i])target=1;if(fr<=targets[i]&&targets[i]-fr<=4U)near=1;}
++ if(pc==4545U){
++  savestate_free_blob(&pending);
++  if(near){fr0=fr;cy0=cpu_state.cycle;if(!savestate_capture_to_mem(&pending)){fprintf(stderr,"logic fixture save failed\n");exit(2);}}
++ }
++ if(pc==4595U&&target&&pending.data){
++  char path[2048];snprintf(path,sizeof(path),"%s/%u.state",dir,fr);FILE*f=fopen(path,"wb");
++  if(!f||fwrite(pending.data,1,pending.size,f)!=pending.size){fprintf(stderr,"logic fixture file failed\n");exit(2);}fclose(f);
++  if(log){fprintf(log,"{\"frame\":%u,\"logic_frame\":%u,\"logic_cycle\":%u,\"prepare_cycle\":%u}\n",fr,fr0,cy0,cpu_state.cycle);fflush(log);}
++ }
++}
++
+ auint cu_avr_run(void)
+ {
+  auint ret = 0U;
+@@ -2083,6 +2142,9 @@
+   }
+ #endif
+ #ifdef ENABLE_DEBUGGER
++  if(curpc==4545U || curpc==4595U)logic_fixture_observe(curpc);
++  if(!worldaudit_init)worldaudit_emit(0);
++  if(worldaudit_file && worldaudit_points[curpc])worldaudit_emit(worldaudit_points[curpc]);
+   if (execution_hook && execution_hook(curpc)){ ret |= CU_BREAK; break; }
+   {
+    auint profile_pc = cpu_state.pc & 0x7FFFU;

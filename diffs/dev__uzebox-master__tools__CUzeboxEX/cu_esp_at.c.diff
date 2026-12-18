@@ -1,0 +1,11 @@
+--- a/cu_esp_at.c
++++ b/cu_esp_at.c
+@@ -249,7 +249,7 @@
+ #endif
+ 
+ /* ------------------------------------------------------------------------- */
+-/* Escape guard time (real ESP uses ~1s before and after "+++")               */
++/* Post-escape guard time; pre-escape timing is profile-specific in cu_uart.c */
+ /* ------------------------------------------------------------------------- */
+ #define CU_ESP_ESCAPE_GUARD_CYCLES	(ESP_UZEBOX_CORE_FREQUENCY)	/* 1 second */
+ 

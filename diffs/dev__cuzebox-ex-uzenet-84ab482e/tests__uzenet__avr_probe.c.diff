@@ -1,0 +1,11 @@
+--- a/tests/uzenet/avr_probe.c
++++ b/tests/uzenet/avr_probe.c
+@@ -85,8 +85,6 @@
+   _delay_ms(1);
+  }
+ #ifdef NETWORK_PROBE
+- /* Tell the harness startup/reset and UART draining have finished. */
+- RESULT=0x10;
+  /* The harness releases both cartridges after saved TLS is connected. */
+  while(!(*(volatile uint8_t *)0x807)){
+   while(UCSR0A&(1<<RXC0))(void)UDR0;

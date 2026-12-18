@@ -1,0 +1,13 @@
+--- a/Make_defines.mk
++++ b/Make_defines.mk
+@@ -422,8 +422,8 @@
+ CFSPD?=-O3
+ CFSIZ?=-Os
+ else
+-CFSPD?=-O3 -s -flto
+-CFSIZ?=-Os -s -flto
++CFSPD?=-O1 -g
++CFSIZ?=-O1 -g
+ endif
+ #
+ #

@@ -1,0 +1,16 @@
+--- a/cu_vdev.c
++++ b/cu_vdev.c
+@@ -431,8 +431,12 @@
+ 	}
+ 
+ 	if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
++
+ 		out  = ((uint32)(~(low16  & 0xFFFFU))) & 0xFFFFU;
+-		out |= (((uint32)(~(high16 & 0xFFFFU))) & 0xFFFFU) << 16;
++        /* Mouse encoding is already low-active and wire-bit ordered. The
++         * browser reads that extended word MSB-first, as a stock SNES mouse. */
++        if((low16&0xc000U)==0xc000U)out|=((uint32)high16&0xffffU)<<16;
++        else out |= (((uint32)(~(high16 & 0xFFFFU))) & 0xFFFFU) << 16;
+ 		*packet = out;
+ 		*bits = 32U;
+ 		return TRUE;

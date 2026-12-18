@@ -1,0 +1,20 @@
+--- a/third_party/uzenet/src/un_direct.c
++++ b/third_party/uzenet/src/un_direct.c
+@@ -3,7 +3,7 @@
+ /* Pair-specific keys arrive only over the existing authenticated TLS stream.
+  * Direction domain (2+sender) and the match ID bind every peer packet. */
+ int ud_offer(UrClient *c,const uint8_t t[68],uint32_t now) {
+-    if(c->protocol<UR_PROFILE || c->state<UC_BINDING || c->state>UC_READY || memcmp(t,"UNCP",4) || t[4]!=1 || t[5] ||
++    if(c->protocol==UR_PROFILE_LIVE || c->protocol<UR_PROFILE || c->state<UC_BINDING || c->state>UC_READY || memcmp(t,"UNCP",4) || t[4]!=1 || t[5] ||
+        t[6]>=4 || t[6]==c->peer || t[7]!=c->peer || memcmp(t+8,c->match,8) || t[17]!=c->history.width ||
+        !t[16] || (t[16]&~c->history.all) || (t[16]&c->history.local) || !ur_get32(t+18) || !(t[22]|t[23]))return 0;
+     UrPeer *p=&c->peers[t[6]];uint32_t generation=ur_get32(t+30);
+@@ -25,7 +25,7 @@
+     return ur_seal(packet,p->key,(uint8_t)(2+c->peer),c->match,c->peer,type,++p->seq,frame,mask,width,pads);
+ }
+ int ud_receive(UrClient *c,const uint8_t *packet,size_t n,const uint8_t source[6],uint32_t now) {
+-    if(c->state<UC_WAITING || c->state>UC_READY || n<48 || (n>48 && !UR_IS_OOB(packet[4]) && c->protocol!=UR_PROFILE_REDUNDANT) ||
++    if(c->state<UC_WAITING || c->state>UC_READY || n<48 || (n>48 && !UR_IS_OOB(packet[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(packet[4]) && c->history.width>2 && !(packet[23]>>6))) ||
+        packet[5]>=4 || (packet[23]&63)!=c->history.width)return 0;
+     UrPeer *p=&c->peers[packet[5]];uint8_t type=packet[4];uint32_t token=ur_get32(packet+18);
+     if(!p->known || (type!=UD_PUNCH && type!=UD_PONG && type!=UD_INPUT && type!=UD_PACE && type!=UD_PACE_REPLY && type!=UD_OOB && type!=UD_OOB_ACK))return 0;

@@ -1,0 +1,125 @@
+--- a/browser_endpoint.c
++++ b/browser_endpoint.c
+@@ -2,21 +2,15 @@
+ #include <emscripten.h>
+ #include <string.h>
+ #include "un_endpoint.h"
+-#include "un_recovery.h"
+ 
+ static UnEndpoint endpoint;
+ static UrGame game;
+ static UrClient client;
+ static UnRx rx;
+ static uint8_t incoming[UR_PACKET_MAX];
+-static unsigned connected, serviced, ready_waiting_roster, cancel_state;
+-static uint32_t cancel_at;
++static unsigned connected, serviced;
+ static uint32_t last_service;
+ extern int web_uart_push(unsigned value);
+-extern int web_uart_output_idle(void);
+-extern unsigned web_uart_queued(void);
+-extern unsigned web_uart_is_paused(void);
+-void web_endpoint_uart_delivered(void){client.metrics.uart_tx++;}
+ 
+ EM_JS(void, web_packet_send, (unsigned kind,const uint8_t *p,unsigned n), {
+     if(Module.uzenetPacket) Module.uzenetPacket(kind,HEAPU8.slice(p,p+n));
+@@ -55,7 +49,6 @@
+ }
+ void un_put(uint8_t value){
+     if(!web_uart_push(value)){uc_fail(&client,7);return;}
+-    if(web_uart_queued()>client.metrics.uart_peak)client.metrics.uart_peak=web_uart_queued();
+     web_uart_reply(value);
+ }
+ uint8_t ue_start(const uint8_t config[19],uint32_t now){
+@@ -63,38 +56,23 @@
+     if(!uc_begin(&client,config,nonce,now,request))return UE_BAD_REQUEST;
+     web_packet_send(1,request,sizeof(request));return 0;
+ }
+-uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){
+-    if(begin){cancel_state=1;cancel_at=now;web_packet_send(3,0,0);}
+-    if(cancel_state==2)return 1;
+-    if(cancel_state==3)return 2;
+-    if(now-cancel_at>=5000){uc_note_failure(c,5,UE_SESSION_TIMEOUT,0);return 2;}
+-    return 0;
+-}
+ void web_endpoint_connect(unsigned enabled){
+-    connected=enabled;serviced=0;cancel_state=0;ready_waiting_roster=0;
+-    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);memset(&rx,0,sizeof(rx));
++    connected=enabled;serviced=0;
++    ue_reset(&endpoint);ug_reset(&game);uc_reset(&client);memset(&rx,0,sizeof(rx));
+     memset(incoming,0,sizeof(incoming));
+ }
+ EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
+ void web_endpoint_byte(uint8_t value){
+     if(!connected)return;
+-    client.metrics.uart_rx++;
+     unsigned n=un_receive(&rx,value);
+-    if(n==1 && rx.data[0]==UN_CANCEL){ue_cancel_control(&endpoint,&game,&client,now_ms());}
+-    else if(n && rx.data[0]==UE_REQUEST){
++    if(n && rx.data[0]==UE_REQUEST){
+         ue_command(&endpoint,&game,&client,rx.data+1,n-1,now_ms());
+         web_net_tick();
+     }
+-    else if(n && rx.data[0]==UN_SNAPSHOT_WRITE){
+-        ue_snapshot_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();
+-    }
+-    else if(n && rx.data[0]==UN_INPUT_WRITE){ue_input_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+-    else if(n && rx.data[0]==UN_TIMED_WRITE){ue_timed_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+ }
+ EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
+     uint32_t now=now_ms();
+-    if(!connected || endpoint.cancelling)return;
+-    uc_uart_metrics(&client,now,0,0,web_uart_queued(),web_uart_queued() && web_uart_is_paused());
++    if(!connected)return;
+     if(!serviced || now!=last_service){
+         serviced=1;last_service=now;
+         ue_tick(&endpoint,&client,now);
+@@ -103,28 +81,15 @@
+     if(uc_next(&client,now,packet))web_packet_send(2,packet,UR_SIZE(packet));
+     if(up_next(&client,now,packet,destination))web_packet_send(2,packet,UR_SIZE(packet));
+     if(uo_next(&client,now,packet,destination))web_packet_send(2,packet,UR_SIZE(packet));
+-    if(web_uart_output_idle())ue_service(&endpoint,&game,&client,now);
++    ue_service(&endpoint,&game,&client,now);
+ }
+ EMSCRIPTEN_KEEPALIVE uint8_t *web_net_buffer(void){return incoming;}
+ EMSCRIPTEN_KEEPALIVE int web_net_receive(unsigned kind,unsigned n){
+     if(!connected)return 0;
+-    if(kind==3 && n==1 && cancel_state==1){cancel_state=3;return 1;}
+-    if(kind==3 && !n && cancel_state==1){uc_restart(&client);cancel_state=2;return 1;}
+-    if(cancel_state==1)return 1; /* old in-flight traffic precedes CLOSE fence */
+     if(kind==1 && n==UR_TICKET){
+         if(!uc_ticket(&client,incoming,now_ms()))return 0;
+     }else if(kind==2 && n>=UR_PACKET && n<=UR_PACKET_MAX){
+         (void)uc_receive(&client,incoming,n,now_ms());
+-        /* READY and the initial roster are separate relay datagrams. Do not
+-         * start services with the ticket's capacity mask: a solo drop-in host
+-         * would queue reliable metadata for an absent peer and block fences. */
+-        if(client.protocol==UR_PROFILE_DROPIN){
+-            if(client.state==UC_READY && !client.lobby.roster_seq){
+-                ready_waiting_roster=1;client.state=UC_BINDING;
+-            }else if(ready_waiting_roster && client.state==UC_BINDING && client.lobby.roster_seq){
+-                ready_waiting_roster=0;client.state=UC_READY;
+-            }
+-        }
+     }else return 0;
+     web_net_tick();return 1;
+ }
+@@ -132,18 +97,3 @@
+ EMSCRIPTEN_KEEPALIVE unsigned web_net_delay(void){return endpoint.delay;}
+ EMSCRIPTEN_KEEPALIVE unsigned web_net_frame(void){return endpoint.frame;}
+ EMSCRIPTEN_KEEPALIVE unsigned web_net_state(void){return client.state;}
+-/* Local UART diagnostics; no identity, network key or game state. */
+-EMSCRIPTEN_KEEPALIVE unsigned web_net_uart_debug(void){
+-    return endpoint.tag | ((unsigned)endpoint.request[1]<<8) |
+-        ((unsigned)endpoint.reply[1]<<16) | ((unsigned)endpoint.awaiting<<24);
+-}
+-/* A transport reconnect preserves the cartridge, UART and current Room lease. */
+-EMSCRIPTEN_KEEPALIVE unsigned web_net_recoverable(void){
+-    return un_recovery_enabled(client.config) && client.lobby.phase!=1 && endpoint.running && !endpoint.cancelling &&
+-        !client.recovery.game_failed && client.state>=UC_BINDING && client.state<=UC_READY;
+-}
+-
+-EMSCRIPTEN_KEEPALIVE unsigned web_net_jnb_diagnostics(unsigned n){
+- switch(n){
+- case 0:return client.metrics.uart_rx;case 1:return client.metrics.uart_tx;case 2:return client.metrics.captures;case 3:return client.metrics.delivered;case 4:return client.metrics.replaced;case 5:return client.metrics.stream_tx;case 6:return client.metrics.stream_rx;case 7:return client.snapshots.unread;case 8:return client.metrics.paused_ms;case 9:return web_uart_queued();default:return 0;}
+-}

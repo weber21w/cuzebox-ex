@@ -1,0 +1,57 @@
+--- a/Make_defines.mk
++++ b/Make_defines.mk
+@@ -49,6 +49,18 @@
+ TSYS:=linux
+ endif
+ 
++ifeq ($(TARGET_RGB30),1)
++TARGET_LINUX_AARCH64:=1
++TSYS:=linux
++# Standalone handheld gameplay preset; command-line feature overrides win.
++$(foreach f,FLAG_DEBUGGER FLAG_API_SERVER FLAG_DISPLAY_FILTERS FLAG_VCAP FLAG_ICAP FLAG_IREP FLAG_NETPLAY FLAG_ESP FLAG_REMOTE_ROMS,$(if $(filter file,$(origin $(f))),$(eval $(f):=0)))
++ifeq ($(origin FLAG_GUI_VKEYBOARD_DEFAULT),file)
++FLAG_GUI_VKEYBOARD_DEFAULT:=1
++endif
++OBD?=_obj_/rgb30
++OUT?=$(OBD)/cuzebox
++endif
++
+ # Accept "osx" as an alias for the native macOS target.
+ ifeq ($(TSYS),osx)
+ TSYS:=macos
+@@ -185,6 +197,9 @@
+ #
+ ifeq ($(TSYS),linux)
+ CFLAGS+= -DTARGET_LINUX
++ifeq ($(TARGET_RGB30),1)
++CFLAGS+= -DTARGET_RGB30
++endif
+ ifeq ($(TARGET_LINUX_AARCH64),1)
+ CFLAGS+= -DTARGET_LINUX_AARCH64
+ endif
+@@ -449,6 +464,7 @@
+ ifneq ($(FLAG_HEADLESS),0)
+ CFLAGS+= -DHEADLESS=1
+ endif
++CFLAGS+= -DFLAG_PRINTF_WHISPER=$(FLAG_PRINTF_WHISPER)
+ ifneq ($(ENABLE_MICROUI),0)
+ CFLAGS+= -DENABLE_MICROUI=1
+ endif
+@@ -519,9 +535,11 @@
+ CFLAGS+= -DENABLE_ESP_SOFTAP=1
+ endif
+ 
+-OBD=_obj_
++OBD?=_obj_
+ 
+ CFLAGS+= -Wall -pipe -pedantic -Wno-variadic-macros
++CFLAGS+= $(EXTRA_CFLAGS)
++LINKB+= $(EXTRA_LDFLAGS)
+ ifneq ($(CC_BIN),)
+ CFLAGS+= -B$(CC_BIN)
+ endif
+@@ -534,4 +552,3 @@
+ 
+ CFSPD+= $(CFLAGS)
+ CFSIZ+= $(CFLAGS)
+-

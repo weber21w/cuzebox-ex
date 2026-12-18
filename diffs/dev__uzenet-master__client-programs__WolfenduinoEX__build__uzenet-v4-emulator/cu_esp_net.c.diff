@@ -1,0 +1,10 @@
+--- a/cu_esp_net.c
++++ b/cu_esp_net.c
+@@ -4941,6 +4941,7 @@
+ 
+ 		}else if(strcmp(key, "Baud") == 0){
+ 			st->baud_rate = (auint)strtoul(val, NULL, 10);
++ if(st->baud_rate) st->uart_baud_bits_module_default = st->uart_baud_bits_module = (ESP_UZEBOX_CORE_FREQUENCY + st->baud_rate*4u)/(st->baud_rate*8u)-1u;
+ 			st->uart_baud_rate_default = st->baud_rate;
+ 		}else if(strcmp(key, "SleepMode") == 0){
+ 			st->sleep_mode = (sint32)strtol(val, NULL, 10);

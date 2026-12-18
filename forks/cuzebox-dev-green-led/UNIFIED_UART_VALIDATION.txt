@@ -1,0 +1,51 @@
+CUzeBox unified UART validation
+===============================
+UTC: 2026-07-30T09:01:39Z
+
+$ tests/serial_link/run.sh
+tcp serial client/server echo/diagnostics/reconnect policy OK
+uart 9600 8N1 timing OK: 2976 cycles/bit, 29760 cycles/frame
+unified UART core OK: ESP, TCP and loopback share cycle timing and buffering
+uart IRQ gates OK: RXC/UDRE/TXC require their enable bits and share the HW scheduler
+tcp serial source diagnostics audit OK
+serial link regression tests OK
+
+$ tests/serial_link/run_uart_tcp_pair.sh
+server tx=6000 rx=6000 bad=0 max_gap_ticks=7 final_cycle=551E9050
+client tx=6000 rx=6000 bad=0 max_gap_ticks=6 final_cycle=55100300
+cycle-accurate UART TCP pair regression OK
+
+$ tests/serial_link/run_catacombs_pair.sh <Catacombs.hex> <Catacombs.elf>
+server f=0 state=0 phase=0 rows=400 cycles=768001 rx=0 tx=0
+server f=1 state=0 phase=0 rows=400 cycles=768000 rx=0 tx=0
+server f=2 state=0 phase=0 rows=400 cycles=767999 rx=0 tx=0
+server f=3 state=0 phase=0 rows=400 cycles=768000 rx=0 tx=0
+server f=4 state=0 phase=0 rows=400 cycles=752185 rx=0 tx=0
+server f=5 state=0 phase=0 rows=188 cycles=342160 rx=0 tx=0
+server f=37 state=0 phase=0 rows=256 cycles=465920 rx=0 tx=0
+server f=60 state=1 phase=0 rows=262 cycles=476840 rx=0 tx=0
+server f=223 state=1 phase=1 rows=262 cycles=476840 rx=0 tx=0
+server f=233 state=1 phase=3 rows=262 cycles=476840 rx=0 tx=0
+server f=250 state=2 phase=3 rows=262 cycles=476840 rx=0 tx=0
+server f=333 state=3 phase=3 rows=262 cycles=476840 rx=0 tx=0
+server link handshake completed
+client f=0 state=0 phase=0 rows=400 cycles=768001 rx=0 tx=0
+client f=1 state=0 phase=0 rows=400 cycles=768000 rx=0 tx=0
+client f=2 state=0 phase=0 rows=400 cycles=767999 rx=0 tx=0
+client f=3 state=0 phase=0 rows=400 cycles=768000 rx=0 tx=0
+client f=4 state=0 phase=0 rows=400 cycles=752185 rx=0 tx=0
+client f=5 state=0 phase=0 rows=188 cycles=342160 rx=0 tx=0
+client f=37 state=0 phase=0 rows=256 cycles=465920 rx=0 tx=0
+client f=60 state=1 phase=0 rows=262 cycles=476840 rx=0 tx=0
+client f=225 state=1 phase=1 rows=262 cycles=476840 rx=0 tx=0
+client f=227 state=1 phase=2 rows=262 cycles=476840 rx=0 tx=0
+client f=237 state=1 phase=3 rows=262 cycles=476840 rx=0 tx=0
+client f=254 state=2 phase=3 rows=262 cycles=476840 rx=0 tx=0
+client f=337 state=3 phase=3 rows=262 cycles=476840 rx=0 tx=0
+client link handshake completed
+Catacombs two-instance UART link regression OK
+
+$ git diff --check
+OK
+
+Full GUI build not performed: this container lacks the SDL2/MinGW development toolchain.

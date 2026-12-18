@@ -1,0 +1,30 @@
+--- a/api_server.c
++++ b/api_server.c
+@@ -4711,14 +4711,14 @@
+     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,"\",\"theme_file\":\""); api_json_escape_append(buf,sizeof(buf),&pos,mainui_get_gui_theme_file());
+     pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,
+       "\",\"display_gameonly\":%u,\"fullscreen\":%u,\"system_messages\":%u,\"log_verbosity\":%u,\"gui_gamepad\":%u,\"gui_gamepad_speed\":%u,\"gui_pause\":%u,\"virtual_keyboard\":%u,"
+-      "\"area_weighted\":%u,\"area_weighted_mode\":%u,\"frame_limiter\":%u,\"frame_merge\":%u,\"interlace_mode\":%u,\"interlace_presentation\":%u,\"interlace_active\":%u,\"tv_sync_pll\":%u,\"tv_sync_recovery\":%u,\"tv_sync_strength\":%u,\"render_path\":%u,\"filter_pre\":%u,\"filter_scale\":%u,\"filter_crt\":%u,"
++      "\"area_weighted\":%u,\"area_weighted_mode\":%u,\"emulation_speed\":%u,\"effective_emulation_speed\":%u,\"frame_limiter\":%u,\"frame_merge\":%u,\"interlace_mode\":%u,\"interlace_presentation\":%u,\"interlace_active\":%u,\"tv_sync_pll\":%u,\"tv_sync_recovery\":%u,\"tv_sync_strength\":%u,\"render_path\":%u,\"filter_pre\":%u,\"filter_scale\":%u,\"filter_crt\":%u,"
+       "\"input_kbuzem\":%u,\"player2_alloc\":%u,\"mouse\":%u,\"mouse_scale\":%u,"
+       "\"audio_freqscale\":%u,\"audio_s16\":%u,\"audio_rate\":%u,\"audio_latency\":%u,\"audio_resampler\":%u,\"audio_dcblock\":%u,\"audio_lowpass\":%u,\"audio_lowpass_quality\":%u,\"audio_monitor\":%u,\"audio_monitor_width\":%u,\"audio_reverb\":%u,\"audio_volume\":%u,"
+       "\"spiram_pages\":%u,\"sd_allow_new_files\":%u,\"resident_bootloader\":%u,\"fast_flash\":%u,\"recent_frozen\":%u,\"config_dirty\":%u,"
+       "\"video_dump_active\":%u,\"video_dump_autoinc\":%u,\"video_dump_reset_first\":%u,\"video_dump_omit_messages\":%u,\"video_dump_file\":\"",
+       (unsigned)mainui_get_display_gameonly(),(unsigned)mainui_get_display_fullscreen(),(unsigned)mainui_get_system_messages(),(unsigned)mainui_get_log_verbosity(),
+       (unsigned)mainui_get_gui_gamepad_enable(),(unsigned)mainui_get_gui_gamepad_speed_pct(),(unsigned)mainui_get_gui_pause_while_open(),(unsigned)mainui_get_gui_virtual_keyboard(),
+-      (unsigned)mainui_get_area_weighted(),(unsigned)mainui_get_area_weighted_mode(),(unsigned)mainui_get_frame_rate_limiter(),(unsigned)mainui_get_frame_merge(),(unsigned)mainui_get_interlace_mode(),(unsigned)mainui_get_interlace_presentation(),(unsigned)cu_avr_interlace_field(NULL),(unsigned)mainui_get_tv_sync_pll(),(unsigned)mainui_get_tv_sync_recovery(),(unsigned)mainui_get_tv_sync_strength(),(unsigned)mainui_get_render_path(),(unsigned)mainui_get_filter_pre_mode(),(unsigned)mainui_get_filter_scale_mode(),(unsigned)mainui_get_filter_crt_mode(),
++      (unsigned)mainui_get_area_weighted(),(unsigned)mainui_get_area_weighted_mode(),(unsigned)mainui_get_emulation_speed_pct(),(unsigned)mainui_get_effective_emulation_speed_pct(),(unsigned)mainui_get_frame_rate_limiter(),(unsigned)mainui_get_frame_merge(),(unsigned)mainui_get_interlace_mode(),(unsigned)mainui_get_interlace_presentation(),(unsigned)cu_avr_interlace_field(NULL),(unsigned)mainui_get_tv_sync_pll(),(unsigned)mainui_get_tv_sync_recovery(),(unsigned)mainui_get_tv_sync_strength(),(unsigned)mainui_get_render_path(),(unsigned)mainui_get_filter_pre_mode(),(unsigned)mainui_get_filter_scale_mode(),(unsigned)mainui_get_filter_crt_mode(),
+       (unsigned)mainui_get_input_kbuzem(),(unsigned)mainui_get_input_player2alloc(),(unsigned)mainui_get_mouse_enable(),(unsigned)mainui_get_mouse_scale(),
+       (unsigned)mainui_get_audio_freqscale(),(unsigned)mainui_get_audio_s16(),(unsigned)mainui_get_audio_output_rate(),(unsigned)mainui_get_audio_latency(),(unsigned)mainui_get_audio_resampler(),(unsigned)mainui_get_audio_dcblock(),(unsigned)mainui_get_audio_lowpass(),(unsigned)mainui_get_audio_lowpass_quality(),(unsigned)mainui_get_audio_monitor_mode(),(unsigned)mainui_get_audio_monitor_width(),(unsigned)mainui_get_audio_reverb(),(unsigned)mainui_get_audio_master_volume(),
+       (unsigned)mainui_get_spiram_pages_mode(),(unsigned)mainui_get_sd_allow_new_files(),(unsigned)mainui_get_resident_bootloader_enable(),(unsigned)mainui_get_fast_flash(),(unsigned)mainui_get_recent_roms_frozen(),(unsigned)mainui_get_config_dirty(),
+@@ -4741,6 +4741,10 @@
+ #define KBOOL(k,fn) if(strcmp(key,k)==0){fn(n?TRUE:FALSE);api_reply_ok_simple(NULL);return;}
+ #define KSTR(k,fn) if(strcmp(key,k)==0){fn(v);api_reply_ok_simple(NULL);return;}
+     KBOOL("display_gameonly",mainui_set_display_gameonly) KBOOL("fullscreen",mainui_set_display_fullscreen) KBOOL("system_messages",mainui_set_system_messages)
++    if(strcmp(key,"emulation_speed")==0){
++      if(strcmp(v,"25") && strcmp(v,"50") && strcmp(v,"75") && strcmp(v,"100")){api_reply_error("Speed must be 25, 50, 75 or 100");return;}
++      mainui_set_emulation_speed_pct((auint)n);api_reply_ok_simple(NULL);return;
++    }
+     KNUM("log_verbosity",mainui_set_log_verbosity)
+     KBOOL("gui_gamepad",mainui_set_gui_gamepad_enable) KNUM("gui_gamepad_speed",mainui_set_gui_gamepad_speed_pct) KBOOL("gui_pause",mainui_set_gui_pause_while_open) KBOOL("virtual_keyboard",mainui_set_gui_virtual_keyboard)
+     KBOOL("area_weighted",mainui_set_area_weighted) KNUM("area_weighted_mode",mainui_set_area_weighted_mode) KBOOL("frame_limiter",mainui_set_frame_rate_limiter) KBOOL("frame_merge",mainui_set_frame_merge) KNUM("interlace_mode",mainui_set_interlace_mode) KNUM("interlace_presentation",mainui_set_interlace_presentation) KBOOL("tv_sync_pll",mainui_set_tv_sync_pll) KNUM("tv_sync_recovery",mainui_set_tv_sync_recovery) KNUM("tv_sync_strength",mainui_set_tv_sync_strength) KNUM("render_path",mainui_set_render_path) KNUM("filter_pre",mainui_set_filter_pre_mode) KNUM("filter_scale",mainui_set_filter_scale_mode) KNUM("filter_crt",mainui_set_filter_crt_mode)

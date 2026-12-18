@@ -1,0 +1,31 @@
+--- a/documentation/uzenet-firmware.md
++++ b/documentation/uzenet-firmware.md
+@@ -107,7 +107,6 @@
+ 
+ ```sh
+ python3 tools/test_uzenet.py
+-python3 tools/test_uzenet.py --sanitize
+ python3 tools/test_uzenet_avr.py ./cuzebox
+ python3 tools/test_uzenet_room.py ./cuzebox /path/to/uzenet-source
+ python3 tools/test_uzenet_room.py ./cuzebox /path/to/uzenet-source --stream
+@@ -125,8 +124,7 @@
+ inputs and no in-game direct-route expiry. That hardware result does not
+ establish emulator timing accuracy: ESP RTOS preemption, Wi-Fi scheduling and
+ advancing timestamps between worker phases still require separate calibration.
+-The accompanying Timer1 `SBI`/`CBI` correction and replay behavior guard
+-are included in this emulator update.
++The CUEX SBI/CBI timer-flag follow-up also remains open.
+ 
+ The 2026-11-22 refresh brings the hardware-qualified input recovery policy
+ into the portable core. The host adapter also accepts asynchronous input,
+@@ -138,9 +136,7 @@
+ retains its previous behavior. Out-of-band CANCEL now waits for the complete
+ Room CLOSE fence, including when that fence arrives across separate reads.
+ 
+-The checked-in portable regressions also cover direct-route authentication,
+-pacing under drift/loss and timer wrap, endpoint recovery, and the inactive
+-BL6 framing helpers. The host-adapter regressions pass with and without OpenSSL and under
++The host-adapter regressions pass with and without OpenSSL and under
+ ASan/UBSan. Each of the three new regressions fails against the previous
+ adapter even with the updated portable core. The existing AVR GPIO/UART test
+ and two-cartridge 32-exchange test still pass. The optional `--stream` Room

@@ -1,0 +1,9 @@
+--- a/packaging/config.default.cfg
++++ b/packaging/config.default.cfg
+@@ -9,3 +9,6 @@
+ TvSyncPll=0
+ TvSyncRecovery=100
+ TvSyncStrength=100
++
++# Slow play preserves normal-speed movie/video output (25, 50, 75, 100).
++EmulationSpeed=100

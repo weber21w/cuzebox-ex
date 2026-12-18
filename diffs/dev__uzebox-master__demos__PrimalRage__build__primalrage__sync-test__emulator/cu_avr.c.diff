@@ -1,0 +1,55 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -1256,6 +1256,17 @@
+     }
+ 
+ #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
++    {
++     static FILE *trace;
++     if (!trace) {
++      const char *path = getenv("PRAGE_SYNC_TRACE");
++      if (path) trace = fopen(path, "wb");
++     }
++     if (trace) {
++      uint32_t event[3] = {(uint32_t)cpu_state.cycle, (uint32_t)(cio & 1U), (uint32_t)cpu_state.pc};
++      fwrite(event, sizeof(event), 1, trace);
++     }
++    }
+     if (cu_debug_timing_sync_gate){
+      cu_debug_timing_sync_edge(video_beam_pulse, VIDEO_BEAM_CYCLE_NOW(), ((cio & 1U) != 0U) ? TRUE : FALSE);
+     }
+@@ -2093,6 +2104,34 @@
+    if (source_op == 0x41U && ((cpu_code[profile_pc] >> 16) & 0xFFFFU) == 0U){ source_op = 0U; }
+    debug_instruction_pc=profile_pc;
+    DIAG_CALL(diagnostics_instruction(profile_pc));
++   /* PRIMAL_STATE_PROBE: host-only field snapshots. */
++   {
++    static int initialized;
++    static FILE *trace;
++    static const char *control;
++    static unsigned pc,game,frames,sequences;
++    if(!initialized){
++     const char *cfg=getenv("PRAGE_STATE_SYMBOLS"),*path=getenv("PRAGE_STATE_TRACE");
++     initialized=1;control=getenv("PRAGE_STATE_CONTROL");
++     if(cfg && path && sscanf(cfg,"%u,%u,%u,%u",&pc,&game,&frames,&sequences)==4)trace=fopen(path,"wb");
++    }
++    if(trace && profile_pc==pc){
++     unsigned char ctl[4]={0,0,0,0};
++     FILE *c=control?fopen(control,"rb"):NULL;
++     if(c){fread(ctl,1,4,c);fclose(c);}
++     fwrite(cpu_state.sram+game,1,145,trace);
++     fwrite(cpu_state.sram+frames,1,10,trace);
++     fwrite(cpu_state.sram+sequences,1,2,trace);fflush(trace);
++     if(ctl[3]){
++      cpu_state.sram[game+46]=cpu_state.sram[game+41];
++      cpu_state.sram[game+47]=cpu_state.sram[game+42];
++     }
++     if(ctl[2] && (cpu_state.sram[game+20]+256U*cpu_state.sram[game+21])>=ctl[0]+256U*ctl[1]){
++      ret|=CU_BREAK;break;
++     }
++    }
++   }
++
+    cu_avr_exec();       /* Note: This inlines as only this single call exists */
+    if(diagnostics_gate && diagnostics_pending()){ ret |= CU_BREAK; break; }
+    if (cu_debug_source_step_active && cu_debug_source_step_tick(cpu_state.pc & 0x7FFFU, source_op)){

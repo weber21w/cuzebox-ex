@@ -1,0 +1,13 @@
+ESP-preserving UART endpoint validation
+======================================
+
+PASS: existing TCP client/server echo and diagnostics test
+PASS: local server/client retry policy
+PASS: 9600-baud 8N1 = 2976 cycles/bit, 29760 cycles/frame
+PASS: TXC0 interrupt requires TXCIE0
+PASS: cu_uart.c unchanged from pre-unified diagnostics source
+PASS: cu_avr.c unchanged from pre-unified diagnostics source
+PASS: enabled ESP8266 AT/UART implementation unchanged
+PASS: no cu_uart_get_next_event_delay replacement scheduler
+PASS: no replacement USART RX/UDRE interrupt vectors
+PASS: TCP endpoint host service is separate from AVR-visible UART timing

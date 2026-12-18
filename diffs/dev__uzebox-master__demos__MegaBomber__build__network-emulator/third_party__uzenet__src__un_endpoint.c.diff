@@ -1,0 +1,53 @@
+--- a/third_party/uzenet/src/un_endpoint.c
++++ b/third_party/uzenet/src/un_endpoint.c
+@@ -2,6 +2,8 @@
+ #include "un_snapshot.h"
+ #include "un_recovery.h"
+ #include <string.h>
++#include <stdio.h>
++#include <stdlib.h>
+ __attribute__((weak)) uint8_t ue_start(const uint8_t config[19],uint32_t now){(void)config;(void)now;return UE_NOT_READY;}
+ __attribute__((weak)) uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]){(void)p;(void)n;(void)now;(void)out;return 0;}
+ void ue_reset(UnEndpoint *e){memset(e,0,sizeof(*e));e->read_peer=4;e->policy[3]=17;e->name_fallback='?';}
+@@ -13,7 +15,11 @@
+     if(result==1)e->cancelling=2;
+     un_send(UN_CANCEL_REPLY,&result,1);
+ }
+-static void error(UnEndpoint *e,uint8_t code){e->reply[1]=UE_ERROR;e->reply[2]=code;e->reply_n=3;}
++static void error_at(UnEndpoint *e,uint8_t code,unsigned line){
++ if(getenv("MB_TEST_NET_TRACE")){fprintf(stderr,"MBERR line=%u frame=%u code=%u op=%u bytes=%u tag=%u grant=%u sample=%u\n",line,e->frame,code,e->request[1],e->request_n,e->request[0],e->granted,e->sampled);fflush(stderr);}
++ e->reply[1]=UE_ERROR;e->reply[2]=code;e->reply_n=3;
++}
++#define error(e,code) error_at(e,code,__LINE__)
+ static void performance(UnEndpoint *e,UrClient *c,uint8_t page,uint32_t now){
+     UrMetrics *m=&c->metrics;
+     if(page==255){
+@@ -594,6 +600,16 @@
+      * exceed the game's snapshot window. */
+     if((e->frame>c->released || v->mask!=c->history.all) && e->frame-c->released>=e->window)return;
+     if(!up_run(c,now))return;
++    if(getenv("MB_TEST_NET_TRACE")){
++        unsigned bit=0;while(bit<4 && !(c->history.local&(1u<<bit)))bit++;
++        uint8_t sample=(bit<4 && bit<n)?p[bit]:0;
++        static uint8_t last_sample=255,last_host=255;
++        uint8_t host=predicted[0];
++        if(sample!=last_sample || host!=last_host || !(e->frame&63)){
++            fprintf(stderr,"MBX frame=%u local=%u sample=%02x host=%02x tag=%u\n",e->frame,c->history.local,sample,host,e->request[0]);fflush(stderr);
++            last_sample=sample;last_host=host;
++        }
++    }
+     e->granted=1;e->reply[1]|=UE_OK;
+     memcpy(e->used[e->frame&(UE_PREDICTION_SLOTS-1)],predicted,UR_PAD_BYTES(c->history.width));
+     /* Ready-start games keep four AVR slots; absent humans are neutral CPU
+@@ -781,6 +797,11 @@
+     else if(c->released==e->frame)e->reply[1]=UE_OK;
+ }
+ static void fence(UnEndpoint *e,UrClient *c,uint8_t op,const uint8_t *p,uint8_t n,uint32_t now){
++    if(getenv("MB_TEST_NET_TRACE")){
++        static unsigned last=0xffffffff;
++        unsigned mark=(e->frame<<8)|e->request[0];
++        if(mark!=last){fprintf(stderr,"MBF frame=%u grant=%u local=%u label=%u tag=%u\n",e->frame,e->granted,c->history.local,n?p[0]:255,e->request[0]);fflush(stderr);last=mark;}
++    }
+     if(!e->running || c->state!=UC_READY){error(e,UE_NOT_READY);return;}
+     if(op==UE_END && !n){
+         us_end(c,US_ENDED,now);

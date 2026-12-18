@@ -1,0 +1,15 @@
+--- a/cu_uart.c
++++ b/cu_uart.c
+@@ -1203,7 +1203,11 @@
+ 		if(send_val == '+'){
+ 			if(esp_state.num_plus == 0u){
+ 				auint dt = WRAP32(cycle - esp_state.last_plus);
+-				if(esp_state.last_plus != 0u && dt < CU_ESP_ESCAPE_GUARD_CYCLES){
++				/* ESP-AT2.x requires20ms before the first plus. The legacy
++                 * profile retains1s; the post-escape deadline stays1s below. */
++                auint pre_guard = esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230 ?
++                    ESP_UZEBOX_CORE_FREQUENCY / 50u : CU_ESP_ESCAPE_GUARD_CYCLES;
++                if(esp_state.last_plus != 0u && dt < pre_guard){
+ 					esp_state.num_plus = 0u;
+ 					if(esp_state.unvarnished_bytes == 0u)
+ 						esp_state.unvarnished_end_cycle = WRAP32(cycle + ESP_UNVARNISHED_DELAY);

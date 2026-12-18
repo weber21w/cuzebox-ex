@@ -1,0 +1,76 @@
+--- a/api_server.c
++++ b/api_server.c
+@@ -766,6 +766,37 @@
+ 	return NULL;
+ }
+ 
++extern void cu_avr_stack_probe(boole reset, auint *out);
++static void api_stack_probe(char *rest){
++ auint v[6];char buf[256];char *tok=api_next_token(&rest);
++ cu_avr_stack_probe(tok && strcmp(tok,"CLEAR")==0,v);
++ snprintf(buf,sizeof(buf),"{\"ok\":1,\"minimum_sp\":%u,\"word_pc\":%u,\"cycle\":%u,\"instructions\":%u,\"sph_pairs\":%u,\"raw_minimum_sp\":%u}",
++ (unsigned)v[0],(unsigned)v[1],(unsigned)v[2],(unsigned)v[3],(unsigned)v[4],(unsigned)v[5]);
++ api_queue_json(buf);
++}
++extern int cu_avr_net_probe(unsigned op,unsigned value);
++static void api_net_probe(char *rest){
++ char out[2048],*tok=api_next_token(&rest);int n=0,v;
++ if(tok && !strcmp(tok,"ON"))cu_avr_net_probe(0,0);
++ else if(tok && !strcmp(tok,"PEER")){
++  tok=api_next_token(&rest);unsigned port=tok?atoi(tok):0;
++  tok=api_next_token(&rest);unsigned id=tok?atoi(tok):0;
++  cu_avr_net_probe(8,(port<<2)|id);
++ }
++ else if(tok && !strcmp(tok,"ACK")){
++  tok=api_next_token(&rest);cu_avr_net_probe(1,tok?atoi(tok):0);
++ }else if(tok && !strcmp(tok,"RX")){
++  while((tok=api_next_token(&rest))!=NULL)if(cu_avr_net_probe(2,atoi(tok))<0){
++   api_queue_json("{\"ok\":0,\"error\":\"test RX queue full\"}");return;
++  }
++ }
++ n=snprintf(out,sizeof out,"{\"ok\":1,\"overrun\":%d,\"pending\":%d,\"ready\":%d,\"received\":%d,\"tx\":[",
++  cu_avr_net_probe(4,0),cu_avr_net_probe(5,0),cu_avr_net_probe(6,0),cu_avr_net_probe(7,0));
++ int first=1;while((v=cu_avr_net_probe(3,0))>=0){
++  n+=snprintf(out+n,sizeof(out)-n,"%s%d",first?"":",",v);first=0;
++ }
++ snprintf(out+n,sizeof(out)-n,"]}");api_queue_json(out);
++}
+ static void api_handle_stack(char* rest)
+ {
+ 	mainui_debug_cpu_t cpu;
+@@ -1997,6 +2028,14 @@
+ 	api_reply_error("MEMSCAN command must be START, REFINE, RESULTS, STATUS, or CLEAR");
+ }
+ 
++static void api_packet_input(char *rest){
++ char *t=api_next_token(&rest);unsigned port=t?strtoul(t,NULL,0):2;
++ t=api_next_token(&rest);unsigned packet=t?strtoul(t,NULL,0):0;
++ t=api_next_token(&rest);unsigned bits=t?strtoul(t,NULL,0):16;
++ if(port>1 || (bits!=16 && bits!=32)){api_reply_error("packet port/bits");return;}
++ cu_ctr_setslot_packet_override(port,0,TRUE,packet,bits);api_reply_ok_simple(NULL);
++}
++
+ static void api_handle_set_input(char* rest)
+ {
+ 	char* tok;
+@@ -4727,7 +4766,11 @@
+ 		api_handle_write_reg(rest);
+ 	}else if ((strcmp(cmd, "DISASM") == 0) || (strcmp(cmd, "disasm") == 0)){
+ 		api_handle_disasm(rest);
+-	}else if ((strcmp(cmd, "STACK") == 0) || (strcmp(cmd, "stack") == 0)){
++	}else if (strcmp(cmd, "STACK_PROBE") == 0){
++ api_stack_probe(rest);
++ }else if (strcmp(cmd, "NET_PROBE") == 0){
++ api_net_probe(rest);
++ }else if ((strcmp(cmd, "STACK") == 0) || (strcmp(cmd, "stack") == 0)){
+ 		api_handle_stack(rest);
+ 	}else if ((strcmp(cmd, "CALLSTACK") == 0) || (strcmp(cmd, "callstack") == 0)){
+ 		api_handle_callstack(rest);
+@@ -4852,6 +4895,7 @@
+ 		api_handle_recent_roms(rest);
+ 	}else if ((strcmp(cmd, "CONFIG") == 0) || (strcmp(cmd, "config") == 0)){
+ 		api_handle_config(rest);
++	}else if (strcmp(cmd,"PACKET_INPUT")==0){api_packet_input(rest);
+ 	}else if ((strcmp(cmd, "SET_INPUT") == 0) || (strcmp(cmd, "set_input") == 0)){
+ 		api_handle_set_input(rest);
+ 	}else if ((strcmp(cmd, "QUEUE_INPUT") == 0) || (strcmp(cmd, "queue_input") == 0)){

@@ -1,0 +1,19 @@
+make: Entering directory '/mnt/c/uzebox-master/demos/PolePosition/default'
+
+AVR Memory Usage
+----------------
+Device: atmega644
+
+Program:   34868 bytes (53.2% Full)
+(.text + .data + .bootloader)
+
+Data:       3795 bytes (92.7% Full)
+(.data + .bss + .noinit)
+
+
+make: Leaving directory '/mnt/c/uzebox-master/demos/PolePosition/default'
+frame=300 steps=74 finished=73 speed=0 timer=90
+frame=600 steps=157 finished=156 speed=0 timer=90
+frame=900 steps=231 finished=230 speed=2 timer=90
+frame=1200 steps=261 finished=260 speed=10 timer=90
+CUzebox frames=1200 steps=261 finished=260 minSP=1029 bad_sync_frames=0 max_deviation=0 sync_errors=12 steady_sync_errors=0

@@ -1,0 +1,163 @@
+--- a/third_party/uzenet/src/un_client.c
++++ b/third_party/uzenet/src/un_client.c
+@@ -12,7 +12,14 @@
+     if(link->samples<65535)link->samples++;
+ }
+ void uc_reset(UrClient *c) {volatile uint8_t *p=(volatile uint8_t*)c;size_t n=sizeof(*c);while(n--)*p++=0;}
++void uc_restart(UrClient *c){UrFailure saved=c->failure;uc_reset(c);c->failure=saved;}
++void uc_note_failure(UrClient *c,uint8_t source,uint8_t reason,uint8_t peers){
++    if(c->failure.source)return;
++    c->failure.source=source;c->failure.reason=reason;
++    c->failure.stage=c->state;c->failure.peers=peers;
++}
+ void uc_fail(UrClient *c,uint8_t error) {
++    uc_note_failure(c,1,error,0);
+     /* Retain status for the AVR, erase the traffic secret immediately. */
+     volatile uint8_t *p=c->key;unsigned n=sizeof(c->key);while(n--)*p++=0;
+     for(unsigned i=0;i<4;i++){p=c->peers[i].key;n=32;while(n--)*p++=0;c->peers[i].known=0;}
+@@ -20,30 +27,81 @@
+ }
+ int uc_begin(UrClient *c,const uint8_t cfg[19],const uint8_t nonce[4],uint32_t now,uint8_t request[25]) {
+     if(c->state!=UC_IDLE || !cfg[16] || cfg[16]>4 || cfg[17]<2 || cfg[17]>4 || cfg[16]>cfg[17] ||
+-        ((cfg[18]&~UR_REDUNDANT)!=1 && (cfg[18]&~UR_REDUNDANT)!=2))return 0;
+-    uc_reset(c);memcpy(c->config,cfg,19);memcpy(c->nonce,nonce,4);c->state=UC_TICKET;c->born=now;
+-    request[0]=UR_OPEN;request[1]=(cfg[18]&UR_REDUNDANT)?UR_PROFILE_REDUNDANT:UR_PROFILE;memcpy(request+2,cfg,19);memcpy(request+21,nonce,4);return 1;
++        ((cfg[18]&~UR_WIDTH_FLAGS)<1 || (cfg[18]&~UR_WIDTH_FLAGS)>((cfg[18]&UR_REDUNDANT)?2:4)) ||
++        (UR_IS_READYSTART(cfg[18]) ? (cfg[16]!=1 || cfg[17]!=4 || (cfg[18]&UR_WIDTH_FLAGS)!=UR_READYSTART) :
++        (((cfg[18]&UR_LOBBY) && (cfg[16]!=1 || cfg[17]!=4 || (cfg[18]!=(UR_LOBBY|1) && !UR_IS_LIVE(cfg[18])))) ||
++       ((cfg[18]&UR_DROPIN) && !UR_DROPIN_CONFIG(cfg)))))return 0;
++    uc_restart(c);memcpy(c->config,cfg,19);memcpy(c->nonce,nonce,4);c->state=UC_TICKET;c->born=now;
++    request[0]=UR_OPEN;request[1]=UR_IS_LIVE(cfg[18])?UR_PROFILE_LIVE:UR_IS_READYSTART(cfg[18])?UR_PROFILE_READYSTART:(cfg[18]&UR_DROPIN)?UR_PROFILE_DROPIN:(cfg[18]&UR_LOBBY)?UR_PROFILE_LOBBY:((cfg[18]&UR_REDUNDANT)?UR_PROFILE_REDUNDANT:UR_PROFILE);memcpy(request+2,cfg,19);memcpy(request+21,nonce,4);return 1;
+ }
+ int uc_ticket(UrClient *c,const uint8_t t[68],uint32_t now) {
+     unsigned bits=0,i;
+-    if(c->state!=UC_TICKET || memcmp(t,"UNCT",4) || t[4]<UR_PROFILE || t[4]>UR_PROFILE_REDUNDANT || memcmp(t+6,c->nonce,4))return 0;
++    if(c->state!=UC_TICKET || memcmp(t,"UNCT",4) || t[4]<UR_PROFILE || t[4]>UR_PROFILE_LIVE || memcmp(t+6,c->nonce,4))return 0;
+     if(t[5]){uc_fail(c,t[5]);return 1;}
+     for(i=0;i<4;i++)bits+=(t[23]>>i)&1;
+-    if((t[4]==UR_PROFILE_REDUNDANT)!=!!(c->config[18]&UR_REDUNDANT) || t[22]>3 || bits!=c->config[16] ||
+-       t[24]!=((1u<<c->config[17])-1) || t[25]!=(c->config[18]&~UR_REDUNDANT) ||
++    if((t[4]==UR_PROFILE_LIVE)!=UR_IS_LIVE(c->config[18]) ||
++       (t[4]==UR_PROFILE_READYSTART)!=UR_IS_READYSTART(c->config[18]) ||
++       ((t[4]==UR_PROFILE_LOBBY || t[4]==UR_PROFILE_READYSTART || t[4]==UR_PROFILE_LIVE)!=!!(c->config[18]&UR_LOBBY)) ||
++       ((t[4]==UR_PROFILE_DROPIN || t[4]==UR_PROFILE_READYSTART)!=!!(c->config[18]&UR_DROPIN)) ||
++       (t[4]==UR_PROFILE_REDUNDANT)!=!!(c->config[18]&UR_REDUNDANT) || t[22]>3 || bits!=c->config[16] ||
++       t[24]!=((1u<<c->config[17])-1) || t[25]!=(c->config[18]&~UR_WIDTH_FLAGS) ||
+        !ur_history_init(&c->history,t[24],t[23],t[25]) || !ur_get32(t+26) || !(t[30]|t[31]) ||
+        !ur_get32(t+64) || ur_get32(t+64)>3600){uc_fail(c,6);return 1;}
+     memcpy(c->match,t+10,8);memcpy(c->seed,t+18,4);memcpy(c->endpoint,t+26,6);memcpy(c->key,t+32,32);
+     c->peer=t[22];c->protocol=t[4];c->lease_ms=ur_get32(t+64)*1000;c->born=c->last_rx=now;c->last_tx=now-250;
++    if(c->protocol>=UR_PROFILE_LOBBY)for(i=0;i<4;i++)c->oob.peer[i].mask=c->service.peer[i].mask=1u<<i;
+     c->state=UC_BINDING;return 1;
+ }
+ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
+     uint32_t frame;
+-    if(c->state<UC_BINDING || c->state>UC_READY || n<48 || (n>48 && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT) ||
++    if(c->state<UC_BINDING || c->state>UC_READY || n<48 || (n>48 && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
+        p[5]!=c->peer || (p[23]&63)!=c->history.width ||
+        !ur_open(p,n,c->key,UR_IS_OOB(p[4])?7:1,c->match,UR_IS_OOB(p[4])?&c->oob.replay:&c->replay))return 0;
+     frame=ur_get32(p+18);c->last_rx=now;
+     switch(p[4]){
++    case UR_ROSTER:
++        if(c->protocol<UR_PROFILE_LOBBY || !p[24] || p[24]>15 || p[25]>15 ||
++           (p[24]&p[25]) || p[26]>2 || (p[27]&~p[24]))return 0;
++        if(ur_get32(p+14)<=c->lobby.roster_seq)return 1;
++        c->lobby.roster_seq=ur_get32(p+14);
++        if(c->protocol==UR_PROFILE_READYSTART){
++            if(p[25] || (p[26]!=0 && p[26]!=2) || !(p[24]&c->history.local) ||
++               (c->lobby.phase==2 && (p[24]!=c->lobby.active || p[26]!=2))){uc_fail(c,7);return 0;}
++            c->history.all=p[24];
++        }
++        /* Membership and reliable name packets can cross in flight. Refresh
++         * local metadata throughout initial setup, even if an early name was
++         * acknowledged before its sender appeared in the receiver's roster. */
++        if(c->lobby.active!=p[24] || (c->protocol==UR_PROFILE_READYSTART &&
++           (p[26]!=2 || !c->released)))c->services.dirty|=c->history.local;
++        if(c->protocol==UR_PROFILE_DROPIN){
++            uint8_t capacity=c->config[17]==4?15:3;
++            uint16_t epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
++            if((p[24]|p[25])&~capacity)return 0;
++            if(p[26] && (!c->join.reset || (capacity==15 && epoch!=c->lobby.epoch))){
++                uint8_t local=c->history.local,width=c->history.width;
++                if(!(p[24]&local))break; /* An arrival after the cutoff waits. */
++                if(!ur_history_init(&c->history,p[24],local,width))return 0;
++                c->history.floor=c->released=c->acked=c->next=frame;
++                memset(&c->join,0,sizeof c->join);
++                c->join.base=frame;c->join.reset=1;
++                c->wanted=0;memset(&c->pace,0,sizeof c->pace);
++                memset(&c->services,0,sizeof c->services);
++            }else if(!p[26] && !c->join.reset)c->history.all=p[24];
++        }
++        if(c->protocol==UR_PROFILE_LIVE){
++            if(!(p[24]&c->history.local) || p[31]>3 || !(p[24]&(1u<<p[31])) || p[26]>1)return 0;
++            uint16_t epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
++            if(epoch!=c->lobby.epoch){
++                memset(c->live.sequence,0,sizeof c->live.sequence);
++                memset(c->live.unread,0,sizeof c->live.unread);
++            }
++            c->lobby.host=p[31];
++        }
++        c->lobby.active=p[24];c->lobby.pending=p[25];c->lobby.phase=p[26];c->lobby.ready=p[27];
++        c->lobby.epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
++        if(c->lobby.waiting && frame==c->lobby.request){c->lobby.waiting=0;c->lobby.ack=frame;c->lobby.error=p[30];}
++        break;
+     case UR_OOB_FROM:case UR_OOB_ACK_FROM:
+         return uo_receive(c,p[22]>>4,p[22]&15,p[4]==UR_OOB_ACK_FROM,frame,p+24,now);
+     case UR_PACE_FROM:case UR_PACE_REPLY_FROM:
+@@ -53,6 +111,16 @@
+     case UR_BOUND:if(c->state==UC_BINDING)c->state=UC_WAITING;break;
+     case UR_READY:c->state=UC_READY;break;
+     case UR_FRAME:
++        if(c->protocol==UR_PROFILE_LIVE){
++            uint8_t mask=p[22],key=p[26];uint16_t epoch=(uint16_t)p[24]|((uint16_t)p[25]<<8);
++            if(!mask || mask>8 || (mask&(mask-1)) || !(mask&c->lobby.active) || (mask&c->history.local) || key>=16 || epoch!=c->lobby.epoch)return 0;
++            unsigned seat=0;while(!(mask&(1u<<seat)))seat++;
++            unsigned index=seat*16+key;
++            if(frame>c->live.sequence[index]){
++                c->live.sequence[index]=frame;memcpy(c->live.value[index],p+27,4);c->live.unread[seat]|=1u<<key;
++            }
++            break;
++        }
+         if((p[22]&c->history.local)==c->history.local){
+             UrFrame *f=ur_frame(&c->history,frame,0);
+             if(f && f->pending && f->transmitted==1)uc_rtt(&c->relay,now-f->sent);
+@@ -101,7 +169,7 @@
+     unsigned i,pass;
+     if(c->state==UC_TICKET){if(now-c->born>10000)uc_fail(c,10);return 0;}
+     if(c->state<UC_BINDING || c->state>UC_READY)return 0;
+-    if(now-c->last_rx>15000 || now-c->born>=c->lease_ms){uc_fail(c,11);return 0;}
++    if(now-c->last_rx>15000 || (c->protocol!=UR_PROFILE_LIVE && now-c->born>=c->lease_ms)){uc_fail(c,11);return 0;}
+     if(now-c->last_tx<1)return 0;
+     if(c->state>=UC_WAITING && now-c->last_rx>=1000){
+         c->state=UC_BINDING;c->challenged=0;c->last_tx=now-250;
+@@ -112,6 +180,30 @@
+         return uc_packet(c,p,c->challenged?UR_CONFIRM:UR_HELLO,0,0,c->history.width,c->challenged?c->challenge:0,now);
+     }
+     if(c->state==UC_READY){
++        if(c->protocol==UR_PROFILE_LIVE){
++            if(c->lobby.waiting && now-c->release_at>=100){
++                uint8_t data[8]={c->lobby.action,c->lobby.expected,c->lobby.expected>>8};c->release_at=now;
++                return uc_packet(c,p,UR_LOBBY_REQUEST,c->lobby.request,0,c->history.width,data,now);
++            }
++            if(c->live.pending && c->lobby.phase && (c->lobby.active&c->history.local)){
++                uint8_t data[8]={c->lobby.epoch,c->lobby.epoch>>8};memcpy(data+2,c->live.out,5);
++                c->live.pending=0;if(c->live.next==UINT32_MAX){uc_fail(c,9);return 0;}
++                return uc_packet(c,p,UR_INPUT,++c->live.next,c->history.local,c->history.width,data,now);
++            }
++            return now-c->last_tx>=250?uc_packet(c,p,UR_PING,0,0,c->history.width,0,now):0;
++        }
++        if(c->protocol==UR_PROFILE_DROPIN && (c->join.want || c->join.ready || !(c->lobby.active&c->history.local)) && now-c->join.polled>=100){
++            c->join.polled=now;
++            return uc_packet(c,p,UR_ADMIT,c->join.base,c->join.ready?c->history.local:0,c->history.width,0,now);
++        }
++        if(c->protocol==UR_PROFILE_LOBBY || (c->protocol==UR_PROFILE_READYSTART &&
++           (c->lobby.phase!=2 || c->lobby.waiting))){
++            if(now-c->last_tx<(c->lobby.waiting?100u:250u))return 0;
++            uint8_t data[8]={c->lobby.waiting?c->lobby.action:0,c->lobby.expected,c->lobby.expected>>8};
++            return uc_packet(c,p,UR_LOBBY_REQUEST,c->lobby.waiting?c->lobby.request:0,0,c->history.width,data,now);
++        }
++        if(c->protocol==UR_PROFILE_DROPIN && !(c->lobby.active&c->history.local))
++            return now-c->last_tx>=250?uc_packet(c,p,UR_PING,0,0,c->history.width,0,now):0;
+         /* Released game inputs remain in the outbox until the relay has its
+          * recovery copy. ACK loss must never discard an unsent input. */
+         while(c->history.floor<c->released){

@@ -1,0 +1,23 @@
+--- a/third_party/uzenet/include/un_client.h
++++ b/third_party/uzenet/include/un_client.h
+@@ -13,6 +13,20 @@
+     UrLink link;
+ } UrPeer;
+ typedef struct UrClient {
++    struct {
++        uint8_t data[1536],want,ready,reset,primed;
++        uint16_t used,total,sent,received;
++        uint32_t base,polled;
++    } join;
++    struct {
++        uint8_t data[13][14],scan;
++        uint16_t valid,dirty,unread,epoch;
++    } snapshots;
++    struct {
++        uint8_t active,pending,phase,ready,action,waiting,error;
++        uint16_t epoch,expected;
++        uint32_t request,ack,sent,roster_seq;
++    } lobby;
+     UrHistory history;
+     UrPace pace;
+     UrOob oob;

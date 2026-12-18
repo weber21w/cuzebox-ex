@@ -1,0 +1,26 @@
+--- a/documentation/emscripten.md
++++ b/documentation/emscripten.md
+@@ -125,13 +125,13 @@
+ cc tests/gui/pointer_regression.c microui/microui.c -lm -o /tmp/pointer-test
+ /tmp/pointer-test
+ ```
+-
+-### Browser controls
+-
+-Use the page's Fullscreen button; web builds ignore saved DisplayFullscreen
+-settings and restore the page position on exit. Click the canvas for keyboard
+-focus. Escape does not quit the web emulator. Empty input configurations get
+-keyboard/gamepad bindings for player one and a gamepad for player two, while
+-custom bindings survive reloads. Controller assignments also survive CPU resets
+-and ROM loading. `tools/test_web_controls.js` checks these behaviors; its
+-optional HapticDemo.uze argument checks keyboard input through the AVR game.
++
++### Browser controls
++
++Use the page's Fullscreen button; web builds ignore saved DisplayFullscreen
++settings and restore the page position on exit. Click the canvas for keyboard
++focus. Escape does not quit the web emulator. Empty input configurations get
++keyboard/gamepad bindings for player one and a gamepad for player two, while
++custom bindings survive reloads. Controller assignments also survive CPU resets
++and ROM loading. `tools/test_web_controls.js` checks these behaviors; its
++optional HapticDemo.uze argument checks keyboard input through the AVR game.

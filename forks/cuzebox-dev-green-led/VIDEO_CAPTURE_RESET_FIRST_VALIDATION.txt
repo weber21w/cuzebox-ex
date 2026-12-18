@@ -1,0 +1,22 @@
+CuzeBox video capture RESET FIRST validation
+=============================================
+
+Feature behavior
+----------------
+- RESET FIRST is off by default.
+- The checkbox is available in Tools -> DUMP VIDEO.
+- The choice is stored as VideoDumpResetFirst=0/1 in config.cfg.
+- START VIDEO DUMP and the F5 capture shortcut use the same start function.
+- When enabled, ROM reset/reload occurs while video capture is still disabled.
+- Capture is enabled immediately after reset, so the first captured emulation
+  frame is from the restarted game rather than the previous run.
+
+Validation performed
+--------------------
+- configcfg.c syntax check with Linux target defines: PASS
+- main.c syntax check with Linux target defines: PASS
+- microui/mui_integration.c syntax check with Linux target defines: PASS
+- main.c/configcfg.c/MicroUI syntax check with Windows MinGW target defines: PASS
+- Configuration default/save/load round-trip test: PASS
+- Full native link was not available in the validation container because SDL2
+  development headers/libraries were not installed.

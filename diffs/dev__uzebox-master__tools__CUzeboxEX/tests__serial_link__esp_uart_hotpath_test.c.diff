@@ -1,0 +1,35 @@
+--- a/tests/serial_link/esp_uart_hotpath_test.c
++++ b/tests/serial_link/esp_uart_hotpath_test.c
+@@ -192,6 +192,24 @@
+     return 0;
+ }
+ 
++static int test_escape_pre_guard(void){
++    int rc;
++    for(unsigned mode=0;mode<4u;++mode){
++        init_esp_uart();
++        test_state.user_input_mode=ESP_USER_MODE_UNVARNISHED;
++        test_state.at_firmware_profile=mode==1u?CU_ESP_AT_FW_LEGACY_17:CU_ESP_AT_FW_ESPAT_230;
++        auint base=mode==3u?0xffffff00u:ESP_UZEBOX_CORE_FREQUENCY*2u;
++        auint gap=ESP_UZEBOX_CORE_FREQUENCY/(mode==2u?100u:20u);
++        auint start=WRAP32(base+gap),end=WRAP32(start+29760u);
++        test_state.last_plus=base;test_state.last_cycle_tick=base;
++        cu_esp_uzebox_write('+',start);(void)cu_esp_uzebox_status(end);
++        unsigned expected=(mode==0u || mode==3u)?1u:0u;
++        if((rc=req(test_state.num_plus==expected,80+mode,"profile-specific escape pre-guard rejected/accepted wrong idle interval")))return rc;
++        if(expected && (rc=req(test_state.unvarnished_end_cycle==WRAP32(end+ESP_UZEBOX_CORE_FREQUENCY),85,"short pre-guard altered one-second post-escape deadline")))return rc;
++    }
++    return 0;
++}
++
+ int main(void){
+     int rc;
+ #ifdef CU_ESP_AT_CAPTURE_PROFILE
+@@ -221,6 +239,7 @@
+     if((rc=req(test_state.read_ready_cycle==204968u,68,"prompt UDR read restarted continuous module TX")))return rc;
+     if((rc=req(cu_esp_uzebox_status(204968u)&(1u<<RXC0),69,"continuous module frame boundary missing")))return rc;
+ #endif
++    if((rc=test_escape_pre_guard()))return rc;
+     if((rc=test_reply_deadline()))return rc;
+     if((rc=test_reply_chunk_boundary()))return rc;
+     init_esp_uart();

@@ -1,0 +1,5 @@
+--- a/themes/custom.cfg
++++ b/themes/custom.cfg
+@@ -1 +1 @@
+-GuiTheme=CUSTOM
++GuiTheme=CUSTOM

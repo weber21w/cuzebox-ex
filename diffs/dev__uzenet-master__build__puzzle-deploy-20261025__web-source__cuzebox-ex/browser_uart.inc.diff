@@ -1,0 +1,63 @@
+--- a/browser_uart.inc
++++ b/browser_uart.inc
+@@ -20,9 +20,6 @@
+     unsigned divider=io[0xc4]|((io[0xc5]&15U)<<8);
+     return (divider+1U)*((io[0xc0]&2U)?8U:16U)*10U;
+ }
+-EMSCRIPTEN_KEEPALIVE unsigned web_uart_baud(void){
+-    return 286363600UL/web_uart_byte_cycles();
+-}
+ extern void web_endpoint_connect(unsigned);
+ extern void web_endpoint_byte(uint8_t);
+ extern void web_net_tick(void);
+@@ -45,10 +42,6 @@
+     if(next==web_rx_tail)return 0;
+     web_rx[web_rx_head]=(uint8)value;web_rx_head=next;return 1;
+ }
+-int web_uart_output_idle(void){return web_rx_head==web_rx_tail;}
+-unsigned web_uart_queued(void){return (web_rx_head-web_rx_tail)&4095;}
+-unsigned web_uart_is_paused(void){return web_phase==3 && !web_low;}
+-extern void web_endpoint_uart_delivered(void);
+ static void web_at_reply(const char *text){
+     while(*text)web_uart_push((uint8)*text++);
+ }
+@@ -57,13 +50,11 @@
+ static void web_at_byte(uint8 value){
+     if(value=='\n'){
+         web_at_line[web_at_size]=0;
+-        if(!web_at_overflow && (!strcmp(web_at_line,"AT") || !strcmp(web_at_line,"ATE0") ||
++        if(!web_at_overflow && (!strcmp(web_at_line,"AT") ||
+            !strcmp(web_at_line,"AT+UART_CUR=57600,8,1,0,0") ||
+            !strcmp(web_at_line,"AT+UART_CUR=115200,8,1,0,0") ||
+            !strcmp(web_at_line,"AT+UART_CUR=223460,8,1,0,0") ||
+-           !strcmp(web_at_line,"AT+UART_CUR=9600,8,1,0,0") ||
+-           (web_radio && (!strcmp(web_at_line,"AT+F=3FFE") ||
+-                          !strcmp(web_at_line,"AT+UART_CUR=447443,8,1,0,0")))))web_at_reply("\r\nOK\r\n");
++           !strcmp(web_at_line,"AT+UART_CUR=9600,8,1,0,0")))web_at_reply("\r\nOK\r\n");
+         else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSEND")){
+             web_at_reply("\r\nOK\r\n>");web_passthrough=1;
+         }
+@@ -81,8 +72,7 @@
+     web_tx_at=WRAP32(cycle+web_uart_byte_cycles());
+     if(web_connected && web_radio){
+         if(!web_passthrough){web_at_byte(val);return;}
+-        /* ESP-AT escape starts after >20 ms of UART silence. */
+-        if(val=='+' && (web_pluses || (uint32)(cycle-web_last_raw)>572727U)){
++        if(val=='+' && (web_pluses || (uint32)(cycle-web_last_raw)>=28636360U)){
+             if(++web_pluses==3){web_pluses=0;web_passthrough=0;web_at_reply("\r\nOK\r\n");}
+         }else{
+             while(web_pluses){web_send_byte('+');--web_pluses;}
+@@ -105,7 +95,6 @@
+ auint cu_esp_uzebox_read(auint cycle){
+     if(!(cu_esp_uzebox_status(cycle)&(1u<<RXC0)))return 255;
+     auint value=web_rx[web_rx_tail];web_rx_tail=(web_rx_tail+1)&4095;
+-    if(web_connected && !web_radio)web_endpoint_uart_delivered();
+     /* Serial reception continues while the AVR handles the previous byte.
+      * Starting a whole new character here charged ISR/decoder time twice and
+      * reduced 115200-baud Radio to roughly 5.7 KB/s. Keep the wire clock, with
+@@ -186,3 +175,5 @@
+ EMSCRIPTEN_KEEPALIVE unsigned web_read_sram(unsigned address){
+     return cu_avr_get_state()->sram[address&4095];
+ }
++
++EMSCRIPTEN_KEEPALIVE unsigned web_uart_baud(void){return 286363600UL/web_uart_byte_cycles();}

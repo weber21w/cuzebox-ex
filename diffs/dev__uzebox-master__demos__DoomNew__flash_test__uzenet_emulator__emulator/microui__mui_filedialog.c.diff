@@ -1,0 +1,122 @@
+--- a/microui/mui_filedialog.c
++++ b/microui/mui_filedialog.c
+@@ -75,7 +75,7 @@
+ 	}
+ 	dlg->dirty = TRUE;
+ 	dlg->selected_path[0] = 0;
+-	dlg->list_offset = 0;
++	dlg->reset_scroll = TRUE;
+ 	dlg->last_click_path[0] = 0;
+ }
+ 
+@@ -238,8 +238,6 @@
+ 	if (dlg->entries != NULL){
+ 		qsort(dlg->entries, (size_t)dlg->entry_count, sizeof(mui_filedialog_entry_t), mui_filedialog_entrycmp);
+ 	}
+-	if (dlg->list_offset < 0){ dlg->list_offset = 0; }
+-	if (dlg->list_offset > dlg->entry_count){ dlg->list_offset = dlg->entry_count; }
+ 	dlg->dirty = FALSE;
+ }
+ 
+@@ -256,7 +254,7 @@
+ 	free(dlg->entries);
+ 	dlg->entries = NULL;
+ 	dlg->entry_count = 0;
+-	dlg->list_offset = 0;
++	dlg->reset_scroll = TRUE;
+ 	dlg->open = FALSE;
+ 	dlg->dirty = FALSE;
+ }
+@@ -274,7 +272,7 @@
+ 	dlg->allow_current_dir = FALSE;
+ 	dlg->save_mode = FALSE;
+ 	dlg->input_name[0] = 0;
+-	dlg->list_offset = 0;
++	dlg->reset_scroll = TRUE;
+ 	dlg->last_click_path[0] = 0;
+ 	dlg->open = TRUE;
+ }
+@@ -307,7 +305,7 @@
+ 	dlg->dirs_only = FALSE;
+ 	dlg->allow_current_dir = FALSE;
+ 	dlg->save_mode = TRUE;
+-	dlg->list_offset = 0;
++	dlg->reset_scroll = TRUE;
+ 	dlg->last_click_path[0] = 0;
+ 	dlg->open = TRUE;
+ }
+@@ -318,7 +316,7 @@
+ 	dlg->open = FALSE;
+ 	dlg->selected_path[0] = 0;
+ 	dlg->input_name[0] = 0;
+-	dlg->list_offset = 0;
++	dlg->reset_scroll = TRUE;
+ 	dlg->save_mode = FALSE;
+ 	dlg->last_click_path[0] = 0;
+ }
+@@ -398,40 +396,43 @@
+ 			dlg->dirty = TRUE;
+ 		}
+ 		mu_label(ctx, dlg->cwd);
++		if (dlg->dirty){ mui_filedialog_reload(dlg); }
+ 		{
+ 			int visible_rows = ((rect.h - 182) / 20);
+-			int end_idx;
++			int row_step = 20 + ctx->style->spacing;
++			mu_Container* panel = mu_get_container(ctx, "##files");
++			mu_Rect list_rect;
+ 			if (visible_rows < 6){ visible_rows = 6; }
+-			if (dlg->list_offset < 0){ dlg->list_offset = 0; }
+-			if (dlg->list_offset > dlg->entry_count - visible_rows){
+-				dlg->list_offset = dlg->entry_count - visible_rows;
++			if (dlg->reset_scroll){
++				panel->scroll = mu_vec2(0, 0);
++				dlg->reset_scroll = FALSE;
+ 			}
+-			if (dlg->list_offset < 0){ dlg->list_offset = 0; }
+ 			mu_layout_row(ctx, 3, (int[]){ 56, 56, -1 }, 22);
+ 			if (mu_button(ctx, "UP")){
+-				dlg->list_offset -= visible_rows;
+-				if (dlg->list_offset < 0){ dlg->list_offset = 0; }
++				panel->scroll.y -= visible_rows * 20;
+ 			}
+ 			if (mu_button(ctx, "DOWN")){
+-				dlg->list_offset += visible_rows;
+-				if (dlg->list_offset > dlg->entry_count - visible_rows){ dlg->list_offset = dlg->entry_count - visible_rows; }
+-				if (dlg->list_offset < 0){ dlg->list_offset = 0; }
++				panel->scroll.y += visible_rows * 20;
+ 			}
+ 			if (dlg->entry_count > 0){
+-				snprintf(label, sizeof(label), "%d-%d OF %d", dlg->list_offset + 1, mu_min(dlg->entry_count, dlg->list_offset + visible_rows), dlg->entry_count);
++				snprintf(label, sizeof(label), "%d ENTRIES", dlg->entry_count);
+ 				mu_label(ctx, label);
+ 			}else{
+ 				mu_label(ctx, "0 FILES");
+ 			}
+ 			mu_layout_row(ctx, 1, (int[]){ -1 }, visible_rows * 20);
++			/* Supply the complete extent before panel begin: MicroUI otherwise
++			** uses last frame's contents, including those of the old directory. */
++			list_rect = mu_layout_next(ctx);
++			mu_layout_set_next(ctx, list_rect, 0);
++			panel->body = list_rect;
++			panel->content_size = mu_vec2(0, mu_max(1, dlg->entry_count) * row_step - ctx->style->spacing);
+ 			mu_begin_panel(ctx, "##files");
+ 			if (dlg->entry_count == 0){
+ 				mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
+ 				mu_label(ctx, "(empty)");
+ 			}else{
+-				end_idx = dlg->list_offset + visible_rows;
+-				if (end_idx > dlg->entry_count){ end_idx = dlg->entry_count; }
+-				for (i = dlg->list_offset; i < end_idx; ++i){
++				for (i = 0; i < dlg->entry_count; ++i){
+ 					mui_filedialog_entry_t const* e = &(dlg->entries[i]);
+ 					if (e->is_dir){ snprintf(label, sizeof(label), "[%s]", e->name); }
+ 					else{ snprintf(label, sizeof(label), "%s", e->name); }
+@@ -440,6 +441,7 @@
+ 						if (e->is_dir){
+ 							mui_filedialog_join(pathbuf, sizeof(pathbuf), dlg->cwd, e->name);
+ 							mui_filedialog_set_dir(dlg, pathbuf);
++							break;
+ 						}else if (!dlg->dirs_only){
+ 							boole same_click;
+ 							mui_filedialog_join(pathbuf, sizeof(pathbuf), dlg->cwd, e->name);

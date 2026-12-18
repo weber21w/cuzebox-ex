@@ -1,0 +1,254 @@
+--- a/capture.c
++++ b/capture.c
+@@ -1,129 +1,122 @@
+-/*
+- *  Input Capture & Replay (Compatible with Uzem capture files)
+- *
+- *  Copyright (C) 2022
+-      Matt Pandina (Artcfox)
+- *  CUzeBox is Copyright (C) 2016
+- *    Sandor Zsuga (Jubatian)
+- *  Uzem (the base of CUzeBox) is copyright (C)
+- *    David Etherton,
+- *    Eric Anderton,
+- *    Alec Bourque (Uze),
+- *    Filipe Rinaldi,
+- *    Sandor Zsuga (Jubatian),
+- *    Matt Pandina (Artcfox)
+- *
+- *  This program is free software: you can redistribute it and/or modify
+- *  it under the terms of the GNU General Public License as published by
+- *  the Free Software Foundation, either version 3 of the License, or
+- *  (at your option) any later version.
+- *
+- *  This program is distributed in the hope that it will be useful,
+- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *  GNU General Public License for more details.
+- *
+- *  You should have received a copy of the GNU General Public License
+- *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+-*/
+-
+-
+-
+-#include "capture.h"
+-#include "cu_ctr.h"
+-
+-/* Identifies whether any input capturing/replaying was performed */
+-static boole capture_isinit = FALSE;
+-
+-/* Indicates whether the input capture or replay is finished (or had an error) */
+-static boole capture_isdone = FALSE;
+-
+-/* FILE pointer for input capture */
+-static FILE* capture_file = NULL;
+-
+-/* Filename of the capture file */
+-static const char* capture_name = "input.cap";
+-
+-#ifndef ENABLE_IREP
+-/*
+-** Captures the state of the button inputs for Player 1 and streams them
+-** to a file where they can be played back later.
+-*/
+-void capture_inputs(void)
+-{
+- auint buttons = 0U;
+-
+- if (capture_isdone){ return; }
+-
+- /* Initialize input capturing if necessary */
+- if (!capture_isinit){
+-  capture_file = fopen(capture_name, "wb"); /* If it exists, we want truncation */
+-  if (!capture_file){
+-   capture_isdone = TRUE;
+-   return;
+-  }
+-  capture_isinit = TRUE;
+- }
+-
+- cu_ctr_getsnes(0, &buttons);
+- buttons = ~buttons;
+- fputc((uint8)(buttons & 0xFF), capture_file);
+- fputc((uint8)((buttons >> 8) & 0xFF), capture_file);
+-}
+-#else
+-/*
+-** Replays the file containing button inputs for Player 1 for each frame,
+-** overriding any physical button inputs for the duration of the file.
+-** Returns TRUE when the replay first reaches the end of the file.
+-*/
+-boole capture_replay(void)
+-{
+- size_t rb;
+- uint8 buf[2];
+- auint buttons;
+-
+- if (capture_isdone){ return FALSE; }
+-
+- if (!capture_isinit){
+-  capture_file = fopen(capture_name, "rb");
+-  if (!capture_file){
+-   capture_isdone = TRUE;
+-   return FALSE;
+-  }
+-  capture_isinit = TRUE;
+- }
+-
+- rb = fread(buf, 1, 2, capture_file);
+- if (rb == 2){
+-  buttons = ~((auint)(buf[0]) | ((auint)(buf[1]) << 8));
+-  cu_ctr_setsnes(0, buttons);
+- }else{
+-  capture_isdone = TRUE;
+- }
+- return capture_isdone;
+-}
+-#endif
+-
+-
+-/*
+-** Closes the capture file, if opened
+-*/
+-void capture_finalize(void)
+-{
+- if (capture_isinit){
+-  fclose(capture_file);
+- }
+- capture_file = NULL;
+- capture_isinit = FALSE;
+-}
+-
+-void capture_reset(void)
+-{
+- capture_finalize();
+- capture_isdone = FALSE;
+-}
+-
+-char const* capture_get_filename(void)
+-{
+- return capture_name;
+-}
++/*
++ *  Input Capture & Replay (Compatible with Uzem capture files)
++ *
++ *  Copyright (C) 2022
++      Matt Pandina (Artcfox)
++ *  CUzeBox is Copyright (C) 2016
++ *    Sandor Zsuga (Jubatian)
++ *  Uzem (the base of CUzeBox) is copyright (C)
++ *    David Etherton,
++ *    Eric Anderton,
++ *    Alec Bourque (Uze),
++ *    Filipe Rinaldi,
++ *    Sandor Zsuga (Jubatian),
++ *    Matt Pandina (Artcfox)
++ *
++ *  This program is free software: you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation, either version 3 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++
++
++#include "capture.h"
++#include "cu_ctr.h"
++#include <string.h>
++
++/* Runtime mode: recording and replay can coexist in the same build. */
++static FILE* capture_file = NULL;
++static boole capture_playing = FALSE;
++static char capture_name[4096] = "input.cap";
++static char const* capture_status = "Input capture idle.";
++
++void capture_finalize(void)
++{
++ if (capture_file != NULL && fclose(capture_file) != 0){
++  capture_status = "Input file close/flush failed.";
++ }
++ capture_file = NULL;
++ if (capture_playing){ cu_ctr_setsnes(0U, 0U); }
++ capture_playing = FALSE;
++}
++
++boole capture_start(char const* name, boole replay)
++{
++ FILE* file;
++ long size;
++ if (name == NULL || name[0] == 0 || strlen(name) >= sizeof(capture_name)){
++  capture_status = "Invalid input file path.";
++  return FALSE;
++ }
++#ifndef ENABLE_IREP
++ if (replay){ capture_status = "Input replay is disabled in this build."; return FALSE; }
++#endif
++ /* Validate before ending an existing session or truncating a recording. */
++ if (capture_file != NULL && strcmp(name, capture_name) == 0 && !replay){
++  capture_status = "Stop the current session before recording to the same file.";
++  return FALSE;
++ }
++ file = fopen(name, replay ? "rb" : "wb");
++ if (file == NULL){ capture_status = "Could not open input file."; return FALSE; }
++ if (replay){
++  if (fseek(file, 0L, SEEK_END) != 0 || (size = ftell(file)) <= 0L ||
++      (size % 2L) != 0L || fseek(file, 0L, SEEK_SET) != 0){
++   fclose(file);
++   capture_status = "Invalid input file: expected nonempty two-byte frames.";
++   return FALSE;
++  }
++ }
++ capture_finalize();
++ capture_file = file;
++ capture_playing = replay;
++ /* name may point at capture_name when restarting the current selection. */
++ memmove(capture_name, name, strlen(name) + 1U);
++ capture_status = replay ? "Input replay running." : "Input recording running.";
++ return TRUE;
++}
++
++void capture_inputs(void)
++{
++ auint buttons = 0U;
++ if (capture_file == NULL || capture_playing){ return; }
++ (void)cu_ctr_getsnes_state(0U, &buttons);
++ buttons = ~buttons;
++ if (fputc((uint8)(buttons & 0xFFU), capture_file) == EOF ||
++     fputc((uint8)((buttons >> 8) & 0xFFU), capture_file) == EOF){
++  capture_status = "Input recording failed: file write error.";
++  capture_finalize();
++ }
++}
++
++boole capture_replay(void)
++{
++ uint8 buf[2];
++ if (capture_file == NULL || !capture_playing){ return FALSE; }
++ if (fread(buf, 1U, 2U, capture_file) == 2U){
++  cu_ctr_setsnes(0U, (~((auint)buf[0] | ((auint)buf[1] << 8))) & 0xFFFFU);
++  return FALSE;
++ }
++ capture_status = ferror(capture_file) ? "Input replay failed: file read error." : "Input replay complete.";
++ capture_finalize();
++ return TRUE;
++}
++
++void capture_reset(void)
++{
++ capture_status = "Input capture stopped.";
++ capture_finalize();
++}
++
++boole capture_is_replaying(void){ return capture_playing; }
++boole capture_is_active(void){ return capture_file != NULL; }
++char const* capture_get_filename(void){ return capture_name; }
++char const* capture_get_status(void){ return capture_status; }

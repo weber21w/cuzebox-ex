@@ -1,0 +1,20 @@
+--- a/third_party/uzenet/src/un_oob.c
++++ b/third_party/uzenet/src/un_oob.c
+@@ -102,7 +102,7 @@
+  * update for a different car. This lane is exclusive to snapshot lobbies. */
+ static int snapshot_receive(UrClient *c,unsigned peer,uint8_t source,uint32_t id,const uint8_t *p,uint32_t now){
+     unsigned timed=un_snapshot_timed(c->config),offset=timed?4u:0u,bytes=timed?11u:p[1];
+-    if(c->protocol!=UR_PROFILE_LOBBY || !un_snapshot_enabled(c->config) || c->lobby.phase!=2 ||
++    if(un_snapshot_arena(c->config) || c->protocol!=UR_PROFILE_LOBBY || !un_snapshot_enabled(c->config) || c->lobby.phase!=2 ||
+        p[0]!=0xce || (timed?p[1]!=19:(p[1]!=11 && p[1]!=22)) || p[6] || p[7] ||
+        ((uint16_t)p[2]|((uint16_t)p[3]<<8))!=c->lobby.epoch)return 0;
+     unsigned seen=0;
+@@ -254,7 +254,7 @@
+     return 0;
+ }
+ static int snapshot_next(UrClient *c,uint32_t now,uint8_t packet[UR_PACKET_MAX],uint8_t destination[6]){
+-    if(c->protocol!=UR_PROFILE_LOBBY || !un_snapshot_enabled(c->config) || c->state!=UC_READY || c->lobby.phase!=2 ||
++    if(un_snapshot_arena(c->config) || c->protocol!=UR_PROFILE_LOBBY || !un_snapshot_enabled(c->config) || c->state!=UC_READY || c->lobby.phase!=2 ||
+        c->snapshots.epoch!=c->lobby.epoch || now-c->oob.last_tx<UO_INTERVAL_MS)return 0;
+     if(un_recovery_enabled(c->config)){
+         if(!c->recovery.generation || c->recovery.game_ack!=c->recovery.generation)return 0;

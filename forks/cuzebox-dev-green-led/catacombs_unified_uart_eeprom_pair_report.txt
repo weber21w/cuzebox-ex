@@ -1,0 +1,22 @@
+Catacombs paired EEPROM trace — unified-UART build
+======================================================
+
+eeprom(3).bin: player=1 protocol=4 RX/TX=64/16
+  failure reason=3 frame=0x015A (346) total events=3453
+  retained events: {'TX_REPAIR': 19, 'TICK_WAIT': 76, 'FAILURE': 1}
+  bad packet candidates: none
+
+eeprom(4).bin: player=0 protocol=4 RX/TX=64/16
+  failure reason=3 frame=0x015C (348) total events=3328
+  retained events: {'TICK_WAIT': 64, 'TX_REPAIR': 24, 'RX_BAD': 7, 'FAILURE': 1}
+  bad packet candidates: frame=0x015A len=8, frame=0x015A len=8, frame=0x015A len=8, frame=0x015A len=8, frame=0x015A len=8, frame=0x005A len=8, frame=0x015A len=8
+
+Interpretation
+--------------
+* Player 1 stopped at frame 0x015A (346); player 0 stopped at frame 0x015C (348).
+* Both sides reached the full 180-poll timeout and continued scheduling repair packets.
+* Player 1 retained no malformed packet records and received no bytes during the final outage.
+* Player 0 retained seven malformed eight-byte packet records and ended with two unread RX bytes.
+* This asymmetric corruption appeared after the replacement unified RX shift/UDR model was introduced.
+* The result is consistent with that model dropping or fragmenting endpoint bytes when AVR UDR remained occupied.
+* It does not support enlarging the game RX ring; the malformed packets were already corrupted below the game ring.

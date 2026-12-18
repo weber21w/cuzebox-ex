@@ -1,0 +1,40 @@
+--- a/configcfg.c
++++ b/configcfg.c
+@@ -192,9 +192,10 @@
+ 	appcfg_set_color(cfg->gui_colors[13], 70U, 38U, 10U, 255U);
+ 	appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, "roms");
+ 	appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, "screenshots");
++	cfg->screenshot_include_gui = FALSE;
+ 	appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, "savestates");
+ 	appcfg_copy_str(cfg->controllerdb_path, APPCFG_PATH_MAX, "");
+-	cfg->resident_bootloader_enable = FALSE;
++	cfg->resident_bootloader_enable = TRUE;
+ 	cfg->fast_flash = TRUE;
+ 	appcfg_copy_str(cfg->resident_bootloader_file, APPCFG_PATH_MAX, "Bootloader.hex");
+ 	for (i = 0U; i < APPCFG_RECENT_ROMS; i++){
+@@ -354,7 +355,7 @@
+ 	fprintf(f, "VideoDumpResetFirst=%u\n\n", (unsigned)(cfg->video_dump_reset_first ? 1U : 0U));
+ 
+ 	fprintf(f, "# Bootloader / flash persistence\n");
+-	fprintf(f, "# ResidentBootloader: use the compiled-in Bootloader 5 image and AVR BOOTRST.\n");
++	fprintf(f, "# ResidentBootloader: retain Bootloader 5 for UZE loads (default on); HEX replaces flash.\n");
+ 	fprintf(f, "# ResidentBootloaderFile is an optional 4 KiB boot-section override.\n");
+ 	fprintf(f, "# If the override is absent, the compiled-in image is used.\n");
+ 	fprintf(f, "ResidentBootloader=%u\n", cfg->resident_bootloader_enable ? 1U : 0U);
+@@ -375,6 +376,7 @@
+ 	fprintf(f, "# Paths\n");
+ 	fprintf(f, "RomPath=%s\n", cfg->rom_path);
+ 	fprintf(f, "ScreenshotPath=%s\n", cfg->screenshot_path);
++	fprintf(f, "ScreenshotIncludeGui=%u\n", cfg->screenshot_include_gui ? 1U : 0U);
+ 	fprintf(f, "SavePath=%s\n", cfg->save_path);
+ 	fprintf(f, "ControllerDbPath=%s\n\n", cfg->controllerdb_path);
+ 
+@@ -616,6 +618,8 @@
+ 			appcfg_copy_str(cfg->rom_path, APPCFG_PATH_MAX, val);
+ 		}else if (strcmp(key, "ScreenshotPath") == 0){
+ 			appcfg_copy_str(cfg->screenshot_path, APPCFG_PATH_MAX, val);
++		}else if (strcmp(key, "ScreenshotIncludeGui") == 0){
++			cfg->screenshot_include_gui = appcfg_parse_bool(val, cfg->screenshot_include_gui);
+ 		}else if (strcmp(key, "SavePath") == 0){
+ 			appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, val);
+ 		}else if (strcmp(key, "ControllerDbPath") == 0){

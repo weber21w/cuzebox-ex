@@ -1,0 +1,20 @@
+--- a/cu_haptic.c
++++ b/cu_haptic.c
+@@ -160,7 +160,7 @@
+ 		s->gc = SDL_GameControllerOpen(target);
+ 		if (s->gc != NULL){
+ # if SDL_VERSION_ATLEAST(2,0,9)
+-			s->has_gc_rumble = SDL_GameControllerHasRumble(s->gc) ? 1 : 0;
++			s->has_gc_rumble = 0 /* headless test: SDL 2.0.10 */;
+ # else
+ 			s->has_gc_rumble = 1;
+ # endif
+@@ -172,7 +172,7 @@
+ 		s->js = SDL_JoystickOpen(target);
+ 		if (s->js != NULL){
+ # if SDL_VERSION_ATLEAST(2,0,9)
+-			s->has_js_rumble = SDL_JoystickHasRumble(s->js) ? 1 : 0;
++			s->has_js_rumble = 0 /* headless test: SDL 2.0.10 */;
+ # else
+ 			s->has_js_rumble = 1;
+ # endif

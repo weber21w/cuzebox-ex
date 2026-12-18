@@ -1,0 +1,10 @@
+--- a/documentation/avr-hardware-options.md
++++ b/documentation/avr-hardware-options.md
+@@ -100,5 +100,5 @@
+ decoders, plus instruction timing, newly raised flags, whole-byte writes and
+ read-only bit tests. It runs with the Timer1 clock model enabled and disabled.
+ The strict replay behavior base is `0x20261122`; save-state layout is unchanged.
+-This correction does not add Timer0/Timer2 counters or qualify any new physical
+-hardware timing.
++This fixes the isolated Uzenet bench checkout; it does not add Timer0/Timer2
++counters or qualify any new physical hardware timing.

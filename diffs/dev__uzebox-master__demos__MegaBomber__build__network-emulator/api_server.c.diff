@@ -1,0 +1,50 @@
+--- a/api_server.c
++++ b/api_server.c
+@@ -19,6 +19,7 @@
+ #include "savestate.h"
+ #include "cu_ctr.h"
+ #include "cu_avr.h"
++#include "cu_ufile.h"
+ #include "audio.h"
+ #include "cu_uart.h"
+ #ifdef ENABLE_DEBUGGER
+@@ -1085,7 +1086,11 @@
+ 		(unsigned)(mainui_get_current_rom_is_uze() ? 1U : 0U),
+ 		(unsigned)mainui_get_current_rom_crc32(),
+ 		(unsigned)mainui_get_frame_counter());
+-	api_queue_json(buf);
++    --pos;
++    pos += (auint)snprintf(buf+pos,sizeof(buf)-pos,",\"live_flash_crc32\":%u,\"live_boot_crc32\":%u}",
++        (unsigned)cu_ufile_crc32(cu_avr_get_state()->crom,61440),
++        (unsigned)cu_ufile_crc32(cu_avr_get_state()->crom+61440,4096));
++    api_queue_json(buf);
+ }
+ 
+ static void api_handle_get_state(void)
+@@ -1462,6 +1467,14 @@
+ {
+ 	char* tok = api_next_token(&rest);
+ 	if (tok == NULL){ api_reply_error("WATCH needs SET, CLEAR, LIST, or HIT"); return; }
++    if (!strcmp(tok,"VALUE")){
++        char *st=api_next_token(&rest),*vt=api_next_token(&rest);
++        if(!st || !vt){api_reply_error("WATCH VALUE slot value|OFF");return;}
++        unsigned slot=strtoul(st,NULL,0),value=strtoul(vt,NULL,0);
++        if(slot>=CU_AVR_WATCH_SLOTS || value>255){api_reply_error("WATCH VALUE range");return;}
++        cu_avr_watchpoint_value(slot,strcmp(vt,"OFF")!=0,value);
++        api_reply_ok_simple("\"watch_value\":1");return;
++    }
+ 	if ((strcmp(tok, "LIST") == 0) || (strcmp(tok, "list") == 0)){
+ 		api_handle_watch_list();
+ 		return;
+@@ -1608,9 +1621,9 @@
+ 	if (addr >= size){ api_reply_error("Address out of range"); return; }
+ 	if ((addr + len) > size){ len = size - addr; }
+ 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
+-		"{\"ok\":1,\"addr\":%u,\"len\":%u,\"values\":[",
++		"{\"ok\":1,\"addr\":%u,\"len\":%u,\"frame\":%u,\"values\":[",
+ 		(unsigned)addr,
+-		(unsigned)len);
++		(unsigned)len,(unsigned)mainui_get_frame_counter());
+ 	for (i = 0U; i < len; ++i){
+ 		auint v = api_region_read(region, addr + i);
+ 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)(v & 0xFFU));

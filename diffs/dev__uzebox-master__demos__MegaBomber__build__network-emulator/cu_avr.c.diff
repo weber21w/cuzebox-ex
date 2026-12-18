@@ -1,0 +1,71 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -175,6 +175,8 @@
+ } cu_avr_watchhit_t;
+ 
+ cu_avr_watchpoint_t watchpoint_map[CU_AVR_WATCH_SLOTS];
++static boole watch_value_enabled[CU_AVR_WATCH_SLOTS];
++static uint8 watch_value[CU_AVR_WATCH_SLOTS];
+ static boole         watchpoints_armed = FALSE;
+ static boole         cu_debug_mem_active = FALSE;
+ cu_avr_watchhit_t    watchpoint_hit;
+@@ -184,6 +186,7 @@
+ static boole         debug_event_break = FALSE;
+ #ifdef ENABLE_MEMORY_TRACE
+ static boole                    memory_trace_on = FALSE;
++static int memory_trace_addr_filter=-1;
+ static cu_avr_memtrace_event_t  memory_trace_buf[CU_AVR_MEMTRACE_CAP];
+ static uint32                   memory_trace_seq = 0U;
+ static auint                    memory_trace_count = 0U;
+@@ -1769,7 +1772,11 @@
+ {
+  cu_debug_mem_active = watchpoints_armed;
+ #ifdef ENABLE_MEMORY_TRACE
+- if (memory_trace_on){ cu_debug_mem_active = TRUE; }
++ if (memory_trace_on){
++  cu_debug_mem_active = TRUE;
++  const char *filter=getenv("MB_TEST_TRACE_SRAM");
++  memory_trace_addr_filter=filter?(int)strtoul(filter,NULL,0):-1;
++ }
+ #endif
+  cu_spir_set_access_hook(cu_debug_mem_active ? cu_avr_spir_event : NULL);
+ }
+@@ -1791,7 +1798,7 @@
+ {
+  auint i;
+ #ifdef ENABLE_MEMORY_TRACE
+- if (memory_trace_on){
++ if (memory_trace_on && (memory_trace_addr_filter<0 || (region==CU_AVR_WATCH_REGION_SRAM && addr==(auint)memory_trace_addr_filter))){
+   uint32 seq = memory_trace_seq++;
+   cu_avr_memtrace_event_t* e = &memory_trace_buf[seq % CU_AVR_MEMTRACE_CAP];
+   e->seq = seq;
+@@ -1817,6 +1824,7 @@
+   cu_avr_watchpoint_t const* wp = &watchpoint_map[i];
+   if (wp->enabled == 0U){ continue; }
+   if (wp->region != (uint8)region){ continue; }
++  if (watch_value_enabled[i] && watch_value[i]!=(uint8)value){ continue; }
+   if ((wp->flags & flags) == 0U){ continue; }
+   boole inside=(addr >= wp->start_addr && addr <= wp->end_addr);
+   if ((wp->flags & CU_AVR_WATCH_OUTSIDE) ? inside : !inside){ continue; }
+@@ -2617,6 +2625,13 @@
+ #endif
+ }
+ 
++void cu_avr_watchpoint_value(auint slot,boole enable,auint value){
++#ifdef ENABLE_DEBUGGER
++ if(slot<CU_AVR_WATCH_SLOTS){watch_value_enabled[slot]=enable;watch_value[slot]=value;}
++#else
++ (void)slot;(void)enable;(void)value;
++#endif
++}
+ void cu_avr_watchpoint_set(auint slot, boole enable, auint region, auint flags, auint start_addr, auint end_addr)
+ {
+ #ifdef ENABLE_DEBUGGER
+@@ -2624,6 +2639,7 @@
+  if (slot >= CU_AVR_WATCH_SLOTS){ return; }
+  wp = &watchpoint_map[slot];
+  wp->enabled = enable ? 1U : 0U;
++ if(!enable)watch_value_enabled[slot]=FALSE;
+  wp->region = (uint8)(region & 0xFFU);
+  wp->flags = (uint8)(flags & (CU_AVR_WATCH_READ | CU_AVR_WATCH_WRITE | CU_AVR_WATCH_OUTSIDE));
+  wp->start_addr = (uint32)start_addr;

@@ -1,0 +1,6 @@
+tcp serial client/server echo/diagnostics/reconnect policy OK
+uart 9600 8N1 timing OK: 2976 cycles/bit, 29760 cycles/frame
+poll-buffered raw UART OK: FAST profile preserves UDR+shift buffering; 8 RX bytes ordered
+uart TX-complete IRQ gate OK: TXC0 requires TXCIE0
+poll-buffered UART / passive TCP endpoint source audit OK
+serial link regression tests OK

@@ -1,0 +1,22 @@
+--- a/guicore.c
++++ b/guicore.c
+@@ -1015,6 +1015,10 @@
+ boole guicore_init(auint flags, const char* title)
+ {
+ #ifdef HEADLESS
++ guicore_pixfmt.rsh=16;guicore_pixfmt.gsh=8;guicore_pixfmt.bsh=0;
++ guicore_amask=0xff000000U;
++ for(unsigned color=0;color<256;color++)guicore_palette[color]=
++     ((((color&7)*255)/7)<<16) | (((((color>>3)&7)*255)/7)<<8) | (((color>>6)*255)/3);
+  goto skipwnd;
+ #endif
+  auint i;
+@@ -1334,7 +1338,7 @@
+ boole guicore_setfullscreen(boole enable)
+ {
+ #ifdef HEADLESS
+- unused(enable);
++ (void)enable;
+  return TRUE;
+ #else
+ #ifdef USE_SDL1

@@ -1,0 +1,69 @@
+--- a/savestate.c
++++ b/savestate.c
+@@ -77,6 +77,12 @@
+ } savestate_input_hdr_t;
+ 
+ #define SAVESTATE_INPUT_MAGIC 0x435a4958UL /* CZIX */
++typedef struct{
++ uint32 magic;
++ uint32 size;
++ uint32 compare_blocked;
++} savestate_timer1_t;
++#define SAVESTATE_TIMER1_MAGIC 0x435a5431UL /* CZT1 */
+ 
+ #define SAVESTATE_MAGIC	0x435a5356UL	/* CZSV */
+ #define SAVESTATE_VERSION	1UL
+@@ -302,6 +308,7 @@
+ 	cu_state_gun_t gun;
+ 	cu_state_vdev_t vdev;
+ 	savestate_input_hdr_t input_hdr;
++	savestate_timer1_t timer1;
+ 	uint8 *dst;
+ 	auint total_size;
+ 
+@@ -349,6 +356,9 @@
+ 	input_hdr.kbd_size = (uint32)sizeof(kbd);
+ 	input_hdr.gun_size = (uint32)sizeof(gun);
+ 	input_hdr.vdev_size = (uint32)sizeof(vdev);
++	timer1.magic = SAVESTATE_TIMER1_MAGIC;
++	timer1.size = sizeof(timer1);
++	timer1.compare_blocked = cu_avr_timer1_compare_blocked() ? 1U : 0U;
+ 
+ 	total_size = (auint)sizeof(hdr) +
+ 			 (auint)hdr.cpu_size +
+@@ -357,7 +367,7 @@
+ 			 (auint)hdr.spisd_size +
+ 			 (auint)hdr.vfat_size +
+ 			 (auint)hdr.esp_size +
+-			 (auint)input_hdr.size;
++			 (auint)input_hdr.size + (auint)sizeof(timer1);
+ 
+ 	savestate_free_blob(blob);
+ 	blob->data = (uint8*)malloc(total_size);
+@@ -400,6 +410,8 @@
+ 	memcpy(dst, &gun, sizeof(gun));
+ 	dst += sizeof(gun);
+ 	memcpy(dst, &vdev, sizeof(vdev));
++	dst += sizeof(vdev);
++	memcpy(dst, &timer1, sizeof(timer1));
+ 
+ 	return TRUE;
+ }
+@@ -548,6 +560,17 @@
+ 			cu_ctr_set_state(&ctr);
+ 			cu_kbd_set_state(&kbd);
+ 			cu_gun_set_state(&gun);
++			src += input_hdr.size;
++		}
++	}
++	/* Optional trailer preserves compatibility with existing version-1 states.
++	 * cu_avr_io_update() already clears this state when no trailer is present. */
++	remaining = (auint)(blob->data + blob->size - src);
++	if (remaining >= sizeof(savestate_timer1_t)){
++		savestate_timer1_t timer1;
++		memcpy(&timer1, src, sizeof(timer1));
++		if (timer1.magic == SAVESTATE_TIMER1_MAGIC && timer1.size == sizeof(timer1) && timer1.compare_blocked <= 1U){
++			cu_avr_timer1_restore_compare_block(timer1.compare_blocked ? TRUE : FALSE);
+ 		}
+ 	}
+ 

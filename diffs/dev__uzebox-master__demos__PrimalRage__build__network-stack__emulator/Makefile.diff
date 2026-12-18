@@ -1,0 +1,11 @@
+--- a/Makefile
++++ b/Makefile
+@@ -274,7 +274,7 @@
+ 	$(WINDRES) -i icon.rc -o $@
+ 
+ $(OBD):
+-	mkdir $(OBD)
++	mkdir -p $(OBD)
+ 
+ # bootloader_builtin.h is deliberately checked in.  Do not regenerate it as an
+ # implicit prerequisite of a normal build: CUzeBox's long-standing Windows

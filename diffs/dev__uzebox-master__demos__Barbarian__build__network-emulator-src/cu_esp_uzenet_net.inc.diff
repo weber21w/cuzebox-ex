@@ -1,0 +1,18 @@
+--- a/cu_esp_uzenet_net.inc
++++ b/cu_esp_uzenet_net.inc
+@@ -128,6 +128,7 @@
+     }
+     un_control[un_control_used++]=byte;
+     if(un_control_used==sizeof(un_control)){
++        fprintf(stderr,"BARB diagnostic control %c at %u\n",un_control[3],un_now());fflush(stderr);
+         if(un_control[3]=='P')(void)ud_offer(&un_client,un_control,un_now());
+         else (void)uc_ticket(&un_client,un_control,un_now());
+         un_ticket_pending=false;
+@@ -155,6 +156,7 @@
+     un_transparent=es->user_input_mode==ESP_USER_MODE_UNVARNISHED && es->link_state[0]==CU_ESP_LS_OPEN;
+     if(un_inject_count && un_transparent){
+         sint32 sent=cu_esp_net_send(0,(sint8 *)un_inject+un_inject_pos,un_inject_count,0);
++        fprintf(stderr,"BARB diagnostic inject %u first %02x sent %d at %u\n",un_inject_count,un_inject[un_inject_pos],sent,now);fflush(stderr);
+         if(sent>0 && sent<=un_inject_count){un_inject_pos+=(uint8_t)sent;un_inject_count-=(uint8_t)sent;}
+     }
+     /* TCP tickets and UDP recovery keep progressing while AVR RX is paused. */

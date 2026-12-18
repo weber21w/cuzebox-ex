@@ -1,0 +1,8 @@
+--- a/tools/test_web_pointer.js
++++ b/tools/test_web_pointer.js
+@@ -32,4 +32,4 @@
+   }
+   console.log('PASS: pointer clicks follow canvas layout changes at full and CSS-scaled sizes');
+  }finally{if(browser)await browser.close();if(server)await new Promise(r=>server.close(r));}
+-})().catch(e=>{console.error(e);process.exitCode=1;});
++})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,0 +1,25 @@
+make: Entering directory '/mnt/c/uzebox-master/demos/PolePosition/default'
+avr-gcc -I".." -I"../../../kernel" -mmcu=atmega644 -mmcu=atmega644 -Wall -gdwarf-2 -std=gnu99 -DF_CPU=28636360UL -O2 -fsigned-char -ffunction-sections -MD -MP -MT uzeboxVideoEngineCore.o -MF dep/uzeboxVideoEngineCore.o.d -DVIDEO_MODE=0 -DINTRO_LOGO=0 -DVIDEO_MODE_PATH=videoMode24 -DSOUND_MIXER=1 -DENABLE_MIXER=1 -DINCLUDE_DEFAULT_WAVES=1 -DCONTROLLERS_VSYNC_READ=1  -mcall-prologues -fdata-sections -ffreestanding -fomit-frame-pointer -x assembler-with-cpp -Wa,-gdwarf2 -c ../../../kernel/uzeboxVideoEngineCore.s
+avr-gcc -mmcu=atmega644 -Wl,-Map=POLE26.map -Wl,-gc-sections uzeboxVideoEngineCore.o uzeboxCore.o uzeboxVideoEngine.o uzeboxSoundEngine.o uzeboxSoundEngineCore.o main.o game.o road.o collision.o tables.o render.o rle160.o sound.o    -o POLE26.elf
+avr-objcopy -O ihex -R .eeprom POLE26.elf POLE26.hex
+avr-objcopy -j .eeprom --set-section-flags=.eeprom="alloc,load" --change-section-lma .eeprom=0 --no-change-warnings -O ihex POLE26.elf POLE26.eep || exit 0
+avr-objdump -h -S POLE26.elf > POLE26.lss
+../../../bin/packrom POLE26.hex POLE26.uze ../gameinfo.properties
+
+AVR Memory Usage
+----------------
+Device: atmega644
+
+Program:   34868 bytes (53.2% Full)
+(.text + .data + .bootloader)
+
+Data:       3795 bytes (92.7% Full)
+(.data + .bss + .noinit)
+
+
+make: Leaving directory '/mnt/c/uzebox-master/demos/PolePosition/default'
+frame=300 steps=74 finished=73 speed=0 timer=90
+frame=600 steps=157 finished=156 speed=0 timer=90
+frame=900 steps=231 finished=230 speed=2 timer=90
+frame=1200 steps=261 finished=260 speed=10 timer=90
+CUzebox frames=1200 steps=261 finished=260 minSP=1029 bad_sync_frames=0 max_deviation=0 sync_errors=12

@@ -1,0 +1,26 @@
+--- a/browser_firmware/src/un_endpoint.c
++++ b/browser_firmware/src/un_endpoint.c
+@@ -331,6 +331,14 @@
+     }
+ }
+ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
++    /* Opt-in application gate for four-seat admission. Negotiate before the
++     * first EXCHANGE; legacy games retain automatic admission. */
++    if(n==3 && p[0]==253 && p[1]==255 && p[2]<=1 &&
++       c->protocol==UR_PROFILE_DROPIN && c->config[17]==4 &&
++       c->state==UC_READY && c->history.local==1){
++        if(c->join.want || (c->join.reset && c->join.primed!=2))return;
++        e->join_gate=1+p[2];e->reply[1]=UE_OK;return;
++    }
+     if(c->protocol!=UR_PROFILE_DROPIN || !c->join.reset || n<2){error(e,UE_BAD_REQUEST);return;}
+     unsigned offset=p[0]|((unsigned)p[1]<<8);
+     if(offset==65535u && n==4){
+@@ -499,7 +507,7 @@
+         e->frame++;up_advance(c,e->frame,now);e->granted=e->sampled=0;
+     }
+     if(c->protocol==UR_PROFILE_DROPIN){
+-        if(c->history.local==1 && c->lobby.pending && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
++        if(c->history.local==1 && c->lobby.pending && e->join_gate!=1 && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
+             if(e->frame>=0xffffff80UL){error(e,UE_EXHAUSTED);return;}
+             c->join.want=1;c->join.base=e->frame+64;
+         }

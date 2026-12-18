@@ -1,0 +1,25 @@
+Catacombs HSYNC-polled UART test — paired EEPROM trace
+==============================================================
+
+P1: frame 0x0122 (290), protocol 4, RX/TX 64/16
+  total trace events: 3382
+  retained events: {'TX_REPAIR': 19, 'TICK_WAIT': 76, 'FAILURE': 1}
+  malformed packet candidates: none
+  unread RX values retained: [0]
+
+P2: frame 0x0123 (291), protocol 4, RX/TX 64/16
+  total trace events: 3420
+  retained events: {'TX_REPAIR': 26, 'TICK_WAIT': 65, 'RX_BAD': 4, 'FAILURE': 1}
+  malformed packet candidates: 0xFFDD, 0x0022, 0x010D, 0x00DF
+  unread RX values retained: [0]
+
+Interpretation
+--------------
+* Both consoles remained alive, continued polling, and continued scheduling repair packets.
+* P1 stopped at frame 290 and P2 at frame 291.
+* Both retained outage windows show zero unread bytes in the game-side UART RX ring.
+* P2 saw four malformed packet candidates before final silence; P1 saw none.
+* Enlarging the AVR RX ring cannot address this failure.
+* The normal CUzeBox configuration uses the FAST UART profile, while the old
+  automated Catacombs harness used BALANCED. That validation did not cover
+  the user's actual path.

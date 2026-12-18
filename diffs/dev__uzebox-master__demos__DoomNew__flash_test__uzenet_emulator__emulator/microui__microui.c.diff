@@ -1,0 +1,13 @@
+--- a/microui/microui.c
++++ b/microui/microui.c
+@@ -1216,7 +1216,9 @@
+     return;
+   }
+ 
+-  mu_push_id(ctx, cnt, sizeof(*cnt));
++  /* Hash the container's identity, not mutable scroll/layout/z-order data.
++  ** A changing ID loses thumb focus on the next frame of a drag. */
++  mu_push_id(ctx, &cnt, sizeof(cnt));
+   track_id = mu_get_id(ctx, vertical ? "!scrolltracky" : "!scrolltrackx", 13);
+   thumb_id = mu_get_id(ctx, vertical ? "!scrollthumby" : "!scrollthumbx", 13);
+   dec_id = mu_get_id(ctx, vertical ? "!scrollbuttondec_y" : "!scrollbuttondec_x", 18);

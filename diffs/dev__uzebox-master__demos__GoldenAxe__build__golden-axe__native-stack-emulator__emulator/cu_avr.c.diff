@@ -1,0 +1,45 @@
+--- a/cu_avr.c
++++ b/cu_avr.c
+@@ -147,6 +147,20 @@
+ ** pay the storage cost.
+ */
+ static boole    profiler_enabled = FALSE;
++/* Private stack measurement, entirely outside emulated CPU state/timing. */
++static boole stack_probe_enabled=FALSE, stack_probe_pair=FALSE;
++static auint stack_probe_min=0x10ffU, stack_probe_pc, stack_probe_cycle;
++static auint stack_probe_samples, stack_probe_pairs, stack_probe_raw=0x10ffU;
++void cu_avr_stack_probe(boole reset, auint *out){
++ if(reset){
++  stack_probe_enabled=TRUE;stack_probe_pair=FALSE;
++  stack_probe_min=stack_probe_raw=0x10ffU;
++  stack_probe_pc=stack_probe_cycle=stack_probe_samples=stack_probe_pairs=0U;
++ }
++ out[0]=stack_probe_min;out[1]=stack_probe_pc;out[2]=stack_probe_cycle;
++ out[3]=stack_probe_samples;out[4]=stack_probe_pairs;out[5]=stack_probe_raw;
++}
++
+ static uint32   profiler_hits[32768U];
+ static uint64_t profiler_cycles[32768U];
+ #endif
+@@ -2098,6 +2112,21 @@
+    if (cu_debug_source_step_active && cu_debug_source_step_tick(cpu_state.pc & 0x7FFFU, source_op)){
+     ret |= CU_BREAK;
+    }
++   if(stack_probe_enabled){
++    auint sp=cpu_state.iors[CU_IO_SPL]+((auint)cpu_state.iors[CU_IO_SPH]<<8);
++    auint word=cpu_state.crom[profile_pc*2U]+((auint)cpu_state.crom[profile_pc*2U+1U]<<8);
++    auint port=0U;
++    if((word&0xf800U)==0xb800U)port=0x20U+(word&15U)+((word>>5)&0x30U);
++    else if((word&0xfe0fU)==0x9200U && profile_pc<32767U)
++     port=cpu_state.crom[profile_pc*2U+2U]+((auint)cpu_state.crom[profile_pc*2U+3U]<<8);
++    if(port==CU_IO_SPH){stack_probe_pair=TRUE;stack_probe_pairs++;}
++    if(port==CU_IO_SPL)stack_probe_pair=FALSE;
++    if(sp<stack_probe_raw)stack_probe_raw=sp;
++    if(!stack_probe_pair && sp>=0x100U && sp<stack_probe_min){
++     stack_probe_min=sp;stack_probe_pc=profile_pc;stack_probe_cycle=cpu_state.cycle;
++    }
++    stack_probe_samples++;
++   }
+    if (profiler_enabled){
+     profiler_hits[profile_pc]++;
+     profiler_cycles[profile_pc] += (uint32)(WRAP32(cpu_state.cycle - profile_cycle));
