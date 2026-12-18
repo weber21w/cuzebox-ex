@@ -424,10 +424,13 @@ address interval. Returns `mapped:0` when the address has no source row.
 Reads source text through the CUzeboxEX API. The web server does not bypass the
 API to read source files. `COUNT` defaults to 40 and is clamped to 128 lines.
 
-### `SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR]`
+### `SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]`
 
 Resolves a source line to an executable AVR word address and sets or clears a
-breakpoint. The response includes the actual resolved line and address.
+breakpoint. `TOGGLE` sets it when that address has no breakpoint and clears
+it when it has one (the web debugger's click-to-toggle markers use this). The
+response includes the actual resolved line and address, and `set` tells which
+way a toggle went.
 
 ## DWARF variables and types
 
@@ -541,10 +544,25 @@ Sets a persistent execute breakpoint.
 
 Clears one persistent breakpoint, or all persistent breakpoints.
 
-### `BREAK LIST [START] [COUNT]`
+### `BREAK LIST [START] [COUNT] [SOURCE]`
 
 Returns persistent breakpoints at or after `START`. `COUNT` defaults to 64 and
 is clamped to 128.
+
+With `SOURCE` (or `SRC`) as the third argument, each entry becomes an object:
+`addr`, `mapped`, and for addresses inside a source row from the loaded ELF,
+`file` (index as in `SOURCE_LIST`), `line`, `column`, `row_addr` (first
+address of that row), `path`, and `source_breakpoint` (1 when the breakpoint
+is on the first address of the row, which is where `SOURCE_BREAK` puts it).
+Without it the reply lists bare addresses, as before; both replies carry
+`source` (0 or 1).
+
+```text
+BREAK LIST 0 10 SOURCE
+{"ok":1,"start":0,"limit":10,"source":1,"breakpoints":[{"addr":16,"mapped":0},
+ {"addr":24102,"mapped":1,"file":1,"line":337,"column":0,"row_addr":24102,
+  "source_breakpoint":1,"path":".../kernel/uzeboxVideoEngineCore.s"}]}
+```
 
 ### `BREAK NEXT [START]`
 
