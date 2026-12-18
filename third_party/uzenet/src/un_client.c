@@ -118,12 +118,30 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
             uint8_t capacity=c->config[17]==4?15:3;
             uint16_t epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
             if((p[24]|p[25])&~capacity)return 0;
-            if(p[31]&~capacity)return 0;
+            uint8_t replaced=p[31];
+            if(UR_REJOIN_CONFIG(c->config)){
+                unsigned host=p[31]>>4;
+                if(!host || host>4 || !(p[24]&(1u<<(host-1))) || (p[30]&0x7fu))return 0;
+                c->lobby.host=host-1;c->lobby.fence=!!(p[30]&0x80u);replaced&=15;
+            }
+            if(replaced&~capacity)return 0;
             if(p[26] && (!c->join.reset || (capacity==15 && epoch!=c->lobby.epoch))){
                 uint8_t local=c->history.local,width=c->history.width;
                 if(!(p[24]&local))break; /* An arrival after the cutoff waits. */
                 if(capacity==15)for(unsigned peer=0;peer<4;peer++)
-                    if(p[31]&(1u<<peer))ud_reset_peer(c,peer);
+                    if(replaced&(1u<<peer))ud_reset_peer(c,peer);
+                if(UR_REJOIN_CONFIG(c->config)){
+                    UrReplay replay=c->oob.replay,peer_replay[4];uint32_t seq=c->oob.seq,peer_seq[4];
+                    for(unsigned peer=0;peer<4;peer++){peer_replay[peer]=c->oob.peer[peer].replay;peer_seq[peer]=c->oob.peer[peer].seq;}
+                    /* Fence each fragment as well as the completed image.
+                     * Old epoch fragments must not consume fresh message IDs. */
+                    memset(&c->oob,0,sizeof c->oob);memset(&c->service,0,sizeof c->service);
+                    c->oob.replay=replay;c->oob.seq=seq;
+                    for(unsigned peer=0;peer<4;peer++){
+                        c->oob.peer[peer].mask=c->service.peer[peer].mask=1u<<peer;
+                        c->oob.peer[peer].replay=peer_replay[peer];c->oob.peer[peer].seq=peer_seq[peer];
+                    }
+                }
                 if(!ur_history_init(&c->history,p[24],local,width))return 0;
                 c->history.floor=c->released=c->acked=c->next=frame;
                 memset(&c->join,0,sizeof c->join);

@@ -171,7 +171,8 @@ int uo_receive(UrClient *c,unsigned peer,uint8_t mask,int ack,uint32_t id,const 
     if(c->state!=UC_READY || peer>=4 || peer==c->peer || !id || !mask ||
        (mask&~c->history.all) || (mask&c->history.local) ||
        !p[1] || p[1]>UO_MESSAGE_MAX || p[5]>2 ||
-       (un_recovery_enabled(c->config)?((uint16_t)p[6]|((uint16_t)p[7]<<8))!=c->recovery.generation:(p[6] || p[7])))return 0;
+       ((un_recovery_enabled(c->config) || UR_REJOIN_CONFIG(c->config))?
+        ((uint16_t)p[6]|((uint16_t)p[7]<<8))!=(UR_REJOIN_CONFIG(c->config)?c->lobby.epoch:c->recovery.generation):(p[6] || p[7])))return 0;
     UoPeer *v=&o->peer[peer];uint8_t known=seat_mask(c,peer);
     if((known && known!=mask) || (v->mask && v->mask!=mask))return 0;
     for(unsigned i=0;i<4;i++)if(i!=peer && (seat_mask(c,i)&mask))return 0;
@@ -234,7 +235,10 @@ static int next_lane(UrClient *c,UrOob *o,uint32_t now,uint8_t packet[UR_PACKET_
             v->tx_sent=v->tx_offset+n;v->send_at=now;
         }
         c->oob.last_tx=now;o->scan=(peer+1)&3;
-        if(un_recovery_enabled(c->config)){payload[6]=c->recovery.generation;payload[7]=c->recovery.generation>>8;}
+        if(un_recovery_enabled(c->config) || UR_REJOIN_CONFIG(c->config)){
+            unsigned epoch=UR_REJOIN_CONFIG(c->config)?c->lobby.epoch:c->recovery.generation;
+            payload[6]=epoch;payload[7]=epoch>>8;
+        }
         if(ud_mask(c,now)&(1u<<peer)){
             UoPeer *wire=&c->oob.peer[peer];
             if(wire->seq==UINT32_MAX){uc_fail(c,9);return 0;}

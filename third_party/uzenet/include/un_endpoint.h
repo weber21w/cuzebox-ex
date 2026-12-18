@@ -38,7 +38,7 @@ typedef struct {
     uint8_t input_stream,burst_count,cancelling;
     uint8_t snapshot_stream,snapshot_error;
     uint16_t snapshot_epoch;
-    uint16_t recovery_reported;
+    uint16_t recovery_reported,join_epoch;
     uint32_t snapshot_at;
     uint32_t snapshot_roster_at,snapshot_roster;
     uint8_t input_duplex,input_error,input_dirty;
