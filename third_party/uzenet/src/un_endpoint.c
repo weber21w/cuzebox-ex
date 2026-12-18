@@ -314,6 +314,12 @@ static void join_ring_write(UrClient *c,unsigned offset,const uint8_t *src,unsig
     if(n>count)n=count;
     memcpy(c->join.data+at,src,n);memcpy(c->join.data,src+n,count-n);
 }
+static void join_notice(UnEndpoint *e,const UrClient *c){
+    e->reply[1]=UE_JOINING;e->reply[2]=c->history.local==uc_join_host(c)?1:2;e->reply_n=3;
+    if(c->config[17]==4)e->reply[e->reply_n++]=c->lobby.active;
+    if(UR_REJOIN_CONFIG(c->config))e->reply[e->reply_n++]=uc_join_host(c);
+    e->join_epoch=c->lobby.epoch;
+}
 static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     if(c->join.reset && !c->join.primed){
         e->frame=c->join.base;e->granted=e->sampled=0;
@@ -321,7 +327,7 @@ static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     }
     for(unsigned peer=0;peer<4;peer++)if(uo_pending(c)&(1u<<peer)){
         UoPeer *v=c->oob.peer+peer;
-        if(c->history.local!=1 && v->mask==1 &&
+        if(c->history.local!=uc_join_host(c) && v->mask==uc_join_host(c) &&
            v->rx_channel==0xcf && v->rx_total>6){
             unsigned offset=v->data[0]|((unsigned)v->data[1]<<8);
             unsigned total=v->data[2]|((unsigned)v->data[3]<<8);
@@ -341,14 +347,15 @@ static void join_tick(UnEndpoint *e,UrClient *c,uint32_t now){
         }
         (void)uo_ack(c,peer,v->rx_id);
     }
-    if(c->history.local==1 && c->join.total && c->join.sent<c->join.total && c->join.sent<c->join.used &&
+    if(c->history.local==uc_join_host(c) && !(c->lobby.active&~uc_join_host(c)))c->join.sent=c->join.used;
+    if(c->history.local==uc_join_host(c) && (c->lobby.active&~uc_join_host(c)) && c->join.total && c->join.sent<c->join.total && c->join.sent<c->join.used &&
        !c->oob.pending && c->oob.uploaded==c->oob.total){
         unsigned offset=c->join.sent,n=c->join.used-offset;if(n>122)n=122;
         uint16_t id=c->oob.id+1;
         if(!id){uc_fail(c,9);return;}
         uint8_t message[128]={offset,offset>>8,c->join.total,c->join.total>>8,c->lobby.epoch,c->lobby.epoch>>8};
         join_ring_read(c,offset,message+6,n);
-        uint8_t request[24]={id,id>>8,c->lobby.active&~1u,0xcf,n+6,0};
+        uint8_t request[24]={id,id>>8,c->lobby.active&~uc_join_host(c),0xcf,n+6,0};
         for(unsigned pos=0;pos<n+6;){
             unsigned count=n+6-pos;if(count>18)count=18;
             request[5]=pos;memcpy(request+6,message+pos,count);
@@ -370,12 +377,15 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
         e->reply[4]=(uint8_t)UE_JOIN_STREAM_MAX;e->reply[5]=UE_JOIN_STREAM_MAX>>8;e->reply_n=6;return;
     }
     if(c->protocol!=UR_PROFILE_DROPIN || !c->join.reset || n<2){error(e,UE_BAD_REQUEST);return;}
+    if(UR_REJOIN_CONFIG(c->config) && e->join_epoch!=c->lobby.epoch){
+        join_notice(e,c);return;
+    }
     unsigned offset=p[0]|((unsigned)p[1]<<8);
     if(offset==65534u && n==4){
         unsigned total=p[2]|((unsigned)p[3]<<8);
         /* v2: receivers can opt into a bounded stream before its length is
          * known. The first authenticated host record fixes that length. */
-        if(total==65535u && c->history.local!=1){
+        if(total==65535u && c->history.local!=uc_join_host(c)){
             if(!c->join.total)c->join.total=65535u;
         }else{
             if(!total || total>UE_JOIN_STREAM_MAX || (total&15) ||
@@ -385,15 +395,15 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
         e->reply[1]=UE_OK;
     }else if(offset==65535u && n==4){
         unsigned total=p[2]|((unsigned)p[3]<<8);
-        unsigned used=c->history.local==1?c->join.used:c->join.received;
+        unsigned used=c->history.local==uc_join_host(c)?c->join.used:c->join.received;
         if(!total || total>UE_JOIN_STREAM_MAX || used!=total ||
            (c->join.total && c->join.total!=total) ||
-           (total>sizeof c->join.data && c->history.local!=1 && c->join.read!=total)){error(e,UE_BAD_REQUEST);return;}
+           (total>sizeof c->join.data && c->history.local!=uc_join_host(c) && c->join.read!=total)){error(e,UE_BAD_REQUEST);return;}
         c->join.total=total;
         if(c->lobby.phase==2 && c->join.primed==2)e->reply[1]=UE_OK;
         else c->join.ready=1;
     }else if(c->lobby.phase!=1)error(e,UE_BAD_REQUEST);
-    else if(c->history.local==1 && n>2 && n<=18){
+    else if(c->history.local==uc_join_host(c) && n>2 && n<=18){
         unsigned count=n-2,stream=c->join.total>sizeof c->join.data;
         if(offset+count>(stream?c->join.total:sizeof c->join.data) || offset>c->join.used ||
            (offset<c->join.used && ((stream && offset<c->join.sent) || offset+count>c->join.used)))error(e,UE_BAD_REQUEST);
@@ -402,7 +412,7 @@ static void join_command(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
             uint8_t previous[16];join_ring_read(c,offset,previous,count);
             if(memcmp(previous,p+2,count))error(e,UE_BAD_REQUEST);else e->reply[1]=UE_OK;
         }else{join_ring_write(c,offset,p+2,count);c->join.used+=count;e->reply[1]=UE_OK;}
-    }else if(c->history.local!=1 && n==2){
+    }else if(c->history.local!=uc_join_host(c) && n==2){
         unsigned stream=c->join.total>sizeof c->join.data;
         if(offset>(stream?c->join.total:sizeof c->join.data)-16 || (stream && offset!=c->join.read))error(e,UE_BAD_REQUEST);
         else if(c->join.received>=offset+16){
@@ -450,6 +460,7 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
 ready_reply:
     e->reply[1]=UE_OK;e->reply[2]=c->history.local;e->reply[3]=c->protocol>=UR_PROFILE_LOBBY?c->lobby.active:c->history.all;
     e->reply[4]=c->history.width;memcpy(e->reply+5,c->seed,4);e->reply_n=9;
+    if(UR_REJOIN_CONFIG(c->config))e->reply[e->reply_n++]=uc_join_host(c);
 }
 /* Display formatting never modifies the stored profile or session name. */
 static uint8_t display_char(const UnEndpoint *e,uint8_t ch){
@@ -558,14 +569,13 @@ static void exchange(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_
         e->frame++;up_advance(c,e->frame,now);e->granted=e->sampled=0;
     }
     if(c->protocol==UR_PROFILE_DROPIN){
-        if(c->history.local==1 && c->lobby.pending && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
+        if(c->history.local==uc_join_host(c) && (c->lobby.pending || c->lobby.fence) && (!c->join.reset || (c->config[17]==4 && c->join.primed==2))){
             if(e->frame>=0xffffff80UL){error(e,UE_EXHAUSTED);return;}
             c->join.want=1;c->join.base=e->frame+64;
         }
         if(c->join.want || (c->join.reset && c->join.primed!=2)){
             if(c->join.reset && c->lobby.phase==1){
-                e->reply[1]=UE_JOINING;e->reply[2]=c->history.local==1?1:2;e->reply_n=3;
-                if(c->config[17]==4)e->reply[e->reply_n++]=c->lobby.active;
+                join_notice(e,c);
             }
             return;
         }
