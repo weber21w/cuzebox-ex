@@ -71,6 +71,9 @@ auint mainui_get_gui_gamepad_speed_pct(void);
 boole mainui_get_gui_pause_while_open(void);
 boole mainui_get_gui_virtual_keyboard(void);
 boole mainui_get_frame_rate_limiter(void);
+auint mainui_get_emulation_speed_pct(void);
+auint mainui_get_effective_emulation_speed_pct(void);
+void mainui_set_emulation_speed_pct(auint percent);
 boole mainui_get_frame_merge(void);
 boole mainui_get_area_weighted(void);
 auint mainui_get_area_weighted_mode(void);
@@ -181,6 +184,8 @@ void mainui_clear_recent_roms(void);
 boole mainui_get_recent_roms_frozen(void);
 void mainui_set_recent_roms_frozen(boole frozen);
 void mainui_reset_rom(void);
+/* Reset the emulated hardware without reloading the on-disk ROM image. */
+void mainui_reset_mcu(boole application_first);
 void mainui_request_quit(void);
 boole mainui_get_video_dump_active(void);
 char const* mainui_get_video_dump_file(void);
