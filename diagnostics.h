@@ -14,6 +14,9 @@ void diagnostics_enable(boole enable);
 boole diagnostics_enabled(void);
 void diagnostics_event(unsigned kind, unsigned detail);
 void diagnostics_instruction(unsigned pc);
+/* Lowest-SP probe; shares diagnostics_gate, so it costs nothing while off. */
+void diagnostics_stack_probe(boole reset,boole enable);
+void diagnostics_stack_probe_json(char *reply,unsigned capacity);
 void diagnostics_spi_complete(void);
 void diagnostics_spi_read(void);
 void diagnostics_sync(unsigned cycle);

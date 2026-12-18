@@ -258,6 +258,17 @@ address, instruction length, raw program words, and formatted debugger text.
 Returns raw bytes beginning at `SP + 1`. The default is 32 bytes and the
 maximum is 128.
 
+### `STACK_PROBE [STATUS]|ON|CLEAR|OFF`
+
+Records the lowest stack pointer reached, with the word PC of the instruction
+that produced it and the CPU cycle. `ON` or `CLEAR` restarts the record and
+enables sampling, `OFF` stops sampling and keeps the result, and `STATUS` (or
+no argument) reads it. Samples between a write to SPH and the following write
+to SPL are left out, because SP is half-updated there. Replies hold `enabled`,
+`minimum_sp`, `word_pc`, `cycle`, `instructions`, `sph_pairs` and
+`raw_minimum_sp` (the minimum including the left-out samples). Debugger builds
+only; costs nothing while off. See [api-stack.md](../api-stack.md).
+
 ### `CALLSTACK [COUNT]`
 
 Returns a best-effort call chain by scanning stack byte pairs and validating
