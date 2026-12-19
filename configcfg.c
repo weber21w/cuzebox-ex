@@ -67,6 +67,28 @@ static void appcfg_set_color(uint8 dst[4], auint r, auint g, auint b, auint a)
 	dst[3] = (uint8)(a & 0xFFU);
 }
 
+static const char* const appcfg_fuse_keys[4] = {"FuseLow", "FuseHigh", "FuseExtended", "LockBits"};
+
+static auint appcfg_fuse_index(const char* key)
+{
+	auint i;
+	for (i = 0U; i < 4U; i++){
+		if (strcmp(key, appcfg_fuse_keys[i]) == 0){ return i; }
+	}
+	return 4U;
+}
+
+/* "auto" (or empty) gives -1; a byte value 0..255; anything else keeps defval */
+int appcfg_parse_fuse(const char* s, int defval)
+{
+	char* end;
+	unsigned long v;
+	if ((s == NULL) || (s[0] == 0) || (strcmp(s, "auto") == 0) || (strcmp(s, "AUTO") == 0)){ return -1; }
+	v = strtoul(s, &end, 0);
+	if ((end == s) || (*end != 0) || (v > 0xFFUL) || (s[0] == '-')){ return defval; }
+	return (int)v;
+}
+
 static boole appcfg_parse_color(const char* s, uint8 dst[4])
 {
 	char local[128];
@@ -245,6 +267,8 @@ void appcfg_defaults(app_config_t* cfg)
 	appcfg_copy_str(cfg->controllerdb_path, APPCFG_PATH_MAX, "");
 	cfg->resident_bootloader_enable = TRUE;
 	cfg->fast_flash = TRUE;
+	for (i = 0U; i < 4U; i++){ cfg->fuse[i] = -1; }
+	cfg->spm_boot_only = FALSE;
 	appcfg_copy_str(cfg->resident_bootloader_file, APPCFG_PATH_MAX, "Bootloader.hex");
 	for (i = 0U; i < APPCFG_RECENT_ROMS; i++){
 		cfg->recent_roms[i][0] = 0;
@@ -445,6 +469,15 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "ResidentBootloader=%u\n", cfg->resident_bootloader_enable ? 1U : 0U);
 	fprintf(f, "FastFlash=%u\n", cfg->fast_flash ? 1U : 0U);
 	fprintf(f, "ResidentBootloaderFile=%s\n\n", cfg->resident_bootloader_file);
+
+	fprintf(f, "# ATmega644 fuses and lock bits: auto (Uzebox defaults, BOOTRST chosen\n");
+	fprintf(f, "# from the ROM) or a byte such as 0xD2. High fuse BOOTRST and BOOTSZ take\n");
+	fprintf(f, "# effect; the others only read back. SpmBootOnly: SPM only from the boot section.\n");
+	for (i = 0U; i < 4U; i++){
+		if (cfg->fuse[i] < 0){ fprintf(f, "%s=auto\n", appcfg_fuse_keys[i]); }
+		else{                 fprintf(f, "%s=0x%02X\n", appcfg_fuse_keys[i], (unsigned)cfg->fuse[i]); }
+	}
+	fprintf(f, "SpmBootOnly=%u\n\n", cfg->spm_boot_only ? 1U : 0U);
 
 	for (i = 0U; i < GINPUT_MAX_CONTROLLERS; ++i){
 		fprintf(f, "ControllerIdentity%u=%s\nControllerLeftStick%u=%u\nControllerDeadzone%u=%u\n", (unsigned)i, cfg->controller_identity[i], (unsigned)i, cfg->controller_options[i].left_stick ? 1U : 0U, (unsigned)i, (unsigned)cfg->controller_options[i].deadzone);
@@ -766,6 +799,10 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->resident_bootloader_enable = appcfg_parse_bool(val, cfg->resident_bootloader_enable);
 		}else if (strcmp(key, "FastFlash") == 0){
 			cfg->fast_flash = appcfg_parse_bool(val, cfg->fast_flash);
+		}else if (appcfg_fuse_index(key) < 4U){
+			cfg->fuse[appcfg_fuse_index(key)] = appcfg_parse_fuse(val, cfg->fuse[appcfg_fuse_index(key)]);
+		}else if (strcmp(key, "SpmBootOnly") == 0){
+			cfg->spm_boot_only = appcfg_parse_bool(val, cfg->spm_boot_only);
 		}else if (strcmp(key, "LogVerbosity") == 0){
 			cfg->log_verbosity = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "ResidentBootloaderFile") == 0){

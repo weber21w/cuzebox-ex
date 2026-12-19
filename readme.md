@@ -305,8 +305,11 @@ Without `--paused`, headless emulation runs at approximately 60 Hz regardless
 of the saved limiter setting. `--unthrottled` explicitly removes this limit
 and can use a full CPU core; paused sessions still sleep. FAST FLASH is not
 used in headless mode. `--api-port` selects a port for this process only;
-omitting it uses the configured API port. These switches do not alter saved
-preferences. `--help` lists the options. Use a build with API/debugger support
+omitting it uses the configured API port. `--fuse high=0xD3` (also `low`,
+`ext`, `lock`) sets an ATmega644 fuse or the lock bits, and `--spm-boot-only`
+limits `SPM` to the boot section; see
+[AVR hardware models](documentation/avr-hardware-options.md). These switches
+do not alter saved preferences. `--help` lists the options. Use a build with API/debugger support
 enabled to retain the full debugging command set.
 
 **FAST FLASH** in the Devices settings is on by default. On desktop it runs
