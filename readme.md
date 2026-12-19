@@ -232,6 +232,12 @@ address `0x39` print a two-digit hexadecimal byte; writes to `0x3A` print a
 character. The corresponding `OUT` I/O operands are `0x19` and `0x1A`. Whisper output
 goes to stdout independently of the on-screen message and log verbosity settings.
 
+Builds pad jumps for Intel's JCC erratum (`-Wa,-mbranches-within-32B-boundaries`)
+when the compiler accepts it. On 6th to 10th generation Core CPUs, without the
+padding, emulation speed changes by up to 15% with wherever the linker happens
+to place the CPU loop, so unrelated changes speed it up or slow it down. With
+it, every build runs at the fast speed. `JCC_PAD=0` turns it off.
+
 ### Runtime choices for lower-resource machines
 
 Build flags remove optional facilities; runtime choices also affect playback
