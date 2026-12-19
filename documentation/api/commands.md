@@ -102,6 +102,24 @@ Loads a ROM and starts running immediately.
 
 Resets the emulator.
 
+### `FUSES [STATUS]`
+
+Reports the ATmega644 fuses and lock bits: `low`, `high`, `ext`, `lock`,
+`user_mask` (bit 0 low, 1 high, 2 extended, 3 lock: set by the user), `bootrst`,
+`boot_start` and `reset_vector` (byte addresses), and `spm_boot_only`.
+
+### `FUSES SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>`
+
+Sets a fuse byte or the lock bits (`0..255`, decimal or `0x` hex) for this run,
+or returns it to automatic. The value reads back at once; a high fuse's
+`BOOTSZ` applies at once and its `BOOTRST` at the next reset. A user high fuse
+replaces the automatic `BOOTRST` choice at ROM loads. Replies as `FUSES`. See
+[AVR hardware models](../avr-hardware-options.md#fuses-lock-bits-and-the-signature-row).
+
+### `FUSES SPM_BOOT_ONLY <0|1>`
+
+Lets `SPM` work only from the boot section, as on hardware, for this run.
+
 ### `PAUSE`
 
 Pauses execution.

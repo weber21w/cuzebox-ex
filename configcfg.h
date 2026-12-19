@@ -142,6 +142,8 @@ typedef struct{
 	char  controllerdb_path[APPCFG_PATH_MAX];
 	boole resident_bootloader_enable;
 	boole fast_flash;
+	int   fuse[4];      /* Low, high, extended fuse, lock bits; -1: automatic */
+	boole spm_boot_only;
 	char  resident_bootloader_file[APPCFG_PATH_MAX];
 	char  recent_roms[APPCFG_RECENT_ROMS][APPCFG_PATH_MAX];
 	boole recent_roms_frozen;
@@ -156,6 +158,8 @@ typedef struct{
 } app_config_t;
 
 void  appcfg_defaults(app_config_t* cfg);
+/* Fuse byte text: "auto" gives -1, else 0..255; invalid text keeps defval */
+int   appcfg_parse_fuse(const char* s, int defval);
 boole appcfg_load_or_create(app_config_t* cfg, const char* path);
 boole appcfg_save(app_config_t const* cfg, const char* path);
 
