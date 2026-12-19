@@ -114,6 +114,11 @@ jobs:
           make -j2 TSYS=linux FLAG_HEADLESS=1 OBD=_obj_/compile-headless OUT=_obj_/compile-headless/cuzebox
           python3 tools/test_headless_api.py _obj_/compile-headless/cuzebox
           python3 tools/test_input_movie_api.py _obj_/compile-headless/cuzebox
+      - name: Audio capture API regression
+        run: |
+          python3 tools/test_audio_capture_api.py ./cuzebox
+          python3 tools/test_audio_capture_api.py _obj_/compile-headless/cuzebox
+          python3 tools/test_audio_scope.py
       - name: UZE and HEX loading regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile rom-loading-test whisper-test
       - name: Source stepping regression

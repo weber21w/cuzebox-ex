@@ -8992,6 +8992,10 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
+  if (audio_capture_armed){ /* AUDIO_CAPTURE: every emulated frame, gapless */
+   audio_capture_guest_frame(frame_getaudio(), frame_getaudio_count(),
+                             cu_avr_audio_multiplier(), (uint32)main_frame_counter);
+  }
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
    audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());
@@ -9031,6 +9035,10 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
+  if (audio_capture_armed){ /* AUDIO_CAPTURE: every emulated frame, gapless */
+   audio_capture_guest_frame(frame_getaudio(), frame_getaudio_count(),
+                             cu_avr_audio_multiplier(), (uint32)main_frame_counter);
+  }
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
    audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());

@@ -57,6 +57,15 @@ boole audio_scope_output_enabled(void){return g_audio_scope;}
 void audio_scope_clear(void){}
 void audio_scope_get_status(audio_scope_status_t* o){if(!o)return;memset(o,0,sizeof(*o));o->output_capture_enabled=g_audio_scope;o->source_rate=15734U;o->output_rate=48000U;o->output_format=0x8010U;o->output_channels=2U;o->output_count=g_audio_scope?64U:0U;o->output_frames_total=g_audio_scope?1234U:0U;o->output_rail_left=g_audio_scope?2U:0U;o->output_rail_right=g_audio_scope?1U:0U;o->output_peak_left=32768U;o->output_peak_right=32000U;}
 auint audio_scope_copy_source(uint8* o, auint n){auint i;if(n>4096U)n=4096U;for(i=0;i<n;i++)o[i]=(uint8)(i&0xFFU);return n;}
+boole audio_capture_armed=FALSE;
+boole audio_capture_start(boole s,boole o,auint n){(void)s;(void)o;(void)n;return FALSE;}
+void audio_capture_stop(void){}
+void audio_capture_free(void){}
+void audio_capture_get_status(audio_capture_status_t* o){if(o)memset(o,0,sizeof(*o));}
+auint audio_capture_read_source(uint32 a,uint8* o,auint n){(void)a;(void)o;(void)n;return 0U;}
+auint audio_capture_read_output(uint32 a,sint16* o,auint n){(void)a;(void)o;(void)n;return 0U;}
+auint audio_capture_read_frames(uint32 a,audio_capture_frame_t* o,auint n){(void)a;(void)o;(void)n;return 0U;}
+boole audio_capture_save_wav(boole o,char const* p){(void)o;(void)p;return FALSE;}
 auint audio_scope_copy_output(sint16* l,sint16* r,auint n){auint i;if(!g_audio_scope)return 0U;if(n>64U)n=64U;for(i=0;i<n;i++){l[i]=(i==0U)?(sint16)-32768:(sint16)(i*10);r[i]=(i==1U)?(sint16)32767:(sint16)(-((sint32)i*10));}return n;}
 auint audio_getfreq(void){return 15734U;}
 void cu_spisd_model_preset(auint p, cu_spisd_model_t* o){ if(!o)return; if(p==CU_SPISD_PRESET_SLOW){*o=(cu_spisd_model_t){p,1000U,4U,8U,250U,2U,16U,2296U};}else if(p==CU_SPISD_PRESET_FAST){*o=(cu_spisd_model_t){p,50U,0U,0U,10U,0U,16U,2296U};}else{*o=(cu_spisd_model_t){CU_SPISD_PRESET_NORMAL,500U,0U,2U,100U,0U,16U,2296U};}}

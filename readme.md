@@ -103,7 +103,8 @@ Availability depends on the selected build flags and platform.
 - Embedded localhost web pages for controls, debugging, SD tools, audio
   analysis, serial tools, and network diagnostics.
 - A TCP API for ROM loading, run control, state/memory inspection, debugging,
-  peripheral configuration, and scripted regression tests. The
+  peripheral configuration, and scripted regression tests, including gapless
+  audio capture to sample lists or WAV files (`AUDIO_CAPTURE`). The
   [API command reference](documentation/api/commands.md) describes the full
   command surface.
 
