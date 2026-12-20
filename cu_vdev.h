@@ -70,6 +70,7 @@ typedef struct{
 	sint32              gun_y;
 	auint               gun_light;
 	auint               gun_trigger;
+	auint               sm_speed;  /* SNES mouse speed 0-2 (Nintendo model) */
 } cu_vdev_t;
 
 typedef struct{
@@ -95,6 +96,8 @@ auint       cu_vdev_duplicate(auint id, char const* name);
 boole       cu_vdev_restore(auint id, cu_vdev_t const* src);
 /* 32 bit low active packet of a plain SNES mouse driven by the host mouse */
 uint32      cu_vdev_build_snes_mouse_packet(void);
+/* A speed-cycling pulse (clock while latch is high) reached this device. */
+void        cu_vdev_mouse_speed_pulse(auint id);
 boole       cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auint* bits);
 void        cu_vdev_haptic_pulse(auint id, auint motor_mask, auint duration_ms);
 void        cu_vdev_haptic_set_state(auint id, auint bus_id, auint state);

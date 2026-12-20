@@ -469,6 +469,7 @@ void cu_ctr_reset(void)
 		cu_ctr_ubus_reset_port(i);
 	}
 	cu_vdev_reset();
+	cu_mouse_set_speed(0U); /* power-on speed is low */
 	cu_multitap_reset();
 	cu_kbd_reset_sessions();
 	cu_hap_reset_sessions();
@@ -557,6 +558,14 @@ auint cu_ctr_process(auint prev, auint curr)
 		for (i = 0U; i < 2U; ++i){
 			if (!port_use_ctr[i]){
 				continue;
+			}
+			if ((curr & 0x04U) != 0U){
+				/* Clock while latch is high: a Nintendo SNES mouse steps its speed. */
+				if ((i == 0U) && (slot[i] == 0U) && (cu_mouse_get_enabled() != 0U)){
+					cu_mouse_set_speed(cu_mouse_next_speed(cu_mouse_get_speed()));
+				}else if (cu_multitap_get_slot_vdev(i, slot[i]) != CU_VDEV_INVALID){
+					cu_vdev_mouse_speed_pulse(cu_multitap_get_slot_vdev(i, slot[i]));
+				}
 			}
 			cu_ctr_shift_port(i);
 		}

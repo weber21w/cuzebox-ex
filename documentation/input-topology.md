@@ -67,6 +67,23 @@ In practice this means:
 - upper 16 bits carry relative axis deltas when applicable
 - lightgun support may use the lower 16-bit region for trigger/light-sense semantics while still sharing the same broad packet format
 
+### SNES mouse speed (Nintendo or Hyperkin)
+
+A Nintendo SNES mouse has three speeds. Each clock pulse sent while latch is
+high steps it low → medium → high → low, the current speed is in report bits
+10–11, and medium and high remap small motion through a table (from the
+nesdev.org Super NES Mouse page: low-speed magnitudes 0–7 become
+0,1,2,3,8,10,12,21 at medium and 0,1,4,9,12,20,24,28 at high, clamped above 7).
+The Uzebox kernel's `SetMouseSensitivity()` uses this sequence.
+
+A Hyperkin Hyper Click ignores the sequence and always reports speed 0; its
+speed is a button underneath. That is the default here, and the behaviour
+before this option existed. Tick **Input > SDL input devices > NINTENDO MOUSE
+SPEED CYCLING** (`SnesMouseModel=nintendo` in `config.cfg`) to emulate the
+Nintendo mouse. It applies to the legacy P1 mouse override and to every
+`SuperMouse32` without light sense; each mouse keeps its own speed, which a
+reset returns to low. The remap is applied after the tuning below.
+
 ### SuperMouse tuning
 
 Each `SuperMouse32` virtual device now has local tuning for relative mouse motion:

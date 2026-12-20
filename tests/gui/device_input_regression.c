@@ -112,6 +112,75 @@ static int test_mouse(void)
  return 0;
 }
 
+
+/* Kernel SetMouseSensitivity: latch high, one clock pulse, latch low. */
+static void speed_pulse(void){ wire(12U); wire(4U); wire(12U); wire(8U); }
+
+/* Sign-and-magnitude byte as read_pad assembles it: sign in bit 0, then the
+ * magnitude from its highest bit. Returns the signed value. */
+static int decode_axis(unsigned b)
+{
+ int mag = 0; unsigned k;
+ for (k = 1U; k < 8U; k++){ if (b & (1U << k)){ mag |= 1 << (7U - k); } }
+ return (b & 1U) ? -mag : mag;
+}
+
+static int test_mouse_speed_reports(void)
+{
+ static const int expect5[3] = { 5, 10, 20 };  /* x=5 at low, medium, high */
+ uint32 v;
+ unsigned speed, i;
+ cu_mouse_set_model(CU_MOUSE_MODEL_HYPERKIN);
+ (void)read_pad(0U);
+ speed_pulse();
+ v = read_pad(0U);
+ CHECK(((v >> 10) & 3U) == 0U, "Hyperkin mouse ignores speed cycling");
+ motion(5, 0, 0U);
+ CHECK(decode_axis((read_pad(0U) >> 24) & 0xFFU) == 5, "Hyperkin motion stays linear");
+ cu_mouse_set_model(CU_MOUSE_MODEL_NINTENDO);
+ for (speed = 1U; speed <= 3U; speed++){
+  speed_pulse();
+  v = read_pad(0U);
+  CHECK(((v >> 10) & 3U) == (speed % 3U), "Nintendo mouse steps low, medium, high, low");
+  CHECK((v & 0x8000U) != 0U, "speed bits keep the mouse signature");
+  motion(5, 0, 0U);
+  CHECK(decode_axis((read_pad(0U) >> 24) & 0xFFU) == expect5[speed % 3U], "speed remaps motion");
+  motion(0, -3, 0U);
+  CHECK(decode_axis((read_pad(0U) >> 16) & 0xFFU) == ((speed % 3U == 0U) ? -3 : (speed % 3U == 1U) ? -3 : -9), "remap keeps the direction");
+ }
+ /* Kernel sends 31 pulses per attempt, a net step of one. */
+ for (i = 0U; i < 31U; i++){ speed_pulse(); }
+ CHECK(((read_pad(0U) >> 10) & 3U) == 1U, "31 pulses step the speed once");
+ speed_pulse();
+ motion(40, 0, 0U);
+ CHECK(decode_axis((read_pad(0U) >> 24) & 0xFFU) == 28, "high speed clamps large motion");
+ cu_mouse_set_model(CU_MOUSE_MODEL_HYPERKIN);
+ CHECK(((read_pad(0U) >> 10) & 3U) == 0U, "switching to Hyperkin reports low speed");
+ motion(5, 0, 0U);
+ CHECK(decode_axis((read_pad(0U) >> 24) & 0xFFU) == 5, "switching to Hyperkin restores linear motion");
+ motion(0, 0, 0U);
+ return 0;
+}
+
+static int test_mouse_speed(void)
+{
+ cu_ctr_reset();
+ mui_input_layout_apply_mode(0U, 1U);
+ CHECK(test_mouse_speed_reports() == 0, "virtual mouse speed");
+ cu_ctr_reset();
+ cu_mouse_set_enabled(1U); cu_mouse_set_scale(0U);
+ CHECK(test_mouse_speed_reports() == 0, "legacy mouse speed");
+ cu_mouse_set_model(CU_MOUSE_MODEL_NINTENDO);
+ cu_mouse_set_speed(0U);
+ speed_pulse();
+ CHECK(cu_mouse_get_speed() == 1U, "legacy speed advanced");
+ cu_ctr_reset();
+ CHECK(cu_mouse_get_speed() == 0U, "reset returns the mouse to low speed");
+ cu_mouse_set_model(CU_MOUSE_MODEL_HYPERKIN);
+ cu_mouse_set_enabled(0U);
+ return 0;
+}
+
 static int expect_keys(unsigned port, char const* what, unsigned char const* want, unsigned count)
 {
  unsigned char got[64];
@@ -254,6 +323,7 @@ int main(void)
  CHECK(guicore_init(GUICORE_HEADLESS, "Device input test"), "offscreen canvas");
  cu_avr_reset(); cu_spir_set_size(2U);
  CHECK(test_mouse() == 0, "mouse");
+ CHECK(test_mouse_speed() == 0, "mouse speed cycling");
  CHECK(test_keyboard(1U, FALSE) == 0, "legacy P2 keyboard");
  CHECK(test_keyboard(0U, TRUE) == 0, "P1 keyboard device");
  CHECK(test_keyboard(1U, TRUE) == 0, "P2 keyboard device");
@@ -267,6 +337,6 @@ int main(void)
  CHECK(test_popup(560U, 1) == 0, "dropdown on a full canvas");
  CHECK(test_popup(300U, 0) == 0, "dropdown on a short canvas");
  guicore_quit();
- puts("PASS: SNES mouse packets, PS/2 keyboard sessions on both ports, SD subfolder option, dropdown hit testing");
+ puts("PASS: SNES mouse packets, Nintendo speed cycling and remap vs Hyperkin, PS/2 keyboard sessions on both ports, SD subfolder option, dropdown hit testing");
  return 0;
 }

@@ -97,5 +97,27 @@ void  cu_mouse_set_scale(uint8 val);
 boole cu_mouse_get_trap_host_cursor(void);
 void  cu_mouse_set_trap_host_cursor(boole val);
 
+/*
+** SNES mouse model. A Hyperkin Hyper Click ignores the speed-cycling command
+** and always reports speed 0 (its speed is a button underneath). A Nintendo
+** mouse steps 0 (low) -> 1 (medium) -> 2 (high) -> 0 on each clock pulse sent
+** while latch is high, reports the speed in report bits 10-11 and remaps small
+** motion at medium and high speed.
+*/
+#define CU_MOUSE_MODEL_HYPERKIN 0U
+#define CU_MOUSE_MODEL_NINTENDO 1U
+auint cu_mouse_get_model(void);
+void  cu_mouse_set_model(auint model);
+/* Speed of the legacy P1 mouse override; mice on virtual devices keep their own. */
+auint cu_mouse_get_speed(void);
+void  cu_mouse_set_speed(auint speed);
+/* The speed a mouse reports: always 0 on a Hyperkin mouse. */
+auint cu_mouse_report_speed(auint speed);
+/* The speed after one cycling pulse: unchanged on a Hyperkin mouse. */
+auint cu_mouse_next_speed(auint speed);
+/* Report-ready signed motion for a speed: low speed is linear; medium and high
+** map magnitudes 0-7 through Nintendo's tables and clamp above 7. */
+sint32 cu_mouse_apply_speed(sint32 d, auint speed);
+
 
 #endif /* MOUSE_H */

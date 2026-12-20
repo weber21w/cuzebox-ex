@@ -5885,6 +5885,12 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
 					mainui_touch_config();
 				}
+				/* Off: a Hyperkin Hyper Click, which ignores speed changes. */
+				state = (cu_mouse_get_model() == CU_MOUSE_MODEL_NINTENDO) ? 1 : 0;
+				if (mu_checkbox(ctx, "NINTENDO MOUSE SPEED CYCLING", &state)){
+					cu_mouse_set_model(state ? CU_MOUSE_MODEL_NINTENDO : CU_MOUSE_MODEL_HYPERKIN);
+					mainui_touch_config();
+				}
 				rval = (mu_Real)mainui_get_mouse_scale();
 				mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 0);
 				mu_label(ctx, "MOUSE SEN.");

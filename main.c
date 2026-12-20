@@ -1150,6 +1150,7 @@ static void main_cfg_capture_runtime(void)
 	if (!mainui_get_input_replaying()){ main_cfg.mouse_enable = (cu_mouse_get_enabled() != 0U); }
 	main_cfg.mouse_scale = cu_mouse_get_scale();
 	main_cfg.mouse_trap_cursor = cu_mouse_get_trap_host_cursor();
+	main_cfg.snes_mouse_model = cu_mouse_get_model();
 	main_cfg.filter_pre_mode = guicore_get_filter_pre_mode();
 	main_cfg.filter_scale_mode = guicore_get_filter_scale_mode();
 	main_cfg.filter_crt_mode = guicore_get_filter_crt_mode();
@@ -1391,6 +1392,7 @@ static void main_cfg_apply_runtime(void)
 	cu_mouse_set_enabled(main_cfg.mouse_enable ? 1U : 0U);
 	cu_mouse_set_scale((uint8)main_cfg.mouse_scale);
 	cu_mouse_set_trap_host_cursor(main_cfg.mouse_trap_cursor);
+	cu_mouse_set_model(main_cfg.snes_mouse_model);
 	main_sd_apply_access();
 	main_sd_apply_policy();
 	main_interlace_apply_policy();
