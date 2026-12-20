@@ -857,6 +857,11 @@ typedef struct{
 	uint8	translink_boot_pending;
 	uint8	translink_udp_mode;
 	uint32	translink_retry_ms;
+	/* UzeNet deferred-link firmware: AT+UNLINK=1 holds the saved link at boot
+	 * until AT+UNLINK or the PA7 start pulse (un_saved_link.h). translink_state
+	 * is the AT+UNLINK? state, UNSL_*. */
+	uint8	translink_defer;
+	uint8	translink_state;
 
 	uint8	link_peer_ipv6_valid[ESP_MAX_LINKS];
 	uint8	link_peer_ipv6[ESP_MAX_LINKS][16];
@@ -1034,6 +1039,8 @@ void	cu_esp_at_rfvdd(sint8 *cmd_buf);
 void	cu_esp_at_wakeupgpio(sint8 *cmd_buf);
 void	cu_esp_at_mdns(sint8 *cmd_buf);
 void	cu_esp_at_savetranslink(sint8 *cmd_buf);
+/* Start a saved link held by deferred-link firmware: 1 if it was held. */
+int	cu_esp_unlink_start(void);
 
 void	cu_esp_at_ciobaud(sint8 *cmd_buf);
 void	cu_esp_at_cifsr(sint8 *cmd_buf);

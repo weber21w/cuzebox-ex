@@ -11,6 +11,7 @@
 #include "configfile.h"
 #include "third_party/uzenet/include/un_session.h"
 #include "third_party/uzenet/include/un_endpoint.h"
+#include "third_party/uzenet/include/un_saved_link.h"
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@
 
 static UnSession un_session;
 static UnTrigger un_trigger;
+static UnLinkPulse un_link_pulse; /* deferred-link start pulse (150..400 ms low) */
 static uint8_t un_tx[UN_ENCODED_MAX], un_tx_used, un_tx_pos;
 static uint8_t un_rx_pending[UN_BODY_MAX], un_rx_pending_n;
 static uint8_t un_rx[1024];
@@ -71,7 +73,7 @@ void cu_uzenet_reset(void)
 {
  un_net_disconnect();
  memset(&un_session,0,sizeof(un_session));
- memset(&un_trigger,0,sizeof(un_trigger));
+ memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
  uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
  un_capture=un_ticket_pending=false;un_control_used=0;un_cancelling=0;un_cancel_at=0;
  memset(un_control,0,sizeof(un_control));
@@ -123,7 +125,7 @@ static void un_exit(void)
  while(un_deferred_pop(&un_session,&bytes[count]))count++;
  un_session.active=0;un_session_rx_reset(&un_session);
  un_exiting=un_ack_low=un_entry_pending=false;un_rx_pending_n=0;
- memset(&un_trigger,0,sizeof(un_trigger));
+ memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
  if(count)un_raw_write(bytes,count);
 }
 void cu_uzenet_tick(auint cycle)
@@ -143,7 +145,12 @@ void cu_uzenet_tick(auint cycle)
   un_sample_at=un_ms;
   if(!un_session.active && un_trigger_sample(&un_trigger,un_line_high(),un_ms)){
    un_entry_pending=true;un_entry_at=un_ms;
+   /* A UN session runs over the saved link: a held one starts first. */
+   (void)cu_esp_unlink_start();
   }
+  if(!un_session.active && cu_esp_get_state()->translink_state==UNSL_HELD &&
+     unlp_sample(&un_link_pulse,un_line_high(),un_ms) && cu_esp_unlink_start())
+   cu_esp_txp("\r\n>");
   if(un_entry_pending){
    cu_state_esp_t *es=cu_esp_get_state();
    /* The ESP waits up to 250 ms for existing stock UART output to drain.

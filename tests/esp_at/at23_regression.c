@@ -187,6 +187,35 @@ int main(void){
     out_clear(); { sint8 c[]="AT+MQTTUNSUB=0,\"missing/topic\"\r\n"; cu_esp_at_mqttunsub(c); }
     CHECK(has("NO UNSUBSCRIBE\r\n") && has("OK\r\n"),"missing MQTT unsubscribe wire response");
 
+    /* Deferred saved link (UzeNet firmware): query, persistent setting,
+     * start of a held link; stock firmware answers ERROR. */
+    esp_state.at_firmware_profile=CU_ESP_AT_FW_UZENET;
+    esp_state.translink_defer=0;esp_state.translink_state=4;esp_state.translink_boot_pending=0;
+    out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("+UNLINK:0,4\r\n\r\nOK\r\n"),"UNLINK query reports deferral and state");
+    save_count=0;
+    out_clear(); { sint8 c[]="AT+UNLINK=1\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("OK") && esp_state.translink_defer==1 && save_count==1,"UNLINK=1 saves the deferral");
+    out_clear(); { sint8 c[]="AT+UNLINK=2\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("ERROR") && esp_state.translink_defer==1,"UNLINK rejects other settings");
+    out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("ERROR") && !esp_state.translink_boot_pending,"UNLINK with nothing held is an error");
+    esp_state.translink_state=1;
+    out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("OK\r\n\r\n>") && esp_state.translink_state==2 && esp_state.translink_boot_pending==1,"UNLINK starts a held link");
+    out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("ERROR"),"a started link cannot start again");
+    CHECK(cu_esp_at_dispatch_find("UNLINK",6)->id==CU_AT_ID_UNLINK && cu_esp_at_dispatch_find("UNCRASH",7)->id==CU_AT_ID_UNCRASH,"UNLINK and UNCRASH dispatch");
+    out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
+    CHECK(has("+UNCRASH:1,0,0,0x00000000,0x00000000\r\n\r\nOK"),"UNCRASH reports power-on and no crash");
+    out_clear(); { sint8 c[]="AT+UNCRASH\r\n"; cu_esp_at_uncrash(c); }
+    CHECK(has("OK") && no("ERROR"),"UNCRASH clears");
+    esp_state.at_firmware_profile=CU_ESP_AT_FW_ESPAT_230;
+    out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("ERROR"),"stock firmware has no UNLINK");
+    out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
+    CHECK(has("ERROR"),"stock firmware has no UNCRASH");
+
     puts("esp_at23_regression: PASS");
     return 0;
 }
