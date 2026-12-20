@@ -599,7 +599,7 @@ web-network:
 web-debugger-no-browser:
 	$(PYTHON) tools/cuzebox_web_debugger.py --page debugger --no-browser
 
-.PHONY: web-debugger-check debugger-api-extras-check debug-source-check debug-dwarf-check api-multiclient-check embedded-web-check sd-timing-check sd-timing-analysis-check sd-stress-check sd-trace-check audio-scope-check audio-debug-check audio-analysis-check debug-timing-check uart-logic-check
+.PHONY: web-debugger-check debugger-api-extras-check debug-source-check debug-dwarf-check api-multiclient-check embedded-web-check sd-timing-check sd-timing-analysis-check sd-stress-check sd-trace-check audio-scope-check audio-capture-check audio-debug-check audio-analysis-check debug-timing-check uart-logic-check
 web-debugger-check:
 	$(PYTHON) -m py_compile tools/cuzebox_api.py tools/api_test_runner.py tools/cuzebox_web_debugger.py tools/test_web_debugger_bridge.py tools/test_debugger_api_extras.py tools/test_debug_source.py tools/test_debug_dwarf.py tools/test_api_multiclient.py tools/test_uart_logic_capture.py tools/test_sd_trace.py tools/sd_stress_runner.py tools/test_sd_stress_runner.py tools/test_sd_timing_analysis.py
 	$(PYTHON) tools/test_web_debugger_bridge.py
@@ -641,6 +641,11 @@ debugger-api-extras-check: $(OUT)
 # Verifies that oscilloscope output capture swaps callbacks only when armed.
 audio-scope-check:
 	$(PYTHON) tools/test_audio_scope.py
+
+# Gapless AUDIO_CAPTURE (source and output), READ/FRAMES/STATS/SAVE, on a
+# hand-assembled DAC cartridge; no AVR toolchain needed.
+audio-capture-check: $(OUT)
+	$(PYTHON) tools/test_audio_capture_api.py $(OUT)
 
 # Verifies cycle-correlated OCR2A history/breaks compile out completely when disabled.
 audio-debug-check:

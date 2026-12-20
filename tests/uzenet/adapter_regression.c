@@ -17,6 +17,9 @@ void cu_esp_txl(const char *p,auint n)
  es.read_buf_pos_in+=n;
 }
 sint32 cu_esp_process_ipd(void){return 0;}
+void cu_esp_txp(const char *s){cu_esp_txl(s,(auint)strlen(s));}
+/* No held saved link in this harness: the deferred-link start reports none. */
+int cu_esp_unlink_start(void){return 0;}
 sint32 cu_esp_net_send(uint32 sock,sint8 *p,sint32 n,sint32 flags)
 {
  (void)sock;(void)flags;

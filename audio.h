@@ -73,7 +73,45 @@ typedef struct{
 	uint64_t output_rail_right;
 	auint output_peak_left;
 	auint output_peak_right;
+	auint source_count;            /* Valid samples in the source ring */
+	auint source_capacity;
+	uint64_t source_guest_total;   /* Guest samples queued since start */
+	uint64_t source_silence_total; /* Padding queued while paused/stalled */
+	uint64_t source_dropped_total; /* Guest samples dropped: ring was full */
 } audio_scope_status_t;
+
+/* AUDIO_CAPTURE: gapless recording for tests. */
+#define AUDIO_CAPTURE_SECONDS_DEFAULT 60U
+#define AUDIO_CAPTURE_SECONDS_MAX     600U
+#define AUDIO_CAPTURE_SOURCE_RATE     15734U /* Times the guest rate multiplier */
+
+typedef struct{
+	uint32 frame;        /* Main frame counter of the emulated frame */
+	uint32 source_start; /* Index of the frame's first source sample */
+	uint32 source_count; /* Source samples the frame produced */
+	uint32 output_start; /* Output frames captured before this frame */
+	uint32 source_rate;  /* Guest DAC rate of the frame, Hz */
+} audio_capture_frame_t;
+
+typedef struct{
+	boole source_armed;
+	boole output_armed;
+	boole source_full;
+	boole output_full;
+	boole frames_full;
+	auint seconds;
+	uint32 source_count;
+	uint32 source_capacity;
+	uint32 output_count;   /* Stereo frames */
+	uint32 output_capacity;
+	uint32 frame_count;
+	uint32 frame_capacity;
+	uint32 first_frame;
+	uint32 last_frame;
+	auint source_rate;     /* Rate of the first captured frame */
+	auint output_rate;
+	auint rate_changes;    /* Source rate changes inside the capture */
+} audio_capture_status_t;
 
 /*
 ** Attempts to initialize audio. If it returns false, no sound will be
@@ -276,5 +314,33 @@ void  audio_scope_clear(void);
 void  audio_scope_get_status(audio_scope_status_t* out);
 auint audio_scope_copy_source(uint8* out, auint count);
 auint audio_scope_copy_output(sint16* left, sint16* right, auint count);
+
+/*
+** Gapless audio capture for tests (API: AUDIO_CAPTURE). The scope above
+** keeps only the most recent samples; this records every sample from start
+** to stop, in memory sized at start (seconds of audio).
+**
+** Source: every guest DAC sample of every emulated frame, taken straight
+** from the frame (main.c), so pause padding, emulation speed, frame
+** acceleration, a missing audio device and a full playback ring never cut
+** or pad it. Output: every host frame after resampling, filters, reverb and
+** volume (it arms the scope output callback). Each frame records where its
+** samples start, so a test can line audio up with frame numbers.
+**
+** Costs nothing while not armed: main.c tests audio_capture_armed once per
+** frame, and the output side only runs in the scope callback.
+*/
+extern boole audio_capture_armed;
+boole audio_capture_start(boole source, boole output, auint seconds);
+void  audio_capture_stop(void);
+void  audio_capture_free(void);
+void  audio_capture_get_status(audio_capture_status_t* out);
+void  audio_capture_guest_frame(uint8 const* samples, auint len, auint multiplier, uint32 frame);
+auint audio_capture_read_source(uint32 start, uint8* out, auint count);
+auint audio_capture_read_output(uint32 start, sint16* lr, auint count);
+auint audio_capture_read_frames(uint32 start, audio_capture_frame_t* out, auint count);
+/* Writes the whole capture as a PCM WAV file: source as unsigned 8-bit mono
+** at the first frame's rate, output as 16-bit stereo at the output rate. */
+boole audio_capture_save_wav(boole output, char const* path);
 
 #endif

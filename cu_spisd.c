@@ -1785,6 +1785,8 @@ void  cu_spisd_send(auint data, auint cycle)
     sd_state.cc16c |= data;
     sd_state.pstat = PSTAT_W25PREP;
     sd_state.ppos  = 0U;    /* Skip being busy here */
+    /* Each CMD25 data block goes to the next sector, as CMD18 reads do. */
+    sd_state.paddr = (sd_state.paddr + 1U) & 0x007FFFFFU;
     if ((sd_state.crc) && (sd_state.cc16c != sd_state.cc16v)){
      /* Note: Actual rejection is not implemented (data is still written) */
      sd_state.data  = 0x0BU; /* Data response token: Rejected due to CRC. */

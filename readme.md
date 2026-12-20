@@ -103,7 +103,8 @@ Availability depends on the selected build flags and platform.
 - Embedded localhost web pages for controls, debugging, SD tools, audio
   analysis, serial tools, and network diagnostics.
 - A TCP API for ROM loading, run control, state/memory inspection, debugging,
-  peripheral configuration, and scripted regression tests. The
+  peripheral configuration, and scripted regression tests, including gapless
+  audio capture to sample lists or WAV files (`AUDIO_CAPTURE`). The
   [API command reference](documentation/api/commands.md) describes the full
   command surface.
 
@@ -231,6 +232,12 @@ address `0x39` print a two-digit hexadecimal byte; writes to `0x3A` print a
 character. The corresponding `OUT` I/O operands are `0x19` and `0x1A`. Whisper output
 goes to stdout independently of the on-screen message and log verbosity settings.
 
+Builds pad jumps for Intel's JCC erratum (`-Wa,-mbranches-within-32B-boundaries`)
+when the compiler accepts it. On 6th to 10th generation Core CPUs, without the
+padding, emulation speed changes by up to 15% with wherever the linker happens
+to place the CPU loop, so unrelated changes speed it up or slow it down. With
+it, every build runs at the fast speed. `JCC_PAD=0` turns it off.
+
 ### Runtime choices for lower-resource machines
 
 Build flags remove optional facilities; runtime choices also affect playback
@@ -305,8 +312,11 @@ Without `--paused`, headless emulation runs at approximately 60 Hz regardless
 of the saved limiter setting. `--unthrottled` explicitly removes this limit
 and can use a full CPU core; paused sessions still sleep. FAST FLASH is not
 used in headless mode. `--api-port` selects a port for this process only;
-omitting it uses the configured API port. These switches do not alter saved
-preferences. `--help` lists the options. Use a build with API/debugger support
+omitting it uses the configured API port. `--fuse high=0xD3` (also `low`,
+`ext`, `lock`) sets an ATmega644 fuse or the lock bits, and `--spm-boot-only`
+limits `SPM` to the boot section; see
+[AVR hardware models](documentation/avr-hardware-options.md). These switches
+do not alter saved preferences. `--help` lists the options. Use a build with API/debugger support
 enabled to retain the full debugging command set.
 
 **FAST FLASH** in the Devices settings is on by default. On desktop it runs

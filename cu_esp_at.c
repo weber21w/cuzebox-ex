@@ -27,6 +27,7 @@
 
 #include "cu_esp_uzenet.h"
 #include "cu_esp.h"
+#include "cu_esp_rom.h"
 #include "cu_uart.h"
 #include "midi.h"
 #include "cu_types.h"
@@ -3344,6 +3345,86 @@ void cu_esp_at_gmr(void){
 	}else cu_esp_txp(at_gmr_string);
 }
 
+/* AT+UNDIAG? on the UzeNet firmware: page 0 opens with the running app's
+ * UN_BUILD_ID (little-endian), which UN_TOOL compares after an app update.
+ * The app is the OTA slot otadata selects, as the bootloader would. The
+ * other diagnostic pages and counters are not modelled. */
+static uint32 cu_esp_at_le32(const uint8 *p){return (uint32)p[0]|((uint32)p[1]<<8)|((uint32)p[2]<<16)|((uint32)p[3]<<24);}
+static uint32 cu_esp_at_crc(uint32 c,const uint8 *p,unsigned n){
+	while(n--){c^=*p++;for(unsigned k=0;k<8;k++)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}
+	return c;
+}
+static int cu_esp_at_build_id(uint32 *build){
+	uint32 seq=0,slot=0x10000u;
+	for(uint32 at=0x9000u;at<=0xa000u;at+=0x1000u){
+		const uint8 *o=cu_esp_rom_read(at,32);
+		if(o==NULL)return 0;
+		uint32 s=cu_esp_at_le32(o);
+		if(s && s!=0xffffffffu && ~cu_esp_at_crc(0,o,4)==cu_esp_at_le32(o+28) && s>seq)seq=s;
+	}
+	if(seq && ((seq-1u)&1u) && cu_esp_rom_read(0x110000u,0xe0000u)!=NULL)slot=0x110000u;
+	const uint8 *app=cu_esp_rom_read(slot,0xe0000u);
+	if(app==NULL)return 0;
+	static const uint8 marker[8]={'S','T','K','1',0x00,0x08,0x00,0x00};
+	for(uint32 i=0;i+16u<=0xe0000u;i+=4u){
+		if(memcmp(app+i,marker,8))continue;
+		*build=cu_esp_at_le32(app+i+12);
+		return *build && *build!=0xffffffffu;
+	}
+	return 0;
+}
+static void cu_esp_at_undiag(sint8 *cmd){
+	const char *suffix=(const char *)cmd+9;
+	uint32 build;
+	char line[80];
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET ||
+	   suffix[0]!='?' || strspn(suffix+1,"\r\n")!=strlen(suffix+1) || !cu_esp_at_build_id(&build)){
+		cu_esp_txp_error();return;
+	}
+	snprintf(line,sizeof(line),"+UNDIAG:0,%02x%02x%02x%02x%040u\r\n\r\nOK\r\n",
+		(unsigned)(build&0xffu),(unsigned)((build>>8)&0xffu),(unsigned)((build>>16)&0xffu),(unsigned)(build>>24),0u);
+	cu_esp_txp(line);
+}
+
+/* Deferred saved link (UzeNet firmware, DEFERRED_LINK.md):
+ *   AT+UNLINK?    +UNLINK:<deferral 0|1>,<state>
+ *   AT+UNLINK=0|1 start the saved link at boot / hold it from the next boot
+ *   AT+UNLINK     start a held link: OK, then "\r\n>" and passthrough.
+ * The held link starts as one saved at boot does (translink_boot_pending). */
+int cu_esp_unlink_start(void){
+	if(esp_state.translink_state!=1u)return 0;
+	esp_state.translink_state=2u;
+	esp_state.translink_boot_pending=1u;esp_state.translink_retry_ms=0u;
+	return 1;
+}
+static void cu_esp_at_unlink(sint8 *cmd){
+	const char *suffix=(const char *)cmd+9;
+	char line[40];
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		snprintf(line,sizeof(line),"+UNLINK:%u,%u\r\n\r\nOK\r\n",
+			(unsigned)(esp_state.translink_defer!=0),(unsigned)esp_state.translink_state);
+		cu_esp_txp(line);return;
+	}
+	if(suffix[0]=='=' && (suffix[1]=='0'||suffix[1]=='1') && strspn(suffix+2,"\r\n")==strlen(suffix+2) && suffix[2]){
+		esp_state.translink_defer=(uint8)(suffix[1]-'0');cu_esp_save_config();cu_esp_txp_ok();return;
+	}
+	if(strspn(suffix,"\r\n")==strlen(suffix) && cu_esp_unlink_start()){
+		cu_esp_txp_ok();cu_esp_txp("\r\n>");return;
+	}
+	cu_esp_txp_error();
+}
+/* AT+UNCRASH?: the emulator has no RTC memory, so nothing is ever recorded:
+ * power-on reset, no crash. AT+UNCRASH clears the (empty) record. */
+static void cu_esp_at_uncrash(sint8 *cmd){
+	const char *suffix=(const char *)cmd+10;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1))
+		cu_esp_txp("+UNCRASH:1,0,0,0x00000000,0x00000000\r\n\r\nOK\r\n");
+	else if(strspn(suffix,"\r\n")==strlen(suffix))cu_esp_txp_ok();
+	else cu_esp_txp_error();
+}
+
 static void cu_esp_at_uzfw(sint8 *cmd){
 	const char *suffix=(const char *)cmd+7;
 	if(esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET &&
@@ -3760,6 +3841,9 @@ typedef enum{
 	CU_AT_ID_CWSTATE,
 	CU_AT_ID_CWSTOPSMART,
 	CU_AT_ID_GMR,
+	CU_AT_ID_UNCRASH,
+	CU_AT_ID_UNDIAG,
+	CU_AT_ID_UNLINK,
 	CU_AT_ID_UZFW,
 	CU_AT_ID_GSLP,
 	CU_AT_ID_IPR,
@@ -3911,6 +3995,9 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UART", CU_AT_ID_UART),
 	CU_AT_ENTRY("UART_CUR", CU_AT_ID_UART_CUR),
 	CU_AT_ENTRY("UART_DEF", CU_AT_ID_UART_DEF),
+	CU_AT_ENTRY("UNCRASH", CU_AT_ID_UNCRASH),
+	CU_AT_ENTRY("UNDIAG", CU_AT_ID_UNDIAG),
+	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
 	CU_AT_ENTRY("UZFW", CU_AT_ID_UZFW),
 	CU_AT_ENTRY("WPS", CU_AT_ID_WPS),
 };
@@ -3999,6 +4086,9 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_CWSTATE: cu_esp_at_cwstate(cmd_buf); return;
 		case CU_AT_ID_CWSTOPSMART: cu_esp_at_cwstopsmart(cmd_buf); return;
 		case CU_AT_ID_GMR: cu_esp_at_gmr(); return;
+		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
+		case CU_AT_ID_UNDIAG: cu_esp_at_undiag(cmd_buf); return;
+		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
 		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;
 		case CU_AT_ID_IPR: cu_esp_at_ipr(cmd_buf); return;

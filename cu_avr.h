@@ -54,6 +54,36 @@ int cu_avr_get_tv_sync_offset(void);
 */
 void  cu_avr_autofuse(boole bootpri);
 
+/*
+** Fuses given by the user (CLI, config or debugger API) override the
+** automatic ones at every cu_avr_autofuse(). Index 0: low, 1: high,
+** 2: extended fuse, 3: lock bits; a negative value returns the byte to
+** automatic. A user high fuse disables automatic BOOTRST selection. The
+** current value changes at once; BOOTRST applies at the next reset and
+** BOOTSZ immediately (boot section start for IVSEL and SPM).
+*/
+void  cu_avr_fuse_set_user(auint index, int value);
+boole cu_avr_fuse_get_user(auint index, auint* value);
+auint cu_avr_fuse_get(auint index);
+void  cu_avr_fuse_set_all(uint8 const* bytes);
+auint cu_avr_reset_vector(void);
+auint cu_avr_boot_start(void);
+
+/*
+** SPM only executes from the boot section when enabled (as on hardware).
+** Off by default, so self-programming from anywhere keeps working.
+*/
+void  cu_avr_set_spm_boot_only(boole enable);
+
+/*
+** While an SPM fuse or signature read window is open, LPM sees those bytes
+** in place of Code ROM 0..5. A caller running emulation calls resume before
+** and suspend after its cu_avr_run() calls, so other code sees real flash.
+*/
+void  cu_avr_flash_rd_resume(void);
+void  cu_avr_flash_rd_suspend(void);
+boole cu_avr_get_spm_boot_only(void);
+
 
 /*
 ** Resets the CPU as if it was power-cycled. It properly initializes

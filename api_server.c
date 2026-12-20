@@ -458,6 +458,7 @@ static void api_queue_json(char const* json)
 }
 
 static void api_reply_error(char const* message);
+static void api_fuses_command(char** rest);
 
 static void api_broadcast_event(auint mask, char const* json)
 {
@@ -3949,29 +3950,319 @@ static void api_handle_netplay_lobby(char* rest)
 #endif
 
 
+/* One reply must fit the client's 64 KiB send buffer with room to spare. */
+#define API_AUDIO_SCOPE_SOURCE_MAX   8192U
+#define API_AUDIO_SCOPE_OUTPUT_MAX   2048U
+#define API_AUDIO_CAPTURE_SOURCE_DEC 8192U
+#define API_AUDIO_CAPTURE_SOURCE_HEX 16384U
+#define API_AUDIO_CAPTURE_OUTPUT_DEC 2048U
+#define API_AUDIO_CAPTURE_OUTPUT_HEX 4096U
+#define API_AUDIO_CAPTURE_FRAMES_MAX 512U
+
+/* Scratch for audio replies (~70 KiB), allocated on the first audio
+** request rather than kept as static arrays. */
+#define API_AUDIO_TEXT_CAP 40960U
+#define API_AUDIO_DATA_CAP 32768U
+static char*  api_audio_text = NULL;
+static uint8* api_audio_data = NULL;
+
+static boole api_audio_scratch(void)
+{
+	if (api_audio_text == NULL){ api_audio_text = (char*)malloc(API_AUDIO_TEXT_CAP); }
+	if (api_audio_data == NULL){ api_audio_data = (uint8*)malloc(API_AUDIO_DATA_CAP); }
+	if ((api_audio_text == NULL) || (api_audio_data == NULL)){
+		api_reply_error("Out of memory for the audio reply");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static void api_handle_audio_capture_status(void)
+{
+	audio_capture_status_t st;
+	char buf[1024];
+	audio_capture_get_status(&st);
+	snprintf(buf, sizeof(buf),
+		"{\"ok\":1,\"recording\":%u,\"source_armed\":%u,\"output_armed\":%u,\"seconds\":%u,"
+		"\"source_count\":%u,\"source_capacity\":%u,\"source_rate\":%u,\"source_full\":%u,\"rate_changes\":%u,"
+		"\"output_count\":%u,\"output_capacity\":%u,\"output_rate\":%u,\"output_channels\":2,\"output_full\":%u,"
+		"\"frame_count\":%u,\"frame_capacity\":%u,\"frames_full\":%u,\"first_frame\":%u,\"last_frame\":%u}",
+		(unsigned)(audio_capture_armed ? 1U : 0U), (unsigned)st.source_armed, (unsigned)st.output_armed, (unsigned)st.seconds,
+		(unsigned)st.source_count, (unsigned)st.source_capacity, (unsigned)st.source_rate, (unsigned)st.source_full,
+		(unsigned)st.rate_changes, (unsigned)st.output_count, (unsigned)st.output_capacity, (unsigned)st.output_rate,
+		(unsigned)st.output_full, (unsigned)st.frame_count, (unsigned)st.frame_capacity, (unsigned)st.frames_full,
+		(unsigned)st.first_frame, (unsigned)st.last_frame);
+	api_queue_json(buf);
+}
+
+/* Parses SOURCE / OUTPUT; returns -1 when it is neither. */
+static int api_audio_capture_kind(char const* tok)
+{
+	if (tok == NULL){ return -1; }
+	if (api_stricmp(tok, "SOURCE") == 0){ return 0; }
+	if (api_stricmp(tok, "OUTPUT") == 0){ return 1; }
+	return -1;
+}
+
+static void api_handle_audio_capture_read(char* rest)
+{
+	uint8* src;
+	sint16* lr;
+	char* buf;
+	auint const cap = API_AUDIO_TEXT_CAP;
+	int kind = api_audio_capture_kind(api_next_token(&rest));
+	char* a = api_next_token(&rest);
+	char* b = api_next_token(&rest);
+	char* c = api_next_token(&rest);
+	uint32 start = a ? (uint32)strtoul(a, NULL, 0) : 0U;
+	boole hex = (c != NULL) && (api_stricmp(c, "HEX") == 0);
+	auint want;
+	auint maxn;
+	auint n;
+	auint i;
+	auint pos = 0U;
+	audio_capture_status_t st;
+	if (kind < 0){ api_reply_error("AUDIO_CAPTURE READ needs SOURCE|OUTPUT [START] [COUNT] [DEC|HEX]"); return; }
+	if (!api_audio_scratch()){ return; }
+	src = api_audio_data; lr = (sint16*)api_audio_data; buf = api_audio_text;
+	if ((c != NULL) && !hex && (api_stricmp(c, "DEC") != 0)){ api_reply_error("AUDIO_CAPTURE READ format is DEC or HEX"); return; }
+	if (kind == 0){ maxn = hex ? API_AUDIO_CAPTURE_SOURCE_HEX : API_AUDIO_CAPTURE_SOURCE_DEC; }
+	else{ maxn = hex ? API_AUDIO_CAPTURE_OUTPUT_HEX : API_AUDIO_CAPTURE_OUTPUT_DEC; }
+	want = b ? (auint)strtoul(b, NULL, 0) : maxn;
+	if ((want == 0U) || (want > maxn)){ want = maxn; }
+	audio_capture_get_status(&st);
+	n = (kind == 0) ? audio_capture_read_source(start, src, want) : audio_capture_read_output(start, lr, want);
+	pos += (auint)snprintf(buf + pos, cap - pos,
+		"{\"ok\":1,\"kind\":\"%s\",\"format\":\"%s\",\"rate\":%u,\"channels\":%u,\"start\":%u,\"count\":%u,"
+		"\"next\":%u,\"total\":%u,\"recording\":%u,",
+		(kind == 0) ? "source" : "output", hex ? "hex" : "dec",
+		(unsigned)((kind == 0) ? st.source_rate : st.output_rate), (unsigned)((kind == 0) ? 1U : 2U),
+		(unsigned)start, (unsigned)n, (unsigned)(start + n),
+		(unsigned)((kind == 0) ? st.source_count : st.output_count), (unsigned)(audio_capture_armed ? 1U : 0U));
+	if (hex){
+		static char const hx[] = "0123456789abcdef";
+		pos += (auint)snprintf(buf + pos, cap - pos, "\"data\":\"");
+		if (kind == 0){
+			for (i = 0U; (i < n) && (pos + 4U < cap); i++){
+				buf[pos++] = hx[src[i] >> 4]; buf[pos++] = hx[src[i] & 15U];
+			}
+		}else{
+			/* Little-endian signed 16-bit, left then right per frame */
+			for (i = 0U; (i < n * 2U) && (pos + 6U < cap); i++){
+				uint16 v = (uint16)lr[i];
+				buf[pos++] = hx[(v >> 4) & 15U]; buf[pos++] = hx[v & 15U];
+				buf[pos++] = hx[(v >> 12) & 15U]; buf[pos++] = hx[(v >> 8) & 15U];
+			}
+		}
+		pos += (auint)snprintf(buf + pos, cap - pos, "\"}");
+	}else if (kind == 0){
+		pos += (auint)snprintf(buf + pos, cap - pos, "\"samples\":[");
+		for (i = 0U; (i < n) && (pos + 8U < cap); i++){
+			pos += (auint)snprintf(buf + pos, cap - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)src[i]);
+		}
+		pos += (auint)snprintf(buf + pos, cap - pos, "]}");
+	}else{
+		auint ch;
+		for (ch = 0U; ch < 2U; ch++){
+			pos += (auint)snprintf(buf + pos, cap - pos, (ch == 0U) ? "\"left\":[" : "],\"right\":[");
+			for (i = 0U; (i < n) && (pos + 12U < cap); i++){
+				pos += (auint)snprintf(buf + pos, cap - pos, "%s%d", (i == 0U) ? "" : ",", (int)lr[(i * 2U) + ch]);
+			}
+		}
+		pos += (auint)snprintf(buf + pos, cap - pos, "]}");
+	}
+	api_queue_json(buf);
+}
+
+static void api_handle_audio_capture_frames(char* rest)
+{
+	audio_capture_frame_t* fr;
+	char* buf;
+	auint const cap = API_AUDIO_TEXT_CAP;
+	char* a = api_next_token(&rest);
+	char* b = api_next_token(&rest);
+	uint32 start = a ? (uint32)strtoul(a, NULL, 0) : 0U;
+	auint want = b ? (auint)strtoul(b, NULL, 0) : API_AUDIO_CAPTURE_FRAMES_MAX;
+	auint n;
+	auint i;
+	auint pos = 0U;
+	audio_capture_status_t st;
+	if ((want == 0U) || (want > API_AUDIO_CAPTURE_FRAMES_MAX)){ want = API_AUDIO_CAPTURE_FRAMES_MAX; }
+	if (!api_audio_scratch()){ return; }
+	fr = (audio_capture_frame_t*)api_audio_data; buf = api_audio_text;
+	audio_capture_get_status(&st);
+	n = audio_capture_read_frames(start, fr, want);
+	pos += (auint)snprintf(buf + pos, cap - pos,
+		"{\"ok\":1,\"start\":%u,\"count\":%u,\"next\":%u,\"total\":%u,"
+		"\"fields\":[\"frame\",\"source_start\",\"source_count\",\"output_start\",\"source_rate\"],\"frames\":[",
+		(unsigned)start, (unsigned)n, (unsigned)(start + n), (unsigned)st.frame_count);
+	for (i = 0U; (i < n) && (pos + 80U < cap); i++){
+		pos += (auint)snprintf(buf + pos, cap - pos, "%s[%u,%u,%u,%u,%u]", (i == 0U) ? "" : ",",
+			(unsigned)fr[i].frame, (unsigned)fr[i].source_start, (unsigned)fr[i].source_count,
+			(unsigned)fr[i].output_start, (unsigned)fr[i].source_rate);
+	}
+	pos += (auint)snprintf(buf + pos, cap - pos, "]}");
+	api_queue_json(buf);
+}
+
+/* Level statistics over a range of the capture, so a test can assert "sound
+** between these samples" without downloading them. */
+static void api_handle_audio_capture_stats(char* rest)
+{
+	uint8* src;
+	sint16* lr;
+	char buf[1024];
+	int kind = api_audio_capture_kind(api_next_token(&rest));
+	char* a = api_next_token(&rest);
+	char* b = api_next_token(&rest);
+	uint32 start = a ? (uint32)strtoul(a, NULL, 0) : 0U;
+	uint32 want = b ? (uint32)strtoul(b, NULL, 0) : 0xFFFFFFFFU;
+	uint32 done = 0U;
+	uint32 changes = 0U;
+	uint32 rail_lo = 0U, rail_hi = 0U;
+	sint32 lo[2] = { 0x7FFFFFFF, 0x7FFFFFFF }, hi[2] = { -0x7FFFFFFF, -0x7FFFFFFF };
+	double sum[2] = { 0.0, 0.0 }, sumsq[2] = { 0.0, 0.0 };
+	sint32 prev = 0;
+	sint32 first_change = -1;
+	auint ch_n = (kind == 1) ? 2U : 1U;
+	auint ch;
+	if (kind < 0){ api_reply_error("AUDIO_CAPTURE STATS needs SOURCE|OUTPUT [START] [COUNT]"); return; }
+	if (!api_audio_scratch()){ return; }
+	src = api_audio_data; lr = (sint16*)api_audio_data;
+	while (done < want){
+		auint chunk = (kind == 0) ? 4096U : 2048U;
+		auint n;
+		auint i;
+		if ((want - done) < chunk){ chunk = (auint)(want - done); }
+		n = (kind == 0) ? audio_capture_read_source(start + done, src, chunk) : audio_capture_read_output(start + done, lr, chunk);
+		if (n == 0U){ break; }
+		for (i = 0U; i < n; i++){
+			for (ch = 0U; ch < ch_n; ch++){
+				sint32 v = (kind == 0) ? (sint32)src[i] : (sint32)lr[(i * 2U) + ch];
+				sint32 c = (kind == 0) ? (v - 128) : v;
+				if (v < lo[ch]){ lo[ch] = v; }
+				if (v > hi[ch]){ hi[ch] = v; }
+				sum[ch] += (double)v;
+				sumsq[ch] += (double)c * (double)c;
+				if (ch == 0U){
+					if (((done + i) != 0U) && (v != prev)){
+						changes++;
+						if (first_change < 0){ first_change = (sint32)(start + done + i); }
+					}
+					prev = v;
+				}
+				if ((kind == 0) ? (v == 0) : (v <= -32768)){ rail_lo++; }
+				if ((kind == 0) ? (v == 255) : (v >= 32767)){ rail_hi++; }
+			}
+		}
+		done += n;
+	}
+	if (done == 0U){
+		snprintf(buf, sizeof(buf), "{\"ok\":1,\"kind\":\"%s\",\"start\":%u,\"count\":0,\"silent\":1}",
+			(kind == 0) ? "source" : "output", (unsigned)start);
+		api_queue_json(buf); return;
+	}
+	if (kind == 0){
+		snprintf(buf, sizeof(buf),
+			"{\"ok\":1,\"kind\":\"source\",\"start\":%u,\"count\":%u,\"min\":%d,\"max\":%d,\"silent\":%u,"
+			"\"mean_x1000\":%u,\"rms_centered_x1000\":%u,\"changes\":%u,\"first_change\":%d,\"rail_low\":%u,\"rail_high\":%u}",
+			(unsigned)start, (unsigned)done, (int)lo[0], (int)hi[0], (unsigned)(lo[0] == hi[0]),
+			(unsigned)((sum[0] * 1000.0) / (double)done), (unsigned)(sqrt(sumsq[0] / (double)done) * 1000.0),
+			(unsigned)changes, (int)first_change, (unsigned)rail_lo, (unsigned)rail_hi);
+	}else{
+		snprintf(buf, sizeof(buf),
+			"{\"ok\":1,\"kind\":\"output\",\"start\":%u,\"count\":%u,\"silent\":%u,"
+			"\"left_min\":%d,\"left_max\":%d,\"right_min\":%d,\"right_max\":%d,"
+			"\"rms_left_x1000\":%u,\"rms_right_x1000\":%u,\"changes_left\":%u,\"first_change_left\":%d,"
+			"\"rail_low\":%u,\"rail_high\":%u}",
+			(unsigned)start, (unsigned)done, (unsigned)((lo[0] == hi[0]) && (lo[1] == hi[1])),
+			(int)lo[0], (int)hi[0], (int)lo[1], (int)hi[1],
+			(unsigned)(sqrt(sumsq[0] / (double)done) * 1000.0), (unsigned)(sqrt(sumsq[1] / (double)done) * 1000.0),
+			(unsigned)changes, (int)first_change, (unsigned)rail_lo, (unsigned)rail_hi);
+	}
+	api_queue_json(buf);
+}
+
+static void api_handle_audio_capture(char* rest)
+{
+	char* op = api_next_token(&rest);
+	if ((op == NULL) || (api_stricmp(op, "STATUS") == 0)){ api_handle_audio_capture_status(); return; }
+	if (api_stricmp(op, "START") == 0){
+		char* what = api_next_token(&rest);
+		char* secs = api_next_token(&rest);
+		boole source = TRUE, output = FALSE;
+		auint seconds = AUDIO_CAPTURE_SECONDS_DEFAULT;
+		if ((what != NULL) && (isdigit((unsigned char)what[0]))){ secs = what; what = NULL; }
+		if (what != NULL){
+			if (api_stricmp(what, "SOURCE") == 0){ source = TRUE; output = FALSE; }
+			else if (api_stricmp(what, "OUTPUT") == 0){ source = FALSE; output = TRUE; }
+			else if (api_stricmp(what, "BOTH") == 0){ source = TRUE; output = TRUE; }
+			else{ api_reply_error("AUDIO_CAPTURE START needs [SOURCE|OUTPUT|BOTH] [SECONDS]"); return; }
+		}
+		if (secs != NULL){
+			seconds = (auint)strtoul(secs, NULL, 0);
+			if ((seconds == 0U) || (seconds > AUDIO_CAPTURE_SECONDS_MAX)){
+				api_reply_error("AUDIO_CAPTURE START seconds must be 1..600"); return;
+			}
+		}
+		if (!audio_capture_start(source, output, seconds)){
+			api_reply_error(output ? "AUDIO_CAPTURE START failed: no audio output device, or out of memory"
+			                       : "AUDIO_CAPTURE START failed: out of memory");
+			return;
+		}
+		api_handle_audio_capture_status(); return;
+	}
+	if (api_stricmp(op, "STOP") == 0){ audio_capture_stop(); api_handle_audio_capture_status(); return; }
+	if (api_stricmp(op, "CLEAR") == 0){ audio_capture_free(); api_handle_audio_capture_status(); return; }
+	if (api_stricmp(op, "READ") == 0){ api_handle_audio_capture_read(rest); return; }
+	if (api_stricmp(op, "FRAMES") == 0){ api_handle_audio_capture_frames(rest); return; }
+	if (api_stricmp(op, "STATS") == 0){ api_handle_audio_capture_stats(rest); return; }
+	if (api_stricmp(op, "SAVE") == 0){
+		int kind = api_audio_capture_kind(api_next_token(&rest));
+		char* path = rest;
+		char buf[256];
+		audio_capture_status_t st;
+		if (path != NULL){ api_trim(path); }
+		if ((kind < 0) || (path == NULL) || (path[0] == 0)){ api_reply_error("AUDIO_CAPTURE SAVE needs SOURCE|OUTPUT <PATH>"); return; }
+		if (!audio_capture_save_wav(kind == 1, path)){ api_reply_error("AUDIO_CAPTURE SAVE failed: nothing captured, or the file could not be written"); return; }
+		audio_capture_get_status(&st);
+		snprintf(buf, sizeof(buf), "{\"ok\":1,\"saved\":1,\"kind\":\"%s\",\"count\":%u,\"rate\":%u,\"rate_changes\":%u}",
+			(kind == 1) ? "output" : "source", (unsigned)((kind == 1) ? st.output_count : st.source_count),
+			(unsigned)((kind == 1) ? st.output_rate : st.source_rate), (unsigned)((kind == 1) ? 0U : st.rate_changes));
+		api_queue_json(buf); return;
+	}
+	api_reply_error("AUDIO_CAPTURE needs STATUS|START [SOURCE|OUTPUT|BOTH] [SECONDS]|STOP|CLEAR|READ <SOURCE|OUTPUT> [START] [COUNT] [DEC|HEX]|FRAMES [START] [COUNT]|STATS <SOURCE|OUTPUT> [START] [COUNT]|SAVE <SOURCE|OUTPUT> <PATH>");
+}
+
 static void api_handle_audio_scope_status(void)
 {
 	audio_scope_status_t st;
-	char buf[512];
+	char buf[1024];
 	audio_scope_get_status(&st);
 	snprintf(buf, sizeof(buf),
 		"{\"ok\":1,\"output_capture\":%u,\"source_rate\":%u,\"output_rate\":%u,\"output_format\":%u,"
 		"\"output_channels\":%u,\"output_count\":%u,\"output_capacity\":%u,\"output_frames_total\":%" PRIu64 ","
-		"\"rail_left_total\":%" PRIu64 ",\"rail_right_total\":%" PRIu64 ",\"peak_left\":%u,\"peak_right\":%u}",
+		"\"rail_left_total\":%" PRIu64 ",\"rail_right_total\":%" PRIu64 ",\"peak_left\":%u,\"peak_right\":%u,"
+		"\"source_count\":%u,\"source_capacity\":%u,\"source_guest_total\":%" PRIu64 ","
+		"\"source_silence_total\":%" PRIu64 ",\"source_dropped_total\":%" PRIu64 "}",
 		(unsigned)st.output_capture_enabled, (unsigned)st.source_rate, (unsigned)st.output_rate,
 		(unsigned)st.output_format, (unsigned)st.output_channels, (unsigned)st.output_count,
 		(unsigned)AUDIO_SCOPE_OUTPUT_CAP, (uint64_t)st.output_frames_total,
 		(uint64_t)st.output_rail_left, (uint64_t)st.output_rail_right,
-		(unsigned)st.output_peak_left, (unsigned)st.output_peak_right);
+		(unsigned)st.output_peak_left, (unsigned)st.output_peak_right,
+		(unsigned)st.source_count, (unsigned)st.source_capacity, (uint64_t)st.source_guest_total,
+		(uint64_t)st.source_silence_total, (uint64_t)st.source_dropped_total);
 	api_queue_json(buf);
 }
 
 static void api_handle_audio_scope_source(char* rest)
 {
-	uint8 data[4096];
-	char buf[24576];
+	uint8* data;
+	char* buf;
+	auint const cap = API_AUDIO_TEXT_CAP; /* > API_AUDIO_SCOPE_SOURCE_MAX * 4 + header */
 	char* tok = api_next_token(&rest);
 	auint want = tok ? (auint)strtoul(tok, NULL, 0) : 2048U;
+	audio_scope_status_t st;
 	auint n;
 	auint i;
 	auint pos = 0U;
@@ -3981,8 +4272,11 @@ static void api_handle_audio_scope_source(char* rest)
 	uint64_t sum = 0ULL;
 	uint64_t sum_sq = 0ULL;
 	if (want == 0U){ want = 1U; }
-	if (want > 4096U){ want = 4096U; }
+	if (want > API_AUDIO_SCOPE_SOURCE_MAX){ want = API_AUDIO_SCOPE_SOURCE_MAX; }
+	if (!api_audio_scratch()){ return; }
+	data = api_audio_data; buf = api_audio_text;
 	n = audio_scope_copy_source(data, want);
+	audio_scope_get_status(&st);
 	for (i = 0U; i < n; i++){
 		auint v = data[i];
 		if (v < lo){ lo = v; }
@@ -3993,25 +4287,29 @@ static void api_handle_audio_scope_source(char* rest)
 		sum += v;
 		{ int64_t d = (int64_t)v - 128LL; sum_sq += (uint64_t)(d * d); }
 	}
-	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
+	pos += (auint)snprintf(buf + pos, cap - pos,
 		"{\"ok\":1,\"kind\":\"source\",\"rate\":%u,\"count\":%u,\"min\":%u,\"max\":%u,"
-		"\"rail_low\":%u,\"rail_high\":%u,\"rail_run_max\":%u,\"mean_x1000\":%u,\"rms_centered_x1000\":%u,\"samples\":[",
+		"\"rail_low\":%u,\"rail_high\":%u,\"rail_run_max\":%u,\"mean_x1000\":%u,\"rms_centered_x1000\":%u,"
+		"\"available\":%u,\"guest_total\":%" PRIu64 ",\"silence_total\":%" PRIu64 ",\"dropped_total\":%" PRIu64 ",\"samples\":[",
 		(unsigned)audio_getfreq(), (unsigned)n, (unsigned)((n != 0U) ? lo : 128U),
 		(unsigned)((n != 0U) ? hi : 128U), (unsigned)rail_lo, (unsigned)rail_hi, (unsigned)run_max,
 		(unsigned)((n != 0U) ? ((sum * 1000ULL) / n) : 128000ULL),
-		(unsigned)((n != 0U) ? (sqrt((double)sum_sq / (double)n) * 1000.0) : 0.0));
-	for (i = 0U; i < n && pos + 8U < sizeof(buf); i++){
-		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)data[i]);
+		(unsigned)((n != 0U) ? (sqrt((double)sum_sq / (double)n) * 1000.0) : 0.0),
+		(unsigned)st.source_count, (uint64_t)st.source_guest_total,
+		(uint64_t)st.source_silence_total, (uint64_t)st.source_dropped_total);
+	for (i = 0U; i < n && pos + 8U < cap; i++){
+		pos += (auint)snprintf(buf + pos, cap - pos, "%s%u", (i == 0U) ? "" : ",", (unsigned)data[i]);
 	}
-	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+	pos += (auint)snprintf(buf + pos, cap - pos, "]}");
 	api_queue_json(buf);
 }
 
 static void api_handle_audio_scope_output(char* rest)
 {
-	sint16 left[1024];
-	sint16 right[1024];
-	char buf[32768];
+	sint16* left;
+	sint16* right;
+	char* buf;
+	auint const cap = API_AUDIO_TEXT_CAP; /* > API_AUDIO_SCOPE_OUTPUT_MAX * 14 + header */
 	char* tok = api_next_token(&rest);
 	auint want = tok ? (auint)strtoul(tok, NULL, 0) : 1024U;
 	auint n;
@@ -4021,9 +4319,11 @@ static void api_handle_audio_scope_output(char* rest)
 	auint run_l = 0U, run_r = 0U, runmax_l = 0U, runmax_r = 0U;
 	audio_scope_status_t st;
 	if (want == 0U){ want = 1U; }
-	if (want > 1024U){ want = 1024U; }
+	if (want > API_AUDIO_SCOPE_OUTPUT_MAX){ want = API_AUDIO_SCOPE_OUTPUT_MAX; }
 	audio_scope_get_status(&st);
 	if (!st.output_capture_enabled){ api_reply_error("AUDIO_SCOPE output capture is not enabled"); return; }
+	if (!api_audio_scratch()){ return; }
+	left = (sint16*)api_audio_data; right = left + API_AUDIO_SCOPE_OUTPUT_MAX; buf = api_audio_text;
 	n = audio_scope_copy_output(left, right, want);
 	for (i = 0U; i < n; i++){
 		int64_t l = left[i], r = right[i];
@@ -4031,7 +4331,7 @@ static void api_handle_audio_scope_output(char* rest)
 		if ((left[i] <= -32768) || (left[i] >= 32767)){ run_l++; if (run_l > runmax_l){ runmax_l = run_l; } }else{ run_l = 0U; }
 		if ((right[i] <= -32768) || (right[i] >= 32767)){ run_r++; if (run_r > runmax_r){ runmax_r = run_r; } }else{ run_r = 0U; }
 	}
-	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
+	pos += (auint)snprintf(buf + pos, cap - pos,
 		"{\"ok\":1,\"kind\":\"output\",\"rate\":%u,\"channels\":%u,\"count\":%u,"
 		"\"rail_left_total\":%" PRIu64 ",\"rail_right_total\":%" PRIu64 ",\"peak_left\":%u,\"peak_right\":%u,"
 		"\"rms_left_x1000\":%u,\"rms_right_x1000\":%u,\"rail_run_left_max\":%u,\"rail_run_right_max\":%u,\"left\":[",
@@ -4041,14 +4341,14 @@ static void api_handle_audio_scope_output(char* rest)
 		(unsigned)((n != 0U) ? (sqrt((double)sumsq_l / (double)n) * 1000.0) : 0.0),
 		(unsigned)((n != 0U) ? (sqrt((double)sumsq_r / (double)n) * 1000.0) : 0.0),
 		(unsigned)runmax_l, (unsigned)runmax_r);
-	for (i = 0U; i < n && pos + 12U < sizeof(buf); i++){
-		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%d", (i == 0U) ? "" : ",", (int)left[i]);
+	for (i = 0U; i < n && pos + 12U < cap; i++){
+		pos += (auint)snprintf(buf + pos, cap - pos, "%s%d", (i == 0U) ? "" : ",", (int)left[i]);
 	}
-	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "],\"right\":[");
-	for (i = 0U; i < n && pos + 12U < sizeof(buf); i++){
-		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "%s%d", (i == 0U) ? "" : ",", (int)right[i]);
+	pos += (auint)snprintf(buf + pos, cap - pos, "],\"right\":[");
+	for (i = 0U; i < n && pos + 12U < cap; i++){
+		pos += (auint)snprintf(buf + pos, cap - pos, "%s%d", (i == 0U) ? "" : ",", (int)right[i]);
 	}
-	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "]}");
+	pos += (auint)snprintf(buf + pos, cap - pos, "]}");
 	api_queue_json(buf);
 }
 
@@ -5332,7 +5632,13 @@ static void api_handle_messages(char* rest)
 
 static void api_handle_help(void)
 {
-	api_queue_json("{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"STACK_PROBE [STATUS]|ON|CLEAR|OFF\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT] [SOURCE]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"PACKET_INPUT <PORT> <PACKET> [16|32]|<PORT> OFF\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"FRAMEBUFFER_CAPTURE\",\"FRAMEBUFFER_READ <OFFSET> [LEN]\",\"FRAMEBUFFER_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",\"RESET\",\"QUIT\"]}");
+	/* Two literals: one would pass the 4095 characters ISO C requires compilers to support. */
+	static char const help_a[] = "{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"STACK_PROBE [STATUS]|ON|CLEAR|OFF\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT] [SOURCE]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"PACKET_INPUT <PORT> <PACKET> [16|32]|<PORT> OFF\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"FRAMEBUFFER_CAPTURE\",\"FRAMEBUFFER_READ <OFFSET> [LEN]\",\"FRAMEBUFFER_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",";
+	static char const help_b[] = "\"AUDIO_CAPTURE STATUS|START [SOURCE|OUTPUT|BOTH] [SECONDS]|STOP|CLEAR|READ <SOURCE|OUTPUT> [START] [COUNT] [DEC|HEX]|FRAMES [START] [COUNT]|STATS <SOURCE|OUTPUT> [START] [COUNT]|SAVE <SOURCE|OUTPUT> <PATH>\",\"FUSES [STATUS]|SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>|SPM_BOOT_ONLY <0|1>\",\"RESET\",\"QUIT\"]}";
+	static char help[sizeof(help_a) + sizeof(help_b)];
+	memcpy(help, help_a, sizeof(help_a) - 1U);
+	memcpy(help + sizeof(help_a) - 1U, help_b, sizeof(help_b));
+	api_queue_json(help);
 }
 
 static void api_process_command(char* line)
@@ -5491,6 +5797,8 @@ static void api_process_command(char* line)
 		api_handle_sd_status();
 	}else if ((strcmp(cmd, "AUDIO_SCOPE") == 0) || (strcmp(cmd, "audio_scope") == 0)){
 		api_handle_audio_scope(rest);
+	}else if ((strcmp(cmd, "AUDIO_CAPTURE") == 0) || (strcmp(cmd, "audio_capture") == 0)){
+		api_handle_audio_capture(rest);
 	}else if ((strcmp(cmd, "AUDIO_DEBUG") == 0) || (strcmp(cmd, "audio_debug") == 0)){
 		api_handle_audio_debug(rest);
 #ifdef ENABLE_ESP
@@ -5628,6 +5936,8 @@ static void api_process_command(char* line)
 		api_input_clear_all();
 		mainui_reset_mcu(application_first);
 		api_reply_ok_simple(application_first ? "\"mcu_reset\":1,\"rom_file_reloaded\":false,\"paused\":true,\"application_first\":true" : "\"mcu_reset\":1,\"rom_file_reloaded\":false,\"paused\":true,\"application_first\":false");
+	}else if (api_stricmp(cmd, "FUSES") == 0){
+		api_fuses_command(&rest);
 	}else if ((strcmp(cmd, "RESET") == 0) || (strcmp(cmd, "reset") == 0)){
 		api_state.run_frames_remaining = 0U;
 		api_wait_cancel_all("WAIT cancelled: emulator reset");
@@ -5640,6 +5950,43 @@ static void api_process_command(char* line)
 	}else{
 		api_reply_error("Unknown command");
 	}
+}
+
+/* ATmega644 fuses and lock bits: FUSES [STATUS] | SET <name> <value|AUTO> |
+** SPM_BOOT_ONLY <0|1>. Changes last for this run and are not saved. */
+static void api_fuses_command(char** rest)
+{
+	static char const* const names[4] = {"LOW", "HIGH", "EXT", "LOCK"};
+	char* sub = api_next_token(rest);
+	char json[384];
+	auint i, user = 0U, v;
+
+	if (sub && api_stricmp(sub, "SET") == 0){
+		char* name = api_next_token(rest);
+		char* val = api_next_token(rest);
+		int parsed;
+		for (i = 0U; name && i < 4U; i++){ if (api_stricmp(name, names[i]) == 0){ break; } }
+		if (!name || !val || i >= 4U){ api_reply_error("FUSES SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>"); return; }
+		parsed = (api_stricmp(val, "AUTO") == 0) ? -1 : appcfg_parse_fuse(val, -2);
+		if (parsed == -2){ api_reply_error("fuse value must be 0..255 or AUTO"); return; }
+		cu_avr_fuse_set_user(i, parsed);
+	}else if (sub && api_stricmp(sub, "SPM_BOOT_ONLY") == 0){
+		char* val = api_next_token(rest);
+		if (!val || (strcmp(val, "0") != 0 && strcmp(val, "1") != 0)){ api_reply_error("FUSES SPM_BOOT_ONLY <0|1>"); return; }
+		cu_avr_set_spm_boot_only(val[0] == '1');
+	}else if (sub && api_stricmp(sub, "STATUS") != 0){
+		api_reply_error("FUSES [STATUS]|SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>|SPM_BOOT_ONLY <0|1>");
+		return;
+	}
+	for (i = 0U; i < 4U; i++){ if (cu_avr_fuse_get_user(i, &v)){ user |= 1U << i; } }
+	snprintf(json, sizeof(json),
+	         "\"low\":%u,\"high\":%u,\"ext\":%u,\"lock\":%u,\"user_mask\":%u,"
+	         "\"bootrst\":%u,\"boot_start\":%u,\"reset_vector\":%u,\"spm_boot_only\":%s",
+	         (unsigned)cu_avr_fuse_get(0U), (unsigned)cu_avr_fuse_get(1U),
+	         (unsigned)cu_avr_fuse_get(2U), (unsigned)cu_avr_fuse_get(3U), (unsigned)user,
+	         (unsigned)(cu_avr_fuse_get(1U) & 1U), (unsigned)(cu_avr_boot_start() * 2U),
+	         (unsigned)(cu_avr_reset_vector() * 2U), cu_avr_get_spm_boot_only() ? "true" : "false");
+	api_reply_ok_simple(json);
 }
 
 static void api_try_open_listener(void)

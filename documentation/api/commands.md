@@ -102,6 +102,24 @@ Loads a ROM and starts running immediately.
 
 Resets the emulator.
 
+### `FUSES [STATUS]`
+
+Reports the ATmega644 fuses and lock bits: `low`, `high`, `ext`, `lock`,
+`user_mask` (bit 0 low, 1 high, 2 extended, 3 lock: set by the user), `bootrst`,
+`boot_start` and `reset_vector` (byte addresses), and `spm_boot_only`.
+
+### `FUSES SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>`
+
+Sets a fuse byte or the lock bits (`0..255`, decimal or `0x` hex) for this run,
+or returns it to automatic. The value reads back at once; a high fuse's
+`BOOTSZ` applies at once and its `BOOTRST` at the next reset. A user high fuse
+replaces the automatic `BOOTRST` choice at ROM loads. Replies as `FUSES`. See
+[AVR hardware models](../avr-hardware-options.md#fuses-lock-bits-and-the-signature-row).
+
+### `FUSES SPM_BOOT_ONLY <0|1>`
+
+Lets `SPM` work only from the boot section, as on hardware, for this run.
+
 ### `PAUSE`
 
 Pauses execution.
@@ -873,6 +891,118 @@ Sets this side ready, starts the match (host, once both are ready; otherwise
 ### `SCREENSHOT [path]`
 
 Captures the current screen image.
+
+## Audio
+
+There are two ways to get audio out over the API:
+
+- `AUDIO_SCOPE` shows the most recent samples, like an oscilloscope. Use it
+  for a quick look or a live view (the web debugger's Audio page uses it).
+- `AUDIO_CAPTURE` records every sample from START to STOP with no gaps.
+  Use it for tests, comparisons and WAV files.
+
+Both have two streams. **Source** is what the guest wrote to the DAC
+(OCR2A): unsigned 8-bit mono, 15734 Hz times the guest's audio-rate
+multiplier (1, 2 or 3). **Output** is what the host plays after resampling,
+filters, reverb and volume: signed 16-bit, left and right, at the output
+rate (`output_rate`). A mono device gives the same value on both sides.
+
+### `AUDIO_CAPTURE START [SOURCE|OUTPUT|BOTH] [SECONDS]`
+
+Starts a new capture and throws away the last one. The default is `SOURCE`
+and 60 seconds; `SECONDS` is 1 to 600. The memory is set aside at START and
+recording stops by itself when it is full (`source_full`, `output_full` or
+`frames_full` in STATUS). Nothing is recorded or allocated while no capture
+is running.
+
+Source samples are taken from each emulated frame as it ends, so pausing,
+emulation speed, frame acceleration (fast flash, guest speed requests), a missing
+audio device and a full playback buffer never cut or pad them. Netplay
+rollback re-simulation is not recorded again; the capture holds the frames
+as they were first run.
+
+`OUTPUT` and `BOTH` arm the output scope (as `AUDIO_SCOPE ENABLE` does)
+while they record, and STOP disarms it again if START armed it. With
+`--headless` the output is made in step with emulation, so it lines up with
+frames exactly. In a window it is pulled by the audio device in real time.
+OUTPUT fails if there is no audio device and the emulator is not headless.
+
+A typical test:
+
+```text
+PAUSE
+AUDIO_CAPTURE START BOTH 30
+RUN_FRAMES 600
+AUDIO_CAPTURE STOP
+AUDIO_CAPTURE STATS SOURCE
+AUDIO_CAPTURE SAVE SOURCE /tmp/guest.wav
+```
+
+`tools/cuzebox_api.py` has `capture_audio(frames)`, `read_audio_capture(kind)`
+and `read_audio_capture_frames()` for this.
+
+### `AUDIO_CAPTURE STATUS`
+
+`recording`, `source_armed`, `output_armed`, `seconds`; `source_count`,
+`source_capacity`, `source_rate` (of the first frame), `rate_changes`,
+`source_full`; `output_count` (left/right pairs), `output_capacity`,
+`output_rate`, `output_channels` (always 2), `output_full`; `frame_count`,
+`frame_capacity`, `frames_full`, `first_frame`, `last_frame`.
+
+### `AUDIO_CAPTURE STOP` / `AUDIO_CAPTURE CLEAR`
+
+STOP ends recording and keeps the samples for reading. CLEAR frees them.
+
+### `AUDIO_CAPTURE READ <SOURCE|OUTPUT> [START] [COUNT] [DEC|HEX]`
+
+Returns samples from index START (default 0). Page with `next` until
+`count` is 0; `total` is how many there are. Most per reply:
+
+| Stream | DEC | HEX |
+| --- | --- | --- |
+| SOURCE | 8192 | 16384 |
+| OUTPUT | 2048 | 4096 |
+
+COUNT 0 or more than the limit means the limit. DEC gives `samples` (source)
+or `left` and `right` (output). HEX gives `data`: two hex digits per source
+sample, or for output four per value (16-bit little-endian), left then right
+for each frame.
+
+### `AUDIO_CAPTURE FRAMES [START] [COUNT]`
+
+Up to 512 rows of `[frame, source_start, source_count, output_start,
+source_rate]`, one per captured frame. `frame` is the emulator's frame
+counter (as in `GET_STATE`), so a test can find the samples of a given frame.
+In a window, `output_start` is only where the device had got to at the time.
+
+### `AUDIO_CAPTURE STATS <SOURCE|OUTPUT> [START] [COUNT]`
+
+Levels over a range (default all): `count`, `silent` (every sample the
+same), `min`/`max` (source) or `left_min`, `left_max`, `right_min`,
+`right_max` (output), `mean_x1000` (source), RMS about the center
+(`rms_centered_x1000`, or `rms_left_x1000` and `rms_right_x1000`),
+`changes` and `first_change` (sample index of the first change, -1 if none;
+left side for output), and `rail_low` / `rail_high` (samples at 0 or 255,
+or at -32768 or 32767).
+
+### `AUDIO_CAPTURE SAVE <SOURCE|OUTPUT> <PATH>`
+
+Writes the whole capture as a PCM WAV file: source as 8-bit mono at
+`source_rate`, output as 16-bit stereo at `output_rate`. If the guest
+changed its audio rate during the capture (`rate_changes` above 0), the
+source file is written at the first rate.
+
+### `AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]`
+
+`SOURCE [COUNT]` returns up to 8192 of the newest source samples (default
+2048), and never more than the ring really holds (`available`). Totals let
+a poller see whether it missed anything: `guest_total` (guest samples
+queued), `silence_total` (padding queued while paused or stalled in a
+window) and `dropped_total` (guest frames dropped because the playback
+buffer was full). `OUTPUT [COUNT]` returns up to 2048 of the newest output
+frames (default 1024) and needs `ENABLE` first. `CLEAR` resets the output
+buffer and its peak and rail counters. STATUS also reports `source_count`,
+`source_capacity` and the three totals.
 
 ## Process control
 
