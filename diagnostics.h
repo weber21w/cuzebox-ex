@@ -5,7 +5,7 @@
 enum {
  DIAG_SPI_COLLISION=0, DIAG_SPI_UNREAD, DIAG_UART_OVERRUN,
  DIAG_STACK_IRQ, DIAG_SYNC, DIAG_WATCHDOG, DIAG_GUARD,
- DIAG_REPLAY, DIAG_ASSERT, DIAG_KIND_COUNT
+ DIAG_REPLAY, DIAG_ASSERT, DIAG_SPI_IRQ, DIAG_STACK_FLOOR, DIAG_KIND_COUNT
 };
 #ifdef ENABLE_DEBUGGER
 extern boole diagnostics_gate;
@@ -17,6 +17,15 @@ void diagnostics_instruction(unsigned pc);
 /* Lowest-SP probe; shares diagnostics_gate, so it costs nothing while off. */
 void diagnostics_stack_probe(boole reset,boole enable);
 void diagnostics_stack_probe_json(char *reply,unsigned capacity);
+/* Stack floor: SP below floor (inside interrupts too) records a hit, raises
+** stack_below_floor and, with brk, pauses. floor 0 turns it off. */
+void diagnostics_stack_floor(unsigned floor,boole brk);
+/* Interrupt entry/exit and SPDR writes, for spi_interrupt_mid_transfer: an
+** interrupt that writes SPDR while the code it interrupted had a transfer in
+** flight or SPI RAM selected. */
+void diagnostics_irq_enter(unsigned interrupted_pc,boole spi_in_flight);
+void diagnostics_irq_exit(void);
+void diagnostics_spi_write(void);
 void diagnostics_spi_complete(void);
 void diagnostics_spi_read(void);
 void diagnostics_sync(unsigned cycle);

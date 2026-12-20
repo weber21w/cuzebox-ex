@@ -92,6 +92,34 @@ boole cu_avr_get_spm_boot_only(void);
 */
 void  cu_avr_reset(void);
 
+/*
+** Hardware-strictness options for debugging, all off by default. They change
+** emulation, so they are never saved and the API refuses them during netplay.
+**
+** SPI timing margin: each SPI transfer completes margin cycles late, plus a
+** pseudo-random 0..jitter cycles drawn from seed, like a marginal board.
+*/
+void  cu_avr_spi_timing_set(auint margin, auint jitter, uint32 seed);
+void  cu_avr_spi_timing_get(auint* margin, auint* jitter, uint32* seed, uint64_t* delayed);
+/* Power-on SRAM contents at each cu_avr_reset(). KEEP is the historical
+** behaviour (contents survive the reset); RANDOM fills from seed, or from a
+** fresh host seed when seed is 0. */
+#define CU_AVR_RAM_INIT_KEEP   0U
+#define CU_AVR_RAM_INIT_ZERO   1U
+#define CU_AVR_RAM_INIT_RANDOM 2U
+void  cu_avr_ram_init_set(auint mode, uint32 seed);
+void  cu_avr_ram_init_get(auint* mode, uint32* seed, uint32* last_seed);
+/* Why the CPU last started at its reset vector, and the word PC before it. */
+#define CU_AVR_RESET_POWER_ON    0U
+#define CU_AVR_RESET_WATCHDOG    1U
+#define CU_AVR_RESET_JUMP        2U /* reached the reset vector without a reset */
+#define CU_AVR_RESET_CAUSES      3U
+void  cu_avr_reset_info(auint* cause, auint* prev_pc, auint* cycle, uint64_t counts[CU_AVR_RESET_CAUSES]);
+void  cu_avr_note_reset_jump(auint prev_pc);
+/* Turns the SPI timing margin and RAM_INIT ZERO/RANDOM off (netplay session
+** start: both sides must emulate the same hardware). TRUE if any was on. */
+boole cu_avr_strict_off(void);
+
 /* Transient host pacing hint; cleared on reset or state restore. */
 boole cu_avr_speed_requested(void);
 /* HEX hint command: video mask 1..7, SPI banks 0x80, reset 0xFF. */

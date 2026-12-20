@@ -130,6 +130,7 @@ jobs:
           node tests/gui/web_source_step_regression.js
           python3 tools/test_source_step_api.py ./cuzebox
           python3 tools/test_debugger_api_extras.py ./cuzebox
+          python3 tools/test_hardware_strictness_api.py ./cuzebox
       - name: CPU interrupt, EEPROM, Timer1 and Timer2 regressions
         run: make -j2 TSYS=linux -f tests/preferences/Makefile interrupt-test timer1-test hardware-test timer2-test
       - name: Fuse, lock bit and signature read regression

@@ -30,13 +30,45 @@ observations at the same PC within a frame are coalesced.
 | 6 / 64 | Guarded memory access | Address violating an existing `WATCH GUARD`. Ordinary watchpoints do not trigger capture. |
 | 7 / 128 | Replay failure | Zero; consult movie status for details. |
 | 8 / 256 | Assertion failure | Caller-defined numeric ID from a harness or manual capture. |
+| 9 / 512 | SPI used by an interrupt mid-transfer (`spi_interrupt_mid_transfer`) | Word PC of the code the interrupt stopped. Raised once per interrupt, at the interrupt's SPDR write, when the stopped code had an SPI byte in flight or SPI RAM selected (CS low). Mode 748-style drawing interrupts that read SPI RAM corrupt a main-program transfer this way. |
+| 10 / 1024 | Stack below floor (`stack_below_floor`) | SP value. Needs `STACK_PROBE FLOOR`; see [api-stack.md](api-stack.md#stack-floor). |
 
-`DIAGNOSTICS MASK <bits>` selects observations (default **511**, all).
+`DIAGNOSTICS MASK <bits>` selects observations (default **2047**, all).
 `DIAGNOSTICS TRIGGERS <bits>` selects automatic capture triggers (default
 **480**, watchdog/guard/replay/assertion). Trigger selection is independent of
 the warning mask. Zero triggers enables manual-only capture. Warnings indicate
 suspected problems: startup, deliberate timing tricks, discarded SPI reads,
 and watchdog soft resets may all be valid cartridge behavior.
+
+## Stricter-than-emulator hardware
+
+Real boards are less forgiving than the emulator in a few ways. These API
+commands make the emulator stricter, to reproduce such failures without
+hardware. All are off by default and never saved. `SPI_TIMING` and
+`RAM_INIT ZERO`/`RANDOM` change emulation, so they are refused during netplay
+and switched off when a netplay session starts, and a recording made with
+them on replays only with the same settings.
+
+- `SPI_TIMING MARGIN <n> [JITTER <j>] [SEED <s>]` makes every SPI transfer
+  complete `n` cycles late (0–1024), plus 0–`j` pseudo-random cycles (0–255)
+  from seed `s`. Code that reads SPDR at exactly 17 cycles then reads stale
+  data, like a board that needs 2–4 extra cycles. `SPI_TIMING` reports the
+  settings and `delayed_transfers`; `SPI_TIMING OFF` restores exact timing.
+- `RAM_INIT RANDOM [SEED <s>]` fills SRAM with pseudo-random bytes at each
+  reset, as real SRAM powers up, which exposes code that relies on RAM
+  starting at zero. Without a seed each reset draws a fresh one and
+  `RAM_INIT` reports it as `last_seed`, so a failing run can be repeated.
+  `RAM_INIT ZERO` clears SRAM at each reset. `RAM_INIT KEEP` (the default)
+  keeps the contents across resets, as before.
+- `RESET_INFO` reports why the CPU last started at its reset vector:
+  `power_on` (load or `MCU_RESET`), `watchdog`, or `jump_to_reset_vector`
+  (reached without a reset, as after a wild jump or a `jmp 0` soft reset).
+  `previous_word_pc` is the word PC before it, with counts of each cause.
+  Jumps are only seen while `DIAGNOSTICS` or `STACK_PROBE` is on
+  (`jump_detection` says which); the other two are always recorded.
+
+`STACK_PROBE FLOOR <addr> [BREAK]` covers stack overflow; see
+[api-stack.md](api-stack.md#stack-floor).
 
 ## Failure recorder
 

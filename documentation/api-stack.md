@@ -42,6 +42,8 @@ STACK_PROBE [STATUS]
 STACK_PROBE ON
 STACK_PROBE CLEAR
 STACK_PROBE OFF
+STACK_PROBE FLOOR <ADDR> [BREAK]
+STACK_PROBE FLOOR OFF
 ```
 
 `STACK_PROBE ON` (or `CLEAR`, which is the same) restarts the record and
@@ -71,6 +73,23 @@ writes SP is half old and half new. Samples taken after an SPH write and
 before the next SPL write are left out of `minimum_sp`, as are values below
 0x100 (the I/O area, only seen before start-up code sets SP). `raw_minimum_sp`
 keeps them, for comparison.
+
+### Stack floor
+
+```text
+STACK_PROBE FLOOR <ADDR> [BREAK]
+STACK_PROBE FLOOR OFF
+```
+
+`FLOOR` turns the probe on and watches for SP dropping below `ADDR`
+(0x100–0x1100), inside interrupts too. Mode 748, for example, keeps its own
+stack and palette at 0x1000–0x101F, so `STACK_PROBE FLOOR 0x1020` catches
+the main stack growing into them. Each drop below the floor counts once in
+`floor_hits` and raises the `stack_below_floor` diagnostics warning; with
+`BREAK` the emulator also pauses at the first instruction below it. The probe
+reply adds `floor`, `floor_break`, `floor_hits`, `floor_first_sp`,
+`floor_first_word_pc`, `floor_first_cycle` and `floor_lowest_sp`.
+`STACK_PROBE CLEAR` keeps the floor; `FLOOR OFF` removes it.
 
 Sampling runs in `diagnostics_instruction()`, behind the `diagnostics_gate`
 test the CPU loop already makes for the hardware diagnostics (`DIAG_CALL`).
