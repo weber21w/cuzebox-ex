@@ -205,6 +205,9 @@ static void main_handheld_signal(int signal_number)
 #endif
 static boole main_unthrottled = FALSE;
 static auint main_cli_api_port = 0U;
+/* --fuse and --spm-boot-only: this process only, never saved (-2 / -1: not given) */
+static int main_cli_fuse[4] = {-2, -2, -2, -2};
+static int main_cli_spm_boot_only = -1;
 static boole main_acceleration_active = FALSE;
 static auint main_acceleration_present_tick;
 
@@ -1105,6 +1108,16 @@ static void main_avr_reset(void)
  main_cfg_apply_virtual_runtime();
 }
 
+/* Config fuses, then --fuse overrides. ROM loads apply them (autofuse). */
+static void main_apply_fuse_settings(void)
+{
+ auint i;
+ for (i = 0U; i < 4U; i++){
+  cu_avr_fuse_set_user(i, (main_cli_fuse[i] != -2) ? main_cli_fuse[i] : main_cfg.fuse[i]);
+ }
+ cu_avr_set_spm_boot_only((main_cli_spm_boot_only >= 0) ? (boole)main_cli_spm_boot_only : main_cfg.spm_boot_only);
+}
+
 static void main_cfg_capture_runtime(void)
 {
 	auint flags = guicore_getflags();
@@ -1761,7 +1774,7 @@ static uint32 main_netplay_get_u32(uint8 const *src)
 void main_netplay_start_state_save(uint8 *dst)
 {
 	cu_spisd_model_t const *sd = cu_spisd_model_get();
-	uint32 words[11];
+	uint32 words[13];
 	auint i;
 	words[0] = ((uint32)rand() << 16) ^ (uint32)rand() ^ (uint32)time(NULL);
 	words[1] = cu_spir_get_state()->size / 65536U;
@@ -1774,9 +1787,14 @@ void main_netplay_start_state_save(uint8 *dst)
 	words[8] = sd->cs_high_ms;
 	words[9] = sd->init_min_byte_cycles;
 	words[10] = sd->init_max_byte_cycles;
+	/* The host's fuses and lock bits: a guest's own --fuse settings must not
+	** change the shared machine. */
+	words[11] = 0U;
+	for (i = 0U; i < 4U; i++){ words[11] |= (uint32)cu_avr_fuse_get(i) << (i * 8U); }
+	words[12] = 1U; /* words[11] is valid */
 	memset(dst, 0, NETPLAY_START_STATE_SIZE);
 	memcpy(dst, cu_avr_get_state()->eepr, 2048U);
-	for (i = 0U; i < 11U; i++){ main_netplay_put_u32(dst + MAIN_NP_START_WORDS + (i * 4U), words[i]); }
+	for (i = 0U; i < 13U; i++){ main_netplay_put_u32(dst + MAIN_NP_START_WORDS + (i * 4U), words[i]); }
 	main_netplay_put_u32(dst + MAIN_NP_START_SD, (uint32)cu_vfat_share_scan(dst + MAIN_NP_START_SD + 16U));
 	cu_vfat_tofat(filesys_getleaf(), dst + MAIN_NP_START_SD + 4U);
 }
@@ -1828,6 +1846,16 @@ static void main_netplay_apply_start_state(void)
 	sd.init_min_byte_cycles = main_netplay_get_u32(w + 36U);
 	sd.init_max_byte_cycles = main_netplay_get_u32(w + 40U);
 	cu_spisd_model_set(&sd);
+	if (main_netplay_get_u32(w + 48U) == 1U){
+		/* Both peers apply the host's fuses right after the same reset, so
+		** the reset vector follows them identically on each side. */
+		uint32 f = main_netplay_get_u32(w + 44U);
+		uint8 bytes[4];
+		auint i;
+		for (i = 0U; i < 4U; i++){ bytes[i] = (uint8)(f >> (i * 8U)); }
+		cu_avr_fuse_set_all(&bytes[0]);
+		cu_avr_get_state()->pc = cu_avr_reset_vector();
+	}
 }
 
 static void main_netplay_sync_reset_start_state(boole is_host)
@@ -2080,7 +2108,9 @@ static void main_netplay_resim_to_current(void)
 		main_netplay_apply_frame_inputs(frame);
 		if (!main_netplay_cheats_blocked()){ cheats_apply(); }
 		main_np_run_frame = frame;
+		cu_avr_flash_rd_resume();  /* SPM fuse / signature read in progress */
 		(void)frame_run(TRUE, FALSE);
+		cu_avr_flash_rd_suspend(); /* Real Code ROM between frames */
 #ifdef ENABLE_DEBUGGER
 		if (frame_breakpoint_hit(TRUE, &break_addr)){
 			main_dbg_break_hit = TRUE;
@@ -3498,7 +3528,13 @@ void mainui_reset_mcu(boole application_first)
 {
  /* Keep self-programmed flash and the mounted external media intact. The
  ** normal ROM Reset command intentionally reloads the original file. */
- if (application_first){ cu_avr_autofuse(FALSE); }
+ if (application_first){
+  /* Lock bits are programmed state, like the retained flash. */
+  uint8 lock = cu_avr_get_state()->fuse[3];
+  cu_avr_autofuse(FALSE);
+  cu_avr_get_state()->fuse[1] |= 0x01U; /* Application reset vector */
+  cu_avr_get_state()->fuse[3] = lock;
+ }
  main_avr_reset();
  main_netplay_runtime_reset();
  main_t5_cc = cu_avr_getcycle();
@@ -4921,6 +4957,7 @@ void mainui_config_reload_now(void)
 {
 	if (appcfg_load_or_create(&main_cfg, main_cfgfile)){
 		main_cfg_apply_runtime();
+		main_apply_fuse_settings();
 #ifdef ENABLE_ESP
 		cu_esp_reload_config_runtime();
 #endif
@@ -8935,7 +8972,9 @@ static void main_loop(void)
 	  }
   if (!main_netplay_cheats_blocked()){ cheats_apply(); }
 #ifdef ENABLE_VCAP
+  cu_avr_flash_rd_resume();  /* SPM fuse / signature read in progress */
   (void)frame_run(fdrop && (!main_isvcap), main_fmerge && !mainui_get_input_capture_active());
+  cu_avr_flash_rd_suspend(); /* Real Code ROM between frames */
   DIAG_CALL(diagnostics_service());
 #ifdef ENABLE_ICAP
   if (main_input_capture_active && !capture_frame_end()){
@@ -8953,6 +8992,10 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
+  if (audio_capture_armed){ /* AUDIO_CAPTURE: every emulated frame, gapless */
+   audio_capture_guest_frame(frame_getaudio(), frame_getaudio_count(),
+                             cu_avr_audio_multiplier(), (uint32)main_frame_counter);
+  }
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
    audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());
@@ -8972,7 +9015,9 @@ static void main_loop(void)
   main_frame_counter++;
   api_server_frame_end();
 #else
+  cu_avr_flash_rd_resume();  /* SPM fuse / signature read in progress */
   (void)frame_run(fdrop, main_fmerge && !mainui_get_input_capture_active());
+  cu_avr_flash_rd_suspend(); /* Real Code ROM between frames */
   DIAG_CALL(diagnostics_service());
 #ifdef ENABLE_ICAP
   if (main_input_capture_active && !capture_frame_end()){
@@ -8990,6 +9035,10 @@ static void main_loop(void)
    mainui_debug_report_break(main_dbg_break_addr);
   }
 #endif
+  if (audio_capture_armed){ /* AUDIO_CAPTURE: every emulated frame, gapless */
+   audio_capture_guest_frame(frame_getaudio(), frame_getaudio_count(),
+                             cu_avr_audio_multiplier(), (uint32)main_frame_counter);
+  }
   if (!main_acceleration_active){
    audio_source_multiplier_set(cu_avr_audio_multiplier());
    audio_sendframe((!main_headless && play_speed < 100U) ? NULL : frame_getaudio(), frame_getaudio_count());
@@ -9096,6 +9145,22 @@ int main (int argc, char** argv)
   else if (!strcmp(value, "--paused")){ startup_paused = TRUE; }
   else if (!strcmp(value, "--unthrottled")){ main_unthrottled = TRUE; }
   else if (!strcmp(value, "--no-update-check")){ startup_no_update_check = TRUE; }
+  else if (!strcmp(value, "--spm-boot-only")){ main_cli_spm_boot_only = 1; }
+  else if (!strcmp(value, "--fuse")){
+   static char const* const names[4] = {"low", "high", "ext", "lock"};
+   char const* eq;
+   auint i;
+   int v;
+   if (++arg >= argc || (eq = strchr(argv[arg], '=')) == NULL){
+    fprintf(stderr, "--fuse requires low|high|ext|lock=VALUE (a byte or auto)\n"); return 1;
+   }
+   for (i = 0U; i < 4U; i++){
+    if (((size_t)(eq - argv[arg]) == strlen(names[i])) && !strncmp(argv[arg], names[i], strlen(names[i]))){ break; }
+   }
+   v = appcfg_parse_fuse(eq + 1, -2);
+   if (i >= 4U || v == -2){ fprintf(stderr, "Invalid --fuse %s\n", argv[arg]); return 1; }
+   main_cli_fuse[i] = v;
+  }
   else if (!strcmp(value,"--user-data")||!strcmp(value,"--portable")){
    int wanted=!strcmp(value,"--user-data")?RP_USER:RP_PORTABLE;
    if(startup_path_mode!=RP_AUTO&&startup_path_mode!=wanted){fprintf(stderr,"Choose --user-data or --portable\n");return 1;}
@@ -9126,7 +9191,8 @@ int main (int argc, char** argv)
    }
    main_cli_api_port = (auint)port;
   }else if (!strcmp(value, "--help") || !strcmp(value, "-h")){
-   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [--no-update-check] [ROM]\n"
+   printf("Usage: cuzebox [--headless] [--paused] [--api-port PORT] [--config PATH] [--unthrottled] [--no-update-check]\n"
+          "               [--fuse NAME=VALUE]... [--spm-boot-only] [ROM]\n"
           "  --headless      No window, GUI, controllers, or speakers; enable TCP API\n"
           "  --paused        Start paused for API-controlled tests\n"
           "  --config PATH   Load/save this config instead of the default config.cfg\n"
@@ -9138,7 +9204,10 @@ int main (int argc, char** argv)
           "  --api-port PORT Override the TCP API port for this process\n"
           "  --unthrottled   Run headless emulation without the default 60 Hz limit\n"
           "  --no-update-check  Don't ask GitHub for a newer release this run\n"
-          "                  (the saved CheckForUpdates setting is unchanged)\n");
+          "                  (the saved CheckForUpdates setting is unchanged)\n"
+          "  --fuse NAME=VALUE  Set an ATmega644 fuse for this run: low, high, ext or\n"
+          "                  lock, to a byte (0xD2) or auto. Repeat for several\n"
+          "  --spm-boot-only SPM only works from the boot section, as on hardware\n");
    return 0;
   }else if (value[0] == '-' || startup_has_path){
    fprintf(stderr, "Unknown argument or extra ROM: %s\n", value); return 1;
@@ -9176,6 +9245,7 @@ int main (int argc, char** argv)
  if(!appcfg_load_or_create(&main_cfg, main_cfgfile) && main_cfg_explicit){
   fprintf(stderr,"Cannot load/create config: %s\n", main_cfgfile); return 1;
  }
+ main_apply_fuse_settings();
  textgui_log_set_enabled(main_cfg.display_system_messages);
  textgui_log_set_level(main_cfg.log_verbosity);
  main_cfg_dirty = FALSE;

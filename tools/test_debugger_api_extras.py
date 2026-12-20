@@ -114,6 +114,26 @@ def main():
             assert info["live_boot_crc32"] == crc32(bytes(boot)), info
             assert info["live_flash_crc32"] == crc32(bytes(flash[:0xF000])), (info, crc32(bytes(flash[:0xF000])))
 
+            # FUSES: Uzebox defaults, user bytes, BOOTSZ moving the boot section
+            # and reset vector, SPM_BOOT_ONLY, and AUTO restoring the defaults.
+            fuses = command("FUSES")
+            print("FUSES:", fuses)
+            auto_high = fuses["high"]
+            assert (fuses["low"], fuses["ext"], fuses["lock"], fuses["user_mask"]) == (0xD7, 0xFF, 0xFF, 0), fuses
+            assert auto_high & 0xFE == 0xD2 and fuses["boot_start"] == 0xF000, fuses
+            assert fuses["spm_boot_only"] is False, fuses
+            fuses = command("FUSES SET HIGH 0xD0")
+            assert (fuses["high"], fuses["user_mask"], fuses["boot_start"], fuses["reset_vector"]) == (0xD0, 2, 0xE000, 0xE000), fuses
+            assert command("FUSES SET lock 63")["lock"] == 0x3F
+            command("FUSES SET HIGH 256", ok=False)
+            command("FUSES SET BOGUS 1", ok=False)
+            command("FUSES SPM_BOOT_ONLY 2", ok=False)
+            assert command("FUSES SPM_BOOT_ONLY 1")["spm_boot_only"] is True
+            command("FUSES SPM_BOOT_ONLY 0")
+            command("FUSES SET HIGH AUTO")
+            fuses = command("FUSES SET LOCK auto")
+            assert (fuses["high"], fuses["lock"], fuses["user_mask"], fuses["boot_start"]) == (auto_high, 0xFF, 0, 0xF000), fuses
+
             # STACK_PROBE: lowest SP 0x0FF8 at push r18; the torn 0x0F00 between
             # the second SPH and SPL writes counts only toward raw_minimum_sp.
             assert command("STACK_PROBE")["enabled"] == 0

@@ -48,6 +48,14 @@ timer2-test: $(OBD)/timer2_regression.exe
 $(OBD)/timer2_regression.exe: tests/bootloader/timer2_regression.c tests/preferences/Makefile cu_avr.c main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
 	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSPD)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
+.PHONY: fuse-test
+fuse-test: $(OBD)/fuse_regression.exe
+	mkdir -p $(OBD)/fuse-run
+	cd $(OBD)/fuse-run && ../fuse_regression.exe
+
+$(OBD)/fuse_regression.exe: tests/bootloader/fuse_regression.c tests/preferences/Makefile cu_avr.c cu_avr_n.h cu_avr_e.h main.c $(PREF_TEST_OBJECTS) $(DEPS) | $(OBD)
+	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSPD)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 .PHONY: hardware-test
 hardware-test: $(OBD)/hardware_regression.exe
 	mkdir -p $(OBD)/hardware-run

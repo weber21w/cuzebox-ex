@@ -114,6 +114,11 @@ jobs:
           make -j2 TSYS=linux FLAG_HEADLESS=1 OBD=_obj_/compile-headless OUT=_obj_/compile-headless/cuzebox
           python3 tools/test_headless_api.py _obj_/compile-headless/cuzebox
           python3 tools/test_input_movie_api.py _obj_/compile-headless/cuzebox
+      - name: Audio capture API regression
+        run: |
+          python3 tools/test_audio_capture_api.py ./cuzebox
+          python3 tools/test_audio_capture_api.py _obj_/compile-headless/cuzebox
+          python3 tools/test_audio_scope.py
       - name: UZE and HEX loading regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile rom-loading-test whisper-test
       - name: Source stepping regression
@@ -127,6 +132,8 @@ jobs:
           python3 tools/test_debugger_api_extras.py ./cuzebox
       - name: CPU interrupt, EEPROM, Timer1 and Timer2 regressions
         run: make -j2 TSYS=linux -f tests/preferences/Makefile interrupt-test timer1-test hardware-test timer2-test
+      - name: Fuse, lock bit and signature read regression
+        run: make -j2 TSYS=linux -f tests/preferences/Makefile fuse-test
       - name: Writable SD and bootloader regressions
         run: |
           sh tests/sd_write/run.sh

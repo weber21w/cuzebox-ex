@@ -77,6 +77,7 @@ jobs:
             python3 tools/source_audit.py
             python3 tools/test_runtime_paths.py _obj_/release/cuzebox
             python3 tools/test_headless_api.py _obj_/release/cuzebox
+            python3 tools/test_audio_capture_api.py _obj_/release/cuzebox
             python3 tools/test_release_tools.py
             python3 tools/test_build_dependencies.py
             make -j2 -f tests/preferences/Makefile TSYS=macos OBD=_obj_/release OUT=_obj_/release/cuzebox FLAG_REMOTE_ROMS_LIBCURL=0 EXTRA_CFLAGS=-DCUEX_DISTRIBUTION=1 VER_DATE="$DATE" preferences-test interrupt-test timer1-test hardware-test storage-test interlace-test screenshot-test cycle-screenshot-test screenshot-tool-test video-messages-test device-input-test

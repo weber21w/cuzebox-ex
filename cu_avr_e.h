@@ -426,7 +426,8 @@ static void op_17(auint arg1, auint arg2) /* SPM */
  auint tmp;
  auint res;
  if ( ((cpu_state.iors[CU_IO_SPMCSR] & 0x01U) != 0U) && /* SPM instruction enabled */
-      (!cpu_state.spm_prge) ){            /* Programming is not in progress */
+      (!cpu_state.spm_prge) &&            /* Programming is not in progress */
+      (cu_avr_spm_allowed()) ){           /* Optionally only from the boot section */
   if ( (cpu_state.spm_mode == 0x02U) ||   /* Page erase */
        (cpu_state.spm_mode == 0x04U) ){   /* Page write */
    res = (auint)(cpu_state.iors[31]) << 8;
@@ -445,8 +446,11 @@ static void op_17(auint arg1, auint arg2) /* SPM */
         (WRAP32(cpu_state.spm_end - cpu_state.cycle)) ){
     cycle_next_event = cpu_state.spm_end; /* Set SPM HW processing target */
    }
-  }else if (cpu_state.spm_mode == 0x08U){ /* Boot lock bit set (unimplemented) */
+  }else if (cpu_state.spm_mode == 0x08U){ /* Boot lock bit set (from r0) */
+   cu_avr_spm_lock_set(cpu_state.iors[0]);
    cpu_state.iors[CU_IO_SPMCSR] &= 0xE0U;
+  }else if (cpu_state.spm_mode == 0x20U){ /* Signature row read: no effect */
+   cu_avr_flash_rd_close();
   }else if (cpu_state.spm_mode == 0x10U){ /* RWW section read enable */
    cpu_state.iors[CU_IO_SPMCSR] &= 0xA0U;
   }else{                                  /* Page loading (temp. buffer filling) */

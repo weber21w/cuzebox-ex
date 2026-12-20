@@ -48,6 +48,34 @@ int main(void){
  audio_scope_output_enable(TRUE); armed=g_cb; assert(armed!=0 && armed!=normal && audio_scope_output_enabled());
  audio_scope_get_status(&st); assert(st.output_capture_enabled);
  audio_scope_output_enable(FALSE); assert(g_cb==normal && !audio_scope_output_enabled());
+ /* GUI (device) mode: the scope reports what the ring really holds. */
+ audio_scope_get_status(&st); assert(st.source_count==16U && st.source_guest_total==16U);
+ audio_sendframe(NULL,262U); audio_scope_get_status(&st); assert(st.source_silence_total==262U && st.source_count==278U);
+ {uint8 frame[262]; unsigned k; memset(frame,0x40,sizeof(frame));
+  for(k=0;k<200U;k++)audio_sendframe(frame,262U); /* nothing drains the ring */
+  audio_scope_get_status(&st); assert(st.source_dropped_total>0U && st.source_count<=st.source_capacity);
+  assert(audio_scope_copy_source(got,16U)==16U);}
+ /* AUDIO_CAPTURE: source from frames, output from the device callback. */
+ {static uint8 stream[4096]; static sint16 lr[2048]; audio_capture_status_t cs; audio_capture_frame_t fr[2];
+  auint ch=audio_get_output_channels(), s16=(audio_get_output_format()==AUDIO_S16SYS), k, frames=256U;
+  assert(audio_capture_start(TRUE,TRUE,1U)); assert(audio_scope_output_enabled() && g_cb==armed);
+  audio_capture_guest_frame(in,16U,1U,7U); audio_capture_guest_frame(in,8U,2U,8U);
+  g_cb(NULL,stream,(int)(frames*ch*(s16?2U:1U)));
+  audio_capture_get_status(&cs);
+  assert(cs.source_count==24U && cs.frame_count==2U && cs.first_frame==7U && cs.last_frame==8U && cs.rate_changes==1U);
+  assert(cs.output_count==frames && cs.source_rate==15734U);
+  assert(audio_capture_read_source(0U,got,16U)==16U && memcmp(got,in,16U)==0);
+  assert(audio_capture_read_frames(0U,fr,2U)==2U && fr[1].source_start==16U && fr[1].source_count==8U && fr[1].source_rate==31468U && fr[1].output_start==0U);
+  assert(audio_capture_read_output(0U,lr,frames)==frames);
+  for(k=0;k<frames;k++){
+   sint16 l=s16?((sint16*)stream)[k*ch]:(sint16)(((int)stream[k*ch]-128)*256);
+   assert(lr[k*2U]==l);
+  }
+  audio_capture_stop(); assert(!audio_scope_output_enabled() && g_cb==normal); /* STOP gives the callback back */
+  audio_capture_get_status(&cs); assert(!cs.source_armed && cs.source_count==24U);
+  audio_capture_guest_frame(in,16U,1U,9U); audio_capture_get_status(&cs); assert(cs.source_count==24U);
+  assert(audio_capture_save_wav(FALSE,"capture-test.wav")); remove("capture-test.wav");
+  audio_capture_free(); audio_capture_get_status(&cs); assert(cs.source_capacity==0U && !audio_capture_save_wav(FALSE,"capture-test.wav"));}
  puts("audio scope opt-in regression: PASS"); return 0;
 }
 '''
@@ -56,6 +84,6 @@ def main():
  if not cc: raise SystemExit('No host C compiler')
  with tempfile.TemporaryDirectory(prefix='cuzebox-audio-scope-') as td:
   d=pathlib.Path(td);(d/'SDL2').mkdir();(d/'SDL2'/'SDL.h').write_text(SDL);(d/'h.c').write_text(HARNESS)
-  exe=d/'t';subprocess.run([cc,'-std=gnu99','-I',str(d),'-I',str(ROOT),str(ROOT/'audio.c'),str(d/'h.c'),'-lm','-o',str(exe)],check=True);subprocess.run([str(exe)],check=True)
+  exe=d/'t';subprocess.run([cc,'-std=gnu99','-I',str(d),'-I',str(ROOT),str(ROOT/'audio.c'),str(d/'h.c'),'-lm','-o',str(exe)],check=True);subprocess.run([str(exe)],check=True,cwd=td)
  return 0
 if __name__=='__main__': raise SystemExit(main())

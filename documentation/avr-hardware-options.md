@@ -116,3 +116,60 @@ read-only bit tests. It runs with the Timer1 clock model enabled and disabled.
 The strict replay behavior base is `0x20261122`; save-state layout is unchanged.
 This correction does not add Timer0/Timer2 counters or qualify any new physical
 hardware timing.
+
+## Fuses, lock bits and the signature row
+
+Software reads the fuses, lock bits and signature row as on an ATmega644,
+which tools such as BootJacker need. After `SPMCSR` is written with `SPMEN`
+plus `BLBSET` (`0x09`) or `SIGRD` (`0x21`), an `LPM` within the SPM window
+returns:
+
+| Z | `BLBSET` | `SIGRD` |
+| --- | --- | --- |
+| 0 | Low fuse | `0x1E` |
+| 1 | Lock bits | RC calibration (fixed `0x9A`) |
+| 2 | Extended fuse | `0x96` |
+| 3 | High fuse | RC calibration (fixed `0x9A`) |
+| 4 | Flash | `0x09` |
+| 5 | Flash | RC calibration (fixed `0x9A`) |
+
+The window is the existing 4-cycle `SPMEN` window: `OUT SPMCSR` followed by up
+to three one-cycle instructions and the `LPM` reads the value; later reads see
+flash again. `SPM` in `BLBSET` mode programs lock bits from `r0`; like the
+hardware it can only clear bits, and bits 7:6 stay set. `SPM` in `SIGRD` mode
+has no effect.
+
+The defaults are the stock Uzebox values: low `0xD7`, high `0xD2` (`BOOTSZ=01`,
+boot section at byte `0xF000`), extended `0xFF`, and lock bits `0xFF`
+(unlocked). As before, `BOOTRST` is chosen from the ROM: a game at address 0
+without a prioritized bootloader starts the application. Lock bits return to
+`0xFF` when a ROM is loaded; `MCU_RESET` keeps them, like self-programmed
+flash.
+
+Settings, for the high fuse also turning off the automatic `BOOTRST`:
+
+| Where | Setting |
+| --- | --- |
+| Config | `FuseLow`, `FuseHigh`, `FuseExtended`, `LockBits`: `auto` or a byte such as `0xD2`; `SpmBootOnly=0/1` |
+| Command line (this run only) | `--fuse low=0xD7`, `--fuse high=0xD3`, `--fuse ext=0xFF`, `--fuse lock=0x3F` (or `=auto`), `--spm-boot-only` |
+| Debugger API (this run only) | `FUSES`, `FUSES SET <LOW\|HIGH\|EXT\|LOCK> <VALUE\|AUTO>`, `FUSES SPM_BOOT_ONLY <0\|1>` |
+
+Only the high fuse changes emulation: `BOOTRST` selects the reset vector at the
+next reset, and `BOOTSZ` sets the boot section start (`0x7000`, `0x7800`,
+`0x7C00` or `0x7E00` words) used by the reset vector and `IVSEL`. Clock and
+brown-out fuses read back as set but change nothing.
+
+`SpmBootOnly` (off by default) makes `SPM` work only when executed from the
+boot section, as on real chips. Use it to test code that reuses the
+bootloader's `SPM`, such as BootJacker. With it off, `SPM` works from anywhere
+as before.
+
+Fuses and lock bits are part of savestates. Netplay guests use the host's.
+
+Emulation cost: `LPM` and instruction dispatch are unchanged. While a read
+window is open the six bytes `LPM` can address are swapped into the code ROM
+array in place of flash; instructions run from the decoded copy, which is not
+rebuilt. The swap is undone when the window closes, on reset, and whenever a
+frame ends, so savestates, CRCs, flash dumps and the debugger always see real
+flash. A state saved mid-window resumes it.
+
