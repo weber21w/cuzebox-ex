@@ -1,5 +1,9 @@
 #define ENABLE_ESP 1
 #define HEADLESS 0
+#include "types.h"
+/* AT+UNDIAG reads the flash image, declared only with ENABLE_ESP_ROM; this
+ * test has no image. */
+const uint8 *cu_esp_rom_read(uint32 offset,uint32 size);
 #include "cu_esp_at.c"
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +40,11 @@ uint8 cu_esp_mqtt_subscription_count(void){return mqtt_stub_sub_count;}
 sint32 cu_esp_mqtt_subscription_get(uint8 i,char*t,auint z,uint8*q){if(i>=mqtt_stub_sub_count)return -1;if(t&&z)snprintf(t,z,"%s",mqtt_stub_topic);if(q)*q=mqtt_stub_qos;return 0;}
 sint32 cu_esp_mqtt_take_event(uint8*k,char*t,auint ts,uint8*d,auint ds,uint32*dl){(void)k;(void)t;(void)ts;(void)d;(void)ds;(void)dl;return 0;}
 void cu_esp_mqtt_tick(void){}
+const uint8 *cu_esp_rom_read(uint32 offset,uint32 size){(void)offset;(void)size;return NULL;}
+/* AT+F checks reach CWLAP and RST; neither scans nor reboots here. */
+void cu_esp_ap_scan_emit(cu_state_esp_t *s, const cu_esp_cwlap_query_t *q){(void)s;(void)q;}
+void cu_esp_close_socket(uint32 sock){(void)sock;}
+const char start_up_string[]="ready\r\n";
 
 static void out_clear(void){ esp_state.read_buf_pos_in=0; esp_state.read_buf_pos_out=0; memset(esp_state.read_buf,0,sizeof(esp_state.read_buf)); }
 static const char *out_text(void){ auint n=esp_state.read_buf_pos_in; if(n>=sizeof(esp_state.read_buf)) n=sizeof(esp_state.read_buf)-1; esp_state.read_buf[n]=0; return (const char*)esp_state.read_buf; }
@@ -210,11 +219,41 @@ int main(void){
     CHECK(has("+UNCRASH:1,0,0,0x00000000,0x00000000\r\n\r\nOK"),"UNCRASH reports power-on and no crash");
     out_clear(); { sint8 c[]="AT+UNCRASH\r\n"; cu_esp_at_uncrash(c); }
     CHECK(has("OK") && no("ERROR"),"UNCRASH clears");
+    /* AT+F receive filter and feature policy (UzeNet firmware). */
+    CHECK(cu_esp_at_dispatch_find("F",1)->id==CU_AT_ID_F && cu_esp_at_dispatch_find("FD",2)->id==CU_AT_ID_FD,"F and FD dispatch");
+    esp_state.un_rx_mask=0u;esp_state.un_mode_saved=0u;esp_state.wifi_mode=ESP_WIFI_MODE_SOFTAP_STATION;
+    out_clear(); { sint8 c[]="AT+F=?\r\n"; cu_esp_at_f(c); }
+    CHECK(has("+F:3FFF\r\n\r\nOK\r\n"),"F=? reports the supported bits");
+    out_clear(); { sint8 c[]="AT+F=3ffe\r\n"; cu_esp_at_f(c); }
+    CHECK(has("OK") && esp_state.un_rx_mask==0x3ffe && esp_state.wifi_mode==ESP_WIFI_MODE_STATION,"F=3ffe sets the mask and drops the softAP");
+    out_clear(); { sint8 c[]="AT+F?\r\n"; cu_esp_at_f(c); }
+    CHECK(has("+F:3FFE\r\n\r\nOK\r\n"),"F? reports the mask");
+    out_clear(); { sint8 c[]="AT+FD?\r\n"; cu_esp_at_fd(c); }
+    CHECK(has("+FD:3FFE,3FFF,0,0,0,0,0,0\r\n") && has("+FCLASS:7,0,0\r\n\r\nOK"),"FD? reports the mask and empty counters");
+    out_clear(); { sint8 c[]="AT+CWMODE=3\r\n"; cu_esp_at_cwmode(c); }
+    CHECK(has("ERROR") && esp_state.wifi_mode==ESP_WIFI_MODE_STATION,"NO_SOFTAP refuses AP modes");
+    out_clear(); { sint8 c[]="AT+CWLAP\r\n"; cu_esp_at_cwlap(c); }
+    CHECK(has("ERROR"),"NO_SCAN refuses CWLAP");
+    out_clear(); { sint8 c[]="AT+CWSTARTSMART\r\n"; cu_esp_at_cwstartsmart(c); }
+    CHECK(has("ERROR") && !(esp_state.state&ESP_SMARTCONFIG_ACTIVE),"NO_PROVISION refuses SmartConfig");
+    save_count=0;
+    out_clear(); { sint8 c[]="AT+F=4000\r\n"; cu_esp_at_f(c); }
+    CHECK(has("ERROR") && esp_state.un_rx_mask==0x3ffe,"F refuses unsupported bits");
+    out_clear(); { sint8 c[]="AT+F=12345\r\n"; cu_esp_at_f(c); }
+    CHECK(has("ERROR"),"F refuses more than four digits");
+    out_clear(); { sint8 c[]="AT+F=0\r\n"; cu_esp_at_f(c); }
+    CHECK(has("OK") && esp_state.un_rx_mask==0u && esp_state.wifi_mode==ESP_WIFI_MODE_SOFTAP_STATION && save_count==0,"F=0 restores the softAP without saving");
+    out_clear(); { sint8 c[]="AT+F=800\r\n"; cu_esp_at_f(c); }
+    cu_esp_at_rst();
+    CHECK(esp_state.un_rx_mask==0u && esp_state.wifi_mode==ESP_WIFI_MODE_SOFTAP_STATION,"RST clears the mask and restores the mode");
+
     esp_state.at_firmware_profile=CU_ESP_AT_FW_ESPAT_230;
     out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
     CHECK(has("ERROR"),"stock firmware has no UNLINK");
     out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
     CHECK(has("ERROR"),"stock firmware has no UNCRASH");
+    out_clear(); { sint8 c[]="AT+F=3ffe\r\n"; cu_esp_at_f(c); }
+    CHECK(has("ERROR"),"stock firmware has no F");
 
     puts("esp_at23_regression: PASS");
     return 0;

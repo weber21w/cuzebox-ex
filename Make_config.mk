@@ -327,8 +327,10 @@ FLAG_PRINTF_WHISPER=1
 #
 FLAG_HEADLESS=0
 
-# Native ESP TLS and Uzenet authentication; needs target OpenSSL development libraries.
-FLAG_OPENSSL=0
+# Native ESP TLS and Uzenet authentication; needs target OpenSSL development
+# libraries. auto: on for Linux builds when pkg-config finds OpenSSL, else off.
+# Without it the emulated ESP refuses SSL links, so it cannot reach UzeNet.
+FLAG_OPENSSL=auto
 
 # Native AVR clock and GPIO behavior used by verified ESP8266/UzeNet clients.
 # Emscripten retains its separate browser-overlay defaults in Make_defines.mk.

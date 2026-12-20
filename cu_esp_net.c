@@ -2759,6 +2759,27 @@ void cu_esp_net_tick(void)
 					esp_state.link_state[s] = CU_ESP_LS_TLS;
 					continue;
 				}
+#elif !defined(__EMSCRIPTEN__)
+				/* No TLS in this build. A real ESP whose handshake cannot
+				 * start reports an error; sending the link's bytes as plain
+				 * TCP would leak them and confuse a TLS-only server. */
+				if(esp_state.link_type[s] & ESP_PROTO_SSL){
+					static uint8 warned;
+					if(!warned){
+						warned = 1u;
+						print_error("ESP: SSL link refused: this build has no OpenSSL (build with FLAG_OPENSSL=1)\n");
+					}
+#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+					closesocket(esp_state.link_pending_sock[s]);
+#else
+					close(esp_state.link_pending_sock[s]);
+#endif
+					esp_state.link_pending_sock[s] = ESP_INVALID_SOCKET;
+					esp_state.link_state[s] = CU_ESP_LS_ERROR;
+					esp_state.link_err[s] = -12;
+					esp_state.link_notice_err[s] = 1u;
+					continue;
+				}
 #endif
 
 				esp_state.socks[s] = esp_state.link_pending_sock[s];
@@ -5454,7 +5475,8 @@ static boole cu_esp_write_config_stream(FILE *f, cu_state_esp_t const *st, boole
 	fprintf(f, "WifiMac=\"%s\"\n", st->wifi_mac);
 	fprintf(f, "WifiIp=\"%s\"\n", st->wifi_ip);
 	fprintf(f, "WifiChannel=\"%d\"\n", (int)st->wifi_channel);
-	fprintf(f, "WifiMode=\"%d\"\n", (int)st->wifi_mode);
+	/* AT+F NO_SOFTAP changes the mode in RAM only (un_feature_policy.c). */
+	fprintf(f, "WifiMode=\"%d\"\n", (int)(st->un_mode_saved ? st->un_saved_mode : st->wifi_mode));
 	fprintf(f, "WifiEnc=\"%d\"\n", (int)st->wifi_enc);
 	fprintf(f, "WifiRssi=\"%d\"\n", (int)st->wifi_rssi);
 	fprintf(f, "WifiPciEn=\"%d\"\n", (int)st->wifi_pci_en);

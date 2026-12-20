@@ -789,6 +789,8 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 		/* Loading persisted settings replaces the runtime state, including
 		 * the pin latch. Restore it before starting this boot. */
 		esp_state.reset_pin = 1u;
+		esp_state.un_rx_mask = 0u;
+		esp_state.un_mode_saved = 0u;
 		esp_state.last_cycle_tick = cycle;
 		cu_esp_reset_uart();
 		cu_esp_uzebox_modify(CU_IO_UBRR0H, host_h, cycle);
@@ -1014,6 +1016,14 @@ static uint32 cu_esp_cwlap_scan_delay_cycles(sint32 channel_filter, sint32 scan_
 	return (uint32)per_chan_ms * (uint32)channels * ESP_AT_MS_DELAY;
 }
 
+/* UzeNet AT+F bits; see cu_esp_at_f(). */
+#define CU_UN_F_SUPPORTED	0x3fffu
+#define CU_UN_F_NO_SOFTAP	0x0800u
+#define CU_UN_F_NO_PROVISION	0x1000u
+#define CU_UN_F_NO_SCAN		0x2000u
+static int cu_esp_un_disabled(uint16 flag);
+static void cu_esp_un_f_reset(void);
+
 void cu_esp_at_cwlapopt(sint8 *cmd_buf){
 	const sint8 *p = cmd_buf + 11; /* after "AT+CWLAPOPT" */
 	sint32 reserved = 0;
@@ -1063,6 +1073,11 @@ void cu_esp_at_cwlapopt(sint8 *cmd_buf){
 
 void cu_esp_at_cwlap(sint8 *cmd_buf){
 	const sint8 *p = cmd_buf + 8; /* after "AT+CWLAP" */
+	/* UzeNet AT+F NO_SCAN: the firmware refuses to start a scan. */
+	if(cu_esp_un_disabled(CU_UN_F_NO_SCAN) && strncmp((const char *)p, "=?", 2) != 0){
+		cu_esp_txp_error();
+		return;
+	}
 	sint8 ssid_filter[129];
 	char mac_filter[18];
 	sint32 channel_filter = -1;
@@ -1368,6 +1383,10 @@ void cu_esp_at_cwmode(sint8 *cmd_buf){
 	if(!cu_esp_parse_u16_dec(&p,&mode)||mode<(cu_esp_at23_enabled()?0:1)||mode>3){cu_esp_txp_error();return;}
 	if(*p==','){p++;if(!cu_esp_parse_u16_dec(&p,&auto_conn)||(auto_conn!=0&&auto_conn!=1)){cu_esp_txp_error();return;}}
 	if(!cu_esp_expect_crlf(p)){cu_esp_txp_error();return;}
+	/* UzeNet AT+F NO_SOFTAP refuses AP modes; a mode set meanwhile is the
+	 * one restored when the flag is cleared. */
+	if(cu_esp_un_disabled(CU_UN_F_NO_SOFTAP) && (mode & ESP_WIFI_MODE_SOFTAP)){cu_esp_txp_error();return;}
+	if(esp_state.un_mode_saved)esp_state.un_saved_mode=(uint8)mode;
 	esp_state.wifi_mode=(uint8)mode;
 	esp_state.wifi_autoconn=(uint8)auto_conn;
 	if(auto_conn)esp_state.state|=ESP_AUTOCONNECT;else esp_state.state&=~ESP_AUTOCONNECT;
@@ -2566,6 +2585,10 @@ void cu_esp_at_wps(sint8 *cmd_buf){
 		cu_esp_txp_error();
 		return;
 	}
+	if(v && cu_esp_un_disabled(CU_UN_F_NO_PROVISION)){
+		cu_esp_txp_error();
+		return;
+	}
 
 	esp_state.wps = (uint8)v;
 	cu_esp_txp_ok();
@@ -3241,6 +3264,7 @@ void cu_esp_at_cwautoconn(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_cwstartsmart(sint8 *cmd_buf){
 	(void)cmd_buf;
+	if(cu_esp_un_disabled(CU_UN_F_NO_PROVISION)){cu_esp_txp_error();return;}
 	esp_state.state |= ESP_SMARTCONFIG_ACTIVE;
 	cu_esp_txp_ok();
 }
@@ -3273,6 +3297,7 @@ void cu_esp_at_ciupdate(sint8 *cmd_buf){
 /* RST                                                                        */
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_rst(void){
+	cu_esp_un_f_reset();
 	esp_state.state &= ~ESP_DID_FIRST_TICK;
 	esp_state.wifi_timer = 1;
 
@@ -3413,6 +3438,89 @@ static void cu_esp_at_unlink(sint8 *cmd){
 		cu_esp_txp_ok();cu_esp_txp("\r\n>");return;
 	}
 	cu_esp_txp_error();
+}
+/* AT+F: the UzeNet firmware's receive filter and feature policy
+ * (un_rx_filter.inc, un_rx_filter.c, un_feature_policy.c). The mask is RAM
+ * only; reset clears it and AT+F never writes flash.
+ *   AT+F=<1-4 hex>  set the mask; bits outside 3FFF are refused
+ *   AT+F?           +F:<mask>        AT+F=?  +F:3FFF (supported bits)
+ *   AT+FD?          +FD:<mask>,3FFF,<counts> then +FCLASS:<1-7>,<seen>,<dropped>
+ * Bits 0-7 drop broadcast and multicast frame classes. This ESP model only
+ * carries host sockets, so it never sees those frames and every count is 0.
+ * Of the policy bits, the ones a program can observe are modeled:
+ * NO_SOFTAP (0800) takes the softAP out of the Wi-Fi mode, restores it when
+ * cleared and refuses AP modes meanwhile; NO_PROVISION (1000) stops and
+ * refuses SmartConfig and WPS; NO_SCAN (2000) refuses AT+CWLAP. */
+static int cu_esp_un_disabled(uint16 flag){
+	return esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET && (esp_state.un_rx_mask & flag) != 0u;
+}
+static int cu_esp_un_f_set(uint16 mask){
+	uint16 old = esp_state.un_rx_mask;
+	if(mask & ~CU_UN_F_SUPPORTED) return 0;
+	if((old ^ mask) & CU_UN_F_NO_SOFTAP){
+		if(mask & CU_UN_F_NO_SOFTAP){
+			esp_state.un_saved_mode = esp_state.wifi_mode;
+			esp_state.un_mode_saved = 1u;
+			esp_state.wifi_mode &= (uint8)~ESP_WIFI_MODE_SOFTAP;
+		}else{
+			if(!esp_state.un_mode_saved) return 0;
+			esp_state.wifi_mode = esp_state.un_saved_mode;
+			esp_state.un_mode_saved = 0u;
+		}
+		cu_esp_lan_on_cwmode_change(&esp_state);
+	}
+	if((mask & ~old) & CU_UN_F_NO_PROVISION){
+		esp_state.state &= ~ESP_SMARTCONFIG_ACTIVE;
+		esp_state.wps = 0u;
+	}
+	esp_state.un_rx_mask = mask;
+	return 1;
+}
+/* An ESP reboot reloads the Wi-Fi mode from flash and clears the mask. */
+static void cu_esp_un_f_reset(void){
+	if(esp_state.un_mode_saved) esp_state.wifi_mode = esp_state.un_saved_mode;
+	esp_state.un_rx_mask = 0u;
+	esp_state.un_mode_saved = 0u;
+}
+static void cu_esp_at_f(sint8 *cmd){
+	const char *p = (const char *)cmd + 4;
+	char line[24];
+	uint16 mask = 0u;
+	auint n = 0u;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(p[0]=='?' && strspn(p+1,"\r\n")==strlen(p+1)){
+		snprintf(line,sizeof(line),"+F:%04X\r\n\r\nOK\r\n",(unsigned)esp_state.un_rx_mask);
+		cu_esp_txp(line);return;
+	}
+	if(p[0]=='=' && p[1]=='?' && strspn(p+2,"\r\n")==strlen(p+2)){
+		snprintf(line,sizeof(line),"+F:%04X\r\n\r\nOK\r\n",(unsigned)CU_UN_F_SUPPORTED);
+		cu_esp_txp(line);return;
+	}
+	if(p[0]!='='){cu_esp_txp_error();return;}
+	p++;
+	while(n < 5u && isxdigit((unsigned char)p[n])){
+		unsigned c = (unsigned char)p[n];
+		mask = (uint16)((mask << 4) | (unsigned)(c <= '9' ? c - '0' : (c | 0x20u) - 'a' + 10u));
+		n++;
+	}
+	if(n == 0u || n > 4u || strspn(p+n,"\r\n") != strlen(p+n) || !p[n] || !cu_esp_un_f_set(mask)){
+		cu_esp_txp_error();return;
+	}
+	cu_esp_txp_ok();
+}
+static void cu_esp_at_fd(sint8 *cmd){
+	const char *p = (const char *)cmd + 5;
+	char line[64];
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET ||
+	   p[0]!='?' || strspn(p+1,"\r\n")!=strlen(p+1)){cu_esp_txp_error();return;}
+	snprintf(line,sizeof(line),"+FD:%04X,%04X,0,0,0,0,0,0\r\n",
+		(unsigned)esp_state.un_rx_mask,(unsigned)CU_UN_F_SUPPORTED);
+	cu_esp_txp(line);
+	for(unsigned i = 1u; i <= 7u; i++){
+		snprintf(line,sizeof(line),"+FCLASS:%u,0,0\r\n",i);
+		cu_esp_txp(line);
+	}
+	cu_esp_txp_ok();
 }
 /* AT+UNCRASH?: the emulator has no RTC memory, so nothing is ever recorded:
  * power-on reset, no crash. AT+UNCRASH clears the (empty) record. */
@@ -3841,6 +3949,8 @@ typedef enum{
 	CU_AT_ID_CWSTATE,
 	CU_AT_ID_CWSTOPSMART,
 	CU_AT_ID_GMR,
+	CU_AT_ID_F,
+	CU_AT_ID_FD,
 	CU_AT_ID_UNCRASH,
 	CU_AT_ID_UNDIAG,
 	CU_AT_ID_UNLINK,
@@ -3955,6 +4065,8 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("CWSTARTSMART", CU_AT_ID_CWSTARTSMART),
 	CU_AT_ENTRY("CWSTATE", CU_AT_ID_CWSTATE),
 	CU_AT_ENTRY("CWSTOPSMART", CU_AT_ID_CWSTOPSMART),
+	CU_AT_ENTRY("F", CU_AT_ID_F),
+	CU_AT_ENTRY("FD", CU_AT_ID_FD),
 	CU_AT_ENTRY("GMR", CU_AT_ID_GMR),
 	CU_AT_ENTRY("GSLP", CU_AT_ID_GSLP),
 	CU_AT_ENTRY("IPR", CU_AT_ID_IPR),
@@ -4086,6 +4198,8 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_CWSTATE: cu_esp_at_cwstate(cmd_buf); return;
 		case CU_AT_ID_CWSTOPSMART: cu_esp_at_cwstopsmart(cmd_buf); return;
 		case CU_AT_ID_GMR: cu_esp_at_gmr(); return;
+		case CU_AT_ID_F: cu_esp_at_f(cmd_buf); return;
+		case CU_AT_ID_FD: cu_esp_at_fd(cmd_buf); return;
 		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
 		case CU_AT_ID_UNDIAG: cu_esp_at_undiag(cmd_buf); return;
 		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;

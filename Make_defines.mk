@@ -573,6 +573,24 @@ CFLAGS+= -DENABLE_API_SERVER=1
 endif
 ifneq ($(ENABLE_ESP),0)
 CFLAGS+= -DENABLE_ESP=1 -DENABLE_UZENET=1 -DENABLE_ESP_ROM=1
+# The ESP's SSL links (AT+CIPSTART "SSL", the UzeNet saved TLS link) need
+# OpenSSL. FLAG_OPENSSL=1 forces it on and FLAG_OPENSSL=0 off. auto (the
+# Make_config.mk default) turns it on for a Linux build when pkg-config finds
+# the OpenSSL development files. Without it the emulated ESP refuses SSL links.
+ifeq ($(strip $(FLAG_OPENSSL)),auto)
+OPENSSL_PKG_OK:=
+ifeq ($(TSYS),linux)
+OPENSSL_PKG_OK:=$(strip $(shell $(or $(PKG_CONFIG),pkg-config) --exists openssl 2>/dev/null && echo yes))
+endif
+ifeq ($(OPENSSL_PKG_OK),yes)
+FLAG_OPENSSL:=1
+else
+FLAG_OPENSSL:=0
+ifeq ($(TSYS),linux)
+$(info [INFO] OpenSSL development files not found: the emulated ESP will refuse SSL links. Install libssl-dev or set FLAG_OPENSSL=1.)
+endif
+endif
+endif
 ifeq ($(FLAG_OPENSSL),1)
 CFLAGS+= -DENABLE_OPENSSL=1
 LINKB+= -lssl -lcrypto
