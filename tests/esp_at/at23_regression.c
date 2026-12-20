@@ -1,5 +1,9 @@
 #define ENABLE_ESP 1
 #define HEADLESS 0
+#include "types.h"
+/* AT+UNDIAG reads the flash image, declared only with ENABLE_ESP_ROM; this
+ * test has no image. */
+const uint8 *cu_esp_rom_read(uint32 offset,uint32 size);
 #include "cu_esp_at.c"
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +40,7 @@ uint8 cu_esp_mqtt_subscription_count(void){return mqtt_stub_sub_count;}
 sint32 cu_esp_mqtt_subscription_get(uint8 i,char*t,auint z,uint8*q){if(i>=mqtt_stub_sub_count)return -1;if(t&&z)snprintf(t,z,"%s",mqtt_stub_topic);if(q)*q=mqtt_stub_qos;return 0;}
 sint32 cu_esp_mqtt_take_event(uint8*k,char*t,auint ts,uint8*d,auint ds,uint32*dl){(void)k;(void)t;(void)ts;(void)d;(void)ds;(void)dl;return 0;}
 void cu_esp_mqtt_tick(void){}
+const uint8 *cu_esp_rom_read(uint32 offset,uint32 size){(void)offset;(void)size;return NULL;}
 /* AT+F checks reach CWLAP and RST; neither scans nor reboots here. */
 void cu_esp_ap_scan_emit(cu_state_esp_t *s, const cu_esp_cwlap_query_t *q){(void)s;(void)q;}
 void cu_esp_close_socket(uint32 sock){(void)sock;}
