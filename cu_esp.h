@@ -862,6 +862,11 @@ typedef struct{
 	 * is the AT+UNLINK? state, UNSL_*. */
 	uint8	translink_defer;
 	uint8	translink_state;
+	/* UzeNet AT+F receive-filter/feature mask: RAM only, cleared by reset.
+	 * un_saved_mode is the Wi-Fi mode NO_SOFTAP set aside. */
+	uint16	un_rx_mask;
+	uint8	un_mode_saved;
+	uint8	un_saved_mode;
 
 	uint8	link_peer_ipv6_valid[ESP_MAX_LINKS];
 	uint8	link_peer_ipv6[ESP_MAX_LINKS][16];

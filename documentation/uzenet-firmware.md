@@ -52,10 +52,13 @@ portable authenticated UDP endpoint for relay/direct traffic. Configure the
 server, saved transparent connection and certificate paths through the existing
 ESP settings; this profile does not provision credentials automatically.
 
-Build with `FLAG_OPENSSL=1` and OpenSSL headers/libraries available to enable
-TLS, HMAC and secure random generation. Without OpenSSL, UART services remain
-available but starting the network backend returns a backend error. The default
-build leaves this dependency disabled. For a Windows static OpenSSL build, pass
+OpenSSL enables TLS, HMAC and secure random generation. `FLAG_OPENSSL` defaults
+to `auto`: a Linux build includes OpenSSL when pkg-config finds its development
+files, and other targets leave it out. `FLAG_OPENSSL=1` requires it and
+`FLAG_OPENSSL=0` leaves it out. Without OpenSSL, UART services remain available,
+starting the network backend returns a backend error, and the emulated ESP
+refuses SSL links (it reports the link failed rather than sending its bytes as
+plain TCP). For a Windows static OpenSSL build, pass
 its include and library directories through `EXTRA_CFLAGS` and
 `EXTRA_LDFLAGS`, including `-lcrypt32 -lws2_32` after the OpenSSL libraries.
 Use a separate object directory when changing dependencies.

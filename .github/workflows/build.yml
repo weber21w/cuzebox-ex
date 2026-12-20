@@ -61,6 +61,8 @@ jobs:
           _obj_/pace_regression
           gcc -Wall -I. $(sdl2-config --cflags) tests/spir_reset_regression.c cu_spir.c -o _obj_/spir_reset_regression
           _obj_/spir_reset_regression
+          gcc -std=gnu99 -O1 -ffunction-sections -fdata-sections -I. $(sdl2-config --cflags) -DFLAG_NOCONSOLE=1 tests/esp_at/at23_regression.c -Wl,--gc-sections -o _obj_/esp_at23_regression
+          _obj_/esp_at23_regression
       - name: Build full application
         run: make -j2
       - name: Development validation

@@ -7,7 +7,9 @@ directory. It does not change the source checkout or use production accounts.
 
 The launcher runs on Linux, including Ubuntu under WSL. Install Python 3,
 a native C compiler, OpenSSL development libraries/tools and the SQLite runtime.
-Build the Linux emulator with `FLAG_OPENSSL=1`. The launcher expects the
+A plain Linux `make` includes OpenSSL when pkg-config finds it; check that
+the build line shows `-DENABLE_OPENSSL=1`, or pass `FLAG_OPENSSL=1` to require
+it. Without OpenSSL the emulated ESP refuses SSL links. The launcher expects the
 `uzenet-room`, `uzenet-identity` and `uzenet-api` directories in the server checkout.
 
 From Windows PowerShell:
