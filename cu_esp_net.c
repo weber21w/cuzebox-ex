@@ -2674,7 +2674,11 @@ void cu_esp_reset_network(void)
 	esp_state.ip_delay_timer = ESP_AT_IP_DELAY + ((rand() % 500) * ESP_AT_MS_DELAY);
 
 	cu_esp_lan_init(&esp_state);
-	esp_state.translink_boot_pending=esp_state.translink_enabled?1u:0u;esp_state.translink_retry_ms=0u;
+	/* Deferred-link UzeNet firmware holds an enabled saved link at boot
+	 * (un_saved_link.h: 0 none, 1 held, 4 started at boot). */
+	esp_state.translink_state=!esp_state.translink_enabled?0u:
+		(esp_state.translink_defer && esp_state.at_firmware_profile==CU_ESP_AT_FW_UZENET)?1u:4u;
+	esp_state.translink_boot_pending=esp_state.translink_state==4u?1u:0u;esp_state.translink_retry_ms=0u;
 }
 
 auint cu_esp_net_last_error(void)
@@ -4938,6 +4942,8 @@ static boole cu_esp_apply_cfg_kv(cu_state_esp_t *st, const char *key, const char
 			st->translink_keepalive = (uint16)strtoul(val, NULL, 10);
 		}else if(strcmp(key, "EspAtTranslinkUdpMode") == 0){
 			st->translink_udp_mode = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtTranslinkDefer") == 0){
+			st->translink_defer = (uint8)strtoul(val, NULL, 10);
 
 		}else if(strcmp(key, "SoftApName") == 0){
 			cu_esp_s8cpy(st->soft_ap_name, sizeof(st->soft_ap_name), val);
@@ -5485,6 +5491,7 @@ static boole cu_esp_write_config_stream(FILE *f, cu_state_esp_t const *st, boole
 	fprintf(f, "EspAtTranslinkLocalPort=\"%u\"\n", (unsigned int)st->translink_local_port);
 	fprintf(f, "EspAtTranslinkKeepAlive=\"%u\"\n", (unsigned int)st->translink_keepalive);
 	fprintf(f, "EspAtTranslinkUdpMode=\"%u\"\n", (unsigned int)st->translink_udp_mode);
+	fprintf(f, "EspAtTranslinkDefer=\"%u\"\n", (unsigned int)st->translink_defer);
 
 	fprintf(f, "\n# SNTP\n");
 	fprintf(f, "SntpEnabled=\"%u\"\n", (unsigned int)st->sntp_enabled);
