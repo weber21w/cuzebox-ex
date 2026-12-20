@@ -5634,7 +5634,7 @@ static void api_handle_help(void)
 {
 	/* Two literals: one would pass the 4095 characters ISO C requires compilers to support. */
 	static char const help_a[] = "{\"ok\":1,\"commands\":[\"PING\",\"HELP\",\"DIAGNOSTICS STATUS|ENABLE|DISABLE|CLEAR|READ|MASK|TRIGGERS|ARM|DISARM|TRIGGER|RESTORE\",\"LOGICAL STATUS|CONFIG|RANGE|CONDITION|INPUT|START|CONTINUE|STOP|CLEAR|READ|EXPORT|CHECKPOINT\",\"SUBSCRIBE <FRAME|CPU|SERIAL|ESP|BREAK|WATCH|ALL>...\",\"UNSUBSCRIBE <...>\",\"GET_SUBSCRIPTIONS\",\"GET_ROM_INFO\",\"GET_STATE\",\"GET_FRAME\",\"MESSAGES [SINCE_SEQ]\",\"READ_REGS\",\"WRITE_REG <R0..R31> <VALUE>\",\"GET_DEBUG_INFO\",\"STACK [COUNT]\",\"STACK_PROBE [STATUS]|ON|CLEAR|OFF\",\"CALLSTACK [COUNT]\",\"MEMSNAP TAKE <SLOT> <REGION> <ADDR> <LEN>\",\"MEMSNAP DIFF <SLOT> [MAX]\",\"MEMSNAP LIST\",\"MEMSNAP CLEAR <SLOT>\",\"MEMSCAN START <SLOT> <REGION> <ADDR> <LEN> [ANY|VALUE|OP VALUE]\",\"MEMSCAN REFINE <SLOT> <OP> [VALUE]\",\"MEMSCAN RESULTS <SLOT> [OFFSET] [COUNT]\",\"MEMSCAN STATUS\",\"MEMSCAN CLEAR <SLOT|ALL>\",\"DISASM <ADDR|PC> [COUNT]\",\"RUN_STATUS\",\"RUN_TO <ADDR|PC>\",\"SOURCE_STEP INTO|OVER|OUT [INSTRUCTION_LIMIT]\",\"STEP_INTO\",\"STEP_OVER\",\"STEP_OUT\",\"PROFILE ON|OFF|CLEAR\",\"READ_PROFILE <ADDR> [LEN]\",\"PROFILE_TOP [COUNT] [CYCLES|HITS]\",\"DEBUG_PROFILE STATUS|SAVE|RELOAD\",\"WATCH SET <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> [END]\",\"WATCH GUARD <SLOT> <SRAM|IO|SPIRAM> <R|W|RW> <START> <END>\",\"WATCH VALUE <SLOT> <VALUE|OFF>\",\"WATCH CLEAR <SLOT|ALL>\",\"WATCH LIST\",\"WATCH HIT [CLEAR]\",\"MEM_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"BREAK SET <ADDR>\",\"BREAK CLEAR <ADDR|ALL>\",\"BREAK LIST [START] [COUNT] [SOURCE]\",\"BREAK NEXT [START]\",\"BREAK TEMP SET|CLEAR|LIST\",\"BREAK STEP [COUNT]\",\"BREAK STEP_CLEAR\",\"MEM_SIZE <REGION>\",\"MEM_REGIONS\",\"READ_MEM <REGION> <ADDR> [LEN]\",\"WRITE_MEM <REGION> <ADDR> <VALUE> [VALUE...]\",\"READ_SYMBOL <NAME>\",\"WRITE_SYMBOL <NAME> <VALUE>\",\"SOURCE_STATUS\",\"SOURCE_LIST [START] [COUNT]\",\"SOURCE_AT <ADDR|PC>\",\"SOURCE_READ <FILE_INDEX> <START_LINE> [COUNT]\",\"SOURCE_BREAK <FILE_INDEX> <LINE> [SET|CLEAR|TOGGLE]\",\"LOAD_SYMBOLS <AUTO|PATH>\",\"CLEAR_SYMBOLS\",\"DWARF_STATUS\",\"DWARF_LOCALS [PC] [OFFSET] [COUNT]\",\"DWARF_GLOBALS [OFFSET] [COUNT]\",\"DWARF_VALUE <ID> [PC]\",\"DWARF_WRITE <ID> <VALUE> [PC]\",\"DWARF_TYPE <TYPE_ID>\",\"SD_STATUS\",\"SD_PAYLOAD CURRENT [START] [COUNT] [COMPARE]|SECTOR <N> [START] [COUNT] [COMPARE]\",\"SD_TRACE STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK ...|HIT [CLEAR]\",\"SD_FS_HISTORY [COUNT]\",\"SD_TIMING_ANALYSIS [COUNT]\",\"SD_FAULT STATUS|SET <slot> <kind> <value> <ONCE|PERSIST> [CMD ...] [SECTOR ...]|CLEAR <slot|ALL>\",\"SD_REPLAY STATUS|RECORD|STOP|REPLAY [TOLERANCE]|CLEAR|READ [START] [COUNT]|SAVE <PATH>|LOAD <PATH>|BREAK_END ON|OFF\",\"SD_PRESET <SLOW|NORMAL|FAST|CUSTOM>\",\"SD_SET <SETTING> <VALUE>\",\"SD_RESET\",\"AUDIO_SCOPE STATUS|ENABLE|DISABLE|CLEAR|SOURCE [COUNT]|OUTPUT [COUNT]\",\"AUDIO_DEBUG STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]|BREAK OFF|RAIL|OUTSIDE <LOW> <HIGH>|HIT [CLEAR]\",\"SERIAL_STATUS\",\"SERIAL_SET <SETTING> <VALUE>\",\"SERIAL_TRACE STATUS|ON|OFF|CLEAR|READ|EXPORT\",\"TCP_DIAG STATUS|RESET|FLUSH\",\"ESP_STATUS\",\"NETPLAY_STATUS\",\"NETPLAY_LOBBY SERVER [HOST[:PORT]]|LIST [ALL]|HOST [PRIVATE]|JOIN <CODE>|READY [0|1]|START|LEAVE\",\"WAIT_FRAME <TARGET> [TIMEOUT_FRAMES]\",\"WAIT_MEM <REGION> <ADDR> <OP> <VALUE> [TIMEOUT_FRAMES]\",\"SET_INPUT <PLAYER> <MASK> <FRAMES>\",\"QUEUE_INPUT <PLAYER> <MASK> <FRAMES> [MASK FRAMES]...\",\"CLEAR_INPUT <PLAYER>\",\"PACKET_INPUT <PORT> <PACKET> [16|32]|<PORT> OFF\",\"RUN_FRAMES <COUNT>\",\"LOAD_ROM WAIT|RUN <PATH>\",\"INPUT_MOVIE STATUS|RECORD RESET|HERE <PATH>|PLAY <PATH>|STOP|CHECKPOINT TAKE|RESTORE <SLOT>|SEEK <FRAME>\",\"SCREENSHOT [PATH]\",\"SCREENSHOT_SETTINGS [STATUS|PRESET name|SET key value]\",\"SCREENSHOT_CAPTURE [PNG|BMP]\",\"SCREENSHOT_READ <OFFSET> [LEN]\",\"SCREENSHOT_CLEAR\",\"FRAMEBUFFER_CAPTURE\",\"FRAMEBUFFER_READ <OFFSET> [LEN]\",\"FRAMEBUFFER_CLEAR\",\"VIDEO_BEAM STATUS|ENABLE|DISABLE|READ [START] [COUNT]\",\"BEAM_HISTORY STATUS|ENABLE|DISABLE|CLEAR|READ [SEQ] [COUNT]\",\"RASTER_BREAK STATUS|SET <ROW|ANY> <CYCLE>|EVENT <RISE|FALL> [ROW|ANY]|CLEAR|HIT_CLEAR\",\"LOGIC_TRACE STATUS|ENABLE|DISABLE|CLEAR|MASK [DEFAULT|ALL|NONE|VALUE]|READ [SEQ] [COUNT]\",\"SCANLINE_PROFILE STATUS|ENABLE|DISABLE|CLEAR|ROWS [START] [COUNT]|ROW <ROW>\",\"PAUSE\",\"RESUME\",\"STEP_FRAME\",\"MCU_RESET\",";
-	static char const help_b[] = "\"AUDIO_CAPTURE STATUS|START [SOURCE|OUTPUT|BOTH] [SECONDS]|STOP|CLEAR|READ <SOURCE|OUTPUT> [START] [COUNT] [DEC|HEX]|FRAMES [START] [COUNT]|STATS <SOURCE|OUTPUT> [START] [COUNT]|SAVE <SOURCE|OUTPUT> <PATH>\",\"FUSES [STATUS]|SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>|SPM_BOOT_ONLY <0|1>\",\"RESET\",\"QUIT\"]}";
+	static char const help_b[] = "\"STACK_PROBE FLOOR <ADDR> [BREAK]|FLOOR OFF\",\"RESET_INFO\",\"SPI_TIMING [STATUS]|MARGIN <N> [JITTER <J>] [SEED <S>]|OFF\",\"RAM_INIT [STATUS]|KEEP|ZERO|RANDOM [SEED <S>]\",\"AUDIO_CAPTURE STATUS|START [SOURCE|OUTPUT|BOTH] [SECONDS]|STOP|CLEAR|READ <SOURCE|OUTPUT> [START] [COUNT] [DEC|HEX]|FRAMES [START] [COUNT]|STATS <SOURCE|OUTPUT> [START] [COUNT]|SAVE <SOURCE|OUTPUT> <PATH>\",\"FUSES [STATUS]|SET <LOW|HIGH|EXT|LOCK> <VALUE|AUTO>|SPM_BOOT_ONLY <0|1>\",\"RESET\",\"QUIT\"]}";
 	static char help[sizeof(help_a) + sizeof(help_b)];
 	memcpy(help, help_a, sizeof(help_a) - 1U);
 	memcpy(help + sizeof(help_a) - 1U, help_b, sizeof(help_b));
@@ -5675,11 +5675,117 @@ static void api_process_command(char* line)
             diagnostics_stack_probe(TRUE, TRUE);
         }else if ((op != NULL) && (api_stricmp(op, "OFF") == 0)){
             diagnostics_stack_probe(FALSE, FALSE);
+        }else if ((op != NULL) && (api_stricmp(op, "FLOOR") == 0)){
+            /* FLOOR <ADDR> [BREAK] | FLOOR OFF: report (and optionally pause)
+            ** when SP drops below ADDR, interrupts included. Turns the probe on. */
+            char* arg = api_next_token(&rest);
+            char* mode = api_next_token(&rest);
+            char* end = NULL;
+            unsigned long floor;
+            if ((arg != NULL) && (api_stricmp(arg, "OFF") == 0)){
+                diagnostics_stack_floor(0U, FALSE);
+            }else{
+                floor = (arg != NULL) ? strtoul(arg, &end, 0) : 0UL;
+                if ((arg == NULL) || (end == arg) || (*end != 0) || (floor < 0x100UL) || (floor > 0x1100UL) ||
+                    ((mode != NULL) && (api_stricmp(mode, "BREAK") != 0))){
+                    api_reply_error("STACK_PROBE FLOOR needs an SRAM address 0x100-0x1100 and optional BREAK, or OFF");
+                    return;
+                }
+                diagnostics_stack_floor((unsigned)floor, (mode != NULL) ? TRUE : FALSE);
+                diagnostics_stack_probe(FALSE, TRUE);
+            }
         }else if ((op != NULL) && (api_stricmp(op, "STATUS") != 0)){
-            api_reply_error("STACK_PROBE needs STATUS, ON, CLEAR, or OFF");
+            api_reply_error("STACK_PROBE needs STATUS, ON, CLEAR, OFF, or FLOOR");
             return;
         }
         diagnostics_stack_probe_json(reply, sizeof(reply));
+        api_queue_json(reply);
+    }else if (!api_stricmp(cmd,"RESET_INFO")){
+        /* Why the CPU last started at its reset vector. Power-on and watchdog
+        ** resets are always recorded; jumps to the reset vector are seen while
+        ** DIAGNOSTICS or STACK_PROBE is on, since they need per-instruction checks. */
+        static char const* const cause_names[CU_AVR_RESET_CAUSES] = { "power_on", "watchdog", "jump_to_reset_vector" };
+        char reply[512];
+        auint cause, prev_pc, cycle;
+        uint64_t counts[CU_AVR_RESET_CAUSES];
+        cu_avr_reset_info(&cause, &prev_pc, &cycle, counts);
+        snprintf(reply, sizeof(reply),
+            "{\"ok\":1,\"cause\":\"%s\",\"previous_word_pc\":%u,\"cycle\":%u,\"reset_vector\":%u,\"jump_detection\":%u,"
+            "\"counts\":{\"power_on\":%llu,\"watchdog\":%llu,\"jump_to_reset_vector\":%llu}}",
+            cause_names[cause % CU_AVR_RESET_CAUSES], (unsigned)prev_pc, (unsigned)cycle, (unsigned)cu_avr_reset_vector(),
+            diagnostics_gate ? 1U : 0U,
+            (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2]);
+        api_queue_json(reply);
+    }else if (!api_stricmp(cmd,"SPI_TIMING") || !api_stricmp(cmd,"RAM_INIT")){
+        boole spi = (api_stricmp(cmd, "SPI_TIMING") == 0) ? TRUE : FALSE;
+        char reply[512];
+        char* op = api_next_token(&rest);
+        netplay_status_t np;
+        netplay_get_status(&np);
+        if (spi){
+            /* SPI_TIMING [STATUS] | MARGIN <N> [JITTER <J>] [SEED <S>] | OFF */
+            auint margin = 0U, jitter = 0U;
+            uint32 seed = 1U;
+            uint64_t delayed;
+            if ((op != NULL) && (api_stricmp(op, "MARGIN") == 0)){
+                char* tok = api_next_token(&rest);
+                char* end = NULL;
+                unsigned long v = (tok != NULL) ? strtoul(tok, &end, 0) : 0UL;
+                if ((tok == NULL) || (end == tok) || (*end != 0) || (v > 1024UL)){ api_reply_error("SPI_TIMING MARGIN needs 0-1024 cycles"); return; }
+                margin = (auint)v;
+                while ((tok = api_next_token(&rest)) != NULL){
+                    char* val = api_next_token(&rest);
+                    end = NULL;
+                    v = (val != NULL) ? strtoul(val, &end, 0) : 0UL;
+                    if ((val == NULL) || (end == val) || (*end != 0)){ api_reply_error("SPI_TIMING MARGIN <N> [JITTER <J>] [SEED <S>]"); return; }
+                    if (api_stricmp(tok, "JITTER") == 0){
+                        if (v > 255UL){ api_reply_error("SPI_TIMING JITTER needs 0-255 cycles"); return; }
+                        jitter = (auint)v;
+                    }else if (api_stricmp(tok, "SEED") == 0){
+                        seed = (uint32)v;
+                    }else{ api_reply_error("SPI_TIMING MARGIN <N> [JITTER <J>] [SEED <S>]"); return; }
+                }
+                if (np.connected && ((margin | jitter) != 0U)){ api_reply_error("SPI_TIMING changes emulation; not available during netplay"); return; }
+                cu_avr_spi_timing_set(margin, jitter, (seed != 0U) ? seed : 1U);
+            }else if ((op != NULL) && (api_stricmp(op, "OFF") == 0)){
+                cu_avr_spi_timing_set(0U, 0U, 1U);
+            }else if ((op != NULL) && (api_stricmp(op, "STATUS") != 0)){
+                api_reply_error("SPI_TIMING needs STATUS, MARGIN, or OFF");
+                return;
+            }
+            cu_avr_spi_timing_get(&margin, &jitter, &seed, &delayed);
+            snprintf(reply, sizeof(reply), "{\"ok\":1,\"enabled\":%u,\"margin\":%u,\"jitter\":%u,\"seed\":%u,\"delayed_transfers\":%llu}",
+                ((margin | jitter) != 0U) ? 1U : 0U, (unsigned)margin, (unsigned)jitter, (unsigned)seed, (unsigned long long)delayed);
+        }else{
+            /* RAM_INIT [STATUS] | KEEP | ZERO | RANDOM [SEED <S>]: SRAM contents at
+            ** the next reset. KEEP keeps whatever was there (the default). */
+            static char const* const mode_names[3] = { "keep", "zero", "random" };
+            auint mode;
+            uint32 seed, last;
+            if ((op != NULL) && (api_stricmp(op, "KEEP") == 0)){
+                cu_avr_ram_init_set(CU_AVR_RAM_INIT_KEEP, 0U);
+            }else if ((op != NULL) && (api_stricmp(op, "ZERO") == 0)){
+                if (np.connected){ api_reply_error("RAM_INIT ZERO changes emulation; not available during netplay"); return; }
+                cu_avr_ram_init_set(CU_AVR_RAM_INIT_ZERO, 0U);
+            }else if ((op != NULL) && (api_stricmp(op, "RANDOM") == 0)){
+                char* tok = api_next_token(&rest);
+                char* val = api_next_token(&rest);
+                char* end = NULL;
+                unsigned long v = 0UL;
+                if (tok != NULL){
+                    v = (val != NULL) ? strtoul(val, &end, 0) : 0UL;
+                    if ((api_stricmp(tok, "SEED") != 0) || (val == NULL) || (end == val) || (*end != 0)){ api_reply_error("RAM_INIT RANDOM [SEED <S>]"); return; }
+                }
+                if (np.connected){ api_reply_error("RAM_INIT RANDOM changes emulation; not available during netplay"); return; }
+                cu_avr_ram_init_set(CU_AVR_RAM_INIT_RANDOM, (uint32)v);
+            }else if ((op != NULL) && (api_stricmp(op, "STATUS") != 0)){
+                api_reply_error("RAM_INIT needs STATUS, KEEP, ZERO, or RANDOM");
+                return;
+            }
+            cu_avr_ram_init_get(&mode, &seed, &last);
+            snprintf(reply, sizeof(reply), "{\"ok\":1,\"mode\":\"%s\",\"seed\":%u,\"last_seed\":%u,\"applies\":\"next reset\"}",
+                mode_names[mode % 3U], (unsigned)seed, (unsigned)last);
+        }
         api_queue_json(reply);
     }else if (!strcmp(cmd,"LOGICAL")){
         char reply[4096];

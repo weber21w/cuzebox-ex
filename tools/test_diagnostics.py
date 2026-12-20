@@ -161,7 +161,7 @@ def main():
             cmd('DIAGNOSTICS TRIGGER 9')
             assert 'incomplete' in cmd('DIAGNOSTICS STATUS')['status']
             assert cmd('GET_STATE')['paused']
-            for value in ['-1', '512', 'garbage', '0x100000000']:
+            for value in ['-1', '2048', 'garbage', '0x100000000']:
                 assert not api.command('DIAGNOSTICS MASK '+value)['ok']
             assert not api.command('DIAGNOSTICS READ 999999')['ok']
             cmd('DIAGNOSTICS DISARM'); cmd('DIAGNOSTICS CLEAR')

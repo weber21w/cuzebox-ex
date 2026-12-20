@@ -50,6 +50,89 @@ extern auint web_uart_pina(auint,auint);
 #include "diagnostics.h"
 #include "tv_sync.h"
 #include "video_interlace.h"
+#include <string.h>
+#include <time.h>
+
+/* Hardware-strictness debugging options (see cu_avr.h). Host-side only. */
+static auint    spi_margin, spi_jitter;
+static uint32   spi_seed, spi_rng;
+static uint64_t spi_delayed;
+static auint    ram_init_mode;
+static uint32   ram_init_seed, ram_init_last_seed, ram_init_counter;
+static auint    reset_cause, reset_prev_pc, reset_cycle;
+static uint64_t reset_counts[CU_AVR_RESET_CAUSES];
+
+static uint32 cu_avr_xorshift(uint32* s)
+{
+ uint32 x = (*s != 0U) ? *s : 0x9E3779B9U;
+ x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+ *s = x;
+ return x;
+}
+
+void cu_avr_spi_timing_set(auint margin, auint jitter, uint32 seed)
+{
+ spi_margin = margin; spi_jitter = jitter;
+ spi_seed = seed; spi_rng = seed; spi_delayed = 0U;
+}
+
+void cu_avr_spi_timing_get(auint* margin, auint* jitter, uint32* seed, uint64_t* delayed)
+{
+ if (margin)  { *margin = spi_margin; }
+ if (jitter)  { *jitter = spi_jitter; }
+ if (seed)    { *seed = spi_seed; }
+ if (delayed) { *delayed = spi_delayed; }
+}
+
+/* Extra cycles for the transfer that just started; 0 when the option is off. */
+static auint cu_avr_spi_extra(void)
+{
+ auint extra = spi_margin;
+ if (spi_jitter != 0U){ extra += cu_avr_xorshift(&spi_rng) % (spi_jitter + 1U); }
+ if (extra != 0U){ spi_delayed++; }
+ return extra;
+}
+
+void cu_avr_ram_init_set(auint mode, uint32 seed)
+{
+ ram_init_mode = (mode <= CU_AVR_RAM_INIT_RANDOM) ? mode : CU_AVR_RAM_INIT_KEEP;
+ ram_init_seed = seed; ram_init_counter = 0U;
+}
+
+void cu_avr_ram_init_get(auint* mode, uint32* seed, uint32* last_seed)
+{
+ if (mode)      { *mode = ram_init_mode; }
+ if (seed)      { *seed = ram_init_seed; }
+ if (last_seed) { *last_seed = ram_init_last_seed; }
+}
+
+void cu_avr_reset_info(auint* cause, auint* prev_pc, auint* cycle, uint64_t counts[CU_AVR_RESET_CAUSES])
+{
+ auint i;
+ if (cause)   { *cause = reset_cause; }
+ if (prev_pc) { *prev_pc = reset_prev_pc; }
+ if (cycle)   { *cycle = reset_cycle; }
+ if (counts)  { for (i = 0U; i < CU_AVR_RESET_CAUSES; i++){ counts[i] = reset_counts[i]; } }
+}
+
+static void cu_avr_note_reset(auint cause, auint prev_pc, auint cycle)
+{
+ reset_cause = cause; reset_prev_pc = prev_pc & 0x7FFFU; reset_cycle = cycle;
+ reset_counts[cause]++;
+}
+
+void cu_avr_note_reset_jump(auint prev_pc)
+{
+ cu_avr_note_reset(CU_AVR_RESET_JUMP, prev_pc, cu_avr_getcycle());
+}
+
+boole cu_avr_strict_off(void)
+{
+ boole was = ((spi_margin | spi_jitter) != 0U) || (ram_init_mode != CU_AVR_RAM_INIT_KEEP);
+ spi_margin = spi_jitter = 0U;
+ ram_init_mode = CU_AVR_RAM_INIT_KEEP;
+ return was;
+}
 
 static boole video_interlace_enabled;
 static video_interlace_t video_fields;
@@ -296,6 +379,7 @@ static boole   video_beam_capture_on = FALSE;
 ** by the analyzer's opt-in enable/mask state. */
 static void cu_avr_timing_irq_enter(auint vector)
 {
+ DIAG_CALL(diagnostics_irq_enter(cpu_state.pc, cpu_state.spi_tran));
 #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
  if (cu_debug_timing_trace_gate){
   cu_debug_timing_trace_irq_enter(vector, video_beam_pulse, VIDEO_BEAM_CYCLE_NOW(), cpu_state.cycle);
@@ -307,6 +391,7 @@ static void cu_avr_timing_irq_enter(auint vector)
 
 static void cu_avr_timing_irq_exit(void)
 {
+ DIAG_CALL(diagnostics_irq_exit());
 #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
  if (cu_debug_timing_trace_gate){
   cu_debug_timing_trace_irq_exit(video_beam_pulse, VIDEO_BEAM_CYCLE_NOW(), cpu_state.cycle);
@@ -977,6 +1062,7 @@ static void cu_avr_hwexec(void)
    cpu_state.wd_end = WRAP32(cu_avr_getwdto() + cpu_state.cycle);
    if ((cpu_state.iors[CU_IO_WDTCSR] & 0x48U) == 0x08U){ /* WDE set & WDIE clear: System reset! */
     DIAGNOSTIC(DIAG_WATCHDOG,cpu_state.iors[CU_IO_WDTCSR]);
+    cu_avr_note_reset(CU_AVR_RESET_WATCHDOG, cpu_state.pc, cpu_state.cycle);
     cu_avr_reset_wd();
    }
   }
@@ -1640,6 +1726,8 @@ static void  cu_avr_write_io(auint port, auint val)
    DIAG_CALL(if(cpu_state.spi_tran && (cpu_state.iors[CU_IO_SPCR]&0x40U))
     diagnostics_event(DIAG_SPI_COLLISION,cval));
    if (cu_avr_spi_start(&cpu_state, cval)){
+     if ((spi_margin | spi_jitter) != 0U){ cpu_state.spi_end = WRAP32(cpu_state.spi_end + cu_avr_spi_extra()); }
+     DIAG_CALL(diagnostics_spi_write());
      if ( (WRAP32(cycle_next_event  - cpu_state.cycle)) >
           (WRAP32(cpu_state.spi_end - cpu_state.cycle)) ){
       cycle_next_event = cpu_state.spi_end; /* Set SPI HW processing target */
@@ -2187,6 +2275,7 @@ void  cu_avr_autofuse(boole bootpri)
 */
 void  cu_avr_reset(void)
 {
+ cu_avr_note_reset(CU_AVR_RESET_POWER_ON, cpu_state.pc, cpu_state.cycle);
 #ifdef ENABLE_DEBUGGER
  diagnostics_machine_changed();
 #endif
@@ -2294,6 +2383,17 @@ void  cu_avr_reset(void)
 #endif
 
  cu_avr_reset_wd();
+ if (ram_init_mode == CU_AVR_RAM_INIT_ZERO){
+  memset(cpu_state.sram, 0, sizeof(cpu_state.sram));
+ }else if (ram_init_mode == CU_AVR_RAM_INIT_RANDOM){
+  /* Real SRAM powers up with arbitrary contents. A fixed seed reproduces the
+  ** same contents on every reset; without one each reset reports its seed. */
+  uint32 rng;
+  if (ram_init_seed != 0U){ rng = ram_init_seed; }
+  else{ rng = (uint32)time(NULL) ^ (0x9E3779B9U * ++ram_init_counter); if (rng == 0U){ rng = 1U; } }
+  ram_init_last_seed = rng;
+  for (i = 0U; i < sizeof(cpu_state.sram); i++){ cpu_state.sram[i] = (uint8)(cu_avr_xorshift(&rng) >> 24); }
+ }
  cu_ctr_reset();
  cu_spi_reset(cpu_state.cycle);
  cu_esp_reset_pin(0U, 0U);

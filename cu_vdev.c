@@ -7,6 +7,7 @@
 #include "ginput.h"
 #include "cu_gun.h"
 #include "cu_haptic.h"
+#include "cu_mouse.h"
 
 #include <string.h>
 
@@ -308,12 +309,14 @@ uint32 cu_vdev_build_snes_mouse_packet(void)
 	sint32 dy = 0;
 	auint  buttons = 0U;
 	uint32 low16 = CU_VDEV_MOUSE_SIGNATURE;
+	auint  speed = cu_mouse_report_speed(cu_mouse_get_speed());
 	ginput_host_consume_mouse_delta(&dx, &dy);
 	ginput_host_get_mouse_buttons(&buttons);
 	if ((buttons & 1U) != 0U){ low16 |= CU_CTR_SNES_M_X; } /* Left */
 	if ((buttons & 2U) != 0U){ low16 |= CU_CTR_SNES_M_A; } /* Right */
-	return ((uint32)cu_vdev_encode_delta(dx) << 24) |
-	       ((uint32)cu_vdev_encode_delta(dy) << 16) |
+	low16 |= (speed & 3U) << 10; /* Current speed, bits 10-11 */
+	return ((uint32)cu_vdev_encode_delta(cu_mouse_apply_speed(dx, speed)) << 24) |
+	       ((uint32)cu_vdev_encode_delta(cu_mouse_apply_speed(dy, speed)) << 16) |
 	       (~low16 & 0xFFFFU);
 }
 
@@ -405,7 +408,9 @@ boole cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auin
 					sint32 tx = cu_vdev_apply_axis_tuning(v, mdx, v->sm_invert_x, v->sm_scale_x_pct);
 					sint32 ty = cu_vdev_apply_axis_tuning(v, mdy, v->sm_invert_y, v->sm_scale_y_pct);
 					/* Encoded low active, high16 is inverted when building the packet */
-					high16 = ~((((auint)cu_vdev_encode_delta(tx)) << 8) | ((auint)cu_vdev_encode_delta(ty))) & 0xFFFFU;
+					sint32 rx = ((v->options & CU_VDEV_OPT_LIGHT_SENSE) == 0U) ? cu_mouse_apply_speed(tx, cu_mouse_report_speed(v->sm_speed)) : tx;
+					sint32 ry = ((v->options & CU_VDEV_OPT_LIGHT_SENSE) == 0U) ? cu_mouse_apply_speed(ty, cu_mouse_report_speed(v->sm_speed)) : ty;
+					high16 = ~((((auint)cu_vdev_encode_delta(rx)) << 8) | ((auint)cu_vdev_encode_delta(ry))) & 0xFFFFU;
 					v->rel_x_accum += tx;
 					v->rel_y_accum += ty;
 				}
@@ -451,7 +456,7 @@ boole cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auin
 
 	if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 		/* The lightgun has its own signature in these bits */
-		if ((v->options & CU_VDEV_OPT_LIGHT_SENSE) == 0U){ low16 |= CU_VDEV_MOUSE_SIGNATURE; }
+		if ((v->options & CU_VDEV_OPT_LIGHT_SENSE) == 0U){ low16 |= CU_VDEV_MOUSE_SIGNATURE | (cu_mouse_report_speed(v->sm_speed) << 10); }
 		out  = ((uint32)(~(low16  & 0xFFFFU))) & 0xFFFFU;
 		out |= (((uint32)(~(high16 & 0xFFFFU))) & 0xFFFFU) << 16;
 		*packet = out;
@@ -460,6 +465,13 @@ boole cu_vdev_build_low_active_packet(auint id, auint port, uint32* packet, auin
 	}
 
 	return FALSE;
+}
+
+void cu_vdev_mouse_speed_pulse(auint id)
+{
+	cu_vdev_t* v = cu_vdev_get_mut(id);
+	if ((v == NULL) || (v->type != CU_VDEV_TYPE_SUPERMOUSE32) || ((v->options & CU_VDEV_OPT_LIGHT_SENSE) != 0U)){ return; }
+	v->sm_speed = cu_mouse_next_speed(v->sm_speed);
 }
 
 static void cu_vdev_haptic_set_binding_state(cu_vdev_binding_t const* bind, auint bus_id, auint state)

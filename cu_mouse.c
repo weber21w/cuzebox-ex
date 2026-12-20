@@ -33,6 +33,8 @@ sint32 cu_mouse_dx, cu_mouse_dy;
 uint8 cu_mouse_buttons;
 uint8 cu_mouse_scale;
 static boole cu_mouse_trap_host_cursor;
+static auint cu_mouse_model = CU_MOUSE_MODEL_HYPERKIN;
+static auint cu_mouse_speed;
 
 void cu_adjust_mouse_scale(){ /* TODO replace the implementation in main.c, */
 /* TODO have keyboard ctrl+alt+m toggle mouse sensitivity */
@@ -158,4 +160,50 @@ boole cu_mouse_get_trap_host_cursor(void){
 
 void cu_mouse_set_trap_host_cursor(boole val){
  cu_mouse_trap_host_cursor = val ? TRUE : FALSE;
+}
+
+
+auint cu_mouse_get_model(void){
+ return cu_mouse_model;
+}
+
+
+void cu_mouse_set_model(auint model){
+ cu_mouse_model = (model == CU_MOUSE_MODEL_NINTENDO) ? CU_MOUSE_MODEL_NINTENDO : CU_MOUSE_MODEL_HYPERKIN;
+}
+
+
+auint cu_mouse_get_speed(void){
+ return cu_mouse_speed;
+}
+
+
+void cu_mouse_set_speed(auint speed){
+ cu_mouse_speed = (speed <= 2U) ? speed : 0U;
+}
+
+
+auint cu_mouse_report_speed(auint speed){
+ return (cu_mouse_model == CU_MOUSE_MODEL_NINTENDO) ? (speed & 3U) % 3U : 0U;
+}
+
+
+auint cu_mouse_next_speed(auint speed){
+ if (cu_mouse_model != CU_MOUSE_MODEL_NINTENDO){ return 0U; }
+ return (speed >= 2U) ? 0U : (speed + 1U);
+}
+
+
+/* Medium and high speed tables for low-speed magnitudes 0-7, from the
+** nesdev.org Super NES Mouse page; larger magnitudes clamp to the last entry. */
+static const uint8 cu_mouse_speed_table[2][8] = {
+ { 0U, 1U, 2U, 3U,  8U, 10U, 12U, 21U },
+ { 0U, 1U, 4U, 9U, 12U, 20U, 24U, 28U }
+};
+
+sint32 cu_mouse_apply_speed(sint32 d, auint speed){
+ sint32 mag = (d < 0) ? -d : d;
+ if ((speed == 0U) || (speed > 2U)){ return d; }
+ mag = (sint32)cu_mouse_speed_table[speed - 1U][(mag > 7) ? 7 : mag];
+ return (d < 0) ? -mag : mag;
 }

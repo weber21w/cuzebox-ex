@@ -5,6 +5,7 @@
 #include "netplay_pace.h"
 #include "mainui.h"
 #include "netplay_compat.h"
+#include "cu_avr.h"
 
 #include <ctype.h>
 #include <stddef.h>
@@ -2889,6 +2890,7 @@ static void netplay_handle_start_ack(netplay_pkt_t const *pkt)
 	netplay_state.session_started = TRUE;
 	memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
 	netplay_repair_reset();
+	if (cu_avr_strict_off()){ print_message("Netplay: SPI_TIMING and RAM_INIT debugging options turned off.\n"); }
 	print_message("Netplay: session start granted.\n");
 }
 
@@ -3299,6 +3301,7 @@ static void netplay_handle_session_start(netplay_pkt_t const *pkt)
 		netplay_state.last_notice[0] = 0;
 		memset(&(netplay_state.pace), 0, sizeof(netplay_state.pace));
 		netplay_repair_reset();
+		if (cu_avr_strict_off()){ print_message("Netplay: SPI_TIMING and RAM_INIT debugging options turned off.\n"); }
 		print_message("Netplay: session started.\n");
 	}
 }

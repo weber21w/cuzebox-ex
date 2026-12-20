@@ -19,6 +19,7 @@ typedef struct mui_filedialog_t {
 	boole                   accepted;
 	char                    title[MUI_FILEDIALOG_TITLE_CAP];
 	char                    cwd[MUI_FILEDIALOG_PATH_CAP];
+	char                    display_path[MUI_FILEDIALOG_PATH_CAP]; /* absolute form of cwd, shown above the list */
 	char                    exts[MUI_FILEDIALOG_FILTER_CAP];
 	char                    selected_path[MUI_FILEDIALOG_PATH_CAP];
 	char                    accepted_path[MUI_FILEDIALOG_PATH_CAP];
@@ -41,6 +42,7 @@ void  mui_filedialog_close(mui_filedialog_t* dlg);
 boole mui_filedialog_is_open(mui_filedialog_t const* dlg);
 char const* mui_filedialog_get_title(mui_filedialog_t const* dlg);
 char const* mui_filedialog_get_cwd(mui_filedialog_t const* dlg);
+char const* mui_filedialog_get_display_path(mui_filedialog_t const* dlg);
 char const* mui_filedialog_get_selected_path(mui_filedialog_t const* dlg);
 char const* mui_filedialog_get_accepted_path(mui_filedialog_t const* dlg);
 boole mui_filedialog_consume_accept(mui_filedialog_t* dlg, char* out, auint cap);

@@ -11,7 +11,7 @@
 <button onclick="diagCommand('ARM '+$('failureDir').value)">Arm capture</button><button onclick="diagCommand('DISARM')">Disarm</button>
 <button onclick="diagCommand('TRIGGER 0')">Capture now</button><button onclick="diagCommand('STATUS')">Refresh status</button>
 <p>Session-only. Default triggers: watchdog reset, memory guard, replay failure, assertion.</p>
-<label>Warning mask <input id="diagMask" value="511"></label><button onclick="diagCommand('MASK '+$('diagMask').value)">Set warnings</button>
+<label>Warning mask <input id="diagMask" value="2047"></label><button onclick="diagCommand('MASK '+$('diagMask').value)">Set warnings</button>
 <label>Trigger mask <input id="triggerMask" value="480"></label><button onclick="diagCommand('TRIGGERS '+$('triggerMask').value)">Set triggers</button>
 <label>Event sequence <input id="diagSequence" value="0"></label><button onclick="diagCommand('READ '+$('diagSequence').value)">Read event</button>
 <pre id="diagStatus"></pre></section>

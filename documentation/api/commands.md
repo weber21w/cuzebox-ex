@@ -287,6 +287,36 @@ to SPL are left out, because SP is half-updated there. Replies hold `enabled`,
 `raw_minimum_sp` (the minimum including the left-out samples). Debugger builds
 only; costs nothing while off. See [api-stack.md](../api-stack.md).
 
+### `STACK_PROBE FLOOR <ADDR> [BREAK]|FLOOR OFF`
+
+Turns the probe on and counts each drop of SP below `ADDR` (0x100–0x1100),
+interrupts included, raising the `stack_below_floor` diagnostics warning.
+`BREAK` also pauses. Adds the `floor_*` fields to the probe reply. See
+[api-stack.md](../api-stack.md#stack-floor).
+
+### `RESET_INFO`
+
+Why the CPU last started at its reset vector (`cause`: `power_on`,
+`watchdog` or `jump_to_reset_vector`), the word PC before it
+(`previous_word_pc`), the cycle, the current `reset_vector`, and `counts` per
+cause. Jumps are seen only while `DIAGNOSTICS` or `STACK_PROBE` is on
+(`jump_detection`). See [hardware-diagnostics.md](../hardware-diagnostics.md#stricter-than-emulator-hardware).
+
+### `SPI_TIMING [STATUS]|MARGIN <N> [JITTER <J>] [SEED <S>]|OFF`
+
+Every SPI transfer completes `N` cycles late (0–1024) plus 0–`J`
+pseudo-random cycles (0–255) from seed `S`, like a marginal board. Replies
+hold `enabled`, `margin`, `jitter`, `seed` and `delayed_transfers`. Changes
+emulation: off by default, not saved, refused during netplay and turned off
+when a session starts.
+
+### `RAM_INIT [STATUS]|KEEP|ZERO|RANDOM [SEED <S>]`
+
+SRAM contents at each reset: `keep` (the default, contents survive),
+`zero`, or `random` from seed `S` (or a fresh seed per reset, reported as
+`last_seed`). Changes emulation: not saved; `ZERO` and `RANDOM` are refused
+during netplay and turned off when a session starts.
+
 ### `CALLSTACK [COUNT]`
 
 Returns a best-effort call chain by scanning stack byte pairs and validating

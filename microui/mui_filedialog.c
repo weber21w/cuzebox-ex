@@ -207,6 +207,48 @@ static int mui_filedialog_entrycmp(void const* a, void const* b)
 	return mui_filedialog_casecmp(ea->name, eb->name);
 }
 
+/* Resolve the relative working directory to the absolute path the user can
+** find in a file manager, so a portable or per-user data folder is visible. */
+static void mui_filedialog_resolve_display(mui_filedialog_t* dlg)
+{
+	char const* cwd = (dlg->cwd[0] != 0) ? dlg->cwd : ".";
+#ifdef _WIN32
+	if (_fullpath(dlg->display_path, cwd, sizeof(dlg->display_path)) == NULL){
+		mui_filedialog_copy(dlg->display_path, sizeof(dlg->display_path), cwd);
+	}
+#else
+	char* real = realpath(cwd, NULL);
+	mui_filedialog_copy(dlg->display_path, sizeof(dlg->display_path), (real != NULL) ? real : cwd);
+	free(real);
+#endif
+}
+
+/* Fit a path into width pixels by dropping leading characters, keeping the
+** deepest folders, which are the ones that tell directories apart. */
+static void mui_filedialog_fit_path(mu_Context* ctx, char const* path, int width, char* out, auint cap)
+{
+	char const* tail = path;
+	if ((out == NULL) || (cap == 0U)){ return; }
+	if (path == NULL){ path = ""; tail = path; }
+	if ((ctx == NULL) || (ctx->text_width == NULL) || (ctx->text_width(ctx->style->font, path, -1) <= width)){
+		mui_filedialog_copy(out, cap, path);
+		return;
+	}
+	for (;;){
+		snprintf(out, cap, "...%s", tail);
+		if ((*tail == 0) || (ctx->text_width(ctx->style->font, out, -1) <= width)){ return; }
+		tail++;
+		while ((((unsigned char)*tail) & 0xC0U) == 0x80U){ tail++; } /* stay on a UTF-8 boundary */
+	}
+}
+
+static int mui_filedialog_button_width(mu_Context* ctx, char const* label)
+{
+	int text_w = ((ctx != NULL) && (ctx->text_width != NULL)) ? ctx->text_width(ctx->style->font, label, -1) : (int)strlen(label) * 8;
+	int pad = (ctx != NULL) ? ctx->style->padding : 5;
+	return text_w + (pad * 2) + 6;
+}
+
 static void mui_filedialog_reload(mui_filedialog_t* dlg)
 {
 	DIR*        dir;
@@ -215,6 +257,7 @@ static void mui_filedialog_reload(mui_filedialog_t* dlg)
 	free(dlg->entries);
 	dlg->entries = NULL;
 	dlg->entry_count = 0;
+	mui_filedialog_resolve_display(dlg);
 	dir = opendir((dlg->cwd[0] != 0) ? dlg->cwd : ".");
 	if (dir == NULL){
 		dlg->dirty = FALSE;
@@ -337,6 +380,11 @@ char const* mui_filedialog_get_cwd(mui_filedialog_t const* dlg)
 	return (dlg != NULL) ? dlg->cwd : "";
 }
 
+char const* mui_filedialog_get_display_path(mui_filedialog_t const* dlg)
+{
+	return (dlg != NULL) ? dlg->display_path : "";
+}
+
 char const* mui_filedialog_get_selected_path(mui_filedialog_t const* dlg)
 {
 	return (dlg != NULL) ? dlg->selected_path : "";
@@ -384,7 +432,9 @@ int mui_filedialog_draw(mu_Context* ctx, mui_filedialog_t* dlg, mu_Rect rect)
 	                       MU_OPT_NORESIZE | MU_OPT_NOSCROLL)){
 		cnt = mui_filedialog_find_container(ctx, mui_filedialog_get_title(dlg));
 		if (cnt != NULL){ mu_bring_to_front(ctx, cnt); }
-		mu_layout_row(ctx, 4, (int[]){ 56, 64, 72, -1 }, 20);
+		/* Size each button from its label so none is clipped ("Refresh" used to
+		** show as "efree"), and give the absolute path its own full-width row. */
+		mu_layout_row(ctx, 4, (int[]){ mui_filedialog_button_width(ctx, "Up"), mui_filedialog_button_width(ctx, "Home"), mui_filedialog_button_width(ctx, "Refresh"), -1 }, 20);
 		if (mu_button(ctx, "Up")){
 			mui_filedialog_get_parent(dlg->cwd, parent, sizeof(parent));
 			mui_filedialog_set_dir(dlg, parent);
@@ -395,8 +445,16 @@ int mui_filedialog_draw(mu_Context* ctx, mui_filedialog_t* dlg, mu_Rect rect)
 		if (mu_button(ctx, "Refresh")){
 			dlg->dirty = TRUE;
 		}
-		mu_label(ctx, dlg->cwd);
+		mu_label(ctx, "");
 		if (dlg->dirty){ mui_filedialog_reload(dlg); }
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
+		{
+			mu_Rect path_rect = mu_layout_next(ctx);
+			mu_layout_set_next(ctx, path_rect, 0);
+			mui_filedialog_fit_path(ctx, (dlg->display_path[0] != 0) ? dlg->display_path : dlg->cwd,
+			                        path_rect.w - (ctx->style->padding * 2), pathbuf, sizeof(pathbuf));
+			mu_label(ctx, pathbuf);
+		}
 		{
 			/* The file list is one scrolling panel holding every entry. It is
 			** sized from the real row pitch (row + style spacing) plus padding,
@@ -405,7 +463,7 @@ int mui_filedialog_draw(mu_Context* ctx, mui_filedialog_t* dlg, mu_Rect rect)
 			** UP / DOWN page buttons for gamepad and keyboard users. */
 			int row_h = 20;
 			int row_pitch = row_h + ctx->style->spacing;
-			int visible_rows = ((rect.h - 182 - (ctx->style->padding * 2)) / row_pitch);
+			int visible_rows = ((rect.h - 182 - (20 + ctx->style->spacing) - (ctx->style->padding * 2)) / row_pitch); /* less the path row */
 			int panel_h;
 			int page_px;
 			int first_row;

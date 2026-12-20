@@ -37,7 +37,8 @@ typedef struct { unsigned port,slot,cycle,bits; uint64_t packet; } input_record;
 static char const *names[DIAG_KIND_COUNT]={
  "spi_write_collision","spi_unread_receive","uart_overrun",
  "stack_high_write_with_interrupts","unusual_sync_interval","watchdog_reset",
- "guarded_memory_access","replay_failure","assertion_failure"
+ "guarded_memory_access","replay_failure","assertion_failure",
+ "spi_interrupt_mid_transfer","stack_below_floor"
 };
 boole diagnostics_gate,diagnostics_recording;
 static boole enabled,pending,spi_unread,sync_valid;
@@ -58,10 +59,25 @@ static char last_warning[160]="No warnings recorded.";
 static boole probe_on,probe_pair,probe_prev_valid;
 static unsigned probe_prev_pc,probe_min=0x10FFU,probe_min_pc,probe_min_cycle,probe_raw_min=0x10FFU,probe_pairs;
 static uint64_t probe_samples;
+/* Stack floor, part of the probe */
+static unsigned floor_addr,floor_first_sp,floor_first_pc,floor_first_cycle,floor_low_sp;
+static boole floor_break,floor_below;
+static uint64_t floor_hits;
+/* Interrupt/SPI clash tracking: depth counts nested interrupt entries. */
+static unsigned irq_depth,irq_interrupted_pc;
+static boole irq_mid_transfer,irq_clash_reported;
+/* Reset-vector jumps: the first instruction after a real reset is expected. */
+static boole after_reset=TRUE;
 
 /* The stack probe rides on the same gate as the warnings, so with all three
 ** off the CPU loop pays nothing beyond the existing DIAG_CALL test. */
-static void update_gate(void) { diagnostics_gate=enabled||diagnostics_recording||probe_on; }
+static void update_gate(void)
+{
+ boole was=diagnostics_gate;
+ diagnostics_gate=enabled||diagnostics_recording||probe_on;
+ /* Hooks were not called while the gate was off: forget the stale state. */
+ if(diagnostics_gate && !was) { irq_depth=0; irq_mid_transfer=irq_clash_reported=FALSE; after_reset=TRUE; }
+}
 boole diagnostics_enabled(void) { return enabled; }
 boole diagnostics_pending(void) { return pending; }
 char const *diagnostics_status(void) { return status; }
@@ -88,9 +104,14 @@ void diagnostics_machine_changed(void)
  memset(totals,0,sizeof(totals)); spi_unread=FALSE; sync_valid=FALSE;
  instruction_valid=FALSE;
  pending=FALSE;
+ irq_depth=0; irq_mid_transfer=irq_clash_reported=FALSE; after_reset=TRUE;
  snprintf(last_warning,sizeof(last_warning),"No warnings recorded.");
 }
-void diagnostics_peripheral_reset(void) { spi_unread=FALSE; sync_valid=FALSE; }
+void diagnostics_peripheral_reset(void)
+{
+ spi_unread=FALSE; sync_valid=FALSE;
+ irq_depth=0; irq_mid_transfer=irq_clash_reported=FALSE; after_reset=TRUE;
+}
 void diagnostics_event(unsigned kind,unsigned detail)
 {
  cu_state_cpu_t *cpu;
@@ -135,6 +156,19 @@ static void probe_sample(cu_state_cpu_t const *cpu,unsigned pc)
  if(!probe_pair && sp>=0x100U && sp<probe_min) {
   probe_min=sp; probe_min_pc=probe_prev_valid?probe_prev_pc:pc; probe_min_cycle=cpu->cycle;
  }
+ if(floor_addr && !probe_pair) {
+  if(sp<floor_addr) {
+   if(sp<floor_low_sp) floor_low_sp=sp;
+   if(!floor_below) {
+    /* One hit per crossing: re-armed once SP is back at or above the floor. */
+    unsigned at=probe_prev_valid?probe_prev_pc:pc;
+    floor_below=TRUE; floor_hits++;
+    if(floor_hits==1U) { floor_first_sp=sp; floor_first_pc=at; floor_first_cycle=cpu->cycle; }
+    diagnostics_event(DIAG_STACK_FLOOR,sp);
+    if(floor_break) cu_avr_debug_request_break();
+   }
+  } else floor_below=FALSE;
+ }
  probe_prev_pc=pc; probe_prev_valid=TRUE; probe_samples++;
 }
 void diagnostics_stack_probe(boole reset,boole enable)
@@ -146,14 +180,40 @@ void diagnostics_stack_probe(boole reset,boole enable)
  if(enable!=probe_on) probe_prev_valid=FALSE;
  probe_on=enable; update_gate();
 }
+void diagnostics_stack_floor(unsigned floor,boole brk)
+{
+ floor_addr=floor&0xFFFFU; floor_break=floor_addr?brk:FALSE; floor_below=FALSE;
+ floor_hits=0U; floor_first_sp=floor_first_pc=floor_first_cycle=0U; floor_low_sp=0x10FFU;
+}
 void diagnostics_stack_probe_json(char *reply,unsigned capacity)
 {
- snprintf(reply,capacity,"{\"ok\":1,\"enabled\":%u,\"minimum_sp\":%u,\"word_pc\":%u,\"cycle\":%u,\"instructions\":%llu,\"sph_pairs\":%u,\"raw_minimum_sp\":%u}",
-  probe_on?1U:0U,probe_min,probe_min_pc,probe_min_cycle,(unsigned long long)probe_samples,probe_pairs,probe_raw_min);
+ snprintf(reply,capacity,"{\"ok\":1,\"enabled\":%u,\"minimum_sp\":%u,\"word_pc\":%u,\"cycle\":%u,\"instructions\":%llu,\"sph_pairs\":%u,\"raw_minimum_sp\":%u,"
+  "\"floor\":%u,\"floor_break\":%u,\"floor_hits\":%llu,\"floor_first_sp\":%u,\"floor_first_word_pc\":%u,\"floor_first_cycle\":%u,\"floor_lowest_sp\":%u}",
+  probe_on?1U:0U,probe_min,probe_min_pc,probe_min_cycle,(unsigned long long)probe_samples,probe_pairs,probe_raw_min,
+  floor_addr,floor_break?1U:0U,(unsigned long long)floor_hits,floor_first_sp,floor_first_pc,floor_first_cycle,floor_hits?floor_low_sp:0U);
+}
+void diagnostics_irq_enter(unsigned interrupted_pc,boole spi_in_flight)
+{
+ if(irq_depth==0U) {
+  irq_interrupted_pc=interrupted_pc&0x7FFFU;
+  irq_mid_transfer=spi_in_flight || cu_spir_get_state()->ena;
+  irq_clash_reported=FALSE;
+ }
+ if(irq_depth<255U) irq_depth++;
+}
+void diagnostics_irq_exit(void) { if(irq_depth) irq_depth--; }
+void diagnostics_spi_write(void)
+{
+ if(irq_depth && irq_mid_transfer && !irq_clash_reported) {
+  irq_clash_reported=TRUE; /* once per interrupt */
+  diagnostics_event(DIAG_SPI_IRQ,irq_interrupted_pc);
+ }
 }
 void diagnostics_instruction(unsigned pc)
 {
  cu_state_cpu_t *cpu=cu_avr_get_state();
+ if(after_reset) after_reset=FALSE;
+ else if(instruction_valid && pc==cu_avr_reset_vector() && instruction_pc!=pc) cu_avr_note_reset_jump(instruction_pc);
  instruction_pc=pc; instruction_valid=TRUE;
  if(probe_on) probe_sample(cpu,pc);
  if(!diagnostics_recording || pending) return;
