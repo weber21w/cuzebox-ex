@@ -141,6 +141,67 @@ static int exercise_dialog(mui_filedialog_t* dlg, char const* title)
  return 0;
 }
 
+
+/* After a frame, find a text command and the clip rectangle it was drawn under. */
+static int find_text(char const* prefix, mu_Vec2* pos, mu_Rect* clip, char* out, size_t cap)
+{
+ mu_Command* cmd = NULL;
+ mu_Rect cur = mu_rect(0, 0, 0x1000000, 0x1000000);
+ while (mu_next_command(mui_state.ctx, &cmd)){
+  if (cmd->type == MU_COMMAND_CLIP){ cur = cmd->clip.rect; }
+  else if ((cmd->type == MU_COMMAND_TEXT) && (strncmp(cmd->text.str, prefix, strlen(prefix)) == 0)){
+   if (pos != NULL){ *pos = cmd->text.pos; }
+   if (clip != NULL){ *clip = cur; }
+   if (out != NULL){ snprintf(out, cap, "%s", cmd->text.str); }
+   return 1;
+  }
+ }
+ return 0;
+}
+
+static int exercise_path_row(void)
+{
+ static char const* labels[] = { "Up", "Home", "Refresh" };
+ char expect[1024];
+ char shown[1024];
+ char deep[512];
+ mu_Vec2 pos;
+ mu_Rect clip;
+ size_t i;
+ int width;
+ mui_filedialog_t* dlg = &mui_rom_dialog;
+ int (*saved_width)(mu_Font, char const*, int) = mui_state.ctx->text_width;
+ mui_state.ctx->text_width = mui_text_width; /* the real 14 px glyphs, which clipped "Refresh" */
+ mui_filedialog_open(dlg, "ROM LOAD", "fixture/child", ".uze;.hex");
+ draw_dialog(dlg);
+ draw_dialog(dlg);
+ CHECK(getcwd(expect, sizeof(expect)) != NULL, "read the test directory");
+ strncat(expect, "/fixture/child", sizeof(expect) - strlen(expect) - 1U);
+ CHECK(strcmp(mui_filedialog_get_display_path(dlg), expect) == 0, "display path is the absolute directory");
+ for (i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i){
+  CHECK(find_text(labels[i], &pos, &clip, shown, sizeof(shown)) && strcmp(shown, labels[i]) == 0, "top-row button label is drawn");
+  width = mui_text_width(NULL, labels[i], -1);
+  CHECK(pos.x >= clip.x && pos.x + width <= clip.x + clip.w, "top-row button label is not clipped");
+ }
+ if (mui_text_width(NULL, expect, -1) <= 540 - 2 * mui_state.ctx->style->padding){
+  CHECK(find_text("/", &pos, &clip, shown, sizeof(shown)) && strcmp(shown, expect) == 0, "short absolute path is shown whole");
+ }
+ /* A path wider than the window keeps its deepest folders behind "...". */
+ snprintf(deep, sizeof(deep), "fixture/child/%s", "a_very_long_folder_name_that_does_not_fit_in_the_dialog_row_at_all_0123456789");
+ make_dir(deep);
+ mui_filedialog_open(dlg, "ROM LOAD", deep, ".uze;.hex");
+ draw_dialog(dlg);
+ draw_dialog(dlg);
+ CHECK(find_text("...", &pos, &clip, shown, sizeof(shown)), "long path is shortened from the left");
+ CHECK(strstr(shown, "dialog_row_at_all_0123456789") != NULL, "shortened path keeps the deepest folder");
+ width = mui_text_width(NULL, shown, -1);
+ CHECK(width <= 540 - 2 * mui_state.ctx->style->padding, "shortened path fits the row");
+ mui_filedialog_close(dlg);
+ draw_dialog(dlg);
+ mui_state.ctx->text_width = saved_width;
+ return 0;
+}
+
 int main(void)
 {
  int i;
@@ -162,6 +223,7 @@ int main(void)
  mui_filedialog_init(&mui_rom_dialog);
  mui_filedialog_init(&mui_dir_dialog);
  mui_filedialog_init(&mui_cfg_file_dialog);
+ CHECK(exercise_path_row() == 0, "path row and button widths");
  CHECK(exercise_dialog(&mui_rom_dialog, "ROM LOAD") == 0, "ROM picker");
  CHECK(exercise_dialog(&mui_dir_dialog, "CHOOSE SD DIRECTORY") == 0, "directory picker hit testing");
  CHECK(exercise_dialog(&mui_cfg_file_dialog, "SELECT BOOTLOADER OVERRIDE") == 0, "config picker hit testing");
@@ -170,6 +232,6 @@ int main(void)
  mui_filedialog_destroy(&mui_cfg_file_dialog);
  free(mui_state.ctx);
  mui_state.ctx = NULL;
- puts("PASS: directory transitions, named dialog hit testing, arrows, track, multi-frame thumb dragging, wheel, last-file selection");
+ puts("PASS: absolute path row, unclipped top-row buttons, directory transitions, named dialog hit testing, arrows, track, multi-frame thumb dragging, wheel, last-file selection");
  return 0;
 }

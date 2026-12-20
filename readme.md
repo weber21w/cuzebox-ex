@@ -370,7 +370,24 @@ Disable **BYPASS FILTERS** to capture the filtered game image instead.
 **INCLUDE GUI** is off by default; enabling it captures the tool's complete
 rendered GUI using display settings instead of cycle capture. The screenshot
 shortcut and default API capture use the same game-only PNG path.
-Files are named `screenshots/Game_shot_0000.png`. Explicit `.bmp` paths and
+Files are named `Game_shot_0000.png`, `Game_shot_0001.png` and so on, after the
+loaded game, in the `screenshots` folder inside the
+[data folder](documentation/releases.md#storage-modes):
+
+- Linux packages and plain builds: `~/.local/share/cuzebox-ex/screenshots/`
+- macOS: `~/Library/Application Support/cuzebox-ex/screenshots/`
+- Windows per-user mode: `%APPDATA%\cuzebox-ex\screenshots\`
+- Portable mode (the Windows ZIP default) and handhelds: `screenshots` beside
+  the executable or in the working directory
+
+Packages from before 2026-12-08 used `uzenet/CUEX` in place of `cuzebox-ex`, and
+that folder stays in use if it already exists. `ScreenshotPath` in `config.cfg`
+chooses another folder; a relative path is inside the data folder.
+`--print-paths` prints the folders in use. File windows such as **ROM LOAD** show
+the absolute path of the folder they are in, and their **Home** button opens the
+data folder, so its `screenshots` folder is one click away.
+
+Explicit `.bmp` paths and
 `SCREENSHOT_CAPTURE BMP` retain the old rendered-layout BMP export for tools
 that require it. File-writing screenshots remain disabled in the gameplay-only
 Emscripten build. The tool shows the last saved filename. GUI-time notices do not queue an OSD
