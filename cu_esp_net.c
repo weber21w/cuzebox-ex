@@ -2309,17 +2309,24 @@ static sint32 cu_tls_step(uint32 sock)
 		}
 		SSL_set_app_data(esp_state.tls_ssl[sock], (void *)(size_t)(sock + 1u));
 
-		if(esp_state.ssl_sni[sock][0])
-			sni = (const char *)esp_state.ssl_sni[sock];
-		else if(esp_state.link_host[sock][0])
-			sni = (const char *)esp_state.link_host[sock];
+		if(esp_state.uzenet_link_active && sock == 0u){
+			if(esp_state.uzenet_link_host[0]){
+				sni = (const char *)esp_state.uzenet_link_host;
+				host_name = (const char *)esp_state.uzenet_link_host;
+			}
+		}else{
+			if(esp_state.ssl_sni[sock][0])
+				sni = (const char *)esp_state.ssl_sni[sock];
+			else if(esp_state.link_host[sock][0])
+				sni = (const char *)esp_state.link_host[sock];
 
-		if(esp_state.ssl_common_name[sock][0])
-			host_name = (const char *)esp_state.ssl_common_name[sock];
-		else if(sni)
-			host_name = sni;
-		else if(esp_state.link_host[sock][0])
-			host_name = (const char *)esp_state.link_host[sock];
+			if(esp_state.ssl_common_name[sock][0])
+				host_name = (const char *)esp_state.ssl_common_name[sock];
+			else if(sni)
+				host_name = sni;
+			else if(esp_state.link_host[sock][0])
+				host_name = (const char *)esp_state.link_host[sock];
+		}
 
 		if(sni)
 			SSL_set_tlsext_host_name(esp_state.tls_ssl[sock], sni);
@@ -2333,7 +2340,7 @@ static sint32 cu_tls_step(uint32 sock)
 			char list[512];size_t pos=0;list[0]=0;for(uint8 ci=0;ci<esp_state.ssl_cipher_count[sock]&&ci<12u;ci++){const char*n=cu_tls_cipher_name(esp_state.ssl_cipher[sock][ci]);if(!n)continue;size_t l=strlen(n);if(pos&&pos+1<sizeof(list))list[pos++]=':';if(pos+l>=sizeof(list))break;memcpy(list+pos,n,l);pos+=l;list[pos]=0;}if(pos&&SSL_set_cipher_list(esp_state.tls_ssl[sock],list)!=1)return -18;
 		}
 
-		if(esp_state.ssl_auth_mode[sock] != 0u){
+		if(((esp_state.uzenet_link_active && sock == 0u) ? esp_state.uzenet_link_auth : esp_state.ssl_auth_mode[sock]) != 0u){
 			SSL_set_verify(esp_state.tls_ssl[sock], SSL_VERIFY_PEER, NULL);
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
 			if(host_name)
@@ -2674,11 +2681,11 @@ void cu_esp_reset_network(void)
 	esp_state.ip_delay_timer = ESP_AT_IP_DELAY + ((rand() % 500) * ESP_AT_MS_DELAY);
 
 	cu_esp_lan_init(&esp_state);
-	/* Deferred-link UzeNet firmware holds an enabled saved link at boot
-	 * (un_saved_link.h: 0 none, 1 held, 4 started at boot). */
-	esp_state.translink_state=!esp_state.translink_enabled?0u:
-		(esp_state.translink_defer && esp_state.at_firmware_profile==CU_ESP_AT_FW_UZENET)?1u:4u;
-	esp_state.translink_boot_pending=esp_state.translink_state==4u?1u:0u;esp_state.translink_retry_ms=0u;
+	/* Stock AT+SAVETRANSLINK always starts at boot. Separate UzeNet saved link
+	 * (un_saved_link.h: 0 none, 1 held, 2 started) is always held at boot. */
+	esp_state.uzenet_link_active=0u;
+	esp_state.translink_state=(esp_state.at_firmware_profile==CU_ESP_AT_FW_UZENET && esp_state.uzenet_link_enabled)?1u:0u;
+	esp_state.translink_boot_pending=esp_state.translink_enabled?1u:0u;esp_state.translink_retry_ms=0u;
 }
 
 auint cu_esp_net_last_error(void)
@@ -2726,12 +2733,21 @@ void cu_esp_net_tick(void)
 	{
 		uint32 now = cu_esp_now_ms();
 
-		/* SAVETRANSLINK: after station association, reopen link 0 and enter
-		 * transparent mode.  USB/host scheduling never participates in socket timing. */
-		if(esp_state.translink_enabled && esp_state.translink_boot_pending){
+		/* SAVETRANSLINK / UzeNet saved link: after station association, open link 0
+		 * and enter transparent mode.  USB/host scheduling never participates in socket timing. */
+		if((esp_state.uzenet_link_active ? esp_state.uzenet_link_enabled : esp_state.translink_enabled) && esp_state.translink_boot_pending){
+			uint32 retry = esp_state.uzenet_link_active ? ((uint32)(esp_state.uzenet_link_reconnect ? esp_state.uzenet_link_reconnect : 10u) * 100u) : 1000u;
 			if(esp_state.translink_boot_pending==2u && esp_state.link_state[0]==CU_ESP_LS_OPEN){esp_state.cip_mode=1u;esp_state.user_input_mode=ESP_USER_MODE_UNVARNISHED;esp_state.unvarnished_bytes=0u;esp_state.unvarnished_end_cycle=0u;esp_state.translink_boot_pending=0u;}
-			else if(esp_state.translink_boot_pending==2u && esp_state.link_state[0]==CU_ESP_LS_ERROR){cu_esp_close_socket(0);esp_state.translink_boot_pending=1u;esp_state.translink_retry_ms=now+1000u;}
-			else if(esp_state.translink_boot_pending==1u && (esp_state.state&ESP_AP_CONNECTED) && now>=esp_state.translink_retry_ms && esp_state.link_state[0]==CU_ESP_LS_IDLE){uint32 t=ESP_PROTO_TCP;if(esp_state.translink_kind==CU_ESP_TRANSLINK_UDP)t=ESP_PROTO_UDP;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_SSL)t=ESP_PROTO_SSL|ESP_PROTO_TCP;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_TCP6)t=ESP_PROTO_TCP|ESP_PROTO_IPV6;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_UDP6)t=ESP_PROTO_UDP|ESP_PROTO_IPV6;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_SSL6)t=ESP_PROTO_SSL|ESP_PROTO_TCP|ESP_PROTO_IPV6;esp_state.tcp_keepalive[0]=esp_state.translink_keepalive;if(cu_esp_net_connect_ex((sint8*)esp_state.translink_host,0,esp_state.translink_port,t,esp_state.translink_local_port,esp_state.translink_udp_mode)==0)esp_state.translink_boot_pending=2u;else esp_state.translink_retry_ms=now+1000u;}
+			else if(esp_state.translink_boot_pending==2u && esp_state.link_state[0]==CU_ESP_LS_ERROR){cu_esp_close_socket(0);esp_state.translink_boot_pending=1u;esp_state.translink_retry_ms=now+retry;}
+			else if(esp_state.translink_boot_pending==1u && (esp_state.state&ESP_AP_CONNECTED) && now>=esp_state.translink_retry_ms && esp_state.link_state[0]==CU_ESP_LS_IDLE){
+				if(esp_state.uzenet_link_active){
+					uint32 t = (esp_state.uzenet_link_kind == 2u) ? (ESP_PROTO_SSL|ESP_PROTO_TCP|ESP_PROTO_IPV6) : (ESP_PROTO_SSL|ESP_PROTO_TCP);
+					esp_state.tcp_keepalive[0] = esp_state.uzenet_link_keepalive;
+					if(cu_esp_net_connect_ex((sint8*)esp_state.uzenet_link_host,0,esp_state.uzenet_link_port,t,0u,0u)==0)esp_state.translink_boot_pending=2u;else esp_state.translink_retry_ms=now+retry;
+				}else{
+					uint32 t=ESP_PROTO_TCP;if(esp_state.translink_kind==CU_ESP_TRANSLINK_UDP)t=ESP_PROTO_UDP;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_SSL)t=ESP_PROTO_SSL|ESP_PROTO_TCP;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_TCP6)t=ESP_PROTO_TCP|ESP_PROTO_IPV6;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_UDP6)t=ESP_PROTO_UDP|ESP_PROTO_IPV6;else if(esp_state.translink_kind==CU_ESP_TRANSLINK_SSL6)t=ESP_PROTO_SSL|ESP_PROTO_TCP|ESP_PROTO_IPV6;esp_state.tcp_keepalive[0]=esp_state.translink_keepalive;if(cu_esp_net_connect_ex((sint8*)esp_state.translink_host,0,esp_state.translink_port,t,esp_state.translink_local_port,esp_state.translink_udp_mode)==0)esp_state.translink_boot_pending=2u;else esp_state.translink_retry_ms=now+1000u;
+				}
+			}
 		}
 
 		/* virtual LAN overlay service */
@@ -4897,6 +4913,16 @@ void cu_esp_restore_flash(void)
 	KEEP_DEFAULT(translink_enabled);
 	KEEP_DEFAULT(translink_host);
 	KEEP_DEFAULT(translink_port);
+	KEEP_DEFAULT(uzenet_link_enabled);
+	KEEP_DEFAULT(uzenet_link_kind);
+	KEEP_DEFAULT(uzenet_link_host);
+	KEEP_DEFAULT(uzenet_link_port);
+	KEEP_DEFAULT(uzenet_link_keepalive);
+	KEEP_DEFAULT(uzenet_link_reconnect);
+	KEEP_DEFAULT(uzenet_link_auth);
+	KEEP_DEFAULT(uzenet_link_pki);
+	KEEP_DEFAULT(uzenet_link_ca);
+	KEEP_DEFAULT(uzenet_link_active);
 	KEEP_DEFAULT(station_hostname);
 	KEEP_DEFAULT(station_ip);
 	KEEP_DEFAULT(station_gateway);
@@ -4963,8 +4989,24 @@ static boole cu_esp_apply_cfg_kv(cu_state_esp_t *st, const char *key, const char
 			st->translink_keepalive = (uint16)strtoul(val, NULL, 10);
 		}else if(strcmp(key, "EspAtTranslinkUdpMode") == 0){
 			st->translink_udp_mode = (uint8)strtoul(val, NULL, 10);
-		}else if(strcmp(key, "EspAtTranslinkDefer") == 0){
-			st->translink_defer = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkEnabled") == 0){
+			st->uzenet_link_enabled = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkKind") == 0){
+			st->uzenet_link_kind = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkHost") == 0){
+			cu_esp_s8cpy(st->uzenet_link_host, sizeof(st->uzenet_link_host), val);
+		}else if(strcmp(key, "EspAtUzenetLinkPort") == 0){
+			st->uzenet_link_port = (uint16)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkKeepAlive") == 0){
+			st->uzenet_link_keepalive = (uint16)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkReconnect") == 0){
+			st->uzenet_link_reconnect = (uint16)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkAuth") == 0){
+			st->uzenet_link_auth = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkPki") == 0){
+			st->uzenet_link_pki = (uint8)strtoul(val, NULL, 10);
+		}else if(strcmp(key, "EspAtUzenetLinkCa") == 0){
+			st->uzenet_link_ca = (uint8)strtoul(val, NULL, 10);
 
 		}else if(strcmp(key, "SoftApName") == 0){
 			cu_esp_s8cpy(st->soft_ap_name, sizeof(st->soft_ap_name), val);
@@ -5513,7 +5555,15 @@ static boole cu_esp_write_config_stream(FILE *f, cu_state_esp_t const *st, boole
 	fprintf(f, "EspAtTranslinkLocalPort=\"%u\"\n", (unsigned int)st->translink_local_port);
 	fprintf(f, "EspAtTranslinkKeepAlive=\"%u\"\n", (unsigned int)st->translink_keepalive);
 	fprintf(f, "EspAtTranslinkUdpMode=\"%u\"\n", (unsigned int)st->translink_udp_mode);
-	fprintf(f, "EspAtTranslinkDefer=\"%u\"\n", (unsigned int)st->translink_defer);
+	fprintf(f, "EspAtUzenetLinkEnabled=\"%u\"\n", (unsigned int)st->uzenet_link_enabled);
+	fprintf(f, "EspAtUzenetLinkKind=\"%u\"\n", (unsigned int)st->uzenet_link_kind);
+	fprintf(f, "EspAtUzenetLinkHost=\"%s\"\n", st->uzenet_link_host);
+	fprintf(f, "EspAtUzenetLinkPort=\"%u\"\n", (unsigned int)st->uzenet_link_port);
+	fprintf(f, "EspAtUzenetLinkKeepAlive=\"%u\"\n", (unsigned int)st->uzenet_link_keepalive);
+	fprintf(f, "EspAtUzenetLinkReconnect=\"%u\"\n", (unsigned int)st->uzenet_link_reconnect);
+	fprintf(f, "EspAtUzenetLinkAuth=\"%u\"\n", (unsigned int)st->uzenet_link_auth);
+	fprintf(f, "EspAtUzenetLinkPki=\"%u\"\n", (unsigned int)st->uzenet_link_pki);
+	fprintf(f, "EspAtUzenetLinkCa=\"%u\"\n", (unsigned int)st->uzenet_link_ca);
 
 	fprintf(f, "\n# SNTP\n");
 	fprintf(f, "SntpEnabled=\"%u\"\n", (unsigned int)st->sntp_enabled);

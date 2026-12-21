@@ -43,7 +43,8 @@ void cu_esp_mqtt_tick(void){}
 const uint8 *cu_esp_rom_read(uint32 offset,uint32 size){(void)offset;(void)size;return NULL;}
 /* AT+F checks reach CWLAP and RST; neither scans nor reboots here. */
 void cu_esp_ap_scan_emit(cu_state_esp_t *s, const cu_esp_cwlap_query_t *q){(void)s;(void)q;}
-void cu_esp_close_socket(uint32 sock){(void)sock;}
+static unsigned close_socket_calls;
+void cu_esp_close_socket(uint32 sock){(void)sock;close_socket_calls++;}
 const char start_up_string[]="ready\r\n";
 
 static void out_clear(void){ esp_state.read_buf_pos_in=0; esp_state.read_buf_pos_out=0; memset(esp_state.read_buf,0,sizeof(esp_state.read_buf)); }
@@ -196,25 +197,74 @@ int main(void){
     out_clear(); { sint8 c[]="AT+MQTTUNSUB=0,\"missing/topic\"\r\n"; cu_esp_at_mqttunsub(c); }
     CHECK(has("NO UNSUBSCRIBE\r\n") && has("OK\r\n"),"missing MQTT unsubscribe wire response");
 
-    /* Deferred saved link (UzeNet firmware): query, persistent setting,
-     * start of a held link; stock firmware answers ERROR. */
+    /* Separate UzeNet-only saved link (UZENET_LINK.md): stock translink_*
+     * belongs to user programs; UzeNet link is saved separately, held at boot,
+     * and started only by AT+UNLINK or PA7 trigger. Stock firmware answers ERROR. */
     esp_state.at_firmware_profile=CU_ESP_AT_FW_UZENET;
-    esp_state.translink_defer=0;esp_state.translink_state=4;esp_state.translink_boot_pending=0;
+    esp_state.translink_enabled=1;esp_state.translink_kind=CU_ESP_TRANSLINK_TCP;
+    esp_state.translink_port=1234;snprintf((char*)esp_state.translink_host,sizeof(esp_state.translink_host),"stock.example");
+    esp_state.uzenet_link_enabled=0;esp_state.uzenet_link_active=0;
+    esp_state.translink_state=0;esp_state.translink_boot_pending=0;
     out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
-    CHECK(has("+UNLINK:0,4\r\n\r\nOK\r\n"),"UNLINK query reports deferral and state");
-    save_count=0;
+    CHECK(has("+UNLINK:0,0\r\n\r\nOK\r\n"),"UNLINK query reports no saved UzeNet link");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE?\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR"),"UNLINKSAVE? fails when no UzeNet link is saved");
     out_clear(); { sint8 c[]="AT+UNLINK=1\r\n"; cu_esp_at_unlink(c); }
-    CHECK(has("OK") && esp_state.translink_defer==1 && save_count==1,"UNLINK=1 saves the deferral");
-    out_clear(); { sint8 c[]="AT+UNLINK=2\r\n"; cu_esp_at_unlink(c); }
-    CHECK(has("ERROR") && esp_state.translink_defer==1,"UNLINK rejects other settings");
+    CHECK(has("ERROR"),"UNLINK=1 setup handler removed");
+    out_clear(); { sint8 c[]="AT+UNLINK=0\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("ERROR"),"UNLINK=0 setup handler removed");
     out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
     CHECK(has("ERROR") && !esp_state.translink_boot_pending,"UNLINK with nothing held is an error");
-    esp_state.translink_state=1;
+    /* Validation errors */
+    save_count=0;
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"uzenet.us\",34567,\"TCP\"\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR") && !esp_state.uzenet_link_enabled && save_count==0,"UNLINKSAVE rejects non-SSL kind");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"uzenet.us\",65536,\"SSL\"\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR") && !esp_state.uzenet_link_enabled,"UNLINKSAVE rejects out-of-range port");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"uzenet.us\",34567,\"SSL\",0,10,3,0\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR") && !esp_state.uzenet_link_enabled,"UNLINKSAVE rejects 7-arg partial TLS tuple");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"uzenet.us\",34567,\"SSL\",7201\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR") && !esp_state.uzenet_link_enabled,"UNLINKSAVE rejects keepalive > 7200");
+    /* Valid save (defaults + full 8-arg form) does not touch stock translink_* */
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"uzenet.us\",34567,\"SSL\",60\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("OK") && save_count==1 && esp_state.uzenet_link_enabled==1 && esp_state.uzenet_link_kind==1 &&
+          esp_state.uzenet_link_port==34567 && esp_state.uzenet_link_keepalive==60 && esp_state.uzenet_link_reconnect==10 &&
+          esp_state.uzenet_link_auth==3 && esp_state.uzenet_link_ca==1 && esp_state.translink_state==1 &&
+          esp_state.translink_enabled==1 && esp_state.translink_port==1234 && !strcmp((char*)esp_state.translink_host,"stock.example"),
+          "UNLINKSAVE saves separate link without touching stock translink");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE?\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("+UNLINKSAVE:\"uzenet.us\",34567,\"SSL\",60\r\n\r\nOK\r\n"),"UNLINKSAVE? reports saved link");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE=\"v6.uzenet.us\",34567,\"SSLv6\",30,25,2,1,2\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("OK") && esp_state.uzenet_link_kind==2 && esp_state.uzenet_link_reconnect==25 &&
+          esp_state.uzenet_link_auth==2 && esp_state.uzenet_link_pki==1 && esp_state.uzenet_link_ca==2,
+          "UNLINKSAVE accepts full 8-arg SSLv6 form");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE?\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("+UNLINKSAVE:\"v6.uzenet.us\",34567,\"SSLv6\",30\r\n\r\nOK\r\n"),"UNLINKSAVE? reports SSLv6 link");
+    out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
+    CHECK(has("+UNLINK:1,1\r\n\r\nOK\r\n"),"UNLINK? reports saved and held");
+    /* AT+UNLINK closes running stock link while keeping stock config intact */
+    esp_state.cip_mode=1;esp_state.user_input_mode=ESP_USER_MODE_UNVARNISHED;close_socket_calls=0;
     out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
-    CHECK(has("OK\r\n\r\n>") && esp_state.translink_state==2 && esp_state.translink_boot_pending==1,"UNLINK starts a held link");
+    CHECK(has("OK\r\n\r\n>") && esp_state.translink_state==2 && esp_state.translink_boot_pending==1 &&
+          esp_state.uzenet_link_active==1 && esp_state.cip_mode==0 && esp_state.user_input_mode==ESP_USER_MODE_AT &&
+          close_socket_calls==ESP_MAX_LINKS && esp_state.translink_enabled==1 && esp_state.translink_port==1234,
+          "UNLINK stops stock link and activates separate UzeNet link");
     out_clear(); { sint8 c[]="AT+UNLINK\r\n"; cu_esp_at_unlink(c); }
     CHECK(has("ERROR"),"a started link cannot start again");
-    CHECK(cu_esp_at_dispatch_find("UNLINK",6)->id==CU_AT_ID_UNLINK && cu_esp_at_dispatch_find("UNCRASH",7)->id==CU_AT_ID_UNCRASH,"UNLINK and UNCRASH dispatch");
+    /* RST clears RAM-only uzenet_link_active, holds UzeNet link, keeps stock boot_pending */
+    cu_esp_at_rst();
+    CHECK(esp_state.uzenet_link_active==0 && esp_state.translink_state==1 && esp_state.translink_boot_pending==1,
+          "RST returns UzeNet link to held and keeps stock boot link pending");
+    /* AT+UNLINKDEL clears saved UzeNet link without touching stock translink */
+    save_count=0;
+    out_clear(); { sint8 c[]="AT+UNLINKDEL\r\n"; cu_esp_at_unlinkdel(c); }
+    CHECK(has("OK") && save_count==1 && esp_state.uzenet_link_enabled==0 && esp_state.translink_state==0 &&
+          esp_state.translink_enabled==1 && esp_state.translink_port==1234,"UNLINKDEL clears only UzeNet link");
+    CHECK(cu_esp_at_dispatch_find("UNLINK",6)->id==CU_AT_ID_UNLINK &&
+          cu_esp_at_dispatch_find("UNLINKDEL",9)->id==CU_AT_ID_UNLINKDEL &&
+          cu_esp_at_dispatch_find("UNLINKSAVE",10)->id==CU_AT_ID_UNLINKSAVE &&
+          cu_esp_at_dispatch_find("UNCRASH",7)->id==CU_AT_ID_UNCRASH,
+          "UNLINK, UNLINKDEL, UNLINKSAVE, and UNCRASH dispatch");
     out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
     CHECK(has("+UNCRASH:1,0,0,0x00000000,0x00000000\r\n\r\nOK"),"UNCRASH reports power-on and no crash");
     out_clear(); { sint8 c[]="AT+UNCRASH\r\n"; cu_esp_at_uncrash(c); }
@@ -250,6 +300,10 @@ int main(void){
     esp_state.at_firmware_profile=CU_ESP_AT_FW_ESPAT_230;
     out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }
     CHECK(has("ERROR"),"stock firmware has no UNLINK");
+    out_clear(); { sint8 c[]="AT+UNLINKSAVE?\r\n"; cu_esp_at_unlinksave(c); }
+    CHECK(has("ERROR"),"stock firmware has no UNLINKSAVE");
+    out_clear(); { sint8 c[]="AT+UNLINKDEL\r\n"; cu_esp_at_unlinkdel(c); }
+    CHECK(has("ERROR"),"stock firmware has no UNLINKDEL");
     out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
     CHECK(has("ERROR"),"stock firmware has no UNCRASH");
     out_clear(); { sint8 c[]="AT+F=3ffe\r\n"; cu_esp_at_f(c); }

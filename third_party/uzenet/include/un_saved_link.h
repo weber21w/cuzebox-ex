@@ -48,9 +48,74 @@ enum{
     UNSL_STARTING=5  /* claimed by one start request */
 };
 
-/* Boot decision for at_trans_client_init(record): hold only an enabled link
- * (record[0]==1). Anything else goes to the real function, which sets the
- * transmission mode from it and opens nothing. */
+#define UN_LINK_VERSION 1u
+#define UN_LINK_KIND_SSL 1u
+#define UN_LINK_KIND_SSLV6 2u
+#define UN_LINK_MIGRATE_PORT 34567u
+#define UN_LINK_HOST_BYTES 64u
+#define UN_LINK_RECORD_BYTES 144u   /* at_nvm_init clears and reads 144 bytes */
+
+/* Separate UzeNet-only saved link (NVS namespace "uzenet", key "link").
+ * Never starts at power-on; stock AT+SAVETRANSLINK belongs to user programs. */
+typedef struct{
+    uint8_t version,kind;
+    uint16_t port,keepalive,reconnect;
+    uint8_t auth,pki,ca,pad;
+    char host[UN_LINK_HOST_BYTES];
+    char sni[UN_LINK_HOST_BYTES];
+    char cn[UN_LINK_HOST_BYTES];
+} UnLinkRecord;
+
+static inline int unsl_str_ok(const char *s,unsigned max){
+    for(unsigned i=0;i<max;i++)if(!s[i])return 1;
+    return 0;
+}
+static inline int unsl_valid(const UnLinkRecord *r){
+    return r && r->version==UN_LINK_VERSION &&
+           (r->kind==UN_LINK_KIND_SSL || r->kind==UN_LINK_KIND_SSLV6) &&
+           r->port && r->auth<=3u &&
+           r->host[0] && unsl_str_ok(r->host,sizeof r->host) &&
+           unsl_str_ok(r->sni,sizeof r->sni) &&
+           unsl_str_ok(r->cn,sizeof r->cn);
+}
+static inline void unsl_to_stock(const UnLinkRecord *r,uint8_t stock[UN_LINK_RECORD_BYTES]){
+    for(unsigned i=0;i<UN_LINK_RECORD_BYTES;i++)stock[i]=0;
+    stock[0]=1;                                /* enabled */
+    stock[1]=0;                                /* client */
+    stock[2]=(r->kind==UN_LINK_KIND_SSLV6)?5:2;/* SSLv6=5, SSL=2 */
+    for(unsigned i=0;i<UN_LINK_HOST_BYTES;i++){
+        stock[4+i]=(uint8_t)r->host[i];
+        if(!r->host[i])break;
+    }
+    stock[72]=(uint8_t)(r->port&0xffu);
+    stock[73]=(uint8_t)(r->port>>8);
+    stock[76]=(uint8_t)(r->keepalive&0xffu);
+    stock[77]=(uint8_t)(r->keepalive>>8);
+}
+/* Returns 1 iff stock holds an enabled UzeNet SSL/SSLv6 link on port 34567. */
+static inline int unsl_from_stock(const uint8_t stock[UN_LINK_RECORD_BYTES],UnLinkRecord *out){
+    uint16_t port;
+    if(!stock || !out || stock[0]!=1 || stock[1]!=0)return 0;
+    if(stock[2]!=2 && stock[2]!=5)return 0;
+    port=(uint16_t)stock[72]|((uint16_t)stock[73]<<8);
+    if(port!=UN_LINK_MIGRATE_PORT || !stock[4])return 0;
+    for(unsigned i=0;i<sizeof *out;i++)((uint8_t *)out)[i]=0;
+    out->version=UN_LINK_VERSION;
+    out->kind=(stock[2]==5)?UN_LINK_KIND_SSLV6:UN_LINK_KIND_SSL;
+    out->port=port;
+    out->keepalive=(uint16_t)stock[76]|((uint16_t)stock[77]<<8);
+    out->reconnect=10u;
+    out->auth=3u;out->pki=0u;out->ca=1u;
+    unsigned i;
+    for(i=0;i<UN_LINK_HOST_BYTES-1u && stock[4+i];i++){
+        out->host[i]=(char)stock[4+i];
+        out->sni[i]=(char)stock[4+i];
+        out->cn[i]=(char)stock[4+i];
+    }
+    return unsl_valid(out);
+}
+
+/* Boot decision for at_trans_client_init(record): kept for unit tests. */
 static inline int unsl_hold(int defer,const uint8_t *record){
     return defer && record && record[0]==1;
 }

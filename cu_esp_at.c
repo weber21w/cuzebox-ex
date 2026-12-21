@@ -3351,6 +3351,10 @@ void cu_esp_at_rst(void){
 		esp_state.link_is_ssl[i] = 0;
 	}
 
+	esp_state.uzenet_link_active = 0u;
+	esp_state.translink_state = (esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET && esp_state.uzenet_link_enabled) ? 1u : 0u;
+	esp_state.translink_boot_pending = esp_state.translink_enabled ? 1u : 0u;
+	esp_state.translink_retry_ms = 0u;
 	cu_esp_lan_on_cwmode_change(&esp_state);
 	cu_esp_txp_ok();
 	/* The module reboots: it prints its banner again, with echo back on. */
@@ -3411,15 +3415,31 @@ static void cu_esp_at_undiag(sint8 *cmd){
 	cu_esp_txp(line);
 }
 
-/* Deferred saved link (UzeNet firmware, DEFERRED_LINK.md):
- *   AT+UNLINK?    +UNLINK:<deferral 0|1>,<state>
- *   AT+UNLINK=0|1 start the saved link at boot / hold it from the next boot
- *   AT+UNLINK     start a held link: OK, then "\r\n>" and passthrough.
- * The held link starts as one saved at boot does (translink_boot_pending). */
+/* Separate UzeNet-only saved link (UzeNet firmware, UZENET_LINK.md):
+ *   AT+UNLINKSAVE="<host>",<port>,"SSL"|"SSLv6"[,<keepalive>[,<reconnect>[,<auth>,<pki>,<ca>]]]
+ *   AT+UNLINKSAVE?  +UNLINKSAVE:"<host>",<port>,"<SSL|SSLv6>",<keepalive>
+ *   AT+UNLINKDEL    delete the UzeNet saved link
+ *   AT+UNLINK?      +UNLINK:<saved 0|1>,<state>
+ *   AT+UNLINK       start the held UzeNet link: OK, then "\r\n>" and passthrough.
+ *   AT+UNLINK=<n>   ERROR (deferral toggle removed; UzeNet link always waits).
+ * Stock AT+SAVETRANSLINK belongs to user programs and always runs at boot. */
 int cu_esp_unlink_start(void){
-	if(esp_state.translink_state!=1u)return 0;
-	esp_state.translink_state=2u;
-	esp_state.translink_boot_pending=1u;esp_state.translink_retry_ms=0u;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET ||
+	   !esp_state.uzenet_link_enabled || esp_state.translink_state != 1u)
+		return 0;
+	if(esp_state.user_input_mode == ESP_USER_MODE_UNVARNISHED || esp_state.cip_mode){
+		esp_state.cip_mode = 0u;
+		esp_state.user_input_mode = ESP_USER_MODE_AT;
+		esp_state.unvarnished_bytes = 0u;
+		esp_state.unvarnished_end_cycle = 0u;
+	}
+	for(uint32 i = 0u; i < ESP_MAX_LINKS; i++)
+		cu_esp_close_socket(i);
+	esp_state.state &= ~ESP_MUX;
+	esp_state.uzenet_link_active = 1u;
+	esp_state.translink_state = 2u;
+	esp_state.translink_boot_pending = 1u;
+	esp_state.translink_retry_ms = 0u;
 	return 1;
 }
 static void cu_esp_at_unlink(sint8 *cmd){
@@ -3428,16 +3448,96 @@ static void cu_esp_at_unlink(sint8 *cmd){
 	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
 	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
 		snprintf(line,sizeof(line),"+UNLINK:%u,%u\r\n\r\nOK\r\n",
-			(unsigned)(esp_state.translink_defer!=0),(unsigned)esp_state.translink_state);
+			(unsigned)(esp_state.uzenet_link_enabled!=0u),(unsigned)esp_state.translink_state);
 		cu_esp_txp(line);return;
-	}
-	if(suffix[0]=='=' && (suffix[1]=='0'||suffix[1]=='1') && strspn(suffix+2,"\r\n")==strlen(suffix+2) && suffix[2]){
-		esp_state.translink_defer=(uint8)(suffix[1]-'0');cu_esp_save_config();cu_esp_txp_ok();return;
 	}
 	if(strspn(suffix,"\r\n")==strlen(suffix) && cu_esp_unlink_start()){
 		cu_esp_txp_ok();cu_esp_txp("\r\n>");return;
 	}
 	cu_esp_txp_error();
+}
+static void cu_esp_at_unlinksave(sint8 *cmd){
+	const char *suffix=(const char *)cmd+13;
+	sint8 host[64],kind_str[16];
+	auint port=0u,keepalive=0u,reconnect=10u,auth=3u,pki=0u,ca=1u;
+	uint8 kind=0u;
+	const sint8 *p;
+	char line[128];
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		if(!esp_state.uzenet_link_enabled || !esp_state.uzenet_link_host[0] || !esp_state.uzenet_link_port ||
+		   (esp_state.uzenet_link_kind!=1u && esp_state.uzenet_link_kind!=2u)){
+			cu_esp_txp_error();return;
+		}
+		snprintf(line,sizeof(line),"+UNLINKSAVE:\"%s\",%u,\"%s\",%u\r\n\r\nOK\r\n",
+			(const char *)esp_state.uzenet_link_host,(unsigned)esp_state.uzenet_link_port,
+			esp_state.uzenet_link_kind==2u?"SSLv6":"SSL",(unsigned)esp_state.uzenet_link_keepalive);
+		cu_esp_txp(line);return;
+	}
+	if(suffix[0]!='='){cu_esp_txp_error();return;}
+	p=(const sint8 *)(suffix+1);
+	if(!cu_esp_parse_quoted_str(&p,host,sizeof(host),0) ||
+	   !cu_esp_expect_char(&p,',') ||
+	   !cu_esp_parse_u32_8(p,&port,&p) || port<1u || port>65535u ||
+	   !cu_esp_expect_char(&p,',') ||
+	   !cu_esp_parse_quoted_str(&p,kind_str,sizeof(kind_str),0)){
+		cu_esp_txp_error();return;
+	}
+	if(!strcmp((const char *)kind_str,"SSL"))kind=1u;
+	else if(!strcmp((const char *)kind_str,"SSLv6"))kind=2u;
+	else {cu_esp_txp_error();return;}
+	if(*cu_esp_skip_ws(p)==','){
+		p=cu_esp_skip_ws(p)+1;
+		if(!cu_esp_parse_u32_8(p,&keepalive,&p) || keepalive>7200u){cu_esp_txp_error();return;}
+		if(*cu_esp_skip_ws(p)==','){
+			p=cu_esp_skip_ws(p)+1;
+			if(!cu_esp_parse_u32_8(p,&reconnect,&p) || reconnect<1u || reconnect>6000u){cu_esp_txp_error();return;}
+			if(*cu_esp_skip_ws(p)==','){
+				p=cu_esp_skip_ws(p)+1;
+				if(!cu_esp_parse_u32_8(p,&auth,&p) || auth>3u ||
+				   !cu_esp_expect_char(&p,',') ||
+				   !cu_esp_parse_u32_8(p,&pki,&p) || pki>15u ||
+				   !cu_esp_expect_char(&p,',') ||
+				   !cu_esp_parse_u32_8(p,&ca,&p) || ca>15u){
+					cu_esp_txp_error();return;
+				}
+			}
+		}
+	}
+	if(!cu_esp_expect_crlf(p)){cu_esp_txp_error();return;}
+	esp_state.uzenet_link_enabled=1u;
+	esp_state.uzenet_link_kind=kind;
+	esp_state.uzenet_link_port=(uint16)port;
+	esp_state.uzenet_link_keepalive=(uint16)keepalive;
+	esp_state.uzenet_link_reconnect=(uint16)reconnect;
+	esp_state.uzenet_link_auth=(uint8)auth;
+	esp_state.uzenet_link_pki=(uint8)pki;
+	esp_state.uzenet_link_ca=(uint8)ca;
+	snprintf((char *)esp_state.uzenet_link_host,sizeof(esp_state.uzenet_link_host),"%s",(const char *)host);
+	if(esp_state.translink_state==0u || esp_state.translink_state==3u)
+		esp_state.translink_state=1u;
+	cu_esp_save_config();
+	cu_esp_txp_ok();
+}
+static void cu_esp_at_unlinkdel(sint8 *cmd){
+	const char *suffix=(const char *)cmd+12;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET ||
+	   strspn(suffix,"\r\n")!=strlen(suffix)){
+		cu_esp_txp_error();return;
+	}
+	esp_state.uzenet_link_enabled=0u;
+	esp_state.uzenet_link_kind=0u;
+	esp_state.uzenet_link_port=0u;
+	esp_state.uzenet_link_keepalive=0u;
+	esp_state.uzenet_link_reconnect=0u;
+	esp_state.uzenet_link_auth=0u;
+	esp_state.uzenet_link_pki=0u;
+	esp_state.uzenet_link_ca=0u;
+	esp_state.uzenet_link_host[0]='\0';
+	if(esp_state.translink_state==1u || esp_state.translink_state==3u)
+		esp_state.translink_state=0u;
+	cu_esp_save_config();
+	cu_esp_txp_ok();
 }
 /* AT+F: the UzeNet firmware's receive filter and feature policy
  * (un_rx_filter.inc, un_rx_filter.c, un_feature_policy.c). The mask is RAM
@@ -4145,6 +4245,8 @@ typedef enum{
 	CU_AT_ID_UNCRASH,
 	CU_AT_ID_UNDIAG,
 	CU_AT_ID_UNLINK,
+	CU_AT_ID_UNLINKDEL,
+	CU_AT_ID_UNLINKSAVE,
 	CU_AT_ID_UNMUX,
 	CU_AT_ID_UNROOM,
 	CU_AT_ID_UNRETURN,
@@ -4306,6 +4408,8 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UNCRASH", CU_AT_ID_UNCRASH),
 	CU_AT_ENTRY("UNDIAG", CU_AT_ID_UNDIAG),
 	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
+	CU_AT_ENTRY("UNLINKDEL", CU_AT_ID_UNLINKDEL),
+	CU_AT_ENTRY("UNLINKSAVE", CU_AT_ID_UNLINKSAVE),
 	CU_AT_ENTRY("UNMUX", CU_AT_ID_UNMUX),
 	CU_AT_ENTRY("UNRETURN", CU_AT_ID_UNRETURN),
 	CU_AT_ENTRY("UNROOM", CU_AT_ID_UNROOM),
@@ -4402,6 +4506,8 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
 		case CU_AT_ID_UNDIAG: cu_esp_at_undiag(cmd_buf); return;
 		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
+		case CU_AT_ID_UNLINKDEL: cu_esp_at_unlinkdel(cmd_buf); return;
+		case CU_AT_ID_UNLINKSAVE: cu_esp_at_unlinksave(cmd_buf); return;
 		case CU_AT_ID_UNMUX: cu_esp_at_unmux(cmd_buf); return;
 		case CU_AT_ID_UNROOM: cu_esp_at_unroom(cmd_buf); return;
 		case CU_AT_ID_UNRETURN: cu_esp_at_unreturn(cmd_buf); return;

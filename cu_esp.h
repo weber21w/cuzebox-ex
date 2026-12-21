@@ -96,7 +96,7 @@
 #define ESP_WIFI_MODE_SOFTAP		2
 #define ESP_WIFI_MODE_SOFTAP_STATION	3
 
-#define ESP_FACTORY_DEFAULT_BAUD_BITS	30	/* default “baud bits” value */
+#define ESP_FACTORY_DEFAULT_BAUD_BITS	185	/* UBRR0L=185 (U2X0=0) -> 9600 bps */
 #define ESP_FACTORY_BAUD_RATE		9600
 
 #define ESP_BIN_ECHO			1
@@ -857,10 +857,19 @@ typedef struct{
 	uint8	translink_boot_pending;
 	uint8	translink_udp_mode;
 	uint32	translink_retry_ms;
-	/* UzeNet deferred-link firmware: AT+UNLINK=1 holds the saved link at boot
-	 * until AT+UNLINK or the PA7 start pulse (un_saved_link.h). translink_state
-	 * is the AT+UNLINK? state, UNSL_*. */
-	uint8	translink_defer;
+	/* UzeNet firmware separate saved link (UZENET_LINK.md, un_saved_link.h):
+	 * never starts at power-on; stock translink_* belongs to user programs.
+	 * translink_state is the AT+UNLINK? state (UNSL_*). */
+	uint8	uzenet_link_enabled;
+	uint8	uzenet_link_kind;	/* 1=SSL, 2=SSLv6 (UN_LINK_KIND_*) */
+	uint16	uzenet_link_port;
+	uint16	uzenet_link_keepalive;
+	uint16	uzenet_link_reconnect;	/* units of 100 ms */
+	uint8	uzenet_link_auth;
+	uint8	uzenet_link_pki;
+	uint8	uzenet_link_ca;
+	uint8	uzenet_link_active;	/* RAM only: 1 once UNLINK started it */
+	sint8	uzenet_link_host[64];
 	uint8	translink_state;
 	/* UzeNet AT+F receive-filter/feature mask: RAM only, cleared by reset.
 	 * un_saved_mode is the Wi-Fi mode NO_SOFTAP set aside. */
