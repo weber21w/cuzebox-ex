@@ -833,7 +833,7 @@ void mu_tooltip(mu_Context *ctx, const char *text) {
 void mu_tooltip_rect(mu_Context *ctx, mu_Rect r, const char *text) {
   mu_Rect a = ctx->tooltip_anchor;
   int n;
-  if (!text || !text[0] || !mu_mouse_over(ctx, r)) { return; }
+  if (ctx->tooltip_off || !text || !text[0] || !mu_mouse_over(ctx, r)) { return; }
   if (ctx->mouse_down || r.x != a.x || r.y != a.y || r.w != a.w || r.h != a.h) {
     ctx->tooltip_anchor = r;
     ctx->tooltip_since = ctx->frame;

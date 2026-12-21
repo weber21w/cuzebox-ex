@@ -201,6 +201,7 @@ struct mu_Context {
   mu_Id textbox_view_id;
   int textbox_view_ofs;
   /* hover help (mu_tooltip) */
+  int tooltip_off;          /* set: no help is shown */
   mu_Rect tooltip_bounds;   /* host screen; w==0 leaves it unclamped */
   mu_Rect tooltip_anchor;   /* control the mouse rests on */
   int tooltip_since;        /* frame the rest began */

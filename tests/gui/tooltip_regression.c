@@ -88,7 +88,38 @@ int main(void)
 		CHECK(surface,"screenshot surface"); SDL_SaveBMP(surface,"tooltip-choice.bmp"); SDL_FreeSurface(surface);
 	}
 
+	/* The longest help, low in the window, still fits the screen whole. */
+	hover(2,(int)CH - 2,2);
+	t = find_text("INTERLACE"); CHECK(t,"INTERLACE label drawn");
+	hover(t->pos.x + 2,t->pos.y + 2,MU_TOOLTIP_DELAY + 2);
+	t = find_text("For games that draw"); CHECK(t && t->pos.y >= 0,"long help starts on screen");
+	t = find_text(".UZE HINT: follows"); CHECK(t && t->pos.y + mui_text_height(NULL) <= (int)CH,"long help ends on screen");
+	{
+		SDL_Surface *surface = SDL_CreateRGBSurfaceFrom(canvas,CW,CH,32,CW*4,0x00ff0000,0x0000ff00,0x000000ff,0);
+		CHECK(surface,"screenshot surface"); SDL_SaveBMP(surface,"tooltip-long.bmp"); SDL_FreeSurface(surface);
+	}
+
+	/* HOVER HELP off: the same rest on the same control shows nothing. */
+	CHECK(mainui_get_gui_hover_help(),"hover help is on by default");
+	hover(2,(int)CH - 2,2);
+	t = find_text("HOVER HELP"); CHECK(t,"HOVER HELP checkbox drawn");
+	x = t->pos.x + 4; y = t->pos.y + 4;
+	hover(x,y,MU_TOOLTIP_DELAY + 2);
+	CHECK(find_text("Shows help like this") != NULL,"HOVER HELP explains itself");
+	{
+		SDL_Surface *surface = SDL_CreateRGBSurfaceFrom(canvas,CW,CH,32,CW*4,0x00ff0000,0x0000ff00,0x000000ff,0);
+		CHECK(surface,"screenshot surface"); SDL_SaveBMP(surface,"tooltip-switch.bmp"); SDL_FreeSurface(surface);
+	}
+	mu_input_mousedown(mui_state.ctx,x,y,MU_MOUSE_LEFT); draw();
+	mu_input_mouseup(mui_state.ctx,x,y,MU_MOUSE_LEFT); draw();
+	CHECK(!mainui_get_gui_hover_help(),"clicking the checkbox turns hover help off");
+	hover(x,y,MU_TOOLTIP_DELAY * 2);
+	CHECK(find_text("Shows help like this") == NULL,"no help while hover help is off");
+	mainui_set_gui_hover_help(TRUE);
+	hover(x,y,MU_TOOLTIP_DELAY + 2);
+	CHECK(find_text("Shows help like this") != NULL,"help returns when turned back on");
+
 	guicore_quit();
-	puts("PASS: hover help replaces inline explanations, waits, wraps, stays on screen and hides");
+	puts("PASS: hover help replaces inline explanations, waits, wraps, stays on screen, hides and turns off");
 	return 0;
 }

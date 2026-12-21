@@ -163,6 +163,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
   if (mui_labeled_choice_popup(ctx, "DESTINATION", "padmap_destination", choices[choice], choices, count, &choice, 160, 290)){
    mui_padmap.destination = destinations[choice]; mui_padmap.learn_target = -1;
   }
+  mui_choice_tip(ctx, "The controller port to set up.");
  }
  cu_vdev_t* v = mui_padmap_device();
  if (v && v->type != CU_VDEV_TYPE_PAD16){
@@ -188,6 +189,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
    v->binding[0].flags = flags;
    mui_padmap.learn_target = -1;
   }
+  mui_choice_tip(ctx, "The physical gamepad plugged in there.");
   mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
   if (v && v->binding[0].type == CU_VDEV_HOST_GAMECONTROLLER){
    if (mui_padmap_duplicate(v->binding[0].host_index)){ mu_label(ctx, "WARNING: shared controller assignment."); }
@@ -200,6 +202,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
    for (auint i = 0; i < 16U; ++i){ if (raw & (1U << i)){ mapped |= v->binding[0].map_low16[i]; } }
    mu_layout_row(ctx, 3, (int[]){ 190, 64, -1 }, 22);
    if (mu_button(ctx, "CONFIGURE ALL")){ mui_padmap_learn(0, TRUE); }
+   mu_tooltip(ctx, "Asks for each button in turn. Press the one you want for each.");
    if (mu_button(ctx, "SKIP")){
     if (mui_padmap.learn_target >= 0){
      auint mask = 1U << mui_padmap.learn_target;
@@ -208,6 +211,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
      else { mui_padmap.learn_target = -1; }
     }
    }
+   mu_tooltip(ctx, "Leaves this button unassigned and moves on.");
    if (mu_button(ctx, "STOP LEARNING")){ mui_padmap.learn_target = -1; }
    for (auint t = 0; t < 12; ++t){
     char source[100] = "UNASSIGNED"; auint found = 0;
@@ -223,6 +227,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
     for (auint i = 0; i < 16; ++i){ v->binding[0].map_low16[i] = i < 12U ? 1U << i : 0U; }
     mui_padmap.learn_target = -1;
    }
+   mu_tooltip(ctx, "Restores the standard button layout for this pad.");
    mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
    int stick = mui_padmap.options[host].left_stick;
    if (mu_checkbox(ctx, "LEFT STICK AS D-PAD", &stick)){ mui_padmap.options[host].left_stick = stick; }
@@ -231,6 +236,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
    auint dz = mui_padmap.options[host].deadzone / 10U;
    dz = dz < 1U ? 0U : dz > 9U ? 8U : dz - 1U;
    if (mui_labeled_choice_popup(ctx, "DEAD ZONE", "padmap_deadzone", dz_names[dz], dz_names, 9U, &dz, 160, 120)){ mui_padmap.options[host].deadzone = (dz + 1U) * 10U; }
+   mui_choice_tip(ctx, "How far the left stick must move before it counts.");
   }else{ mu_layout_row(ctx, 1, (int[]){ -1 }, 0); mu_text(ctx, "Choose a physical controller above."); }
  }
  mu_layout_row(ctx, 1, (int[]){ -1 }, 0); mu_text(ctx, mui_padmap.status);
