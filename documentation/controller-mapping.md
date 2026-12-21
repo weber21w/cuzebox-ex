@@ -1,6 +1,6 @@
 # Controller gameplay mapping
 
-Open **CONFIG → INPUT → CONTROLLER MAPPING...** to assign physical gamepads
+Open **CONFIG → INPUT → SDL DEVS → CONTROLLER MAPPING...** to assign physical gamepads
 and configure their gameplay buttons. Up to eight SDL-compatible game controllers
 can be connected at once. Controllers not recognized by SDL need an appropriate
 `gamecontrollerdb.txt` mapping; its path is configurable under CONFIG → PATHS.

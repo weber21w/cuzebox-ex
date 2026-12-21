@@ -10,7 +10,7 @@ save immediately. Crashes or forced termination can lose edits not yet saved.
 | --- | --- |
 | Video layout, fullscreen, limiter, frame merge, TV sync PLL, rendering and filters | `config.cfg` |
 | All audio controls, including volume, output rate, latency, resampling, filters, stereo width and reverb | `config.cfg` |
-| GUI gamepad controls, pause behavior, virtual keyboard, theme identity and colors | `config.cfg` |
+| GUI gamepad controls, pause behavior, hover help (`GuiHoverHelp`, on by default), virtual keyboard, theme identity and colors | `config.cfg` |
 | On-screen message visibility and log verbosity | `config.cfg` (`SystemMessages`, `LogVerbosity`) |
 | Screenshot INCLUDE GUI checkbox | `config.cfg` (`ScreenshotIncludeGui`) |
 | Input routing, mappings, virtual devices, multitaps, mouse and haptics | `config.cfg`; input profiles also store game-specific input settings |

@@ -23,6 +23,9 @@
 #define MU_REAL_FMT             "%.3g"
 #define MU_SLIDER_FMT           "%.2f"
 #define MU_MAX_FMT              127
+#define MU_TOOLTIP_MAX          512 /* bytes of hover help text */
+#define MU_TOOLTIP_DELAY        24  /* frames of hover before help shows */
+#define MU_TOOLTIP_WIDTH        460 /* widest help line, in pixels */
 
 #define mu_stack(T, n)          struct { int idx; T items[n]; }
 #define mu_min(a, b)            ((a) < (b) ? (a) : (b))
@@ -156,6 +159,8 @@ typedef struct {
   mu_Rect rect;
   mu_Rect body;
   mu_Vec2 content_size;
+  int fills_height;   /* a row stretched to the bottom last frame (height < 0) */
+  int fill_seen;
   mu_Vec2 scroll;
   int zindex;
   int open;
@@ -195,6 +200,14 @@ struct mu_Context {
   mu_Id number_edit;
   mu_Id textbox_view_id;
   int textbox_view_ofs;
+  /* hover help (mu_tooltip) */
+  int tooltip_off;          /* set: no help is shown */
+  mu_Rect tooltip_bounds;   /* host screen; w==0 leaves it unclamped */
+  mu_Rect tooltip_anchor;   /* control the mouse rests on */
+  int tooltip_since;        /* frame the rest began */
+  int tooltip_seen;         /* anchor asked for help this frame */
+  char tooltip_text[MU_TOOLTIP_MAX];
+  mu_Container tooltip_cnt;
   /* stacks */
   mu_stack(char, MU_COMMANDLIST_SIZE) command_list;
   mu_stack(mu_Container*, MU_ROOTLIST_SIZE) root_list;
@@ -284,6 +297,8 @@ void mu_update_control(mu_Context *ctx, mu_Id id, mu_Rect rect, int opt);
 
 void mu_text(mu_Context *ctx, const char *text);
 void mu_label(mu_Context *ctx, const char *text);
+void mu_tooltip(mu_Context *ctx, const char *text);
+void mu_tooltip_rect(mu_Context *ctx, mu_Rect rect, const char *text);
 int mu_button_ex(mu_Context *ctx, const char *label, int icon, int opt);
 int mu_checkbox(mu_Context *ctx, const char *label, int *state);
 int mu_textbox_raw(mu_Context *ctx, char *buf, int bufsz, mu_Id id, mu_Rect r, int opt);

@@ -57,6 +57,7 @@ typedef struct{
 	boole gui_gamepad_enable;
 	auint gui_gamepad_speed_pct;
 	boole gui_pause_while_open;
+	boole gui_hover_help;
 	boole gui_virtual_keyboard;
 	boole frame_rate_limiter;
 	auint emulation_speed_pct;

@@ -144,12 +144,87 @@ void mu_begin(mu_Context *ctx) {
   ctx->next_hover_root = NULL;
   ctx->mouse_delta.x = ctx->mouse_pos.x - ctx->last_mouse_pos.x;
   ctx->mouse_delta.y = ctx->mouse_pos.y - ctx->last_mouse_pos.y;
+  ctx->tooltip_seen = 0;
   ctx->frame++;
 }
 
 
 static int compare_zindex(const void *a, const void *b) {
   return (*(mu_Container**) a)->zindex - (*(mu_Container**) b)->zindex;
+}
+
+
+#define MU_TOOLTIP_LINES 24
+
+static mu_Command* push_jump(mu_Context *ctx, mu_Command *dst);
+
+static void draw_tooltip(mu_Context *ctx) {
+  mu_Container *cnt = &ctx->tooltip_cnt;
+  mu_Font font = ctx->style->font;
+  mu_Rect b = ctx->tooltip_bounds;
+  const char *lines[MU_TOOLTIP_LINES];
+  int lens[MU_TOOLTIP_LINES];
+  const char *p = ctx->tooltip_text;
+  int n = 0, w = 0, i;
+  int pad = ctx->style->padding + 2;
+  int lh = ctx->text_height(font) + 5;
+  int maxw = MU_TOOLTIP_WIDTH;
+  mu_Color bg, border;
+  mu_Rect r;
+
+  if (ctx->root_list.idx >= MU_ROOTLIST_SIZE) { return; }
+  if (b.w > 0 && maxw > b.w - pad * 2 - 8) { maxw = b.w - pad * 2 - 8; }
+
+  /* word wrap: break at spaces, honour newlines */
+  while (*p && n < MU_TOOLTIP_LINES) {
+    const char *start = p, *end = p;
+    int lw = 0;
+    for (;;) {
+      int ww;
+      while (*p && *p != ' ' && *p != '\n') { p++; }
+      ww = ctx->text_width(font, start, (int) (p - start));
+      if (ww > maxw && end != start) { p = end; break; }
+      end = p; lw = ww;
+      if (*p != ' ') { break; }
+      p++;
+    }
+    lines[n] = start; lens[n] = (int) (end - start); n++;
+    if (lw > w) { w = lw; }
+    while (*p == ' ') { p++; }
+    if (*p == '\n') { p++; }
+  }
+  if (n == 0) { return; }
+
+  /* sit below and right of the pointer, flipping to stay on screen */
+  r = mu_rect(ctx->mouse_pos.x + 14, ctx->mouse_pos.y + 20,
+              w + pad * 2, n * lh + pad * 2 - 2);
+  if (b.w > 0) {
+    if (r.x + r.w > b.x + b.w) { r.x = b.x + b.w - r.w; }
+    if (r.x < b.x) { r.x = b.x; }
+    if (r.y + r.h > b.y + b.h) { r.y = ctx->mouse_pos.y - r.h - 6; }
+    if (r.y < b.y) { r.y = b.y; }
+  }
+
+  bg = ctx->style->colors[MU_COLOR_TITLEBG];
+  bg.a = 255;
+  border = ctx->style->colors[MU_COLOR_BORDER];
+  if (!border.a) { border = ctx->style->colors[MU_COLOR_TEXT]; }
+
+  cnt->head = push_jump(ctx, NULL);
+  cnt->zindex = ctx->last_zindex + 1;
+  push(ctx->root_list, cnt);
+  push(ctx->clip_stack, unclipped_rect);
+  mu_draw_rect(ctx, r, bg);
+  mu_draw_box(ctx, r, border);
+  for (i = 0; i < n; i++) {
+    if (lens[i] > 0) {
+      mu_draw_text(ctx, font, lines[i], lens[i],
+                   mu_vec2(r.x + pad, r.y + pad + i * lh),
+                   ctx->style->colors[MU_COLOR_TITLETEXT]);
+    }
+  }
+  pop(ctx->clip_stack);
+  cnt->tail = push_jump(ctx, NULL);
 }
 
 
@@ -177,6 +252,13 @@ void mu_end(mu_Context *ctx) {
       ctx->next_hover_root->zindex >= 0
   ) {
     mu_bring_to_front(ctx, ctx->next_hover_root);
+  }
+
+  /* hover help goes above every window */
+  if (!ctx->tooltip_seen) {
+    ctx->tooltip_anchor = mu_rect(0, 0, 0, 0);
+  } else if (ctx->frame - ctx->tooltip_since >= MU_TOOLTIP_DELAY) {
+    draw_tooltip(ctx);
   }
 
   /* reset input state */
@@ -610,7 +692,10 @@ mu_Rect mu_layout_next(mu_Context *ctx) {
     if (res.w == 0) { res.w = style->size.x + style->padding * 2; }
     if (res.h == 0) { res.h = style->size.y + style->padding * 2; }
     if (res.w <  0) { res.w += layout->body.w - res.x + 1; }
-    if (res.h <  0) { res.h += layout->body.h - res.y + 1; }
+    if (res.h <  0) {
+      res.h += layout->body.h - res.y + 1;
+      if (ctx->container_stack.idx > 0) { mu_get_current_container(ctx)->fill_seen = 1; }
+    }
 
     layout->item_index++;
   }
@@ -734,6 +819,30 @@ void mu_text(mu_Context *ctx, const char *text) {
 
 void mu_label(mu_Context *ctx, const char *text) {
   mu_draw_control_text(ctx, text, mu_layout_next(ctx), MU_COLOR_TEXT, 0);
+}
+
+
+/* Hover help for the control just laid out: shown once the pointer rests
+** on it for MU_TOOLTIP_DELAY frames, drawn above every window. */
+void mu_tooltip(mu_Context *ctx, const char *text) {
+  mu_tooltip_rect(ctx, ctx->last_rect, text);
+}
+
+
+/* As mu_tooltip, for any rect of the current container. */
+void mu_tooltip_rect(mu_Context *ctx, mu_Rect r, const char *text) {
+  mu_Rect a = ctx->tooltip_anchor;
+  int n;
+  if (ctx->tooltip_off || !text || !text[0] || !mu_mouse_over(ctx, r)) { return; }
+  if (ctx->mouse_down || r.x != a.x || r.y != a.y || r.w != a.w || r.h != a.h) {
+    ctx->tooltip_anchor = r;
+    ctx->tooltip_since = ctx->frame;
+  }
+  n = (int) strlen(text);
+  if (n >= MU_TOOLTIP_MAX) { n = MU_TOOLTIP_MAX - 1; }
+  memcpy(ctx->tooltip_text, text, n);
+  ctx->tooltip_text[n] = '\0';
+  ctx->tooltip_seen = 1;
 }
 
 
@@ -1363,6 +1472,8 @@ int mu_begin_window_ex(mu_Context *ctx, const char *title, mu_Rect rect, int opt
   push(ctx->id_stack, id);
 
   if (cnt->rect.w == 0) { cnt->rect = rect; }
+  cnt->fills_height = cnt->fill_seen;
+  cnt->fill_seen = 0;
   begin_root_container(ctx, cnt);
   rect = body = cnt->rect;
 

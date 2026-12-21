@@ -113,6 +113,7 @@ static void mui_build_shortcuts_window(mu_Context* ctx)
  char const* names[SHORTCUT_COUNT];
  for (auint i = 0; i < SHORTCUT_COUNT; ++i){ names[i] = shortcuts_name(i); }
  if (mui_labeled_choice_popup(ctx, "ACTION", "shortcut_action", names[mui_shortcuts.action], names, SHORTCUT_COUNT, &mui_shortcuts.action, 90, 376)){ mui_shortcuts.learning = 0; }
+ mui_choice_tip(ctx, "The emulator action to change.");
  shortcut_binding_t* b = &mui_shortcuts.draft[mui_shortcuts.action];
  mu_layout_row(ctx, 1, (int[]){-1}, 20);
  mu_label(ctx, shortcuts_available(mui_shortcuts.action) ? "KEYBOARD COMBINATION" : "ACTION DISABLED IN THIS BUILD");
@@ -126,6 +127,7 @@ static void mui_build_shortcuts_window(mu_Context* ctx)
  {
   static char const* const controllers[] = {"PAD 1", "PAD 2", "PAD 3", "PAD 4", "PAD 5", "PAD 6", "PAD 7", "PAD 8", "ANY PAD"};
   if (mui_labeled_choice_popup(ctx, "DEVICE", "shortcut_device", controllers[b->controller], controllers, 9U, &b->controller, 90, 180)){ mui_shortcuts.learning = 0; }
+  mui_choice_tip(ctx, "Which gamepad can trigger it.");
  }
  mui_shortcuts_format_pad(b->buttons, value, sizeof(value));
  mu_push_id(ctx, "controller_binding", 18);
@@ -141,7 +143,9 @@ static void mui_build_shortcuts_window(mu_Context* ctx)
  if (mu_button(ctx, "RESTORE THIS ACTION")){
   shortcut_binding_t defaults[SHORTCUT_COUNT]; shortcuts_defaults(defaults); *b = defaults[mui_shortcuts.action]; mui_shortcuts.learning = 0;
  }
+ mu_tooltip(ctx, "Puts back this action's original shortcut.");
  if (mu_button(ctx, "RESTORE ALL DEFAULTS")){ shortcuts_defaults(mui_shortcuts.draft); mui_shortcuts.learning = 0; }
+ mu_tooltip(ctx, "Puts back every action's original shortcut.");
  mu_layout_row(ctx, 1, (int[]){-1}, 0);
  mu_text(ctx, mui_shortcuts.learning == 2 ? "Release controls, hold the desired buttons together, then release to capture. Escape cancels." : mui_shortcuts.status);
  mu_text(ctx, "Controller shortcuts use physical positions, independently of gameplay mappings. Prefer chords to avoid gameplay overlap.");

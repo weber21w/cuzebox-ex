@@ -38,6 +38,48 @@
 #include "../rollback.h"
 #endif
 
+/* A row whose 0-width columns share whatever the other columns leave.
+** (microui's -1 fills to the right edge, so it only works last in a row.) */
+static void mui_row_fill(mu_Context* ctx, int items, int* widths, int height)
+{
+	mu_Layout* layout = &ctx->layout_stack.items[ctx->layout_stack.idx - 1];
+	int i, used = 0, fills = 0, avail = layout->body.w - layout->indent;
+	for (i = 0; i < items; i++){
+		if (widths[i] == 0){ fills++; }else{ used += widths[i]; }
+	}
+	used += ctx->style->spacing * (items - 1);
+	for (i = 0; i < items; i++){
+		if (widths[i] == 0){
+			int share = (avail - used) / fills;
+			widths[i] = (share > 16) ? share : 16;
+			used += widths[i]; fills--;
+		}
+	}
+	mu_layout_row(ctx, items, widths, height);
+}
+
+/* A one-off status message ("THEME FILE SAVED") shows for a few seconds
+** after it last changed, then the line goes quiet. The text itself is kept. */
+#define MUI_STATUS_SHOW_MS 8000U
+static char const* mui_fresh_status(char const* text)
+{
+	static struct { char const* p; uint32 hash; uint32 since; } seen[16];
+	uint32 hash = 2166136261u;
+	uint32 now = (uint32)SDL_GetTicks();
+	char const* c;
+	unsigned i, slot = 0U;
+	if ((text == NULL) || (text[0] == 0)){ return ""; }
+	for (c = text; *c != 0; c++){ hash = (hash ^ (uint8)(*c)) * 16777619u; }
+	for (i = 0U; i < 16U; i++){
+		if (seen[i].p == text){ slot = i; break; }
+		if (seen[i].p == NULL){ slot = i; seen[i].p = text; seen[i].hash = hash + 1U; break; }
+		if ((now - seen[i].since) > (now - seen[slot].since)){ slot = i; }   /* reuse the oldest */
+	}
+	if (i == 16U){ seen[slot].p = text; seen[slot].hash = hash + 1U; }
+	if (seen[slot].hash != hash){ seen[slot].hash = hash; seen[slot].since = now; }
+	return ((now - seen[slot].since) < MUI_STATUS_SHOW_MS) ? text : "";
+}
+
 static int mui_disabled_button(mu_Context* ctx, const char* label)
 {
 	mu_Rect r = mu_layout_next(ctx);
@@ -186,7 +228,7 @@ typedef struct{
 
 static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("GAME",           show_game,              8,   MUI_BAR_HEIGHT + 6, 324, 376, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
-	MUI_WINDOW_DESC("CONFIG",         show_config,           36,   MUI_BAR_HEIGHT + 10, 292, 272, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
+	MUI_WINDOW_DESC("CONFIG",         show_config,           36,   MUI_BAR_HEIGHT + 10, 340, 272, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("VIDEO",          show_config_video,    8,     MUI_BAR_HEIGHT + 10, 456, 572, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("INPUT",          show_config_input,    8,     MUI_BAR_HEIGHT + 10, 560, 480, 0,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("CONTROLLER MAPPING", show_controller_mapping, 12, MUI_BAR_HEIGHT + 6, 500, 500, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
@@ -194,24 +236,24 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("ALLOW NEW SD FILES?", show_sd_write_warning, 92, MUI_BAR_HEIGHT + 54, 560, 280, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("AUDIO",          show_config_audio,    8,     MUI_BAR_HEIGHT + 10, 432, 430, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("PATHS",          show_config_paths,    8,     MUI_BAR_HEIGHT + 10, 448, 338, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
-	MUI_WINDOW_DESC("GUI",            show_config_gui,      8,     MUI_BAR_HEIGHT + 4,  500, 392, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
+	MUI_WINDOW_DESC("GUI",            show_config_gui,      8,     MUI_BAR_HEIGHT + 4,  600, 392, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("SERIAL",         show_config_serial,   10,    MUI_BAR_HEIGHT + 18, 760, 560, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("MIDI PORTS",     show_config_midi_ports,204,  MUI_BAR_HEIGHT + 48, 360, 260, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("VIEW CHEATS",    show_cheats,           8,    MUI_BAR_HEIGHT + 6,  520, 364, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
-	MUI_WINDOW_DESC("SEARCH CHEATS",  show_tool_cheatsearch, 72,   MUI_BAR_HEIGHT + 16, 500, 472, MU_OPT_NORESIZE,                 MUI_WCLASS_TOOL),
+	MUI_WINDOW_DESC("SEARCH CHEATS",  show_tool_cheatsearch, 72,   MUI_BAR_HEIGHT + 16, 516, 472, MU_OPT_NORESIZE,                 MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("PLAY ONLINE",    show_play_online,       8,   MUI_BAR_HEIGHT + 18, 520, 424, MU_OPT_NORESIZE, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("BROWSE GAMES",   show_online_games,      8,   MUI_BAR_HEIGHT + 18, 620, 360, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY",        show_netplay,        262,   MUI_BAR_HEIGHT + 12, 300, 190, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("NETPLAY START",  show_netplay_start,   8,     MUI_BAR_HEIGHT + 18, 584, 318, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY SETTINGS",show_netplay_settings,160,  MUI_BAR_HEIGHT + 18, 520, 440, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("NETPLAY STATUS", show_netplay_status,   8,    MUI_BAR_HEIGHT + 12, 620, 420, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
-	MUI_WINDOW_DESC("QUIT NETPLAY",show_netplay_disconnect,208, MUI_BAR_HEIGHT + 52, 220, 116, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
+	MUI_WINDOW_DESC("QUIT NETPLAY",show_netplay_disconnect,208, MUI_BAR_HEIGHT + 52, 300, 116, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("LOBBY",          show_lobby,           8,     MUI_BAR_HEIGHT + 12, 620, 470, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("TOOLS",          show_tools,           262,   MUI_BAR_HEIGHT + 18, 266, 450, MU_OPT_NORESIZE, MUI_WCLASS_MENU),
 	MUI_WINDOW_DESC("SHORTCUTS", show_shortcuts, 14, MUI_BAR_HEIGHT + 6, 500, 500, MU_OPT_NORESIZE, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("REMOTE ROMS",    show_remote,          16,    MUI_BAR_HEIGHT + 6,  640, 452, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("RECENT ROMS",    show_quick,           0,     MUI_BAR_HEIGHT + 2,  520, 342, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_MENU),
-	MUI_WINDOW_DESC("PICK STATE",     show_statepick,       256,   MUI_BAR_HEIGHT + 6,  244, 132, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
+	MUI_WINDOW_DESC("PICK STATE",     show_statepick,       200,   MUI_BAR_HEIGHT + 6,  380, 132, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("SCREENSHOT",     show_tool_screenshot, 108,   MUI_BAR_HEIGHT + 18, 424, 330, MU_OPT_NORESIZE,                 MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("DUMP VIDEO",     show_tool_video,      108,   MUI_BAR_HEIGHT + 18, 396, 308, MU_OPT_NORESIZE,                 MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("ROM VIEW",       show_tool_romview,    52,    MUI_BAR_HEIGHT + 8,  536, 456, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
@@ -536,6 +578,12 @@ static char const* mui_serial_esp_name(auint model);
 static char const* mui_virtual_midi_mode_name(auint mode);
 static void mui_vdev_cancel_learn(char const* status);
 static boole mui_labeled_choice_popup(mu_Context* ctx, const char* label, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int labelw, int choicew);
+static void mui_choice_tip(mu_Context* ctx, const char* text);
+static int mui_button_tip(mu_Context* ctx, const char* label, const char* tip) CU_UNUSED_FN;
+static int mui_tab_button(mu_Context* ctx, const char* label, boole active);
+static int mui_checkbox_width(const char* text);
+static int mui_get_text_width(const char* text, int len);
+static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int width);
 #ifdef ENABLE_NETPLAY
 static void mui_netplay_auto_open_lobby(mu_Context* ctx);
 #endif
@@ -761,7 +809,7 @@ static void mui_build_virtual_keyboard(mu_Context* ctx)
 			keybuf[1] = 0;
 			mui_vkbd_key_button(ctx, keybuf, keybuf);
 		}
-		mu_layout_row(ctx, 10, (int[]){ mui_button_width("SHIFT"), -1,-1,-1,-1,-1,-1,-1, mui_button_width("SPACE"), mui_button_width("BKSP") }, 24);
+		mui_row_fill(ctx, 10, (int[]){ mui_button_width("SHIFT"), 0, 0, 0, 0, 0, 0, 0, mui_button_width("SPACE"), mui_button_width("BKSP") }, 24);
 		if (mu_button(ctx, "SHIFT")){
 			mui_vkbd_shift = !mui_vkbd_shift;
 			mui_vkbd_focus_restore(ctx);
@@ -1632,6 +1680,36 @@ static void mui_window_toggle(mu_Context* ctx, mui_window_id_t id)
 	mui_toggle_window_flag(ctx, desc->title, show_flag);
 }
 
+/* Keep a window on screen and, unless the user can resize it, as tall as
+** what it held last frame: no empty space below, no needless scrolling. */
+static void mui_window_fit(mu_Context* ctx, mu_Container* cnt, int opts)
+{
+	int sw = (int)mui_state.texw;
+	int sh = (int)mui_state.texh;
+	if ((cnt == NULL) || (cnt->rect.w == 0) || (sw <= 0) || (sh <= 0)){ return; }
+	if ((opts & MU_OPT_NORESIZE) && (cnt->content_size.y > 0) && !cnt->fills_height && !cnt->fill_seen){
+		int chrome = ((opts & MU_OPT_NOTITLE) ? 0 : ctx->style->title_height) + ctx->style->padding * 2;
+		int h = cnt->content_size.y + chrome;
+		int maxh = sh - cnt->rect.y - 4;
+		if (cnt->content_size.x + ctx->style->padding * 2 > cnt->rect.w){ h += ctx->style->scrollbar_size; }
+		if (maxh < MUI_BAR_HEIGHT * 3){   /* too low on screen: move it up instead */
+			maxh = sh - (MUI_BAR_HEIGHT + 4) - 4;
+			if (h > maxh){ h = maxh; }
+			cnt->rect.y = sh - h - 4;
+		}
+		if (h > maxh){ h = maxh; }
+		if (h < 48){ h = 48; }
+		cnt->rect.h = h;
+	}else if (cnt->rect.h > sh - MUI_BAR_HEIGHT - 4){
+		cnt->rect.h = sh - MUI_BAR_HEIGHT - 4;
+	}
+	if (cnt->rect.w > sw){ cnt->rect.w = sw; }
+	if (cnt->rect.x + cnt->rect.w > sw){ cnt->rect.x = sw - cnt->rect.w; }
+	if (cnt->rect.x < 0){ cnt->rect.x = 0; }
+	if (cnt->rect.y + cnt->rect.h > sh){ cnt->rect.y = sh - cnt->rect.h; }
+	if (cnt->rect.y < MUI_BAR_HEIGHT){ cnt->rect.y = MUI_BAR_HEIGHT; }
+}
+
 static boole mui_window_begin(mu_Context* ctx, mui_window_id_t id)
 {
 	if (!mui_window_available(id)){ return FALSE; }
@@ -1652,6 +1730,9 @@ static boole mui_window_begin(mu_Context* ctx, mui_window_id_t id)
 				cnt->rect.y = (int)mui_state.texh - rect.h - 8;
 			}
 		}
+	}
+	if (id != MUI_WIN_CFG_VIDEO){
+		mui_window_fit(ctx, mui_find_container(ctx, desc->title), desc->opts);
 	}
 	if (!mu_begin_window_ex(ctx, desc->title, rect, desc->opts)){
 		mui_window_sync(ctx, id);
@@ -1990,28 +2071,196 @@ static void mui_vdev_poll_learn(void)
 	mui_vdev_learn_last_mask = raw_mask;
 }
 
-
-static void mui_draw_vdev_slot_popup(mu_Context* ctx, char const* label, char const* popup_id, auint* io_vdev)
-{
-	auint choice = mui_vdev_choice_index_from_id(*io_vdev);
-	if (mui_labeled_choice_popup(ctx, label, popup_id, mui_vdev_choice_ptrs[choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &choice, 88, -1)){
-		*io_vdev = mui_vdev_choice_ids[choice];
-	}
-}
-
 #include "mui_controller_mapping.h"
 #include "mui_shortcuts.h"
 
 static auint mui_shortcut_menu_guard;
 boole mui_shortcuts_capture_active(void){ return mui_state.show_shortcuts; }
 
+static auint mui_vdev_page;   /* VIRT DEV sub-page: 0 DEVICE, 2 BINDINGS, 3 HAPTICS */
+
+/* One port destination: label, virtual device choice, EDIT. */
+static boole mui_draw_port_slot_row(mu_Context* ctx, char const* label, auint port, auint slot, int labelw)
+{
+	int editw = mui_button_width("EDIT");
+	auint vdev = cu_multitap_get_slot_vdev(port, slot);
+	auint choice = mui_vdev_choice_index_from_id(vdev);
+	boole changed = FALSE;
+	mu_push_id(ctx, &slot, (int)sizeof(slot));
+	mu_layout_row(ctx, 3, (int[]){ labelw, -(editw + ctx->style->spacing + 1), editw }, 22);
+	mu_label(ctx, label);
+	if (mui_choice_popup_inline(ctx, "slot_vdev_popup", mui_vdev_choice_ptrs[choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &choice, -1)){
+		cu_multitap_set_slot_vdev(port, slot, mui_vdev_choice_ids[choice]);
+		vdev = mui_vdev_choice_ids[choice];
+		changed = TRUE;
+	}
+	mu_tooltip(ctx, "The virtual device plugged in here. Edit devices under VIRT DEV.");
+	if (vdev != CU_VDEV_INVALID){
+		if (mu_button(ctx, "EDIT")){
+			mui_input_cfg_tab = 2U;
+			mui_vdev_page = 0U;
+			mui_vdev_selected = vdev;
+			mui_vdev_editor_synced = FALSE;
+			mu_get_current_container(ctx)->scroll.y = 0;
+		}
+		mu_tooltip(ctx, "Opens this device under VIRT DEV.");
+	}else{
+		(void)mui_disabled_button(ctx, "EDIT");
+	}
+	mu_pop_id(ctx);
+	return changed;
+}
+
+/* PORTS tab: what each controller port holds, presets, profiles, diagnostics. */
+static void mui_draw_ports_ui(mu_Context* ctx)
+{
+	static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP" };
+	static const char* const slot_names[] = { "SLOT 0", "SLOT 1", "SLOT 2", "SLOT 3" };
+	char buf[128];
+	auint i;
+	auint mode;
+	auint slots;
+	int port;
+	int labelw = mui_get_text_width("P1 PORT", -1) + ctx->style->padding * 2 + 4;
+	boole cfg_changed = FALSE;
+
+	mui_build_vdev_choices();
+	for (port = 0; port < 2; ++port){
+		mu_push_id(ctx, &port, sizeof(port));
+		mode = mui_input_layout_guess_mode((auint)port);
+		snprintf(buf, sizeof(buf), "P%d PORT", port + 1);
+		if (mui_labeled_choice_popup(ctx, buf, "port_mode_popup", layout_mode_names[mode], layout_mode_names, 5U, &mode, labelw, 168)){
+			mui_input_layout_apply_mode((auint)port, mode);
+			mui_build_vdev_choices();
+		}
+		mui_choice_tip(ctx, "Sets up the port with fresh virtual devices for this kind of controller. TAP gives the port a multitap with four slots.");
+		slots = 1U;
+		if (cu_multitap_get_tap_present((auint)port)){
+			auint active_slot = cu_multitap_get_active_slot((auint)port);
+			if (active_slot > 3U){ active_slot = 0U; }
+			if (mui_labeled_choice_popup(ctx, "ACTIVE", "tap_active_popup", slot_names[active_slot], slot_names, 4U, &active_slot, labelw, 120)){
+				cu_multitap_set_active_slot((auint)port, active_slot);
+				cfg_changed = TRUE;
+			}
+			mui_choice_tip(ctx, "The multitap slot being read right now. Games normally switch it themselves.");
+			slots = CU_MULTITAP_MAX_SLOTS;
+		}
+		for (i = 0U; i < slots; ++i){
+			if (mui_draw_port_slot_row(ctx, (slots > 1U) ? slot_names[i] : "DEVICE", (auint)port, i, labelw)){ cfg_changed = TRUE; }
+		}
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		if (mu_header(ctx, "PORT DIAGNOSTICS")){
+			auint dbg_slot = cu_multitap_get_active_slot((auint)port);
+			auint dbg_vdev = CU_VDEV_INVALID;
+			cu_vdev_t const* dbg_dev = NULL;
+			if (dbg_slot >= CU_MULTITAP_MAX_SLOTS){ dbg_slot = 0U; }
+			dbg_vdev = cu_multitap_get_slot_vdev((auint)port, dbg_slot);
+			if (dbg_vdev != CU_VDEV_INVALID){
+				dbg_dev = cu_vdev_get(dbg_vdev);
+			}
+			snprintf(buf, sizeof(buf), "ACTIVE DEV: %s [%s]",
+				(dbg_dev != NULL) ? dbg_dev->name : "(none)",
+				(dbg_dev != NULL) ? cu_vdev_type_name(dbg_dev->type) : "None");
+			mu_text(ctx, buf);
+			mu_layout_row(ctx, 5, (int[]){ 84, 48, 48, 48, 48 }, 24);
+			if (mu_button(ctx, "PROBE")){
+				(void)mainui_multitap_probe_next_read((auint)port);
+				snprintf(mui_tap_debug_status[port], sizeof(mui_tap_debug_status[port]),
+					"Probe armed on P%u, next first byte = 0x%02X",
+					(unsigned)(port + 1), (unsigned)cu_multitap_get_probe_byte((auint)port));
+			}
+			mu_tooltip(ctx, "Makes the next read of this port return the multitap probe byte.");
+			if (mu_button(ctx, "S0")){ (void)mainui_multitap_select_slot((auint)port, 0U); cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Switches the multitap to slot 0.");
+			if (mu_button(ctx, "S1")){ (void)mainui_multitap_select_slot((auint)port, 1U); cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Switches the multitap to slot 1.");
+			if (mu_button(ctx, "S2")){ (void)mainui_multitap_select_slot((auint)port, 2U); cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Switches the multitap to slot 2.");
+			if (mu_button(ctx, "S3")){ (void)mainui_multitap_select_slot((auint)port, 3U); cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Switches the multitap to slot 3.");
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			mu_label(ctx, mui_tap_debug_status[port]);
+			if ((dbg_dev != NULL) && (dbg_dev->type == CU_VDEV_TYPE_KEYBOARD)){
+				auint resp = 0U;
+				mu_layout_row(ctx, 4, (int[]){ 62, 62, 62, 62 }, 20);
+				if (mu_button(ctx, "Q A")){
+					cu_kbd_debug_enqueue_port_byte((auint)port, 0x1CU);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "Queued make 0x1C on P%u", (unsigned)(port + 1));
+				}
+				mu_tooltip(ctx, "Queues a press of the A key.");
+				if (mu_button(ctx, "Q BRK")){
+					cu_kbd_debug_enqueue_port_byte((auint)port, 0xF0U);
+					cu_kbd_debug_enqueue_port_byte((auint)port, 0x1CU);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "Queued break F0 1C on P%u", (unsigned)(port + 1));
+				}
+				mu_tooltip(ctx, "Queues a release of the A key.");
+				if (mu_button(ctx, "GET")){
+					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_KEY);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u GET KEY -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
+				}
+				mu_tooltip(ctx, "Sends the keyboard a request for the next key.");
+				if (mu_button(ctx, "ID")){
+					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_DEVICE_ID);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u DEVICE_ID -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
+				}
+				mu_tooltip(ctx, "Asks the keyboard for its device ID.");
+				mu_layout_row(ctx, 3, (int[]){ 62, 62, 128 }, 20);
+				if (mu_button(ctx, "REV")){
+					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_FIRMWARE_REV);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u FW_REV -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
+				}
+				mu_tooltip(ctx, "Asks the keyboard for its firmware revision.");
+				if (mu_button(ctx, "RST")){
+					resp = cu_kbd_response_for_port_command((auint)port, KBD_RESET);
+					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u RESET -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
+				}
+				mu_tooltip(ctx, "Resets the keyboard.");
+				mu_label(ctx, mui_kbd_debug_status[port]);
+			}
+			if ((dbg_dev != NULL) && dbg_dev->haptic_enabled){
+				auint hap_id = dbg_dev->haptic_accept_any ? 0U : (dbg_dev->haptic_id & 0x07U);
+				cu_state_hap_t* hapst = cu_hap_get_state((port == 0) ? CU_HAP_P1 : CU_HAP_P2);
+				mu_layout_row(ctx, 4, (int[]){ 52, 52, 52, 52 }, 20);
+				if (mu_button(ctx, "OFF")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_OFF << 1U))); }
+				mu_tooltip(ctx, "Sends rumble off to this port.");
+				if (mu_button(ctx, "LARGE")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_LARGE << 1U))); }
+				mu_tooltip(ctx, "Sends large-motor rumble to this port.");
+				if (mu_button(ctx, "SMALL")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_SMALL << 1U))); }
+				mu_tooltip(ctx, "Sends small-motor rumble to this port.");
+				if (mu_button(ctx, "BOTH")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_BOTH << 1U))); }
+				mu_tooltip(ctx, "Sends both-motor rumble to this port.");
+				if (hapst != NULL){
+					snprintf(mui_hap_debug_status[port], sizeof(mui_hap_debug_status[port]),
+						"HAPTIC P%u id=%u state=%u mask=%u",
+						(unsigned)(port + 1), (unsigned)hapst->last_id, (unsigned)hapst->last_state, (unsigned)hapst->last_mask);
+				}
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				mu_label(ctx, mui_hap_debug_status[port]);
+			}
+		}
+		mui_separator(ctx);
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_pop_id(ctx);
+	}
+	mu_layout_row(ctx, 4, (int[]){ mui_button_width("2P PADS"), mui_button_width("P1 TAP"), mui_button_width("DUAL TAP"), mui_button_width("P1 KBD") }, 24);
+	if (mui_button_tip(ctx, "2P PADS", "A pad on each port.\nReplaces all virtual devices.")){ mui_apply_topology_preset(1U); }
+	if (mui_button_tip(ctx, "P1 TAP", "A multitap with four pads on port 1.\nReplaces all virtual devices.")){ mui_apply_topology_preset(2U); }
+	if (mui_button_tip(ctx, "DUAL TAP", "A multitap with four pads on each port.\nReplaces all virtual devices.")){ mui_apply_topology_preset(3U); }
+	if (mui_button_tip(ctx, "P1 KBD", "Port 1: a multitap with a pad and a keyboard. Port 2: a pad.\nReplaces all virtual devices.")){ mui_apply_topology_preset(4U); }
+	mu_layout_row(ctx, 2, (int[]){ mui_button_width("SAVE PROFILE"), mui_button_width("LOAD PROFILE") }, 24);
+	if (mui_button_tip(ctx, "SAVE PROFILE", "Saves this port setup and the virtual devices as the input profile.")){ (void)mainui_input_profile_save_now(); }
+	if (mui_button_tip(ctx, "LOAD PROFILE", "Reloads the saved input profile.")){ (void)mainui_input_profile_reload(); }
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	mu_text(ctx, mui_fresh_status(mainui_input_profile_get_status()));
+	if (cfg_changed){ mainui_touch_config(); }
+}
+
 static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 {
-	static const char* const slot_names[] = { "SLOT 0", "SLOT 1", "SLOT 2", "SLOT 3" };
 	static const char* const vdev_type_names[] = { "PAD16", "SUPERMOUSE32", "KEYBOARD" };
 	static const char* const haptic_names[] = { "NONE", "BIND A", "BIND B", "BOTH" };
 	static const char* const haptic_id_names[] = { "0", "1", "2", "3", "4", "5", "6", "7" };
-	static auint page;
+	auint page;
 	char buf[128];
 	auint i;
 	int port;
@@ -2042,141 +2291,22 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mui_vdev_selected = mui_vdev_choice_ids[selected_choice];
 			mui_vdev_editor_synced = FALSE;
 		}
+		mui_choice_tip(ctx, "The virtual device to edit below.");
 	}
-    mu_layout_row(ctx, 4, (int[]){ mui_button_width("DEVICE"), mui_button_width("PORTS"), mui_button_width("BINDINGS"), mui_button_width("HAPTICS") }, 24);
-    auint old_page=page;
-    if (mu_button(ctx, "DEVICE")) page=0;
-    if (mu_button(ctx, "PORTS")) page=1;
-    if (mu_button(ctx, "BINDINGS")) page=2;
-    if (mu_button(ctx, "HAPTICS")) page=3;
-    if (old_page != page) mu_get_current_container(ctx)->scroll.y=0;
+    mu_layout_row(ctx, 3, (int[]){ mui_button_width("DEVICE"), mui_button_width("BINDINGS"), mui_button_width("HAPTICS") }, 24);
+    if ((mui_vdev_page != 0U) && (mui_vdev_page != 2U) && (mui_vdev_page != 3U)){ mui_vdev_page = 0U; }
+    page = mui_vdev_page;
+    if (mui_tab_button(ctx, "DEVICE", page == 0U)) page=0;
+    mu_tooltip(ctx, "Create, name and set up virtual devices.");
+    if (mui_tab_button(ctx, "BINDINGS", page == 2U)) page=2;
+    mu_tooltip(ctx, "Which keyboard, mouse or gamepad drives this device, and how its buttons map.");
+    if (mui_tab_button(ctx, "HAPTICS", page == 3U)) page=3;
+    mu_tooltip(ctx, "Rumble settings for this device.");
+    if (mui_vdev_page != page) mu_get_current_container(ctx)->scroll.y=0;
+    mui_vdev_page = page;
     mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
     mui_separator(ctx);
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-    if (page == 1){
-    mu_layout_row(ctx, 2, (int[]){ 168, 168 }, 24);
-    if (mu_button(ctx, "SAVE PROFILE")) (void)mainui_input_profile_save_now();
-    if (mu_button(ctx, "LOAD PROFILE")) (void)mainui_input_profile_reload();
-    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-    mu_text(ctx, mainui_input_profile_get_status());
-	mu_label(ctx, "PORT TOPOLOGY");
-	for (port = 0; port < 2; ++port){
-		mu_push_id(ctx, &port, sizeof(port));
-		auint active_slot;
-		state = cu_multitap_get_tap_present((auint)port) ? 1 : 0;
-		snprintf(buf, sizeof(buf), "PORT %d TAP PRESENT", port + 1);
-		if (mu_checkbox(ctx, buf, &state)){
-			cu_multitap_set_tap_present((auint)port, state ? 1U : 0U);
-			cfg_changed = TRUE;
-		}
-		active_slot = cu_multitap_get_active_slot((auint)port);
-		if (active_slot > 3U){ active_slot = 0U; }
-		if (state){
-			if (mui_labeled_choice_popup(ctx, "ACTIVE SLOT", (port == 0) ? "tap_active_p0" : "tap_active_p1", slot_names[active_slot], slot_names, 4U, &active_slot, 144, 120)){
-				cu_multitap_set_active_slot((auint)port, active_slot);
-				cfg_changed = TRUE;
-			}
-		}
-		for (i = 0U; i < CU_MULTITAP_MAX_SLOTS; ++i){
-			auint slot_vdev = cu_multitap_get_slot_vdev((auint)port, i);
-			snprintf(buf, sizeof(buf), "SLOT %u", (unsigned)i);
-			mu_push_id(ctx, &port, (int)sizeof(port));
-			mu_push_id(ctx, &i, (int)sizeof(i));
-			mui_draw_vdev_slot_popup(ctx, buf, "slot_vdev_popup", &slot_vdev);
-			if (slot_vdev != cu_multitap_get_slot_vdev((auint)port, i)){
-				cu_multitap_set_slot_vdev((auint)port, i, slot_vdev);
-				cfg_changed = TRUE;
-			}
-			if (slot_vdev != CU_VDEV_INVALID){
-				mu_layout_row(ctx, 1, (int[]){ 192 }, 20);
-				if (mu_button(ctx, "EDIT DEVICE")){
-					mui_vdev_selected = slot_vdev;
-                    page = 0;
-					mui_vdev_editor_synced = FALSE;
-				}
-			}
-			mu_pop_id(ctx);
-			mu_pop_id(ctx);
-		}
-		if (mu_header(ctx, "PORT DIAGNOSTICS")){
-			auint dbg_slot = cu_multitap_get_active_slot((auint)port);
-			auint dbg_vdev = CU_VDEV_INVALID;
-			cu_vdev_t const* dbg_dev = NULL;
-			if (dbg_slot >= CU_MULTITAP_MAX_SLOTS){ dbg_slot = 0U; }
-			dbg_vdev = cu_multitap_get_slot_vdev((auint)port, dbg_slot);
-			if (dbg_vdev != CU_VDEV_INVALID){
-				dbg_dev = cu_vdev_get(dbg_vdev);
-			}
-			snprintf(buf, sizeof(buf), "ACTIVE DEV: %s [%s]",
-				(dbg_dev != NULL) ? dbg_dev->name : "(none)",
-				(dbg_dev != NULL) ? cu_vdev_type_name(dbg_dev->type) : "None");
-			mu_text(ctx, buf);
-			mu_layout_row(ctx, 5, (int[]){ 84, 48, 48, 48, 48 }, 24);
-			if (mu_button(ctx, "PROBE")){
-				(void)mainui_multitap_probe_next_read((auint)port);
-				snprintf(mui_tap_debug_status[port], sizeof(mui_tap_debug_status[port]),
-					"Probe armed on P%u, next first byte = 0x%02X",
-					(unsigned)(port + 1), (unsigned)cu_multitap_get_probe_byte((auint)port));
-			}
-			if (mu_button(ctx, "S0")){ (void)mainui_multitap_select_slot((auint)port, 0U); cfg_changed = TRUE; }
-			if (mu_button(ctx, "S1")){ (void)mainui_multitap_select_slot((auint)port, 1U); cfg_changed = TRUE; }
-			if (mu_button(ctx, "S2")){ (void)mainui_multitap_select_slot((auint)port, 2U); cfg_changed = TRUE; }
-			if (mu_button(ctx, "S3")){ (void)mainui_multitap_select_slot((auint)port, 3U); cfg_changed = TRUE; }
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, mui_tap_debug_status[port]);
-			if ((dbg_dev != NULL) && (dbg_dev->type == CU_VDEV_TYPE_KEYBOARD)){
-				auint resp = 0U;
-				mu_layout_row(ctx, 4, (int[]){ 62, 62, 62, 62 }, 20);
-				if (mu_button(ctx, "Q A")){
-					cu_kbd_debug_enqueue_port_byte((auint)port, 0x1CU);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "Queued make 0x1C on P%u", (unsigned)(port + 1));
-				}
-				if (mu_button(ctx, "Q BRK")){
-					cu_kbd_debug_enqueue_port_byte((auint)port, 0xF0U);
-					cu_kbd_debug_enqueue_port_byte((auint)port, 0x1CU);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "Queued break F0 1C on P%u", (unsigned)(port + 1));
-				}
-				if (mu_button(ctx, "GET")){
-					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_KEY);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u GET KEY -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
-				}
-				if (mu_button(ctx, "ID")){
-					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_DEVICE_ID);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u DEVICE_ID -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
-				}
-				mu_layout_row(ctx, 3, (int[]){ 62, 62, 128 }, 20);
-				if (mu_button(ctx, "REV")){
-					resp = cu_kbd_response_for_port_command((auint)port, KBD_SEND_FIRMWARE_REV);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u FW_REV -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
-				}
-				if (mu_button(ctx, "RST")){
-					resp = cu_kbd_response_for_port_command((auint)port, KBD_RESET);
-					snprintf(mui_kbd_debug_status[port], sizeof(mui_kbd_debug_status[port]), "P%u RESET -> 0x%02X", (unsigned)(port + 1), (unsigned)(resp & 0xFFU));
-				}
-				mu_label(ctx, mui_kbd_debug_status[port]);
-			}
-			if ((dbg_dev != NULL) && dbg_dev->haptic_enabled){
-				auint hap_id = dbg_dev->haptic_accept_any ? 0U : (dbg_dev->haptic_id & 0x07U);
-				cu_state_hap_t* hapst = cu_hap_get_state((port == 0) ? CU_HAP_P1 : CU_HAP_P2);
-				mu_layout_row(ctx, 4, (int[]){ 52, 52, 52, 52 }, 20);
-				if (mu_button(ctx, "OFF")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_OFF << 1U))); }
-				if (mu_button(ctx, "LARGE")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_LARGE << 1U))); }
-				if (mu_button(ctx, "SMALL")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_SMALL << 1U))); }
-				if (mu_button(ctx, "BOTH")){ cu_hap_route_payload_port((auint)port, (uint8)(0x40U | (hap_id << 3U) | (CU_HAP_STATE_BOTH << 1U))); }
-				if (hapst != NULL){
-					snprintf(mui_hap_debug_status[port], sizeof(mui_hap_debug_status[port]),
-						"HAPTIC P%u id=%u state=%u mask=%u",
-						(unsigned)(port + 1), (unsigned)hapst->last_id, (unsigned)hapst->last_state, (unsigned)hapst->last_mask);
-				}
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, mui_hap_debug_status[port]);
-			}
-		}
-		mui_separator(ctx);
-        mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_pop_id(ctx);
-	}
-    }
     if (page == 0){
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, "VIRTUAL DEVICES");
@@ -2201,6 +2331,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
 		}
 	}
+	mu_tooltip(ctx, "Creates a virtual SNES pad. Plug it in under PORTS.");
 	if (mu_button(ctx, "NEW MOUSE")){
 		auint id = cu_vdev_create(CU_VDEV_TYPE_SUPERMOUSE32, "SUPERMOUSE32");
 		if (id != CU_VDEV_INVALID){
@@ -2221,6 +2352,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
 		}
 	}
+	mu_tooltip(ctx, "Creates a virtual Super Mouse. Plug it in under PORTS.");
 	if (mu_button(ctx, "NEW KBD")){
 		auint id = cu_vdev_create(CU_VDEV_TYPE_KEYBOARD, "KEYBOARD");
 		if (id != CU_VDEV_INVALID){
@@ -2241,6 +2373,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
 		}
 	}
+	mu_tooltip(ctx, "Creates a virtual keyboard. Plug it in under PORTS.");
     mu_layout_row(ctx, 2, (int[]){ 168, 168 }, 24);
 	if (mu_button(ctx, "DUPLICATE")){
 		if (mui_vdev_selected != CU_VDEV_INVALID){
@@ -2263,6 +2396,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			}
 		}
 	}
+	mu_tooltip(ctx, "Copies the selected device, with its bindings.");
 	if (mu_button(ctx, "DELETE")){
 		if (mui_vdev_selected != CU_VDEV_INVALID){
 			if (mui_vdev_learn_armed && (mui_vdev_learn_vdev == mui_vdev_selected)){
@@ -2283,6 +2417,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
 		}
 	}
+	mu_tooltip(ctx, "Deletes the selected device and unplugs it from every port.");
 
     }
 	v = (mui_vdev_selected == CU_VDEV_INVALID) ? NULL : cu_vdev_get_mut(mui_vdev_selected);
@@ -2301,16 +2436,20 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			v->type = (type_choice == 0U) ? CU_VDEV_TYPE_PAD16 : ((type_choice == 1U) ? CU_VDEV_TYPE_SUPERMOUSE32 : CU_VDEV_TYPE_KEYBOARD);
 			cfg_changed = TRUE;
 		}
+		mui_choice_tip(ctx, "The kind of controller the game sees.");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 			auint scale_choice;
 			auint deadzone_choice;
 			state = (v->options & CU_VDEV_OPT_REL_AXES) ? 1 : 0;
 			if (mu_checkbox(ctx, "HAS RELATIVE AXES", &state)){ if (state) v->options |= CU_VDEV_OPT_REL_AXES; else v->options &= ~CU_VDEV_OPT_REL_AXES; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Saved with the device, but has no effect at present.");
 			state = (v->options & CU_VDEV_OPT_EXTRA_BTNS) ? 1 : 0;
 			if (mu_checkbox(ctx, "HAS EXTRA DIGITAL BUTTONS", &state)){ if (state) v->options |= CU_VDEV_OPT_EXTRA_BTNS; else v->options &= ~CU_VDEV_OPT_EXTRA_BTNS; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "At present only changes the port name on PORTS (SUPER MOUSE instead of MOUSE).");
 			state = (v->options & CU_VDEV_OPT_LIGHT_SENSE) ? 1 : 0;
 			if (mu_checkbox(ctx, "LIGHT SENSE (LIGHTGUN PROFILE)", &state)){ if (state) v->options |= CU_VDEV_OPT_LIGHT_SENSE; else v->options &= ~CU_VDEV_OPT_LIGHT_SENSE; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Makes this device a lightgun: it aims with the pointer and sends light-sense bits instead of mouse motion.");
 			mui_separator(ctx);
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "SUPERMOUSE TUNING");
@@ -2319,41 +2458,49 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 				v->sm_scale_x_pct = mui_sm_scale_values[scale_choice];
 				cfg_changed = TRUE;
 			}
+			mui_choice_tip(ctx, "Horizontal mouse speed.");
 			scale_choice = mui_choice_from_value(v->sm_scale_y_pct, mui_sm_scale_values, (auint)(sizeof(mui_sm_scale_values) / sizeof(mui_sm_scale_values[0])), 3U);
 			if (mui_labeled_choice_popup(ctx, "Y SCALE", "vdev_sm_scale_y", mui_sm_scale_names[scale_choice], mui_sm_scale_names, (auint)(sizeof(mui_sm_scale_names) / sizeof(mui_sm_scale_names[0])), &scale_choice, 88, 112)){
 				v->sm_scale_y_pct = mui_sm_scale_values[scale_choice];
 				cfg_changed = TRUE;
 			}
+			mui_choice_tip(ctx, "Vertical mouse speed.");
 			deadzone_choice = mui_choice_from_value(v->sm_deadzone, mui_sm_deadzone_values, (auint)(sizeof(mui_sm_deadzone_values) / sizeof(mui_sm_deadzone_values[0])), 0U);
 			if (mui_labeled_choice_popup(ctx, "DEADZONE", "vdev_sm_deadzone", mui_sm_deadzone_names[deadzone_choice], mui_sm_deadzone_names, (auint)(sizeof(mui_sm_deadzone_names) / sizeof(mui_sm_deadzone_names[0])), &deadzone_choice, 88, 112)){
 				v->sm_deadzone = mui_sm_deadzone_values[deadzone_choice];
 				cfg_changed = TRUE;
 			}
+			mui_choice_tip(ctx, "Ignores mouse movements this small, to hide jitter.");
             mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = v->sm_invert_x ? 1 : 0;
 			if (mu_checkbox(ctx, "INVERT X", &state)){ v->sm_invert_x = state ? TRUE : FALSE; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Reverses horizontal mouse motion.");
 			state = v->sm_invert_y ? 1 : 0;
 			if (mu_checkbox(ctx, "INVERT Y", &state)){ v->sm_invert_y = state ? TRUE : FALSE; cfg_changed = TRUE; }
-			mu_layout_row(ctx, 1, (int[]){ 128 }, 20);
+			mu_tooltip(ctx, "Reverses vertical mouse motion.");
+			mu_layout_row(ctx, 1, (int[]){ mui_button_width("RESET TUNING") }, 20);
 			if (mu_button(ctx, "RESET TUNING")){
 				(void)cu_vdev_reset_supermouse_tuning(mui_vdev_selected);
 				cfg_changed = TRUE;
 			}
+			mu_tooltip(ctx, "Puts the scale, dead zone and invert settings back to normal.");
 		}
 		mui_separator(ctx);
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
         }
         if (page == 2){
 		mu_label(ctx, "HOST BINDINGS");
-		mu_layout_row(ctx, 2, (int[]){ 132, 132 }, 20);
+		mu_layout_row(ctx, 2, (int[]){ mui_button_width("COPY A->B"), mui_button_width("COPY B->A") }, 20);
 		if (mu_button(ctx, "COPY A->B")){
 			v->binding[1] = v->binding[0];
 			cfg_changed = TRUE;
 		}
+		mu_tooltip(ctx, "Overwrites binding B with binding A.");
 		if (mu_button(ctx, "COPY B->A")){
 			v->binding[0] = v->binding[1];
 			cfg_changed = TRUE;
 		}
+		mu_tooltip(ctx, "Overwrites binding A with binding B.");
 		for (i = 0U; i < CU_VDEV_MAX_BINDINGS; ++i){
 			mu_push_id(ctx, &i, sizeof(i));
 			auint host_choice = mui_host_choice_from_binding(&v->binding[i]);
@@ -2364,15 +2511,17 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 				cu_vdev_set_binding(mui_vdev_selected, i, mui_host_choice_type[host_choice], mui_host_choice_index[host_choice], mui_binding_haptic_defaults(v, i, mui_host_choice_type[host_choice], mui_host_choice_index[host_choice], v->binding[i].flags));
 				cfg_changed = TRUE;
 			}
-			mu_layout_row(ctx, 2, (int[]){ 144, 144 }, 24);
+			/* Game haptics routing is on the HAPTICS page. */
+			mu_layout_row(ctx, 3, (int[]){ mui_checkbox_width("BUTTONS") + 16, mui_checkbox_width("AXES") + 16, mui_checkbox_width("TRIGGER") }, 24);
 			state = (v->binding[i].flags & CU_VDEV_BIND_BUTTONS) ? 1 : 0;
 			if (mu_checkbox(ctx, "BUTTONS", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_BUTTONS; else v->binding[i].flags &= ~CU_VDEV_BIND_BUTTONS; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Passes this binding's buttons to the virtual device.");
 			state = (v->binding[i].flags & CU_VDEV_BIND_AXES) ? 1 : 0;
 			if (mu_checkbox(ctx, "AXES", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_AXES; else v->binding[i].flags &= ~CU_VDEV_BIND_AXES; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Passes mouse movement as X/Y motion. Mouse bindings only.");
 			state = (v->binding[i].flags & CU_VDEV_BIND_TRIGGER) ? 1 : 0;
 			if (mu_checkbox(ctx, "TRIGGER", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_TRIGGER; else v->binding[i].flags &= ~CU_VDEV_BIND_TRIGGER; cfg_changed = TRUE; }
-			state = (v->binding[i].flags & CU_VDEV_BIND_HAPTIC) ? 1 : 0;
-			if (mu_checkbox(ctx, "HAPTIC", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_HAPTIC; else v->binding[i].flags &= ~CU_VDEV_BIND_HAPTIC; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "The left mouse button pulls the lightgun trigger. Needs LIGHT SENSE.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			if ((v->binding[i].type != CU_VDEV_HOST_NONE) && ((v->binding[i].flags & CU_VDEV_BIND_BUTTONS) != 0U) && mu_header(ctx, "BUTTON REMAPPING")){
 				auint src_count = mui_binding_source_count(v->binding[i].type);
@@ -2387,6 +2536,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "LEARN TARGET", popup_id3, mui_low16_target_names[learn_choice], mui_low16_target_names, (auint)(sizeof(mui_low16_target_names) / sizeof(mui_low16_target_names[0])), &learn_choice, 168, 144)){
 					mui_vdev_learn_target[i] = mui_low16_target_masks[learn_choice] & 0xFFFFU;
 				}
+				mui_choice_tip(ctx, "The game button that LEARN will set.");
 				mu_layout_row(ctx, 2, (int[]){ 88, 88 }, 20);
 				if ((mui_vdev_learn_armed) && (mui_vdev_learn_vdev == mui_vdev_selected) && (mui_vdev_learn_bind == i)){
 					if (mu_button(ctx, "CANCEL")){
@@ -2409,6 +2559,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 							mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
 						}
 					}
+					mu_tooltip(ctx, "Then press a button on this binding's device to map it to LEARN TARGET.");
 					mu_label(ctx, "");
 				}
 				for (src = 0U; src < src_count; ++src){
@@ -2425,36 +2576,40 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 					(void)cu_vdev_reset_binding_map(mui_vdev_selected, i);
 					cfg_changed = TRUE;
 				}
+				mu_tooltip(ctx, "Restores the standard button mapping for this binding.");
 			}
 		    mu_pop_id(ctx);
         }
         }
         if (page == 3){
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-        mu_text(ctx, "TEST HAPTIC tests the host pad. Game rumble also needs the switches and output below.");
 		state = v->haptic_enabled ? 1 : 0;
 		if (mu_checkbox(ctx, "ENABLE GAME HAPTICS", &state)){
 			v->haptic_enabled = state ? TRUE : FALSE;
 			cfg_changed = TRUE;
 		}
+		mu_tooltip(ctx, "Game rumble needs this, an OUTPUT, and SEND GAME HAPTICS TO THIS BINDING on a binding below.");
 		if (v->haptic_enabled){
 			auint haptic_choice = (v->haptic_binding <= 3U) ? v->haptic_binding : 0U;
 			if (mui_labeled_choice_popup(ctx, "OUTPUT", "vdev_haptic_out", haptic_names[haptic_choice], haptic_names, 4U, &haptic_choice, 88, 120)){
 				v->haptic_binding = haptic_choice;
 				cfg_changed = TRUE;
 			}
+			mui_choice_tip(ctx, "Which binding's controller rumbles.");
             mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = v->haptic_accept_any ? 1 : 0;
 			if (mu_checkbox(ctx, "HAPTIC ACCEPT ANY ID", &state)){
 				v->haptic_accept_any = state ? TRUE : FALSE;
 				cfg_changed = TRUE;
 			}
+			mu_tooltip(ctx, "Plays rumble whatever device ID the game sends. Off: only the selected HAPTIC ID.");
 			if (!v->haptic_accept_any){
 				auint haptic_id_choice = v->haptic_id & 0x07U;
 				if (mui_labeled_choice_popup(ctx, "HAPTIC ID", "vdev_haptic_id", haptic_id_names[haptic_id_choice], haptic_id_names, 8U, &haptic_id_choice, 88, 96)){
 					v->haptic_id = haptic_id_choice & 0x07U;
 					cfg_changed = TRUE;
 				}
+				mui_choice_tip(ctx, "Plays only rumble that the game sends to this ID.");
 			}
 		}
         for (i=0; i<CU_VDEV_MAX_BINDINGS; ++i){
@@ -2471,20 +2626,25 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
                 else v->binding[i].flags &= ~CU_VDEV_BIND_HAPTIC;
                 cfg_changed=TRUE;
             }
+            mu_tooltip(ctx, "Sends game rumble to this binding's controller. Also needs ENABLE GAME HAPTICS and an OUTPUT.");
             mu_layout_row(ctx, 1, (int[]){ 168 }, 24);
             if ((v->binding[i].type==CU_VDEV_HOST_GAMECONTROLLER || v->binding[i].type==CU_VDEV_HOST_JOYSTICK) && cu_hap_can_test_host(v->binding[i].host_index)){
                 if(mu_button(ctx,"TEST HAPTIC")) cu_hap_start_host(v->binding[i].host_index, CU_HAP_MOTOR_LO|CU_HAP_MOTOR_HI,250U);
             }else (void)mui_disabled_button(ctx,"TEST HAPTIC");
+            mu_tooltip(ctx, "Tests the host pad only. Game rumble also needs ENABLE GAME HAPTICS, an OUTPUT and the switch above.");
             mu_pop_id(ctx);
         }
         }
 
+	}else if (page != 0U){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_text(ctx, "NO VIRTUAL DEVICE SELECTED. CREATE ONE ON DEVICE.");
 	}
 	if (cfg_changed){
 		mainui_touch_config();
 	}
     mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	mu_text(ctx, mui_vdev_status);
+	mu_text(ctx, mui_vdev_learn_armed ? mui_vdev_status : mui_fresh_status(mui_vdev_status));
 }
 
 static mui_window_id_t mui_cfg_page_to_window_id(int page)
@@ -3308,7 +3468,7 @@ static int mui_button_width(const char* text)
 
 static int mui_checkbox_width(const char* text)
 {
-	return mui_get_text_width(text, -1) + 28;
+	return mui_get_text_width(text, -1) + 36;   /* box + label padding */
 }
 
 static void mui_set_clip_rect(mu_Rect rect)
@@ -3699,15 +3859,18 @@ static void mui_build_game_window(mu_Context* ctx)
 			mui_close_all_windows();
 			mui_set_game_status("RUN");
 		}
+		mu_tooltip(ctx, "Closes the menu and continues the game.");
 		if (mu_button(ctx, "RESET")){
 			mainui_reset_rom();
 			mui_set_game_status("RESET");
 			mui_close_all_windows();
 		}
+		mu_tooltip(ctx, "Reloads the game and starts it again.");
 #ifdef ENABLE_REMOTE_ROMS
 		if (mu_button(ctx, "REMOTE ROMS")){
 			mui_window_open(ctx, MUI_WIN_REMOTE_ROMS);
 		}
+		mu_tooltip(ctx, "Download games from an online library.");
 #else
 		mui_disabled_button(ctx, "REMOTE ROMS");
 #endif
@@ -3716,13 +3879,16 @@ static void mui_build_game_window(mu_Context* ctx)
 		if (mu_button(ctx, "SAVE STATE")){
 			mui_do_save_slot(savestate_get_slot());
 		}
+		mu_tooltip(ctx, "Saves the game exactly as it is now, in the current slot.");
 		if (mu_button(ctx, "OPEN STATE")){
 			mui_do_load_slot(savestate_get_slot());
 		}
+		mu_tooltip(ctx, "Returns to the state saved in the current slot.");
 		if (mu_button(ctx, "PICK STATE")){
 			mui_window_open(ctx, MUI_WIN_PICK_STATE);
 			mui_window_bring_front(ctx, "PICK STATE");
 		}
+		mu_tooltip(ctx, "Chooses which of the ten slots to use. * marks a slot with a saved state.");
 		snprintf(buf, sizeof(buf), "CURRENT SLOT: %u%s", (unsigned)savestate_get_slot(), savestate_slot_exists(savestate_get_slot()) ? "*" : "");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, buf);
@@ -3769,6 +3935,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 	auint route;
 	auint esp_model;
 	auint uart_profile;
+	char const* uart_tip;
 	auint virtual_mode;
 	int i;
 	char buf[128];
@@ -3793,7 +3960,6 @@ static void mui_build_serial_window(mu_Context* ctx)
 	virtual_mode = mainui_get_virtual_midi_mode();
 	if (mui_window_begin(ctx, MUI_WIN_SERIAL)){
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "Select where Uzebox UART traffic goes.");
 		mu_label(ctx, "Route");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		snprintf(buf, sizeof(buf), "%s%s%s", mui_serial_route_name(mainui_get_serial_route_selection()),
@@ -3802,6 +3968,15 @@ static void mui_build_serial_window(mu_Context* ctx)
         if (mu_button(ctx, buf)){
 			mu_open_popup(ctx, "serial_route_popup");
 		}
+		mu_tooltip(ctx,
+			(route == CU_ESP_SERIAL_LOOPBACK) ?
+				"Select where Uzebox UART traffic goes.\n"
+				"LOOPBACK feeds AVR TX back into AVR RX through the UART model. Useful for self-tests, timing tests, and separating UART bugs from endpoint bugs.\n"
+				"Raw endpoints always use the AVR UDR + shift-register model." :
+			((route == CU_ESP_SERIAL_TCP_SERIAL) || (route == CU_ESP_SERIAL_HOST_SERIAL)) ?
+				"Select where Uzebox UART traffic goes.\n"
+				"Raw endpoints always use the AVR UDR + shift-register model." :
+				"Select where Uzebox UART traffic goes.");
 		{
 			mu_Container* popup = mu_find_container(ctx, "serial_route_popup");
 			if (mu_begin_popup(ctx, "serial_route_popup")){
@@ -3825,8 +4000,14 @@ static void mui_build_serial_window(mu_Context* ctx)
             if(!ok) mui_system_message("Could not save game UART preference.");
             route = mainui_get_serial_route();
         }
+        mu_tooltip(ctx, "Keeps a separate route for the loaded game, or returns to the shared setting.");
+		uart_tip = (route == CU_ESP_SERIAL_ESP_MODULE) ?
+			"FAST keeps host overhead lowest. BALANCED improves pacing. DEBUG adds staged RX timing." :
+			"FAST minimizes host overhead. BALANCED models UART pacing. DEBUG adds staged RX timing and richer error diagnostics.\n"
+			"ESP model settings do not apply to raw UART cable routes.";
 		mu_label(ctx, (route == CU_ESP_SERIAL_ESP_MODULE) ? "UART Profile" : "UART Timing Profile");
-		mu_layout_row(ctx, 3, (int[]){ mui_button_width("PREV"), -1, mui_button_width("NEXT") }, 24);
+		mu_tooltip(ctx, uart_tip);
+		mui_row_fill(ctx, 3, (int[]){ mui_button_width("PREV"), 0, mui_button_width("NEXT") }, 24);
 		if (mu_button(ctx, "PREV")){
 			if (uart_profile <= CU_UART_PROFILE_FAST){ uart_profile = CU_UART_PROFILE_DEBUG; }
 			else{ uart_profile--; }
@@ -3835,6 +4016,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 			mui_system_message("UART PROFILE: %s", mui_uart_profile_name(uart_profile));
 		}
 		mu_label(ctx, mui_uart_profile_name(uart_profile));
+		mu_tooltip(ctx, uart_tip);
 		if (mu_button(ctx, "NEXT")){
 			uart_profile++;
 			if (uart_profile > CU_UART_PROFILE_DEBUG){ uart_profile = CU_UART_PROFILE_FAST; }
@@ -3843,17 +4025,10 @@ static void mui_build_serial_window(mu_Context* ctx)
 			mui_system_message("UART PROFILE: %s", mui_uart_profile_name(uart_profile));
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		if (route == CU_ESP_SERIAL_ESP_MODULE){
-			mu_label(ctx, "FAST keeps host overhead lowest. BALANCED improves pacing. DEBUG adds staged RX timing.");
-		}else{
-			mu_label(ctx, "FAST minimizes host overhead. BALANCED models UART pacing.");
-			mu_label(ctx, "DEBUG adds staged RX timing and richer error diagnostics.");
-			mu_label(ctx, "ESP model settings do not apply to raw UART cable routes.");
-		}
 
 		if (route == CU_ESP_SERIAL_ESP_MODULE){
 			mu_label(ctx, "ESP Module Profile");
-			mu_layout_row(ctx, 3, (int[]){ mui_button_width("PREV"), -1, mui_button_width("NEXT") }, 24);
+			mui_row_fill(ctx, 3, (int[]){ mui_button_width("PREV"), 0, mui_button_width("NEXT") }, 24);
 			if (mu_button(ctx, "PREV")){
 				if (esp_model <= 1U){ esp_model = 3U; }
 				else{ esp_model--; }
@@ -3861,6 +4036,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mui_system_message("ESP MODULE PROFILE: %s", mui_serial_esp_name(esp_model));
 			}
 			mu_label(ctx, mui_serial_esp_name(esp_model));
+			mu_tooltip(ctx, "ESP routing applies live.");
 			if (mu_button(ctx, "NEXT")){
 				esp_model++;
 				if (esp_model > 3U){ esp_model = 1U; }
@@ -3868,11 +4044,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mui_system_message("ESP MODULE PROFILE: %s", mui_serial_esp_name(esp_model));
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "ESP routing applies live.");
 		}else if (route == CU_ESP_SERIAL_HOST_SERIAL){
 			mu_label(ctx, "Host Serial Device");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_host_serial_device, (int)sizeof(mui_cfg_host_serial_device));
+			mu_tooltip(ctx, "Examples: COM3 or /dev/ttyUSB0");
 			mu_layout_row(ctx, 2, (int[]){ mui_button_width("SAVE DEVICE"), -1 }, 24);
 			if (mu_button(ctx, "SAVE DEVICE")){
 				mainui_set_host_serial_device_name(mui_cfg_host_serial_device);
@@ -3881,11 +4057,16 @@ static void mui_build_serial_window(mu_Context* ctx)
 				snprintf(mui_serial_status, sizeof(mui_serial_status), "Host serial device saved");
 				mui_system_message("HOST SERIAL DEVICE SAVED");
 			}
-			mu_label(ctx, "Examples: COM3 or /dev/ttyUSB0");
+			mu_tooltip(ctx, "Saves the device name and reconnects.");
 		}else if (route == CU_ESP_SERIAL_HOST_MIDI){
 			mu_label(ctx, "Host MIDI Port Name");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_host_midi_port, (int)sizeof(mui_cfg_host_midi_port));
+#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+			mu_tooltip(ctx, "Windows: pick an existing MIDI endpoint name or type one.");
+#else
+			mu_tooltip(ctx, "This backend remains the existing named MIDI backend on this platform.");
+#endif
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 			mu_layout_row(ctx, 3, (int[]){ mui_button_width("SAVE PORT"), mui_button_width("DETECTED PORTS"), -1 }, 24);
 #else
@@ -3898,24 +4079,26 @@ static void mui_build_serial_window(mu_Context* ctx)
 				snprintf(mui_serial_status, sizeof(mui_serial_status), "Host MIDI port saved");
 				mui_system_message("HOST MIDI PORT SAVED");
 			}
+			mu_tooltip(ctx, "Saves the port name and reconnects.");
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 			if (mu_button(ctx, "DETECTED PORTS")){
 				mainui_refresh_host_midi_ports();
 				mui_window_open(ctx, MUI_WIN_MIDI_PORTS);
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "Windows: pick an existing MIDI endpoint name or type one.");
-#else
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "This backend remains the existing named MIDI backend on this platform.");
 #endif
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, mainui_get_host_midi_supported() ? "Host MIDI backend ready." : "Host MIDI backend not available in this build.");
 		}else if (route == CU_ESP_SERIAL_VIRTUAL_MIDI){
 			mu_label(ctx, "MIDI ENDPOINT NAME");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_virtual_midi_port, (int)sizeof(mui_cfg_virtual_midi_port));
+#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+			mu_tooltip(ctx, "Windows: MIDI endpoint mode needs WinMM-visible loopback ports. Use Windows MIDI Services Basic MIDI 1.0 Loopback, or loopMIDI for Anvil Studio.");
+#else
+			mu_tooltip(ctx, "CUzeboxEX exports its own MIDI endpoint(s) in this mode.");
+#endif
 			mu_label(ctx, "Mode");
-			mu_layout_row(ctx, 3, (int[]){ mui_button_width("PREV"), -1, mui_button_width("NEXT") }, 24);
+			mui_row_fill(ctx, 3, (int[]){ mui_button_width("PREV"), 0, mui_button_width("NEXT") }, 24);
 			if (mu_button(ctx, "PREV")){
 				if (virtual_mode <= CU_ESP_VIRTUAL_MIDI_INSTRUMENT){ virtual_mode = CU_ESP_VIRTUAL_MIDI_BIDIRECTIONAL; }
 				else{ virtual_mode--; }
@@ -3937,13 +4120,8 @@ static void mui_build_serial_window(mu_Context* ctx)
 				snprintf(mui_serial_status, sizeof(mui_serial_status), "MIDI endpoint saved");
 				mui_system_message("MIDI ENDPOINT SAVED");
 			}
+			mu_tooltip(ctx, "Saves the endpoint name and reconnects.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
-			mu_label(ctx, "WINDOWS: MIDI ENDPOINT MODE NEEDS WINMM-VISIBLE LOOPBACK PORTS.");
-			mu_label(ctx, "USE WINDOWS MIDI SERVICES BASIC MIDI 1.0 LOOPBACK OR loopMIDI FOR ANVIL STUDIO.");
-#else
-			mu_label(ctx, "CUzeboxEX EXPORTS ITS OWN MIDI ENDPOINT(S) IN THIS MODE.");
-#endif
 			mu_label(ctx, mainui_get_virtual_midi_supported() ? "MIDI ENDPOINT BACKEND READY." : "MIDI ENDPOINT BACKEND NOT AVAILABLE IN THIS BUILD.");
 		}else if (route == CU_ESP_SERIAL_TCP_SERIAL){
 			char status_buf[320];
@@ -3954,11 +4132,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 			uint32 sock_tx_age;
 			mu_layout_row(ctx, 6, (int[]){ mui_button_width("MODE"), mui_button_width("CLIENT"), mui_button_width("SERVER"), mui_button_width("AUTO"), mui_button_width("INTERNET"), mui_button_width("LAN") }, 24);
 			mu_label(ctx, "MODE");
-			if (mu_button(ctx, "CLIENT")){ mui_cfg_tcp_serial_mode = 0; }
-			if (mu_button(ctx, "SERVER")){ mui_cfg_tcp_serial_mode = 1; }
-			if (mu_button(ctx, "AUTO")){ mui_cfg_tcp_serial_mode = 2; }
-			if (mu_button(ctx, "INTERNET")){ mui_cfg_tcp_serial_mode = 3; if (mui_cfg_link_room[0] == 0){ mui_link_random_room(); } }
-			if (mu_button(ctx, "LAN")){ mui_cfg_tcp_serial_mode = 4; }
+			if (mu_button(ctx, "CLIENT")){ mui_cfg_tcp_serial_mode = 0; } mu_tooltip(ctx, "Client mode connects out to a raw TCP endpoint.");
+			if (mu_button(ctx, "SERVER")){ mui_cfg_tcp_serial_mode = 1; } mu_tooltip(ctx, "Server mode listens for one raw TCP client at a time. It binds 0.0.0.0 on the selected port.");
+			if (mu_button(ctx, "AUTO")){ mui_cfg_tcp_serial_mode = 2; } mu_tooltip(ctx, "Auto mode connects if a peer is listening, otherwise listens itself.");
+			if (mu_button(ctx, "INTERNET")){ mui_cfg_tcp_serial_mode = 3; if (mui_cfg_link_room[0] == 0){ mui_link_random_room(); } } mu_tooltip(ctx, "Both players: INTERNET + the SAME room code.");
+			if (mu_button(ctx, "LAN")){ mui_cfg_tcp_serial_mode = 4; } mu_tooltip(ctx, "Pairs with the other CUzeboxEX on your LAN.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, (mui_cfg_tcp_serial_mode == 1) ? "Server mode listens for one raw TCP client at a time." :
 				(mui_cfg_tcp_serial_mode == 2) ? "Auto mode connects if a peer is listening, otherwise listens itself." :
@@ -3970,8 +4148,10 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mu_label(ctx, "ROOM CODE");
 				mu_textbox(ctx, mui_cfg_link_room, 9);
 				if (mu_button(ctx, "NEW CODE")){ mui_link_random_room(); }
+				mu_tooltip(ctx, "Makes up a new room code.");
 				mu_layout_row(ctx, 4, (int[]){ mui_button_width("ROOM CODE"), 230, mui_button_width("PORT"), 90 }, 24);
 				mu_label(ctx, "RELAY");
+				mu_tooltip(ctx, "The server that connects the two players.");
 				mu_textbox(ctx, mui_cfg_link_relay_host, (int)sizeof(mui_cfg_link_relay_host));
 				mu_label(ctx, "PORT");
 				mu_textbox(ctx, mui_cfg_link_relay_port, (int)sizeof(mui_cfg_link_relay_port));
@@ -4011,8 +4191,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mu_layout_row(ctx, 4, (int[]){ mui_button_width("LOCAL PAIR"), mui_button_width("LOCAL AUTO"), mui_button_width("LOCAL SERVER"), mui_button_width("LOCAL CLIENT") }, 24);
 				mu_label(ctx, "LOCAL PAIR");
 				if (mu_button(ctx, "LOCAL AUTO")){ mui_apply_tcp_serial_local_auto(); }
+				mu_tooltip(ctx, "Pairs two CUzeboxEX windows on this PC, on port 12001. Press it in both.");
 				if (mu_button(ctx, "LOCAL SERVER")){ mui_apply_tcp_serial_local_server(); }
+				mu_tooltip(ctx, "Waits for another CUzeboxEX on this PC, on port 12001.");
 				if (mu_button(ctx, "LOCAL CLIENT")){ mui_apply_tcp_serial_local_client(); }
+				mu_tooltip(ctx, "Connects to a LOCAL SERVER on this PC, on port 12001.");
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				if (mui_cfg_tcp_serial_mode != 1){
 					mu_label(ctx, "TCP Serial Host");
@@ -4029,6 +4212,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 			if (mui_cfg_tcp_serial_mode <= 1){
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 				mu_checkbox(ctx, "AUTO RECONNECT", &mui_cfg_tcp_serial_auto_reconnect);
+				mu_tooltip(ctx, "Retries the TCP serial connection after it drops. AUTO and LAN modes always retry.");
 			}
 			tcp_state = mainui_get_tcp_serial_state();
 			if (mui_cfg_tcp_serial_mode == 3){
@@ -4051,6 +4235,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 			if (mu_button(ctx, action_label)){
 				mui_apply_tcp_serial_target();
 			}
+			mu_tooltip(ctx, (mui_cfg_tcp_serial_mode == 1) ?
+				"Server mode binds 0.0.0.0 on the selected port.\n"
+				"Same PC: LOCAL AUTO in both windows.\nSame network: LAN in both.\nInternet: INTERNET + same room code in both." :
+				"Use host 127.0.0.1 for same-machine pairing.\n"
+				"Same PC: LOCAL AUTO in both windows.\nSame network: LAN in both.\nInternet: INTERNET + same room code in both.");
 			if (mu_button(ctx, "DISCONNECT")){
 				mui_disconnect_tcp_serial();
 				route = CU_ESP_SERIAL_DISCONNECTED;
@@ -4111,19 +4300,14 @@ static void mui_build_serial_window(mu_Context* ctx)
 				cu_esp_tcp_serial_diag_reset();
 				mui_system_message("TCP SERIAL STATS RESET");
 			}
+			mu_tooltip(ctx, "Sets the connection counters above back to zero.");
 			if(mu_button(ctx, "FLUSH TCP LOG")){
 				cu_esp_tcp_serial_diag_flush_log();
 				mui_system_message("TCP SERIAL LOG FLUSHED");
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, (mui_cfg_tcp_serial_mode == 1) ? "Server mode binds 0.0.0.0 on the selected port." : "Use host 127.0.0.1 for same-machine pairing.");
-			mu_label(ctx, "Same PC: LOCAL AUTO in both windows.");
-			mu_label(ctx, "Same network: LAN in both.");
-			mu_label(ctx, "Internet: INTERNET + same room code in both.");
+			mu_tooltip(ctx, "Writes any buffered log lines to the log file now.");
 		}else if (route == CU_ESP_SERIAL_LOOPBACK){
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "Loopback feeds AVR TX back into AVR RX through the UART model.");
-			mu_label(ctx, "Useful for self-tests, timing tests, and separating UART bugs from endpoint bugs.");
+			/* nothing to set; Route's hover help explains loopback */
 		}else{
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "Serial is disconnected from all backends.");
@@ -4133,19 +4317,20 @@ static void mui_build_serial_window(mu_Context* ctx)
 		if (mu_button(ctx, "OPEN INP TRACE")){
 			mui_window_open(ctx, MUI_WIN_INPUT_TRACE);
 		}
+		mu_tooltip(ctx, "Opens the controller input trace.");
 		if (mu_button(ctx, "OPEN TRACE")){
 			mainui_open_web_tool("serial");
 		}
+		mu_tooltip(ctx, "Opens the serial page in your web browser.");
 		if (mu_button(ctx, "OPEN ESP MONITOR")){
 			mainui_open_web_tool("network");
 		}
+		mu_tooltip(ctx, "Opens the network page in your web browser.");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(buf, sizeof(buf), "Current route: %s", mui_serial_route_name(mainui_get_serial_route()));
 		mu_label(ctx, buf);
 		snprintf(buf, sizeof(buf), "UART profile: %s", mui_uart_profile_name(mainui_get_uart_profile()));
 		mu_label(ctx, buf);
-		if (route == CU_ESP_SERIAL_TCP_SERIAL || route == CU_ESP_SERIAL_HOST_SERIAL || route == CU_ESP_SERIAL_LOOPBACK)
-			mu_label(ctx, "Raw endpoints always use the AVR UDR + shift-register model.");
 		mu_label(ctx, mui_serial_status);
 		mui_window_end(ctx, MUI_WIN_SERIAL);
 	}
@@ -4729,18 +4914,19 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			netplay_quick_clear();
 			mui_chat_next_ms = (uint32)SDL_GetTicks();   /* chat too, on the next frame */
 		}
+		mu_tooltip(ctx, "Reloads the match list and the chat.");
 		if (mu_checkbox(ctx, "THIS GAME ONLY", &state)){
 			mui_online_this_game = state ? 1 : 0;
 			mui_online_refresh_public_rooms();
 		}
-		/* Any game: the longest waiting match, its game from the library if needed. */
-		if (mu_button(ctx, "QUICK MATCH")){
+		mu_tooltip(ctx, "Lists only matches for the loaded game.");
+		if (mui_button_tip(ctx, "QUICK MATCH", "Joins the longest waiting match in any game, getting its game from the library if needed.")){
 			mui_quick_match(NULL);
 		}
 		mu_label(ctx, "");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(line, sizeof(line), "LOBBY %s - PLAYERS ON CUEX %s", mui_np_lobby(), VER_NAME);
-		mu_label(ctx, line);
+		mu_text(ctx, line);
 		if (update_check_newer()[0] != 0){
 			/* Most players move to the newest release, and other versions do not see each other's matches. */
 			snprintf(line, sizeof(line), "CUEX %s IS OUT: MOST PLAYERS MAY BE ON IT", update_check_newer());
@@ -4889,6 +5075,7 @@ static void mui_build_online_games_window(mu_Context* ctx)
 						mui_np_public_room = 1;
 						(void)mui_online_host_current_game();
 					}
+					mu_tooltip(ctx, "Hosts a public match of the loaded game.");
 					mu_pop_id(ctx);
 					mu_label(ctx, "");
 					continue;
@@ -4913,6 +5100,7 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			if (mu_button(ctx, "SAY")) say = TRUE;
 			if (say) mui_chat_tick(TRUE, FALSE);
 			if (mu_button(ctx, "LOOKING FOR A MATCH")) mui_chat_tick(FALSE, TRUE);
+			mu_tooltip(ctx, "Posts in the chat that you want to play.");
 		}
 #else
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
@@ -4957,19 +5145,23 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 		if (mu_button(ctx, "STOP REPLAY")){ mainui_match_replay_stop(); }
 	}else{
 		boole sharing = (netplay_share_state() == NETPLAY_SHARE_BUSY) ? TRUE : FALSE;
-		mu_layout_row(ctx, 3, (int[]){ mui_checkbox_width("SAVE EACH MATCH"), mui_button_width("WATCH A REPLAY"), mui_button_width("SHARE A REPLAY") }, 24);
+		mu_layout_row(ctx, 1, (int[]){ mui_checkbox_width("SAVE EACH MATCH") }, 24);
 		if (mu_checkbox(ctx, "SAVE EACH MATCH", &save)){ mainui_set_save_match_replays(save ? TRUE : FALSE); }
+		mu_tooltip(ctx, "Saves every online match as a replay. Matches under 5 seconds are not kept.");
+		mu_layout_row(ctx, 2, (int[]){ mui_button_width("WATCH A REPLAY"), mui_button_width("SHARE A REPLAY") }, 24);
 		if (mu_button_ex(ctx, "WATCH A REPLAY", 0, st->enabled ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "WATCH A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
 		}
-		/* Uploads one to the lobby's site, for a link that plays it in a browser. */
+		mu_tooltip(ctx, "Plays back a saved match. Not available during netplay.");
 		if (mu_button_ex(ctx, "SHARE A REPLAY", 0, (sharing || !netplay_quick_has_library()) ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_SHARE_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "SHARE A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
 		}
-		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("OTHERS MAY WATCH MY PUBLIC MATCHES"), -1 }, 24);
-		if (mu_checkbox(ctx, "OTHERS MAY WATCH MY PUBLIC MATCHES", &watchers)){ mainui_set_allow_spectators(watchers ? TRUE : FALSE); }
+		mu_tooltip(ctx, "Uploads a replay to the lobby's site, for a link that plays it in a browser.");
+		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("ALLOW SPECTATORS"), -1 }, 24);
+		if (mu_checkbox(ctx, "ALLOW SPECTATORS", &watchers)){ mainui_set_allow_spectators(watchers ? TRUE : FALSE); }
+		mu_tooltip(ctx, "Others may watch my public matches.");
 		if (st->connected && (netplay_stream_spectators() != 0U)){
 			snprintf(line, sizeof(line), "%u WATCHING", (unsigned)netplay_stream_spectators());
 			mu_label(ctx, line);
@@ -5010,10 +5202,10 @@ static void mui_rankings_controls(mu_Context* ctx)
 	char line[96];
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, "RANKINGS");
-	mu_layout_row(ctx, 4, (int[]){ mui_button_width("THIS GAME"), mui_button_width("ALL GAMES"), mui_button_width("PREVIOUS"), mui_button_width("NEXT") }, 24);
+	mu_layout_row(ctx, 4, (int[]){ mui_button_width("THIS GAME"), mui_button_width("ALL GAMES"), mui_button_width("PREV"), mui_button_width("NEXT") }, 24);
 	if (mu_button(ctx, "THIS GAME")){ mui_rank_fetch(FALSE, 0U); }
 	if (mu_button(ctx, "ALL GAMES")){ mui_rank_fetch(TRUE, 0U); }
-	if (mu_button_ex(ctx, "PREVIOUS", 0, (mui_rank_offset == 0U) ? MU_OPT_NOINTERACT : 0)){
+	if (mu_button_ex(ctx, "PREV", 0, (mui_rank_offset == 0U) ? MU_OPT_NOINTERACT : 0)){
 		mui_rank_fetch(mui_rank_all, (mui_rank_offset > NETPLAY_RANKINGS_PAGE) ? (mui_rank_offset - NETPLAY_RANKINGS_PAGE) : 0U);
 	}
 	if (mu_button_ex(ctx, "NEXT", 0, ((mui_rank_offset + mui_rank_count) >= mui_rank_total) ? MU_OPT_NOINTERACT : 0)){
@@ -5049,6 +5241,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NAME", -1) + 8, 120, -1 }, 24);
 		mu_label(ctx, "NAME");
 		mu_textbox(ctx, mui_np_name, (int)sizeof(mui_np_name));
+		mu_tooltip(ctx, "The name other players see.");
 		mu_label(ctx, "");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
@@ -5075,6 +5268,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 				if (mu_button(ctx, "REMATCH")){
 					(void)netplay_quick_rematch();
 				}
+				mu_tooltip(ctx, "Plays the same opponent again.");
 				if (mu_button(ctx, "NOT NOW")){
 					netplay_quick_rematch_forget();
 				}
@@ -5086,16 +5280,20 @@ static void mui_build_play_online_window(mu_Context* ctx)
 		if (mu_button_ex(ctx, "HOST GAME", 0, has_rom ? 0 : MU_OPT_NOINTERACT)){
 			(void)mui_online_host_current_game();
 		}
+		mu_tooltip(ctx, "Opens a match of the loaded game for someone to join.");
 		if (mu_button(ctx, "QUICK MATCH")){
 			mui_quick_match(NULL);
 		}
+		mu_tooltip(ctx, "Joins the longest waiting match in any game, getting its game from the library if needed.");
 		if (mu_button(ctx, "LOBBY")){
 			mui_window_open(ctx, MUI_WIN_LOBBY);
 		}
+		mu_tooltip(ctx, "Players, seats and chat for the current match.");
 
 		mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("JOIN CODE", -1) + 8, 96, mui_button_width("JOIN GAME") }, 24);
 		mu_label(ctx, "JOIN CODE");
 		mu_textbox(ctx, mui_np_room_code, (int)sizeof(mui_np_room_code));
+		mu_tooltip(ctx, "The room code the host gave you.");
 		if (mu_button(ctx, "JOIN GAME")){
 			(void)mui_online_join_room();
 		}
@@ -5105,6 +5303,7 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mui_online_refresh_public_rooms();
 			mui_window_open(ctx, MUI_WIN_ONLINE_GAMES);
 		}
+		mu_tooltip(ctx, "Lists public matches you can join.");
 		if (mu_button(ctx, "GAME MENU")){
 			mui_window_open(ctx, MUI_WIN_GAME);
 		}
@@ -5112,18 +5311,20 @@ static void mui_build_play_online_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_NETPLAY);
 			mui_window_open(ctx, MUI_WIN_NETPLAY_START);
 		}
+		mu_tooltip(ctx, "Opens the manual connection windows.");
 
-		mu_layout_row(ctx, 2, (int[]){ mui_get_text_width("PUBLIC ROOM", -1) + 32, -1 }, 24);
+		mu_layout_row(ctx, 1, (int[]){ mui_checkbox_width("PUBLIC ROOM") }, 24);
 		state = mui_np_public_room;
 		if (mu_checkbox(ctx, "PUBLIC ROOM", &state)){
 			mui_np_public_room = state ? 1 : 0;
 		}
-		mu_label(ctx, mui_np_public_room ? "LISTED IN BROWSE GAMES" : "JOIN BY CODE ONLY");
+		mu_tooltip(ctx, "On: listed in BROWSE GAMES. Off: others join by code only.");
 		if (mui_np_public_room){
 			/* Shown with the match in the lobby list and on the lobby page. */
 			mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("NOTE", -1) + 8, 200, -1 }, 24);
 			mu_label(ctx, "NOTE");
 			mu_textbox(ctx, mui_np_note, (int)sizeof(mui_np_note));
+			mu_tooltip(ctx, "A short message shown with your match in the list.");
 			mu_label(ctx, "E.G. BEST OF 3");
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
@@ -5180,6 +5381,7 @@ static void mui_build_remote_window(mu_Context* ctx)
 		mu_layout_row(ctx, 4, (int[]){ mui_get_text_width("HOST:", -1) + 8, 250, mui_button_width("APPLY"), mui_button_width("DEFAULT") }, 24);
 		mu_label(ctx, "HOST:");
 		mu_textbox(ctx, mui_remote_host, (int)sizeof(mui_remote_host));
+		mu_tooltip(ctx, "The server the game library comes from.");
 		if (mu_button(ctx, "APPLY")){
 			mainui_set_remote_roms_host(mui_remote_host);
 			mui_set_game_status("REMOTE HOST APPLIED");
@@ -5193,12 +5395,14 @@ static void mui_build_remote_window(mu_Context* ctx)
 		mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("FIND:", -1) + 8, 220, mui_button_width("REFRESH") }, 24);
 		mu_label(ctx, "FIND:");
 		mu_textbox(ctx, mui_remote_filter, (int)sizeof(mui_remote_filter));
+		mu_tooltip(ctx, "Shows only games that match this text.");
 		if (mu_button(ctx, "REFRESH")){
 			mainui_set_remote_roms_host(mui_remote_host);
 			remote_roms_refresh_list();
 			mui_set_game_status(remote_roms_get_status());
 			mui_system_message("REMOTE ROMS: %s", remote_roms_get_status());
 		}
+		mu_tooltip(ctx, "Fetches the game list from the server.");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, remote_roms_get_status());
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("TOP"), mui_button_width("UP"), mui_button_width("DOWN"), -1 }, 24);
@@ -5236,12 +5440,14 @@ static void mui_build_remote_window(mu_Context* ctx)
 			mui_set_game_status(remote_roms_get_status());
 			mui_system_message("REMOTE ROMS: %s", remote_roms_get_status());
 		}
+		mu_tooltip(ctx, "Saves the selected game without starting it.");
 		if (mu_button(ctx, "RUN")){
 			mainui_set_remote_roms_host(mui_remote_host);
 			remote_roms_download_game(mui_remote_selected, TRUE);
 			mui_set_game_status(remote_roms_get_status());
 			mui_system_message("REMOTE ROMS: %s", remote_roms_get_status());
 		}
+		mu_tooltip(ctx, "Downloads the selected game and starts it.");
 		if (mu_button(ctx, "RUN + HOST")){
 			mainui_set_remote_roms_host(mui_remote_host);
 			if (remote_roms_download_game(mui_remote_selected, TRUE)){
@@ -5257,12 +5463,14 @@ static void mui_build_remote_window(mu_Context* ctx)
 				mui_system_message("REMOTE ROMS: %s", remote_roms_get_status());
 			}
 		}
+		mu_tooltip(ctx, "Downloads and starts the selected game, then hosts an online match of it.");
 		if (mu_button(ctx, "DOWNLOAD ALL")){
 			mainui_set_remote_roms_host(mui_remote_host);
 			remote_roms_download_all();
 			mui_set_game_status(remote_roms_get_status());
 			mui_system_message("REMOTE ROMS: %s", remote_roms_get_status());
 		}
+		mu_tooltip(ctx, "Downloads every game in the list.");
 		mui_window_end(ctx, MUI_WIN_REMOTE_ROMS);
 	}
 }
@@ -5297,16 +5505,28 @@ static void mui_sync_toolvideo_file(void)
 	mui_toolvideo_file[sizeof(mui_toolvideo_file) - 1U] = 0;
 }
 
+/* The last file or path row's label and text box, for mui_row_tip(). */
+static mu_Rect mui_row_label_rect;
+
+/* Hover help for the last mui_config_file_row() or mui_config_path_row(). */
+static void mui_row_tip(mu_Context* ctx, const char* text)
+{
+	mu_tooltip_rect(ctx, mui_row_label_rect, text);
+}
+
 static void mui_config_file_row(mu_Context* ctx, const char* label, char* buf, int bufsz, void (*setter)(const char*), int target_id, const char* exts, const char* dialog_title)
 {
 	char startdir[MUI_FILEDIALOG_PATH_CAP];
 	mu_push_id(ctx, &target_id, (int)sizeof(target_id));
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, label);
-	mu_layout_row(ctx, 2, (int[]){ 292, mui_button_width("BROWSE") }, 22);
+	mui_row_label_rect = ctx->last_rect;
+	mu_layout_row(ctx, 2, (int[]){ -(mui_button_width("BROWSE") + ctx->style->spacing + 1), mui_button_width("BROWSE") }, 22);
 	if (mu_textbox(ctx, buf, bufsz)){
 		if (setter != NULL){ setter(buf); }
 	}
+	mui_row_label_rect.w = ctx->last_rect.w;
+	mui_row_label_rect.h = ctx->last_rect.y + ctx->last_rect.h - mui_row_label_rect.y;
 	if (mu_button(ctx, "BROWSE")){
 		mui_pending_file_target = target_id;
 		mui_file_dialog_start_dir(startdir, sizeof(startdir), buf);
@@ -5320,10 +5540,13 @@ static void mui_config_path_row(mu_Context* ctx, const char* label, char* buf, i
 	mu_push_id(ctx, &target_id, (int)sizeof(target_id));
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, label);
-	mu_layout_row(ctx, 2, (int[]){ 292, mui_button_width("BROWSE") }, 22);
+	mui_row_label_rect = ctx->last_rect;
+	mu_layout_row(ctx, 2, (int[]){ -(mui_button_width("BROWSE") + ctx->style->spacing + 1), mui_button_width("BROWSE") }, 22);
 	if (mu_textbox(ctx, buf, bufsz)){
 		if (setter != NULL){ setter(buf); }
 	}
+	mui_row_label_rect.w = ctx->last_rect.w;
+	mui_row_label_rect.h = ctx->last_rect.y + ctx->last_rect.h - mui_row_label_rect.y;
 	if (mu_button(ctx, "BROWSE")){
 		mui_pending_dir_target = target_id;
 		mui_filedialog_open_dir(&mui_dir_dialog, "SELECT DIRECTORY", buf);
@@ -5389,10 +5612,12 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 	boole changed = FALSE;
 	char panel_id[96];
 	mu_Container* popup = NULL;
+	mu_Rect button_rect;
 	mu_push_id(ctx, popup_id, (int)strlen(popup_id));
 	if (mu_button(ctx, value)){
 		mu_open_popup(ctx, popup_id);
 	}
+	button_rect = ctx->last_rect;
 	popup = mu_find_container(ctx, popup_id);
 	/* Scroll only if the choices do not fit on the canvas (handhelds) */
 	i = (mui_state.texh > 48U) ? ((mui_state.texh - 48U) / (auint)(24 + ctx->style->spacing)) : 0U;
@@ -5436,14 +5661,56 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 		mu_end_popup(ctx);
 	}
 	mu_pop_id(ctx);
+	ctx->last_rect = button_rect;   /* so mu_tooltip() lands on the button, not the list */
 	return changed;
 }
 
+static mu_Rect mui_choice_label_rect;
+
 static boole mui_labeled_choice_popup(mu_Context* ctx, const char* label, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int labelw, int choicew)
 {
-		mu_layout_row(ctx, 2, (int[]){ labelw, choicew }, 22);
+	int pad = ctx->style->padding * 2 + 4;
+	auint n;
+	/* Never cut a label or a choice short of its text. */
+	if (labelw < mui_get_text_width(label, -1) + pad){ labelw = mui_get_text_width(label, -1) + pad; }
+	if (choicew > 0){
+		mu_Container* cnt = mu_get_current_container(ctx);
+		for (n = 0U; n < count; ++n){
+			if (choicew < mui_get_text_width(names[n], -1) + pad){ choicew = mui_get_text_width(names[n], -1) + pad; }
+		}
+		/* ...but never past the window's edge: then fill the row instead. */
+		if ((cnt != NULL) && (labelw + ctx->style->spacing + choicew > cnt->body.w - ctx->style->padding * 2)){ choicew = -1; }
+	}
+	mu_layout_row(ctx, 2, (int[]){ labelw, choicew }, 22);
 	mu_label(ctx, label);
+	mui_choice_label_rect = ctx->last_rect;
 	return mui_choice_popup_inline(ctx, popup_id, value, names, count, io_value, choicew);
+}
+
+/* A tab button: the selected tab draws in the focus colour. */
+static int mui_tab_button(mu_Context* ctx, const char* label, boole active)
+{
+	mu_Color saved = ctx->style->colors[MU_COLOR_BUTTON];
+	int res;
+	if (active){ ctx->style->colors[MU_COLOR_BUTTON] = ctx->style->colors[MU_COLOR_BUTTONFOCUS]; }
+	res = mu_button(ctx, label);
+	ctx->style->colors[MU_COLOR_BUTTON] = saved;
+	return res;
+}
+
+/* A button with hover help. */
+static int mui_button_tip(mu_Context* ctx, const char* label, const char* tip)
+{
+	int res = mu_button(ctx, label);
+	mu_tooltip(ctx, tip);
+	return res;
+}
+
+/* Hover help for the last mui_labeled_choice_popup(): its label and its button. */
+static void mui_choice_tip(mu_Context* ctx, const char* text)
+{
+	mu_tooltip_rect(ctx, mui_choice_label_rect, text);
+	mu_tooltip(ctx, text);
 }
 
 static mu_Rect mui_gui_color_picker_default_rect(void)
@@ -5616,14 +5883,17 @@ static void mui_build_config_window(mu_Context* ctx)
 			mainui_config_save_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Saves every setting to the config file now.");
 		if (mu_button(ctx, "RELOAD")){
 			mainui_config_reload_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Rereads the config file, dropping unsaved changes.");
 		if (mu_button(ctx, "DEFAULTS")){
 			mainui_config_defaults_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Resets the settings on every page, not just this one.");
 		mui_window_end(ctx, MUI_WIN_CONFIG);
 	}
 }
@@ -5673,11 +5943,15 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mui_labeled_choice_popup(ctx, "PATH", "display_renderpath_popup", mui_render_path_name(render_path), (const char* const[]){ "POTATO", "CLASSIC 1X", "CLASSIC 2X", "STAGED" }, 4U, &render_path, 104, 184)){
 				mainui_set_render_path(render_path);
 			}
+			mui_choice_tip(ctx, "POTATO: fastest. Disables filters and frame merge.\n"
+				"CLASSIC 1X / 2X: the legacy filtered presentation path.\n"
+				"STAGED: the full pipeline with PRE, SCALER and POST filters.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_display_gameonly() ? 1 : 0;
 			if (mu_checkbox(ctx, "GAME-ONLY LAYOUT", &state)){
 				mainui_set_display_gameonly(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows only the game picture, without the border and status lights. F3 toggles it.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 #ifdef TARGET_EMSCRIPTEN
 			mu_label(ctx, "FULLSCREEN: USE PAGE BUTTON");
@@ -5692,6 +5966,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "ON-SCREEN MESSAGES", &state)){
 				mainui_set_system_messages(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows emulator notices in the bottom-left corner. Off hides them.");
 			{
 				static const char* const levels[] = { "OFF", "ERRORS", "INFO", "DEBUG", "TRACE" };
 				auint level = mainui_get_log_verbosity();
@@ -5699,12 +5974,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "LOG LEVEL", "log_verbosity", levels[level], levels, 5U, &level, 152, 140)){
 					mainui_set_log_verbosity(level);
 				}
+				mui_choice_tip(ctx, "How much is printed to the console.\nINFO: errors, file activity and notices.\nDEBUG and TRACE add detail for troubleshooting. OFF and ERRORS also hide notices.");
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_gui_gamepad_enable() ? 1 : 0;
 			if (mu_checkbox(ctx, "GUI GAMEPAD", &state)){
 				mainui_set_gui_gamepad_enable(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Lets a game controller open this menu and move its cursor.");
 			{
 				auint gui_speed_choice;
 				static const char* const mui_gui_speed_names[] = { "25%", "50%", "75%", "100%", "125%", "150%", "200%" };
@@ -5713,18 +5990,26 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "GUI CURSOR SPEED", "display_gui_cursor_speed", mui_gui_speed_names[gui_speed_choice], mui_gui_speed_names, (auint)(sizeof(mui_gui_speed_names) / sizeof(mui_gui_speed_names[0])), &gui_speed_choice, 152, 112)){
 					mainui_set_gui_gamepad_speed_pct(mui_gui_speed_values[gui_speed_choice]);
 				}
+				mui_choice_tip(ctx, "How fast a game controller moves the menu cursor.");
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_gui_pause_while_open() ? 1 : 0;
 			if (mu_checkbox(ctx, "PAUSE WHILE GUI OPEN", &state)){
 				mainui_set_gui_pause_while_open(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Stops the game while a menu window is open.");
+			state = mainui_get_gui_hover_help() ? 1 : 0;
+			if (mu_checkbox(ctx, "HOVER HELP", &state)){
+				mainui_set_gui_hover_help(state ? TRUE : FALSE);
+			}
+			mu_tooltip(ctx, "Shows help like this when the pointer rests on a control.");
 #ifndef TARGET_EMSCRIPTEN
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_check_for_updates() ? 1 : 0;
 			if (mu_checkbox(ctx, "CHECK FOR UPDATES AT START", &state)){
 				mainui_set_check_for_updates(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Looks for a newer CUzeboxEX release each time it starts.");
 #ifdef ENABLE_NETPLAY /* the update check and installer come with netplay */
 			if (update_check_newer()[0] != 0){
 				char line[96];
@@ -5742,6 +6027,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "VIRTUAL KEYBOARD", &state)){
 				mainui_set_gui_virtual_keyboard(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows an on-screen keyboard when a text box is selected, for typing without a keyboard.");
 #endif
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			{
@@ -5752,12 +6038,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "EMULATION SPEED", "emulation_speed_popup", names[choice], names, 4U, &choice, 224, 112)){
 					mainui_set_emulation_speed_pct((choice + 1U) * 25U);
 				}
+				mui_choice_tip(ctx, "Slow motion. Live sound is muted below 100%, and recorded video stays at normal speed. Netplay and replays always run at 100%.");
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			}
 			state = mainui_get_frame_rate_limiter() ? 1 : 0;
 			if (mu_checkbox(ctx, "FRAME RATE LIMITER", &state)){
 				mainui_set_frame_rate_limiter(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Holds the game to real-time speed. Off runs as fast as possible and stops audio frequency scaling. F4 toggles it.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
             {
                 auint sampling = mainui_get_area_weighted_mode();
@@ -5765,12 +6053,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
                 if (mui_labeled_choice_popup(ctx, "SAMPLING", "area_weighted_popup", choices[sampling], choices, 3U, &sampling, 152, 220)){
                     mainui_set_area_weighted_mode(sampling);
                 }
+                mui_choice_tip(ctx, "How the game picture is fitted to the screen width.\nNEAREST: sharpest.\nAREA-WEIGHTED: evens out pixel widths, slightly softer.\n.UZE HINT: follows the game, else NEAREST.");
             }
             mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
             state = mainui_get_frame_merge() ? 1 : 0;
 			if (mu_checkbox(ctx, "FRAME MERGE", &state)){
 				mainui_set_frame_merge(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Blends each frame with the one before to cancel flicker, at the cost of slight motion blur. Classic render paths only.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
             {
                 auint mode=mainui_get_interlace_mode();
@@ -5781,136 +6071,135 @@ static void mui_build_config_page_window(mu_Context* ctx)
                     mainui_set_interlace_presentation(choice==4U?2U:choice>=2U?1U:0U);
                     mainui_set_interlace_mode(choice==0U?0U:choice==1U?1U:choice==2U?3U:2U);
                 }
+                mui_choice_tip(ctx, "For games that draw alternate lines in alternate frames.\nFIELD: shows each field as it is drawn.\nWEAVE: joins two fields into one picture.\nDETECT: turns on when the game uses it.\n.UZE HINT: follows the game, else off.");
             }
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0); /* the choice above leaves two columns */
 			state = mainui_get_tv_sync_pll() ? 1 : 0;
 			if (mu_checkbox(ctx, "TV SYNC PLL", &state)){
 				mainui_set_tv_sync_pll(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Imitates how a TV locks onto horizontal sync: sudden timing changes skew the picture until it settles.");
 			if (mainui_get_tv_sync_pll()){
 				float recovery = (float)mainui_get_tv_sync_recovery();
 				float strength = (float)mainui_get_tv_sync_strength();
 				mu_layout_row(ctx, 2, (int[]){ 184, -1 }, 0);
 				mu_label(ctx, "PLL RECOVERY %");
+				mu_tooltip(ctx, "How quickly the picture straightens after a sync change. Higher settles faster; 100 is normal.");
 				if (mu_slider_ex(ctx, &recovery, 25.0f, 800.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE){
 					mainui_set_tv_sync_recovery((auint)recovery);
 				}
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				mu_layout_row(ctx, 2, (int[]){ 184, -1 }, 0);
 				mu_label(ctx, "PLL SKEW %");
+				mu_tooltip(ctx, "How far the picture may visibly bend. 0 shows no skew.");
 				if (mu_slider_ex(ctx, &strength, 0.0f, 100.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE){
 					mainui_set_tv_sync_strength((auint)strength);
 				}
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			}
-			if (RENDER_PATH_IS_CLASSIC(render_path)){
-				mu_label(ctx, "CLASSIC MODE USES THE LEGACY");
-				mu_label(ctx, "FILTERED PRESENTATION PATH.");
-			}else if (render_path == RENDER_PATH_POTATO){
-				mu_label(ctx, "POTATO DISABLES FILTERS");
-				mu_label(ctx, "AND FRAME MERGE FOR SPEED.");
-			}else{
+			if (RENDER_PATH_IS_STAGED(render_path)){ /* PATH's hover help says what the others do */
 #ifdef ENABLE_DISPLAY_FILTERS
 				pre_filter_mode = mainui_get_filter_pre_mode();
 				if (mui_labeled_choice_popup(ctx, "PRE", "display_prefilter_popup", mui_display_prefilter_name(mainui_get_filter_pre_mode()), (const char* const[]){ "NONE", "SOFT RGB", "S-VIDEO", "COMPOSITE", "RF MOD", "BLACK/WHITE" }, 6U, &pre_filter_mode, 104, 184)){
 					mainui_set_filter_pre_mode(pre_filter_mode);
 				}
+				mui_choice_tip(ctx, "Softens the picture like an analog video cable, before scaling.");
 				{
 					auint scaler_mode = mainui_get_filter_scale_mode();
 					if (scaler_mode > FILTER_SCALE_XBR2X){ scaler_mode = FILTER_SCALE_NONE; }
 					if (mui_labeled_choice_popup(ctx, "SCALER", "display_scaler_popup", mui_display_scaler_name(mainui_get_filter_scale_mode()), (const char* const[]){ "NEAREST", "SCALE2X", "HQ2X", "XBR2X" }, 4U, &scaler_mode, 104, 184)){
 						mainui_set_filter_scale_mode(scaler_mode);
 					}
+					mui_choice_tip(ctx, "How pixels are enlarged.\nNEAREST: sharpest.\nSCALE2X: simple edge smoothing.\nHQ2X: smoother and softer.\nXBR2X: rounds off diagonals.");
 				}
 
 				post_filter_mode = mui_display_postfilter_to_choice(mainui_get_filter_crt_mode());
 				if (mui_labeled_choice_popup(ctx, "POST", "display_postfilter_popup", mui_display_postfilter_name(mainui_get_filter_crt_mode()), (const char* const[]){ "NONE", "SCANLINES 12%", "SCANLINES 25%", "SCANLINES 37%", "SCANLINES 50%", "APERTURE GRILLE", "SHADOW MASK", "CURVATURE", "GRILLE + SCANLINES", "MASK + SCANLINES", "BUMP MAP", "LUCID", "HEATWAVE" }, 13U, &post_filter_mode, 104, 184)){
 					mainui_set_filter_crt_mode(mui_display_postfilter_from_choice(post_filter_mode));
 				}
+				mui_choice_tip(ctx, "Adds a CRT look, such as scanlines or a shadow mask, after scaling.");
 #endif
 			}
 		}else if (mui_cfg_page == 1){
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
-			if (mu_button(ctx, "CONTROLLER MAPPING...")){
-				mui_window_close(ctx, MUI_WIN_CFG_INPUT);
-				mui_padmap_begin(); mui_window_open(ctx, MUI_WIN_CONTROLLER_MAPPING);
+			{
+				auint old_tab = mui_input_cfg_tab;
+				if (mui_input_cfg_tab > 2U){ mui_input_cfg_tab = 0U; }
+				mu_layout_row(ctx, 3, (int[]){ mui_button_width("PORTS"), mui_button_width("SDL DEVS"), mui_button_width("VIRT DEV") }, 22);
+				if (mui_tab_button(ctx, "PORTS", mui_input_cfg_tab == 0U)){ mui_input_cfg_tab = 0U; }
+				mu_tooltip(ctx, "What is plugged into each controller port.");
+				if (mui_tab_button(ctx, "SDL DEVS", mui_input_cfg_tab == 1U)){ mui_input_cfg_tab = 1U; }
+				mu_tooltip(ctx, "Your computer's keyboard, mouse and gamepads.");
+				if (mui_tab_button(ctx, "VIRT DEV", mui_input_cfg_tab == 2U)){ mui_input_cfg_tab = 2U; }
+				mu_tooltip(ctx, "Virtual devices: the emulated controllers, and which host input drives each.");
+				if (old_tab != mui_input_cfg_tab){ mu_get_current_container(ctx)->scroll.y = 0; }
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				mui_separator(ctx);
 			}
-			static const char* const input_tab_names[] = { "LAYOUT", "SDL DEVS", "VIRT DEV" };
-			static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP" };
-			auint layout_mode;
-			auint port;
-			mu_layout_row(ctx, 3, (int[]){ mui_button_width("LAYOUT"), mui_button_width("SDL DEVS"), mui_button_width("VIRT DEV") }, 22);
-			if (mu_button(ctx, "LAYOUT")){ mui_input_cfg_tab = 0U; }
-			if (mu_button(ctx, "SDL DEVS")){ mui_input_cfg_tab = 1U; }
-			if (mu_button(ctx, "VIRT DEV")){ mui_input_cfg_tab = 2U; }
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			snprintf(buf, sizeof(buf), "TAB: %s", input_tab_names[(mui_input_cfg_tab < 3U) ? mui_input_cfg_tab : 0U]);
-			mu_label(ctx, buf);
 			if (mui_input_cfg_tab == 0U){
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "PORT LAYOUT");
-				for (port = 0U; port < 2U; ++port){
-					layout_mode = mui_input_layout_guess_mode(port);
-					snprintf(buf, sizeof(buf), "P%u PORT", (unsigned)(port + 1U));
-					if (mui_labeled_choice_popup(ctx, buf, (port == 0U) ? "input_layout_p1" : "input_layout_p2", layout_mode_names[layout_mode], layout_mode_names, 5U, &layout_mode, 96, 168)){
-						mui_input_layout_apply_mode(port, layout_mode);
-					}
-				}
-				mu_layout_row(ctx, 2, (int[]){ mui_button_width("2P PADS"), mui_button_width("P1 TAP") }, 24);
-				if (mu_button(ctx, "2P PADS")){ mui_apply_topology_preset(1U); }
-				if (mu_button(ctx, "P1 TAP")){ mui_apply_topology_preset(2U); }
-				mu_layout_row(ctx, 2, (int[]){ mui_button_width("DUAL TAP"), mui_button_width("P1 KBD") }, 24);
-				if (mu_button(ctx, "DUAL TAP")){ mui_apply_topology_preset(3U); }
-				if (mu_button(ctx, "P1 KBD")){ mui_apply_topology_preset(4U); }
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, mainui_input_profile_get_status());
+				mui_draw_ports_ui(ctx);
 			}else if (mui_input_cfg_tab == 1U){
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "SDL INPUT DEVICES");
+				auint pads = 0U;
+				mu_layout_row(ctx, 1, (int[]){ mui_button_width("CONTROLLER MAPPING...") }, 24);
+				if (mu_button(ctx, "CONTROLLER MAPPING...")){
+					mui_window_close(ctx, MUI_WIN_CFG_INPUT);
+					mui_padmap_begin(); mui_window_open(ctx, MUI_WIN_CONTROLLER_MAPPING);
+				}
+				mu_tooltip(ctx, "Assign physical gamepads to players and set their buttons.");
+				mu_layout_row(ctx, 1, (int[]){ mui_button_width("FORGET DISCONNECTED") }, 24);
 				if (mu_button(ctx, "FORGET DISCONNECTED")){ ginput_forget_disconnected_controllers(); mainui_touch_config(); }
+				mu_tooltip(ctx, "Clears remembered gamepads that are unplugged and rescans the connected ones.");
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				state = mainui_get_input_kbuzem() ? 1 : 0;
 				if (mu_checkbox(ctx, "KEYBOARD AS UZEBOX CONTROLLER", &state)){
 					mainui_set_input_kbuzem(state ? TRUE : FALSE);
 				}
+				mu_tooltip(ctx, "Uses the Uzem emulator's key layout instead of the SNES layout. F8 toggles it.");
 				state = mainui_get_input_player2alloc() ? 1 : 0;
 				if (mu_checkbox(ctx, "KEYBOARD TO PLAYER 2", &state)){
 					mainui_set_input_player2alloc(state ? TRUE : FALSE);
 				}
+				mu_tooltip(ctx, "Splits gamepads between players: pad 1 is Player 1, pad 2 is Player 2, and a single pad becomes Player 2. Off: every pad drives Player 1. F12 toggles it.");
 				state = mainui_get_mouse_enable() ? 1 : 0;
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
+				}
+				mu_tooltip(ctx, "Replaces Player 1's controller with an SNES mouse driven by your mouse.");
+				if (mainui_get_mouse_enable()){
+					/* 1..5; 0 would mean off, which is the checkbox above. */
+					rval = (mu_Real)mainui_get_mouse_scale();
+					if (rval < 1.0f){ rval = 1.0f; }
+					mu_layout_row(ctx, 2, (int[]){ mui_get_text_width("MOUSE SENSITIVITY", -1) + 16, -1 }, 0);
+					mu_label(ctx, "MOUSE SENSITIVITY");
+					if (mu_slider_ex(ctx, &rval, 1.0f, 5.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE){
+						mainui_set_mouse_scale((auint)(rval + 0.5f));
+					}
+					mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				}
 				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
 				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
 					mainui_touch_config();
 				}
-				/* Off: a Hyperkin Hyper Click, which ignores speed changes. */
+				mu_tooltip(ctx, "While an SNES mouse is in use and the menu is closed, keeps the pointer captured in the window.");
 				state = (cu_mouse_get_model() == CU_MOUSE_MODEL_NINTENDO) ? 1 : 0;
 				if (mu_checkbox(ctx, "NINTENDO MOUSE SPEED CYCLING", &state)){
 					cu_mouse_set_model(state ? CU_MOUSE_MODEL_NINTENDO : CU_MOUSE_MODEL_HYPERKIN);
 					mainui_touch_config();
 				}
-				rval = (mu_Real)mainui_get_mouse_scale();
-				mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 0);
-				mu_label(ctx, "MOUSE SEN.");
-				if (mu_slider(ctx, &rval, 0.0f, 5.0f)){
-					mainui_set_mouse_scale((auint)(rval + 0.5f));
-				}
-				mui_build_host_choices();
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 160);
-				mu_begin_panel(ctx, "input_sdl_devices_panel");
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
-				if (mui_host_choice_count <= 1U){
-					mu_label(ctx, "NO SDL GAMEPADS OR JOYSTICKS DETECTED.");
-				}else{
-					for (i = 1U; i < mui_host_choice_count; ++i){
-						mu_label(ctx, mui_host_choice_ptrs[i]);
-					}
-				}
-				mu_end_panel(ctx);
+				mu_tooltip(ctx, "On: a Nintendo SNES mouse, which cycles its speed.\nOff: a Hyperkin Hyper Click, which ignores speed changes.");
+				mui_separator(ctx);
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "USE VIRT DEV TO EDIT HOST BINDINGS.");
+				mu_label(ctx, "CONNECTED");
+				mu_tooltip(ctx, "Use VIRT DEV to choose which of these drives each virtual device.");
+				mui_build_host_choices();
+				for (i = 1U; i < mui_host_choice_count; ++i){
+					if (mui_host_choice_type[i] == CU_VDEV_HOST_GAMECONTROLLER){
+						if (!ginput_get_controller_present(mui_host_choice_index[i])){ continue; }
+						pads++;
+					}
+					mu_label(ctx, mui_host_choice_ptrs[i]);
+				}
+				if (pads == 0U){ mu_label(ctx, "NO GAMEPADS CONNECTED."); }
 			}else{
 				mui_draw_multitap_vdev_ui(ctx);
 			}
@@ -5921,6 +6210,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "SPI RAM", "spiram_pages_popup", mui_spiram_pages_names[spiram_pages_mode], mui_spiram_pages_names, 10U, &spiram_pages_mode, 132, 220)){
 					mainui_set_spiram_pages_mode(spiram_pages_mode);
 				}
+				mui_choice_tip(ctx, "The size of the extra RAM chip the game sees. .UZE HINT follows the game, else 128K.\nChanging it reloads the game.");
 			}
 			{
 				auint sd_timing = mainui_get_sd_timing_preset();
@@ -5928,7 +6218,8 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "SD TIMING", "sd_timing_popup", mui_sd_timing_names[sd_timing], mui_sd_timing_names, 5U, &sd_timing, 132, 220)){
 					mainui_set_sd_timing_preset(sd_timing);
 				}
-				mu_layout_row(ctx, 2, (int[]){ 184, mui_button_width("SD DETAILS...") }, 24);
+				mui_choice_tip(ctx, "How quickly the emulated SD card responds. FAST shortens loading; SLOW tests games against a sluggish card.");
+				mu_layout_row(ctx, 2, (int[]){ -(mui_button_width("SD DETAILS...") + ctx->style->spacing + 1), mui_button_width("SD DETAILS...") }, 24);
 				if (sd_timing == CU_SPISD_PRESET_UZE_HINT){
 					cu_spisd_model_t active; mainui_get_sd_timing_model(&active);
 					snprintf(buf, sizeof(buf), "HINT -> %s", mui_sd_timing_names[active.preset <= CU_SPISD_PRESET_FAST ? active.preset : CU_SPISD_PRESET_NORMAL]);
@@ -5937,6 +6228,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mu_button(ctx, "SD DETAILS...")){
 					mainui_open_web_tool("sd");
 				}
+				mu_tooltip(ctx, "Opens the SD card page in your web browser.");
 			}
 			{
 				auint serial_route = mainui_get_serial_route_selection();
@@ -5951,6 +6243,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 						mui_sync_serial_buffers();
 					}
 				}
+				mui_choice_tip(ctx, "What the Uzebox serial port is connected to: the emulated ESP Wi-Fi module, a real serial or MIDI port, or another CUzeboxEX over TCP.\n.UZE HINT follows the game.");
                 if(serial_route == CU_ESP_SERIAL_UZE_HINT){
                     char resolved[64];
                     snprintf(resolved, sizeof(resolved), "UART -> %s", mui_serial_route_name(mainui_get_serial_route()));
@@ -5962,12 +6255,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					if (mui_labeled_choice_popup(ctx, "ESP MODEL", "serial_esp_model_popup", mui_esp_model_names[esp_index], mui_esp_model_names, 3U, &esp_index, 132, 220)){
 						mainui_set_serial_esp_model(esp_index + 1U);
 					}
+					mui_choice_tip(ctx, "Which Wi-Fi module to emulate.");
 					if (esp_model == 1U){
 						auint fw = mainui_get_esp_at_firmware_profile();
 						if (fw > 2U){ fw = 2U; }
 						if (mui_labeled_choice_popup(ctx, "ESP FIRMWARE", "esp_at_fw_popup", mui_esp_at_fw_names[fw], mui_esp_at_fw_names, 3U, &fw, 132, 220)){
 							mainui_set_esp_at_firmware_profile(fw);
 						}
+						mui_choice_tip(ctx, "The firmware the emulated ESP8266 runs.\nLEGACY suits older software, ESP-AT 2.3 suits newer software, and UZENET is for Uzenet games.");
                         if(fw == CU_ESP_AT_FW_UZENET){
                             auint slot;
                             if(mui_identity_slot < 0) mui_identity_select(cu_esp_get_state()->ssl_pki_num[0]);
@@ -5975,15 +6270,19 @@ static void mui_build_config_page_window(mu_Context* ctx)
                             if(mui_labeled_choice_popup(ctx, "IDENTITY", "uzenet_identity_popup", mui_identity_slots[slot], mui_identity_slots, 8U, &slot, 132, 220)){
                                 mui_identity_select(slot);
                             }
+                            mui_choice_tip(ctx, "Which slot holds the certificate and key below. Separate players need different certificates, not just different slots.");
                             mui_config_file_row(ctx, "CLIENT CERTIFICATE", mui_identity_cert, sizeof(mui_identity_cert), NULL, MUI_FILE_TARGET_IDENTITY_CERT, ".crt;.pem;*", "SELECT CLIENT CERTIFICATE");
+                            mui_row_tip(ctx, "Identifies you to the Uzenet server. Must match the private key.");
                             mui_config_file_row(ctx, "PRIVATE KEY", mui_identity_key, sizeof(mui_identity_key), NULL, MUI_FILE_TARGET_IDENTITY_KEY, ".key;.pem;*", "SELECT PRIVATE KEY");
+                            mui_row_tip(ctx, "The key that belongs to the certificate above. Keep this file private.");
                             mui_config_file_row(ctx, "SERVER CA (BLANK KEEPS TRUST)", mui_identity_ca, sizeof(mui_identity_ca), NULL, MUI_FILE_TARGET_IDENTITY_CA, ".crt;.pem;*", "SELECT SERVER CA");
+                            mui_row_tip(ctx, "The authority used to check the server. Blank keeps the current setting.");
                             mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
                             if(mu_button(ctx, "APPLY IDENTITY & RESTART ESP")){
                                 const char *error = mainui_apply_esp_identity(slot,mui_identity_cert,mui_identity_key,mui_identity_ca);
                                 snprintf(mui_identity_status,sizeof(mui_identity_status),"%s",error ? error : "IDENTITY SAVED; ESP RESTARTED");
                             }
-                            mu_label(ctx, "RESTART ENDS NETWORK PLAY.");
+                            mu_tooltip(ctx, "Saves the identity and restarts the ESP. Restarting ends network play.");
                             {
                                 const char *config = mainui_get_config_path(), *name = config;
                                 for(const char *p = config; *p; ++p) if(*p == '/' || *p == '\\') name = p+1;
@@ -6004,6 +6303,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					if (mui_labeled_choice_popup(ctx, "ESP AP", "esp_softap_mode_popup", mui_esp_softap_mode_names[esp_softap_mode], mui_esp_softap_mode_names, 3U, &esp_softap_mode, 132, 220)){
 						mainui_set_esp_softap_mode(esp_softap_mode);
 					}
+					mui_choice_tip(ctx, "Lets emulated ESP modules find and join each other as Wi-Fi access points. .UZE HINT follows the game, else off.");
 				}
 				if ((serial_route == CU_ESP_SERIAL_HOST_SERIAL) || (serial_route == CU_ESP_SERIAL_HOST_MIDI) || (serial_route == CU_ESP_SERIAL_VIRTUAL_MIDI) || (serial_route == CU_ESP_SERIAL_TCP_SERIAL)){
 					mu_layout_row(ctx, 2, (int[]){ 132, mui_button_width("WEB SERIAL...") }, 24);
@@ -6011,6 +6311,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					if (mu_button(ctx, "WEB SERIAL...")){
 						mainui_open_web_tool("serial");
 					}
+					mu_tooltip(ctx, "Opens the serial page in your web browser.");
 				}
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
@@ -6018,11 +6319,13 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "RESIDENT BOOTLOADER", &state)){
 				mainui_set_resident_bootloader_enable(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Installs the built-in bootloader, or the override file, when a .UZE game loads. Games using Bootlib need it. HEX loads are unaffected.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			state = mainui_get_fast_flash() ? 1 : 0;
 			if (mu_checkbox(ctx, "FAST FLASH", &state)){
 				mainui_set_fast_flash(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Runs faster than real time, with sound muted, while a game writes to flash. Turn it off if a bootloader depends on live network timing.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 18);
 			mu_label(ctx, "");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
@@ -6034,64 +6337,66 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mainui_set_sd_allow_new_files(FALSE);
 				}
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "OFF: EXISTING SD FILES MAY STILL BE MODIFIED.");
-			mu_label(ctx, "CREATE/RESIZE/RENAME/DELETE FILES");
-			mu_label(ctx, "OR FOLDERS REQUIRE THIS OPTION.");
+			mu_tooltip(ctx, "Needed to create, resize, rename or delete SD files or folders.\nOff: existing SD files may still be modified.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			state = mainui_get_sd_subfolders() ? 1 : 0;
 			if (mu_checkbox(ctx, "SD SUBFOLDERS", &state)){
 				mainui_set_sd_subfolders(state ? TRUE : FALSE);
 				mui_system_message("SD SUBFOLDERS: APPLIES ON RESET");
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "OFF: LOADS HUGE FOLDERS FASTER.");
-			mu_label(ctx, "ALWAYS ON WITH ALLOW NEW SD FILES.");
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 42);
-			mu_label(ctx, "");
+			mu_tooltip(ctx, "Off: loads huge folders faster.\nAlways on with ALLOW NEW SD FILES. Applies on reset.");
 		}else if (mui_cfg_page == 3){
 			state = mainui_get_audio_s16() ? 1 : 0;
 			if (mu_checkbox(ctx, "S16 OUTPUT EXTENSION", &state)){
 				mainui_set_audio_s16(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "16-bit sound output. Off uses 8-bit.");
 			state = mainui_get_audio_dcblock() ? 1 : 0;
 			if (mu_checkbox(ctx, "DC BLOCK", &state)){
 				mainui_set_audio_dcblock(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Filters a constant offset out of the sound output.");
 			state = mainui_get_audio_freqscale() ? 1 : 0;
 			if (mu_checkbox(ctx, "ENABLE FREQUENCY SCALING", &state)){
 				mainui_set_audio_freqscale(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Nudges the playback rate to keep the sound buffer full and avoid crackles. Needs FRAME RATE LIMITER.");
 			audio_output_rate = mainui_get_audio_output_rate();
 			if (audio_output_rate > AUDIO_OUTRATE_96000){ audio_output_rate = AUDIO_OUTRATE_48000; }
 			if (mui_labeled_choice_popup(ctx, "OUTPUT RATE", "audio_output_rate_popup", audio_output_rate_names[audio_output_rate], audio_output_rate_names, 3U, &audio_output_rate, 184, 196)){
 				mainui_set_audio_output_rate(audio_output_rate);
 			}
+			mui_choice_tip(ctx, "Sound samples per second. Higher can sound cleaner but uses more CPU.");
 			audio_latency = mainui_get_audio_latency();
 			if (audio_latency > AUDIO_LATENCY_SAFE){ audio_latency = AUDIO_LATENCY_NORMAL; }
 			if (mui_labeled_choice_popup(ctx, "LATENCY", "audio_latency_popup", audio_latency_names[audio_latency], audio_latency_names, 3U, &audio_latency, 184, 196)){
 				mainui_set_audio_latency(audio_latency);
 			}
+			mui_choice_tip(ctx, "LOW: sound follows the game most closely, but may crackle on slow computers.\nSAFE: steadiest, with more delay.");
 			audio_resampler = mainui_get_audio_resampler();
 			if (audio_resampler > AUDIO_RESAMPLER_CUBIC){ audio_resampler = AUDIO_RESAMPLER_LINEAR; }
 			if (mui_labeled_choice_popup(ctx, "RESAMPLER", "audio_resampler_popup", audio_resampler_names[audio_resampler], audio_resampler_names, 3U, &audio_resampler, 184, 196)){
 				mainui_set_audio_resampler(audio_resampler);
 			}
+			mui_choice_tip(ctx, "How sound is converted to the output rate.\nHOLD: cheapest and roughest.\nLINEAR: the default.\nCUBIC: smoothest, uses more CPU.");
 			audio_lowpass = mainui_get_audio_lowpass();
 			if (audio_lowpass > AUDIO_LOWPASS_STRONG){ audio_lowpass = AUDIO_LOWPASS_LIGHT; }
 			if (mui_labeled_choice_popup(ctx, "LOW-PASS", "audio_lowpass_popup", audio_lowpass_names[audio_lowpass], audio_lowpass_names, 4U, &audio_lowpass, 184, 196)){
 				mainui_set_audio_lowpass(audio_lowpass);
 			}
+			mui_choice_tip(ctx, "Softens harsh high-pitched sound.");
 			audio_lowpass_quality = mainui_get_audio_lowpass_quality();
 			if (audio_lowpass_quality > AUDIO_LOWPASS_QUALITY_HQ){ audio_lowpass_quality = AUDIO_LOWPASS_QUALITY_HQ; }
 			if (mui_labeled_choice_popup(ctx, "LP QUALITY", "audio_lowpass_quality_popup", audio_lowpass_quality_names[audio_lowpass_quality], audio_lowpass_quality_names, 2U, &audio_lowpass_quality, 184, 196)){
 				mainui_set_audio_lowpass_quality(audio_lowpass_quality);
 			}
+			mui_choice_tip(ctx, "HIGH uses a better low-pass filter that needs more CPU.");
 			audio_monitor_mode = mainui_get_audio_monitor_mode();
 			if (audio_monitor_mode > AUDIO_MONITOR_STEREO){ audio_monitor_mode = AUDIO_MONITOR_STEREO; }
 			if (mui_labeled_choice_popup(ctx, "MONITOR MODE", "audio_monitor_mode_popup", audio_monitor_mode_names[audio_monitor_mode], audio_monitor_mode_names, 2U, &audio_monitor_mode, 184, 196)){
 				mainui_set_audio_monitor_mode(audio_monitor_mode);
 			}
+			mui_choice_tip(ctx, "STEREO-SIM spreads the mono game sound across both speakers. A listening effect only.");
 			{
 				auint audio_monitor_width = mainui_get_audio_monitor_width();
 				auint audio_monitor_width_idx = 4U;
@@ -6104,6 +6409,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "STEREO WIDTH", "audio_monitor_width_popup", mui_audio_monitor_width_names[audio_monitor_width_idx], mui_audio_monitor_width_names, 9U, &audio_monitor_width_idx, 184, 196)){
 					mainui_set_audio_monitor_width(mui_audio_monitor_width_values[audio_monitor_width_idx]);
 				}
+				mui_choice_tip(ctx, "How wide STEREO-SIM sounds.");
 			}
 			{
 				auint audio_reverb = mainui_get_audio_reverb();
@@ -6111,12 +6417,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mui_labeled_choice_popup(ctx, "MON REVERB", "audio_reverb_popup", audio_reverb_names[audio_reverb], audio_reverb_names, 4U, &audio_reverb, 184, 196)){
 					mainui_set_audio_reverb(audio_reverb);
 				}
+				mui_choice_tip(ctx, "Adds a room echo. A listening effect only.");
 			}
 			audio_master_volume = mainui_get_audio_master_volume();
 			if (audio_master_volume > 200U){ audio_master_volume = 200U; }
 			snprintf(buf, sizeof(buf), "%u%%", (unsigned)audio_master_volume);
 			mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("VOLUME", -1) + 8, mui_button_width("-10"), mui_button_width("-1"), mui_get_text_width("100%", -1) + 12, mui_button_width("+1"), mui_button_width("+10") }, 24);
 			mu_label(ctx, "VOLUME");
+			mu_tooltip(ctx, "100% is normal. Above that, loud sound can distort.");
 			if (mu_button(ctx, "-10")){
 				mainui_set_audio_master_volume((audio_master_volume > 10U) ? (audio_master_volume - 10U) : 0U);
 			}
@@ -6132,15 +6440,19 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			}
 		}else if (mui_cfg_page == 4){
 			mui_config_path_row(ctx, "ROM PATH", mui_cfg_rom_path, (int)sizeof(mui_cfg_rom_path), mainui_set_rom_path, 1);
+			mui_row_tip(ctx, "Where the game file browser starts.");
 			mui_config_path_row(ctx, "SCREENSHOT PATH", mui_cfg_screenshot_path, (int)sizeof(mui_cfg_screenshot_path), mainui_set_screenshot_path, 2);
+			mui_row_tip(ctx, "The folder screenshots are saved in.");
 			mui_config_path_row(ctx, "STATE PATH", mui_cfg_save_path, (int)sizeof(mui_cfg_save_path), mainui_set_save_path, 3);
+			mui_row_tip(ctx, "The folder save states are kept in, with one subfolder per game.");
 			mui_config_path_row(ctx, "CONTROLLER DB PATH", mui_cfg_controllerdb_path, (int)sizeof(mui_cfg_controllerdb_path), mainui_set_controllerdb_path, 4);
-			mu_layout_row(ctx, 2, (int[]){ mui_button_width("RELOAD DB"), -1 }, 22);
-			if (mu_button(ctx, "RELOAD DB")){
+			mui_row_tip(ctx, "A gamecontrollerdb.txt file, or its folder, for gamepads that are not recognized.");
+			mu_layout_row(ctx, 1, (int[]){ mui_button_width("RELOAD DB") }, 22);
+			if (mui_button_tip(ctx, "RELOAD DB", "Loads controller mappings from the selected file or directory.")){
 				(void)mainui_reload_controllerdb_now();
 			}
-			mu_label(ctx, "Loads controller mappings from the selected file or directory.");
 			mui_config_file_row(ctx, "BOOTLOADER OVERRIDE", mui_cfg_resident_bootloader_file, (int)sizeof(mui_cfg_resident_bootloader_file), mainui_set_resident_bootloader_file, MUI_FILE_TARGET_BOOTLOADER, ".hex", "SELECT BOOTLOADER OVERRIDE");
+			mui_row_tip(ctx, "A bootloader to use in place of the built-in one. Needs RESIDENT BOOTLOADER, under DEVICES.");
 		}else if (mui_cfg_page == 5){
 			mu_Style* style = ctx->style;
 			char const* gui_theme = mainui_get_gui_theme_name();
@@ -6154,8 +6466,10 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				strncpy(mui_cfg_gui_theme_status, "BUILT-IN THEME APPLIED", sizeof(mui_cfg_gui_theme_status) - 1U);
 				mui_cfg_gui_theme_status[sizeof(mui_cfg_gui_theme_status) - 1U] = 0;
 			}
+			mui_choice_tip(ctx, "Applies a built-in color theme, replacing the colors below.");
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "THEME FILE");
-			mu_layout_row(ctx, 2, (int[]){ -1, mui_button_width("BROWSE") }, 20);
+			mu_layout_row(ctx, 2, (int[]){ -(mui_button_width("BROWSE") + ctx->style->spacing + 1), mui_button_width("BROWSE") }, 20);
 			if (mu_textbox(ctx, mui_cfg_gui_theme_file, (int)sizeof(mui_cfg_gui_theme_file)) & MU_RES_CHANGE){
 				mainui_set_gui_theme_file(mui_cfg_gui_theme_file);
 			}
@@ -6175,6 +6489,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mui_cfg_gui_theme_status[sizeof(mui_cfg_gui_theme_status) - 1U] = 0;
 				}
 			}
+			mu_tooltip(ctx, "Applies the theme file named above.");
 			if (mu_button(ctx, "SAVE NOW")){
 				if (mainui_save_gui_theme_file(mui_cfg_gui_theme_file)){
 					strncpy(mui_cfg_gui_theme_status, "THEME FILE SAVED", sizeof(mui_cfg_gui_theme_status) - 1U);
@@ -6184,35 +6499,35 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mui_cfg_gui_theme_status[sizeof(mui_cfg_gui_theme_status) - 1U] = 0;
 				}
 			}
+			mu_tooltip(ctx, "Saves the current colors over the theme file named above.");
 			if (mu_button(ctx, "EXPORT...")){
 				char startdir[MUI_FILEDIALOG_PATH_CAP];
 				mui_pending_file_target = MUI_FILE_TARGET_THEME_EXPORT;
 				mui_file_dialog_start_dir(startdir, sizeof(startdir), mui_cfg_gui_theme_file);
 				mui_filedialog_open(&mui_cfg_file_dialog, "EXPORT THEME FILE", startdir, ".cfg;*");
 			}
+			mu_tooltip(ctx, "Saves the current colors as a new theme file.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, mui_cfg_gui_theme_status);
-			for (color_idx = 0U; color_idx < APPCFG_GUI_COLOR_COUNT; color_idx += 2U){
-				mu_layout_row(ctx, 4, (int[]){ 140, 78, 140, 78 }, 20);
-				mu_label(ctx, mui_gui_color_labels[color_idx]);
-				snprintf(buf, sizeof(buf), "#%02X%02X%02X", style->colors[color_idx].r, style->colors[color_idx].g, style->colors[color_idx].b);
-				mu_push_id(ctx, &color_idx, (int)sizeof(color_idx));
-				if (mui_color_swatch_button(ctx, style->colors[color_idx], buf)){
-					mui_gui_color_picker_open(ctx, (int)color_idx);
+			mu_label(ctx, mui_fresh_status(mui_cfg_gui_theme_status));
+			{
+				int lw = 0, sw = mui_get_text_width("#FFFFFF", -1) + 14, pairs;
+				mu_Container* cnt = mu_get_current_container(ctx);
+				for (color_idx = 0U; color_idx < APPCFG_GUI_COLOR_COUNT; color_idx++){
+					int w = mui_get_text_width(mui_gui_color_labels[color_idx], -1) + ctx->style->padding * 2 + 4;
+					if (w > lw){ lw = w; }
 				}
-				mu_pop_id(ctx);
-				if ((color_idx + 1U) < APPCFG_GUI_COLOR_COUNT){
-					mu_label(ctx, mui_gui_color_labels[color_idx + 1U]);
-					snprintf(buf, sizeof(buf), "#%02X%02X%02X", style->colors[color_idx + 1U].r, style->colors[color_idx + 1U].g, style->colors[color_idx + 1U].b);
-					state = (int)(color_idx + 1U);
-					mu_push_id(ctx, &state, (int)sizeof(state));
-					if (mui_color_swatch_button(ctx, style->colors[color_idx + 1U], buf)){
-						mui_gui_color_picker_open(ctx, (int)(color_idx + 1U));
+				pairs = ((lw + sw) * 2 + ctx->style->spacing * 3 <= cnt->body.w - ctx->style->padding * 2) ? 2 : 1;
+				for (color_idx = 0U; color_idx < APPCFG_GUI_COLOR_COUNT; color_idx++){
+					if ((color_idx % (auint)pairs) == 0U){
+						mu_layout_row(ctx, pairs * 2, (int[]){ lw, sw, lw, sw }, 20);
+					}
+					mu_label(ctx, mui_gui_color_labels[color_idx]);
+					snprintf(buf, sizeof(buf), "#%02X%02X%02X", style->colors[color_idx].r, style->colors[color_idx].g, style->colors[color_idx].b);
+					mu_push_id(ctx, &color_idx, (int)sizeof(color_idx));
+					if (mui_color_swatch_button(ctx, style->colors[color_idx], buf)){
+						mui_gui_color_picker_open(ctx, (int)color_idx);
 					}
 					mu_pop_id(ctx);
-				}else{
-					mu_label(ctx, "");
-					mu_label(ctx, "");
 				}
 			}
 		}
@@ -6223,14 +6538,17 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			mainui_config_save_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Saves every setting to the config file now.");
 		if (mu_button(ctx, "RELOAD")){
 			mainui_config_reload_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Rereads the config file, dropping unsaved changes.");
 		if (mu_button(ctx, "DEFAULTS")){
 			mainui_config_defaults_now();
 			mui_sync_config_buffers();
 		}
+		mu_tooltip(ctx, "Resets the settings on every page, not just this one.");
 		mui_window_end(ctx, page_win);
 	}
 	mui_draw_gui_color_picker_window(ctx);
@@ -6241,25 +6559,23 @@ static char mui_sd_ask_name[64];
 
 static void mui_build_sd_write_warning_window(mu_Context* ctx)
 {
-	char line[128];
+	char line[160];
 	boole asked;
 	if (!mui_window_begin(ctx, MUI_WIN_SD_WRITE_WARNING)){ mui_sd_ask_name[0] = 0; return; }
 	asked = (mui_sd_ask_name[0] != 0) ? TRUE : FALSE;
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	if (asked){
-		snprintf(line, sizeof(line), "THIS GAME TRIED TO SAVE %.40s. IT IS KEPT ONLY", mui_sd_ask_name);
-		mu_label(ctx, line);
-		mu_label(ctx, "UNTIL THE GAME CLOSES. ALLOW TO SAVE IT ON YOUR COMPUTER.");
+		snprintf(line, sizeof(line), "THIS GAME TRIED TO SAVE %.40s. IT IS KEPT ONLY UNTIL THE GAME CLOSES. ALLOW TO SAVE IT ON YOUR COMPUTER.", mui_sd_ask_name);
+		mu_text(ctx, line);
+		mu_label(ctx, "");
 	}
-	mu_label(ctx, "WARNING: THIS GIVES EMULATED ROMS FULL FILE-WRITE ACCESS");
-	mu_label(ctx, "WITHIN THE SD CARD TREE: CREATE, RESIZE, RENAME, DELETE FILES/FOLDERS.");
-	mu_label(ctx, "A MALICIOUS OR UNTRUSTED ROM COULD DAMAGE OR ERASE FILES,");
-	mu_label(ctx, "FILL DISK SPACE, OR ATTEMPT TO EXPLOIT VULNERABILITIES");
-	mu_label(ctx, "IN HOST FILE HANDLING. ENABLE ONLY FOR ROMS YOU TRUST.");
-	mu_label(ctx, "NESTED DIRECTORIES ARE INCLUDED.");
-	mu_label(ctx, "TOTAL WRITABLE SD CONTENT IS CAPPED AT 4 GIB.");
+	mu_text(ctx, "WARNING: THIS GIVES EMULATED ROMS FULL FILE-WRITE ACCESS WITHIN THE SD CARD TREE: "
+		"CREATE, RESIZE, RENAME, DELETE FILES/FOLDERS. A MALICIOUS OR UNTRUSTED ROM COULD DAMAGE OR ERASE FILES, "
+		"FILL DISK SPACE, OR ATTEMPT TO EXPLOIT VULNERABILITIES IN HOST FILE HANDLING. ENABLE ONLY FOR ROMS YOU TRUST.");
+	mu_label(ctx, "");
+	mu_text(ctx, "NESTED DIRECTORIES ARE INCLUDED. TOTAL WRITABLE SD CONTENT IS CAPPED AT 4 GIB.");
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	if (!asked){ mu_label(ctx, "NOTE: NORMAL WRITES TO EXISTING SD FILES ARE ALREADY EMULATED."); }
+	if (!asked){ mu_label(ctx, ""); mu_text(ctx, "NOTE: NORMAL WRITES TO EXISTING SD FILES ARE ALREADY EMULATED."); }
 	mu_layout_row(ctx, 2, (int[]){ mui_button_width("ALLOW"), mui_button_width(asked ? "NOT NOW" : "CANCEL") }, 24);
 	if (mu_button(ctx, "ALLOW")){
 		mainui_set_sd_allow_new_files(TRUE);   /* also saves what the card held back */
@@ -6675,23 +6991,31 @@ static void mui_build_cheats_window(mu_Context* ctx)
 	}
 #endif
 
-		mu_layout_row(ctx, 2, (int[]){ mui_button_width("Enable"), mui_button_width("Auto Load/Save") }, 20);
+		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("Enable"), mui_checkbox_width("Auto Load/Save") }, 20);
 		state = mainui_get_cheats_enabled() ? 1 : 0;
 		if (mu_checkbox(ctx, "Enable", &state)){
 			mainui_set_cheats_enabled(state ? TRUE : FALSE);
 		}
+		mu_tooltip(ctx, "Master switch for all cheats.");
 		state = mainui_get_cheats_autoloadsave() ? 1 : 0;
 		if (mu_checkbox(ctx, "Auto Load/Save", &state)){
 			mainui_set_cheats_autoloadsave(state ? TRUE : FALSE);
 		}
+		mu_tooltip(ctx, "Loads this game's cheat file when it starts and saves changes automatically.");
 
 		mu_layout_row(ctx, 6, (int[]){ mui_button_width("U8"), mui_button_width("S8"), mui_button_width("U16"), mui_button_width("S16"), mui_button_width("U32"), mui_button_width("S32") }, 20);
-		if (mu_button_ex(ctx, "U8", 0, (mui_cheat_value_type == 0) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 0; }
-		if (mu_button_ex(ctx, "S8", 0, (mui_cheat_value_type == 1) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 1; }
-		if (mu_button_ex(ctx, "U16", 0, (mui_cheat_value_type == 2) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 2; }
-		if (mu_button_ex(ctx, "S16", 0, (mui_cheat_value_type == 3) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 3; }
-		if (mu_button_ex(ctx, "U32", 0, (mui_cheat_value_type == 4) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 4; }
-		if (mu_button_ex(ctx, "S32", 0, (mui_cheat_value_type == 5) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 5; }
+		if (mui_tab_button(ctx, "U8", (mui_cheat_value_type == 0) ? TRUE : FALSE)){ mui_cheat_value_type = 0; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
+		if (mui_tab_button(ctx, "S8", (mui_cheat_value_type == 1) ? TRUE : FALSE)){ mui_cheat_value_type = 1; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
+		if (mui_tab_button(ctx, "U16", (mui_cheat_value_type == 2) ? TRUE : FALSE)){ mui_cheat_value_type = 2; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
+		if (mui_tab_button(ctx, "S16", (mui_cheat_value_type == 3) ? TRUE : FALSE)){ mui_cheat_value_type = 3; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
+		if (mui_tab_button(ctx, "U32", (mui_cheat_value_type == 4) ? TRUE : FALSE)){ mui_cheat_value_type = 4; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
+		if (mui_tab_button(ctx, "S32", (mui_cheat_value_type == 5) ? TRUE : FALSE)){ mui_cheat_value_type = 5; }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(buf, sizeof(buf), "%s: %s", mainui_get_cheat_dirty() ? "unsaved" : "saved", mainui_get_cheat_path());
@@ -6739,12 +7063,14 @@ static void mui_build_cheats_window(mu_Context* ctx)
 			mainui_cheats_reload_now();
 			mui_cheat_editor_synced = FALSE;
 		}
+		mu_tooltip(ctx, "Rereads this game's cheat file, dropping unsaved changes.");
 		if (mu_button(ctx, "SAVE")){
 			if (mainui_get_cheat_entry(mui_cheat_selected, &ent) && ent.used){
 				mui_apply_cheat_editor();
 			}
 			mainui_cheats_save_now();
 		}
+		mu_tooltip(ctx, "Applies the fields below and saves this game's cheat file.");
 
 		have_sel = mainui_get_cheat_entry(mui_cheat_selected, &ent) && ent.used;
 		if (!have_sel){
@@ -6752,26 +7078,31 @@ static void mui_build_cheats_window(mu_Context* ctx)
 			ent.used = TRUE;
 			mui_format_cheat_code(codebuf, sizeof(codebuf), &ent);
 		}
-		mu_layout_row(ctx, 4, (int[]){ mui_get_text_width("NAME:", -1) + 8, -1, mui_button_width("ENABLED"), 24 }, 22);
+		mui_row_fill(ctx, 4, (int[]){ mui_get_text_width("NAME:", -1) + 8, 0, mui_button_width("ENABLED"), 24 }, 22);
 		mu_label(ctx, "NAME:");
 		mu_textbox(ctx, mui_cheat_desc, (int)sizeof(mui_cheat_desc));
 		mu_label(ctx, "ENABLED");
+		mu_tooltip(ctx, "Turns this one cheat on. UPDATE applies it.");
 		state = mui_cheat_enabled;
 		if (mu_checkbox(ctx, "", &state)){
 			mui_cheat_enabled = state;
 		}
 
-		mu_layout_row(ctx, 7, (int[]){ mui_get_text_width("ADDR:", -1) + 8, 62, mui_get_text_width("VAL:", -1) + 8, 54, mui_get_text_width("COMP", -1) + 8, mui_button_width("X"), 54 }, 22);
+		mu_layout_row(ctx, 7, (int[]){ mui_get_text_width("ADDR:", -1) + 8, 62, mui_get_text_width("VAL:", -1) + 8, 54, mui_get_text_width("COMP", -1) + 8, mui_checkbox_width("X"), 54 }, 22);
 		mu_label(ctx, "ADDR:");
 		mu_textbox(ctx, mui_cheat_addr, (int)sizeof(mui_cheat_addr));
+		mu_tooltip(ctx, "The SRAM address to write, in hex.");
 		mu_label(ctx, "VAL:");
 		mu_textbox(ctx, mui_cheat_value, (int)sizeof(mui_cheat_value));
+		mu_tooltip(ctx, "The value to keep writing, in decimal.");
 		mu_label(ctx, "COMP");
 		state = mui_cheat_compare_used;
 		if (mu_checkbox(ctx, "X", &state)){
 			mui_cheat_compare_used = state;
 		}
+		mu_tooltip(ctx, "The cheat writes only while memory equals COMP.");
 		mu_textbox(ctx, mui_cheat_compare, (int)sizeof(mui_cheat_compare));
+		mu_tooltip(ctx, "The value to compare with, in decimal.");
 
 		memset(&ent, 0, sizeof(ent));
 		ent.used = TRUE;
@@ -6797,18 +7128,21 @@ static void mui_build_cheats_window(mu_Context* ctx)
 				mui_apply_cheat_editor();
 			}
 		}
+		mu_tooltip(ctx, "Adds a new cheat from the fields above.");
 		if (mu_button(ctx, "DEL")){
 			if (have_sel){
 				mainui_remove_cheat_entry(mui_cheat_selected);
 				mui_cheat_editor_synced = FALSE;
 			}
 		}
+		mu_tooltip(ctx, "Removes the selected cheat.");
 		if (mu_button(ctx, "UPDATE")){
 			if (!have_sel){
 				mainui_add_cheat_entry(&mui_cheat_selected);
 			}
 			mui_apply_cheat_editor();
 		}
+		mu_tooltip(ctx, "Applies the fields above to the selected cheat.");
 	mui_window_end(ctx, MUI_WIN_VIEW_CHEATS);
 }
 
@@ -6836,12 +7170,18 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 	}
 
 		mu_layout_row(ctx, 6, (int[]){ mui_button_width("U8"), mui_button_width("S8"), mui_button_width("U16"), mui_button_width("S16"), mui_button_width("U32"), mui_button_width("S32") }, 20);
-		if (mu_button_ex(ctx, "U8", 0, (mui_cheat_search_value_type == 0) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(0); }
-		if (mu_button_ex(ctx, "S8", 0, (mui_cheat_search_value_type == 1) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(1); }
-		if (mu_button_ex(ctx, "U16", 0, (mui_cheat_search_value_type == 2) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(2); }
-		if (mu_button_ex(ctx, "S16", 0, (mui_cheat_search_value_type == 3) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(3); }
-		if (mu_button_ex(ctx, "U32", 0, (mui_cheat_search_value_type == 4) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(4); }
-		if (mu_button_ex(ctx, "S32", 0, (mui_cheat_search_value_type == 5) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(5); }
+		if (mui_tab_button(ctx, "U8", (mui_cheat_search_value_type == 0) ? TRUE : FALSE)){ mui_cheat_search_set_type(0); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
+		if (mui_tab_button(ctx, "S8", (mui_cheat_search_value_type == 1) ? TRUE : FALSE)){ mui_cheat_search_set_type(1); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
+		if (mui_tab_button(ctx, "U16", (mui_cheat_search_value_type == 2) ? TRUE : FALSE)){ mui_cheat_search_set_type(2); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
+		if (mui_tab_button(ctx, "S16", (mui_cheat_search_value_type == 3) ? TRUE : FALSE)){ mui_cheat_search_set_type(3); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
+		if (mui_tab_button(ctx, "U32", (mui_cheat_search_value_type == 4) ? TRUE : FALSE)){ mui_cheat_search_set_type(4); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
+		if (mui_tab_button(ctx, "S32", (mui_cheat_search_value_type == 5) ? TRUE : FALSE)){ mui_cheat_search_set_type(5); }
+		mu_tooltip(ctx, "Value size: U is unsigned, S is signed; 8, 16 or 32 bits. Changing it restarts the search.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
 		state = mui_cheat_search_pause_while_active;
@@ -6849,6 +7189,7 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 			mui_cheat_search_pause_while_active = state;
 			mui_cheat_search_sync_pause();
 		}
+		mu_tooltip(ctx, "Pauses the game while this window is open.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 208);
 		mu_begin_panel(ctx, "cheat_search_panel");
@@ -6878,34 +7219,43 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 		if (mu_button(ctx, "RESET")){
 			mui_cheat_search_reset_all();
 		}
+		mu_tooltip(ctx, "Starts the search again from every address.");
 		mu_label(ctx, "");
 
 		mu_layout_row(ctx, 2, (int[]){ mui_button_width("KNOWN"), 74 }, 24);
 		if (mu_button(ctx, "KNOWN")){
 			mui_cheat_search_filter_known();
 		}
+		mu_tooltip(ctx, "Keeps addresses that hold this value now. Enter it in hex.");
 		mu_textbox_ex(ctx, mui_cheat_search_value, (int)sizeof(mui_cheat_search_value), MU_OPT_ALIGNCENTER);
+		mu_tooltip(ctx, "The value KNOWN looks for, in hex.");
 
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("EQUAL"), mui_button_width("!EQUAL"), mui_button_width("GREATER"), mui_button_width("LESS") }, 24);
 		if (mu_button(ctx, "EQUAL")){
 			mui_cheat_search_filter_compare(0);
 		}
+		mu_tooltip(ctx, "Keeps values that have not changed since the last step.");
 		if (mu_button(ctx, "!EQUAL")){
 			mui_cheat_search_filter_compare(1);
 		}
+		mu_tooltip(ctx, "Keeps values that have changed since the last step.");
 		if (mu_button(ctx, "GREATER")){
 			mui_cheat_search_filter_compare(2);
 		}
+		mu_tooltip(ctx, "Keeps values that have gone up since the last step.");
 		if (mu_button(ctx, "LESS")){
 			mui_cheat_search_filter_compare(3);
 		}
+		mu_tooltip(ctx, "Keeps values that have gone down since the last step.");
 
 		mu_layout_row(ctx, 4, (int[]){ mui_checkbox_width("BY"), 74, mui_button_width("ADD CHEAT"), mui_button_width("MEMORY WATCH") }, 24);
 		state = mui_cheat_search_use_by;
 		if (mu_checkbox(ctx, "BY", &state)){
 			mui_cheat_search_use_by = state;
 		}
+		mu_tooltip(ctx, "GREATER and LESS keep only values that changed by exactly this amount.");
 		mu_textbox_ex(ctx, mui_cheat_search_by_value, (int)sizeof(mui_cheat_search_by_value), MU_OPT_ALIGNCENTER);
+		mu_tooltip(ctx, "The amount for BY, in hex.");
 
 		if (mu_button(ctx, "ADD CHEAT")){
 			auint idx;
@@ -6927,12 +7277,14 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 				mui_cheat_search_sync_pause();
 			}
 		}
+		mu_tooltip(ctx, "Makes a cheat that holds the selected address at its current value.");
 		if (mu_button(ctx, "MEMORY WATCH")){
 			snprintf(mui_tool_mem_base_sram, sizeof(mui_tool_mem_base_sram), "%03X", (unsigned)(mui_cheat_search_selected_addr & 0x0FF0U));
 			snprintf(mui_tool_mem_edit_addr, sizeof(mui_tool_mem_edit_addr), "%03X", (unsigned)(mui_cheat_search_selected_addr & 0x0FFFU));
 			snprintf(mui_tool_mem_edit_value, sizeof(mui_tool_mem_edit_value), "%02X", (unsigned)(mainui_debug_get_mem_region_byte(MAINUI_DBG_MEM_SRAM, mui_cheat_search_selected_addr) & 0xFFU));
 			mui_open_tool_mem_window(ctx, MAINUI_DBG_MEM_SRAM);
 		}
+		mu_tooltip(ctx, "Opens the SRAM editor at the selected address.");
 		mu_layout_row(ctx, 1, (int[]){ mui_button_width("RAM WATCH") }, 24);
 		if (mu_button(ctx, "RAM WATCH")){
 #ifdef ENABLE_DEBUGGER
@@ -7230,7 +7582,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 	{
 
 		mui_format_sreg(flags, sizeof(flags), dbg.sreg);
-		mu_layout_row(ctx, 7, (int[]){ mui_button_width(mainui_debug_is_paused() ? "Run" : "Pause"), mui_button_width("Step C"), mui_button_width("Step Inst"), mui_button_width("Step Frame"), mui_button_width("Step Over"), mui_button_width("Step Out"), mui_checkbox_width("Follow PC") }, 24);
+		mu_layout_row(ctx, 4, (int[]){ mui_button_width("Pause"), mui_button_width("Step C"), mui_button_width("Step Inst"), mui_button_width("Step Frame") }, 24);
 		if (mu_button(ctx, mainui_debug_is_paused() ? "Run" : "Pause")){
 			boole paused = mainui_debug_is_paused() ? FALSE : TRUE;
 			mainui_debug_set_paused(paused);
@@ -7239,26 +7591,33 @@ static void mui_build_debugger_window(mu_Context* ctx)
 			mainui_debug_set_paused(TRUE);
 			(void)mainui_debug_step_source(1U, 1000000U);
 		}
+		mu_tooltip(ctx, "Runs to the next C source line. Needs symbols with line information.");
 		if (mu_button(ctx, "Step Inst")){
 			mainui_debug_set_paused(TRUE);
 			mainui_debug_step_instruction();
 		}
+		mu_tooltip(ctx, "Runs one machine instruction.");
 		if (mu_button(ctx, "Step Frame")){
 			mainui_debug_set_paused(TRUE);
 			mainui_debug_step_frame();
 		}
+		mu_tooltip(ctx, "Runs one video frame.");
+		mu_layout_row(ctx, 3, (int[]){ mui_button_width("Step Over"), mui_button_width("Step Out"), mui_checkbox_width("Follow PC") }, 24);
 		if (mu_button(ctx, "Step Over")){
 			mainui_debug_set_paused(TRUE);
 			if (!mainui_debug_step_source(2U, 1000000U)){ (void)mainui_debug_step_over(); }
 		}
+		mu_tooltip(ctx, "Runs to the next line without stopping inside the functions it calls.");
 		if (mu_button(ctx, "Step Out")){
 			mainui_debug_set_paused(TRUE);
 			if (!mainui_debug_step_source(3U, 1000000U)){ (void)mainui_debug_step_out(); }
 		}
+		mu_tooltip(ctx, "Runs until the current function returns.");
 		state = mui_dbg_follow_pc;
 		if (mu_checkbox(ctx, "Follow PC", &state)){
 			mui_dbg_follow_pc = state;
 		}
+		mu_tooltip(ctx, "Keeps the Program view at the current instruction.");
 
 		snprintf(buf, sizeof(buf), "PC: %04X  SP: %04X  CYC: %u",
 		         (unsigned)(dbg.pc & 0x7FFFU),
@@ -7342,12 +7701,13 @@ static void mui_build_debugger_window(mu_Context* ctx)
 		}
 
 		if (mu_header(ctx, "Symbols")){
-			mu_layout_row(ctx, 4, (int[]){ mui_get_text_width("File", -1) + 8, -1, mui_button_width("Browse"), mui_button_width("Load") }, 24);
+			mui_row_fill(ctx, 4, (int[]){ mui_get_text_width("File", -1) + 8, 0, mui_button_width("Browse"), mui_button_width("Load") }, 24);
 			mu_label(ctx, "File");
 			if (mu_textbox(ctx, mui_dbg_symbols_file, (int)sizeof(mui_dbg_symbols_file))){
 				mainui_debug_set_symbols_file(mui_dbg_symbols_file);
 				mainui_debug_profile_mark_dirty();
 			}
+			mu_tooltip(ctx, "Format: text prog/data/io...\n.elf and .map files are imported automatically.");
 			if (mu_button(ctx, "Browse")){
 				char startdir[MUI_FILEDIALOG_PATH_CAP];
 				mui_file_dialog_start_dir(startdir, sizeof(startdir), mui_dbg_symbols_file);
@@ -7370,7 +7730,6 @@ static void mui_build_debugger_window(mu_Context* ctx)
 			snprintf(buf, sizeof(buf), "Loaded symbols: %u", (unsigned)mainui_debug_get_symbol_count());
 			mu_label(ctx, buf);
 			mu_label(ctx, mainui_debug_get_symbols_status());
-			mu_label(ctx, "Format: text prog/data/io...  |  .elf auto-import  |  .map auto-import");
 		}
 
 		if (mu_header(ctx, "Program")){
@@ -7386,6 +7745,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 				mui_dbg_set_prog_base_word(mui_dbg_prog_base_from_pc(dbg.pc, 4U));
 				prog_reset_scroll = 1;
 			}
+			mu_tooltip(ctx, "Fills in the address of the current instruction.");
 			if (mu_button(ctx, "Up")){
 				mui_dbg_follow_pc = 0;
 				mui_dbg_set_prog_base_word(mui_dbg_move_prog_addr(mui_dbg_get_prog_base_word(), -1));
@@ -7467,7 +7827,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 		}
 
 		if (mu_header(ctx, "Watches")){
-			mu_label(ctx, "Fixed live memory watches. Labels come from imported symbols when available.");
+			mu_tooltip(ctx, "Fixed live memory watches. Labels come from imported symbols when available.");
 			for (i = 0U; i < MAINUI_DBG_VALUE_WATCHES; i++){
 				int en = mui_dbg_watch_enable[i];
 				char const* wlabel;
@@ -7517,6 +7877,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 			if (mu_button(ctx, "Prev")){ mui_dbg_load_watchpoint_slot((auint)((mui_dbg_wp_slot + MAINUI_DBG_WATCH_SLOTS - 1) % MAINUI_DBG_WATCH_SLOTS)); }
 			if (mu_button(ctx, "Next")){ mui_dbg_load_watchpoint_slot((auint)((mui_dbg_wp_slot + 1) % MAINUI_DBG_WATCH_SLOTS)); }
 			if (mu_button(ctx, "Load")){ mui_dbg_load_watchpoint_slot((auint)mui_dbg_wp_slot); }
+			mu_tooltip(ctx, "Refills the settings below from this slot.");
 			if (mu_button(ctx, "Apply")){
 				wp_flags = 0U;
 				if (mui_dbg_wp_read != 0){ wp_flags |= MAINUI_DBG_WATCH_READ; }
@@ -7525,6 +7886,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 					mui_parse_hex_field(mui_dbg_wp_start, mui_dbg_watch_mask((auint)mui_dbg_wp_region)),
 					mui_parse_hex_field(mui_dbg_wp_end, mui_dbg_watch_mask((auint)mui_dbg_wp_region)));
 			}
+			mu_tooltip(ctx, "Saves the settings below to this slot.");
 			if (mu_button(ctx, "Clear All")){
 				mainui_debug_clear_watchpoints();
 			}
@@ -7536,14 +7898,18 @@ static void mui_build_debugger_window(mu_Context* ctx)
 			if (mu_button(ctx, "I/O")){ mui_dbg_wp_region = MAINUI_DBG_WATCH_REGION_IO; }
 			state = mui_dbg_wp_read;
 			if (mu_checkbox(ctx, "Read", &state)){ mui_dbg_wp_read = state; }
+			mu_tooltip(ctx, "Stops when the range is read.");
 			state = mui_dbg_wp_write;
 			if (mu_checkbox(ctx, "Write", &state)){ mui_dbg_wp_write = state; }
+			mu_tooltip(ctx, "Stops when the range is written.");
 
 			mu_layout_row(ctx, 5, (int[]){ mui_get_text_width("Start", -1) + 8, 84, mui_get_text_width("End", -1) + 8, 84, -1 }, 24);
 			mu_label(ctx, "Start");
 			mu_textbox(ctx, mui_dbg_wp_start, (int)sizeof(mui_dbg_wp_start));
+			mu_tooltip(ctx, "First address to watch, in hex.");
 			mu_label(ctx, "End");
 			mu_textbox(ctx, mui_dbg_wp_end, (int)sizeof(mui_dbg_wp_end));
+			mu_tooltip(ctx, "Last address to watch, in hex.");
 			snprintf(buf, sizeof(buf), "%s watchpoint on %s range %s..%s", mui_dbg_wp_enable ? "Enabled" : "Disabled", mui_dbg_watch_region_name((auint)mui_dbg_wp_region), mui_dbg_wp_start, mui_dbg_wp_end);
 			mu_label(ctx, buf);
 
@@ -7766,10 +8132,12 @@ static void mui_build_debugger_window(mu_Context* ctx)
 				mainui_debug_set_paused(TRUE);
 				(void)mainui_debug_run_to_word(bp_addr);
 			}
+			mu_tooltip(ctx, "Runs until this address is reached.");
 			if (mu_button(ctx, "Toggle")){
 				bp_addr = mui_parse_hex_field(mui_dbg_break_addr, 0x7FFFU);
 				mainui_debug_set_breakpoint(bp_addr, mainui_debug_get_breakpoint(bp_addr) ? FALSE : TRUE);
 			}
+			mu_tooltip(ctx, "Sets or clears a breakpoint at this address.");
 			if (mu_button(ctx, "Clear All")){
 				mainui_debug_clear_breakpoints();
 				mainui_debug_clear_last_break_hit();
@@ -7841,15 +8209,16 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 		netplay_status_t st;
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, "DIRECT UDP");
-		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("HOST", -1) + 8, -1, mui_get_text_width("PORT", -1) + 8, 76, mui_get_text_width("LOCAL", -1) + 8, 76 }, 24);
+		mui_row_fill(ctx, 6, (int[]){ mui_get_text_width("HOST", -1) + 8, 0, mui_get_text_width("PORT", -1) + 8, 76, mui_get_text_width("LOCAL", -1) + 8, 76 }, 24);
 		mu_label(ctx, "HOST");
 		mu_textbox(ctx, mui_np_host, (int)sizeof(mui_np_host));
+		mu_tooltip(ctx, "The host's address. Only needed for JOIN GAME.");
 		mu_label(ctx, "PORT");
 		mu_textbox(ctx, mui_np_port, (int)sizeof(mui_np_port));
+		mu_tooltip(ctx, "The port the host is using.");
 		mu_label(ctx, "LOCAL");
 		mu_textbox(ctx, mui_np_local_port, (int)sizeof(mui_np_local_port));
-		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "LEAVE LOCAL BLANK FOR AUTO CLIENT PORT.");
+		mu_tooltip(ctx, "Leave LOCAL blank for an automatic client port.");
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("HOST GAME"), mui_button_width("JOIN GAME"), mui_button_width("LOBBY..."), -1 }, 24);
 		if (mu_button(ctx, "HOST GAME")){
 			mui_apply_netplay_config();
@@ -7859,6 +8228,7 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 				snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO HOST ON UDP PORT %u", (unsigned)mui_parse_u32_field(mui_np_local_port, 43800U, 65535U));
 			}
 		}
+		mu_tooltip(ctx, "Waits for a direct connection on the LOCAL port, or 43800 if it is blank.");
 		if (mu_button(ctx, "JOIN GAME")){
 			auint remote_port = mui_parse_u32_field(mui_np_port, 43800U, 65535U);
 			auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
@@ -7878,24 +8248,24 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 				}
 			}
 		}
+		mu_tooltip(ctx, "Connects straight to HOST and PORT.");
 		if (mu_button(ctx, "LOBBY...")){
 			mui_window_open(ctx, MUI_WIN_LOBBY);
 		}
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, "UZENET RELAY");
-		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("SERVER", -1) + 8, -1, mui_get_text_width("PORT", -1) + 8, 76, mui_get_text_width("ROOM", -1) + 8, 96 }, 24);
+		mui_row_fill(ctx, 6, (int[]){ mui_get_text_width("SERVER", -1) + 8, 0, mui_get_text_width("PORT", -1) + 8, 76, mui_get_text_width("ROOM", -1) + 8, 96 }, 24);
 		mu_label(ctx, "SERVER");
 		mu_textbox(ctx, mui_np_relay_host, (int)sizeof(mui_np_relay_host));
+		mu_tooltip(ctx, "The relay server that connects the players.");
 		mu_label(ctx, "PORT");
 		mu_textbox(ctx, mui_np_relay_port, (int)sizeof(mui_np_relay_port));
 		mu_label(ctx, "ROOM");
 		mu_textbox(ctx, mui_np_room_code, (int)sizeof(mui_np_room_code));
-		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "HOST RELAY CREATES A ROOM.");
-		mu_label(ctx, "JOIN RELAY USES THE ROOM CODE.");
+		mu_tooltip(ctx, "HOST RELAY creates a room. JOIN RELAY uses the room code.");
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("HOST RELAY"), mui_button_width("JOIN RELAY"), mui_button_width("LOBBY..."), -1 }, 24);
-		if (mu_button(ctx, "HOST RELAY")){
+		if (mui_button_tip(ctx, "HOST RELAY", "Creates a relay room.")){
 			auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 			auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 			mui_apply_netplay_config();
@@ -7905,7 +8275,7 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 				snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO OPEN RELAY HOST VIA %s:%u", mui_np_relay_host, (unsigned)relay_port);
 			}
 		}
-		if (mu_button(ctx, "JOIN RELAY")){
+		if (mui_button_tip(ctx, "JOIN RELAY", "Joins the relay room in ROOM.")){
 			auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 			auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 			mui_apply_netplay_config();
@@ -7943,6 +8313,27 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 #endif
 }
 
+#ifdef ENABLE_NETPLAY
+/* Netplay pad names, two per row. */
+static void mui_pad_name_rows(mu_Context* ctx)
+{
+	static char const* const names[] = { "PAD1", "PAD2", "PAD3", "PAD4", "PAD5", "PAD6", "PAD7", "PAD8" };
+	int lw = mui_get_text_width("PAD8", -1) + ctx->style->padding * 2 + 4;
+	auint p, q;
+	for (p = 0U; p < ROLLBACK_MAX_PLAYERS; p += 2U){
+		mui_row_fill(ctx, 4, (int[]){ lw, 0, lw, 0 }, 24);
+		for (q = p; q < p + 2U; q++){
+			if (q < ROLLBACK_MAX_PLAYERS && q < 8U){
+				mu_label(ctx, names[q]);
+				mu_textbox(ctx, mui_np_pad_labels[q], (int)sizeof(mui_np_pad_labels[q]));
+			}else{
+				mu_label(ctx, ""); mu_label(ctx, "");
+			}
+		}
+	}
+}
+#endif
+
 static void mui_build_netplay_settings_window(mu_Context* ctx)
 {
 #ifdef ENABLE_NETPLAY
@@ -7959,26 +8350,19 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 			mui_apply_netplay_config();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Applied netplay settings");
 		}
+		mu_tooltip(ctx, "Uses the values in this window.");
 		if (mu_button(ctx, "PULL LIVE")){
 			mui_sync_netplay_buffers();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Pulled config from live netplay state");
 		}
+		mu_tooltip(ctx, "Refills this window with the values in use now, dropping edits.");
 		{
 			auint p;
-			for (p = 0U; p < ROLLBACK_MAX_PLAYERS; p += 4U){
-				mu_layout_row(ctx, 8, (int[]){ mui_get_text_width("PAD1", -1) + 8, 82, mui_get_text_width("PAD2", -1) + 8, 82, mui_get_text_width("PAD3", -1) + 8, 82, mui_get_text_width("PAD4", -1) + 8, 82 }, 24);
-				mu_label(ctx, (p + 0U) < ROLLBACK_MAX_PLAYERS ? ((p + 0U) == 0U ? "PAD1" : (p + 0U) == 1U ? "PAD2" : (p + 0U) == 2U ? "PAD3" : (p + 0U) == 3U ? "PAD4" : (p + 0U) == 4U ? "PAD5" : (p + 0U) == 5U ? "PAD6" : (p + 0U) == 6U ? "PAD7" : "PAD8") : "");
-				if ((p + 0U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 0U], (int)sizeof(mui_np_pad_labels[p + 0U])); else mu_label(ctx, "");
-				mu_label(ctx, (p + 1U) < ROLLBACK_MAX_PLAYERS ? ((p + 1U) == 0U ? "PAD1" : (p + 1U) == 1U ? "PAD2" : (p + 1U) == 2U ? "PAD3" : (p + 1U) == 3U ? "PAD4" : (p + 1U) == 4U ? "PAD5" : (p + 1U) == 5U ? "PAD6" : (p + 1U) == 6U ? "PAD7" : "PAD8") : "");
-				if ((p + 1U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 1U], (int)sizeof(mui_np_pad_labels[p + 1U])); else mu_label(ctx, "");
-				mu_label(ctx, (p + 2U) < ROLLBACK_MAX_PLAYERS ? ((p + 2U) == 0U ? "PAD1" : (p + 2U) == 1U ? "PAD2" : (p + 2U) == 2U ? "PAD3" : (p + 2U) == 3U ? "PAD4" : (p + 2U) == 4U ? "PAD5" : (p + 2U) == 5U ? "PAD6" : (p + 2U) == 6U ? "PAD7" : "PAD8") : "");
-				if ((p + 2U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 2U], (int)sizeof(mui_np_pad_labels[p + 2U])); else mu_label(ctx, "");
-				mu_label(ctx, (p + 3U) < ROLLBACK_MAX_PLAYERS ? ((p + 3U) == 0U ? "PAD1" : (p + 3U) == 1U ? "PAD2" : (p + 3U) == 2U ? "PAD3" : (p + 3U) == 3U ? "PAD4" : (p + 3U) == 4U ? "PAD5" : (p + 3U) == 5U ? "PAD6" : (p + 3U) == 6U ? "PAD7" : "PAD8") : "");
-				if ((p + 3U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 3U], (int)sizeof(mui_np_pad_labels[p + 3U])); else mu_label(ctx, "");
-			}
+			mui_pad_name_rows(ctx);
 			for (p = 0U; p < ROLLBACK_MAX_PLAYERS; p += 4U){
 				mu_layout_row(ctx, 5, (int[]){ 96, mui_checkbox_width("P1"), mui_checkbox_width("P2"), mui_checkbox_width("P3"), mui_checkbox_width("P4") }, 24);
 				mu_label(ctx, (p == 0U) ? "Owned" : "");
+				mu_tooltip(ctx, "The player numbers controlled from this computer.");
 				if ((p + 0U) < ROLLBACK_MAX_PLAYERS) mu_checkbox(ctx, (p + 0U) == 0U ? "P1" : (p + 0U) == 1U ? "P2" : (p + 0U) == 2U ? "P3" : (p + 0U) == 3U ? "P4" : (p + 0U) == 4U ? "P5" : (p + 0U) == 5U ? "P6" : (p + 0U) == 6U ? "P7" : "P8", &mui_np_local_mask_bits[p + 0U]); else mu_label(ctx, "");
 				if ((p + 1U) < ROLLBACK_MAX_PLAYERS) mu_checkbox(ctx, (p + 1U) == 0U ? "P1" : (p + 1U) == 1U ? "P2" : (p + 1U) == 2U ? "P3" : (p + 1U) == 3U ? "P4" : (p + 1U) == 4U ? "P5" : (p + 1U) == 5U ? "P6" : (p + 1U) == 6U ? "P7" : "P8", &mui_np_local_mask_bits[p + 1U]); else mu_label(ctx, "");
 				if ((p + 2U) < ROLLBACK_MAX_PLAYERS) mu_checkbox(ctx, (p + 2U) == 0U ? "P1" : (p + 2U) == 1U ? "P2" : (p + 2U) == 2U ? "P3" : (p + 2U) == 3U ? "P4" : (p + 2U) == 4U ? "P5" : (p + 2U) == 5U ? "P6" : (p + 2U) == 6U ? "P7" : "P8", &mui_np_local_mask_bits[p + 2U]); else mu_label(ctx, "");
@@ -7989,24 +8373,29 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("Max", -1) + 8, 64, mui_get_text_width("TCP", -1) + 8, 72, mui_get_text_width("ROM MB", -1) + 8, 72 }, 24);
 		mu_label(ctx, "Max");
 		mu_textbox(ctx, mui_np_max_players, (int)sizeof(mui_np_max_players));
+		mu_tooltip(ctx, "The most players in a match.");
 		mu_label(ctx, "TCP");
 		mu_textbox(ctx, mui_np_tcp_port, (int)sizeof(mui_np_tcp_port));
+		mu_tooltip(ctx, "The local TCP port used to send games to the other player.");
 		mu_label(ctx, "ROM MB");
 		mu_textbox(ctx, mui_np_max_rom_mb, (int)sizeof(mui_np_max_rom_mb));
+		mu_tooltip(ctx, "The largest game, in megabytes, to accept from the other player.");
 
-		mu_layout_row(ctx, 3, (int[]){ 116, 244, mui_button_width("REFRESH IFACES") }, 24);
+		mui_row_fill(ctx, 3, (int[]){ mui_get_text_width("NETWORK IFACE", -1) + 14, 0, mui_button_width("REFRESH") }, 24);
 		mu_label(ctx, "NETWORK IFACE");
+		mu_tooltip(ctx, "Which network connection netplay uses. AUTO suits most computers.");
 		if (mui_choice_popup_inline(ctx, "np_iface_popup", (mui_np_iface_choice < mui_np_iface_count) ? mui_np_iface_name_ptrs[mui_np_iface_choice] : "AUTO", mui_np_iface_name_ptrs, mui_np_iface_count, &mui_np_iface_choice, 244)){
 			mui_apply_netplay_config();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Applied network interface %s", (mui_np_iface_choice < mui_np_iface_count) ? mui_np_iface_name_ptrs[mui_np_iface_choice] : "AUTO");
 		}
-		if (mu_button(ctx, "REFRESH IFACES")){
+		if (mui_button_tip(ctx, "REFRESH", "Refreshes the network interface list.")){
 			mui_np_refresh_interfaces();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Refreshed network interface list");
 		}
 
-		mu_layout_row(ctx, 3, (int[]){ 116, 244, mui_button_width("DEFAULT") }, 24);
+		mui_row_fill(ctx, 3, (int[]){ mui_get_text_width("NETWORK IFACE", -1) + 14, 0, mui_button_width("DEFAULT") }, 24);
 		mu_label(ctx, "LOBBY SERVER");
+		mu_tooltip(ctx, "The server that lists and connects online matches.");
 		if (mu_textbox(ctx, mui_np_lobby_server, (int)sizeof(mui_np_lobby_server)) & MU_RES_SUBMIT){
 			mui_apply_netplay_config();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Lobby server %s", mui_np_lobby_server);
@@ -8016,10 +8405,13 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 			mui_apply_netplay_config();
 			snprintf(mui_np_status, sizeof(mui_np_status), "Lobby server %s", mui_np_lobby_server);
 		}
+		mu_tooltip(ctx, "Goes back to the standard lobby server.");
 
-		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("Rollback", -1) + 8, 64, mui_button_width("-1"), mui_button_width("+1"), mui_button_width("+4"), -1 }, 24);
+		mu_layout_row(ctx, 5, (int[]){ mui_get_text_width("Rollback", -1) + 14, 64, mui_button_width("-1"), mui_button_width("+1"), mui_button_width("+4") }, 24);
 		mu_label(ctx, "Rollback");
+		mu_tooltip(ctx, "Frames predicted ahead before stall.");
 		mu_textbox(ctx, mui_np_rb_window, (int)sizeof(mui_np_rb_window));
+		mu_tooltip(ctx, "Frames predicted ahead before stall.");
 		if (mu_button(ctx, "-1")){
 			auint v = mui_parse_u32_field(mui_np_rb_window, mainui_get_netplay_rollback_window(), 255U);
 			if (v > 1U){ v--; }
@@ -8038,11 +8430,12 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 			snprintf(mui_np_rb_window, sizeof(mui_np_rb_window), "%u", (unsigned)v);
 			mainui_set_netplay_rollback_window(v);
 		}
-		mu_label(ctx, "Frames predicted ahead before stall");
 
-		mu_layout_row(ctx, 6, (int[]){ mui_get_text_width("Delay", -1) + 8, 64, mui_button_width("-1"), mui_button_width("+1"), mui_button_width("+2"), -1 }, 24);
+		mu_layout_row(ctx, 5, (int[]){ mui_get_text_width("Rollback", -1) + 14, 64, mui_button_width("-1"), mui_button_width("+1"), mui_button_width("+2") }, 24);
 		mu_label(ctx, "Delay");
+		mu_tooltip(ctx, "Fixed local input delay in frames.");
 		mu_textbox(ctx, mui_np_input_delay, (int)sizeof(mui_np_input_delay));
+		mu_tooltip(ctx, "Fixed local input delay in frames.");
 		if (mu_button(ctx, "-1")){
 			auint v = mui_parse_u32_field(mui_np_input_delay, mainui_get_netplay_input_delay(), 8U);
 			if (v > 0U){ v--; }
@@ -8061,23 +8454,25 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 			snprintf(mui_np_input_delay, sizeof(mui_np_input_delay), "%u", (unsigned)v);
 			mainui_set_netplay_input_delay(v);
 		}
-		mu_label(ctx, "Fixed local input delay in frames");
 
 		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("SEND ROMS"), mui_checkbox_width("RECEIVE ROMS") }, 22);
 		state = mui_np_send_rom;
 		if (mu_checkbox(ctx, "SEND ROMS", &state)){
 			mui_np_send_rom = state;
 		}
+		mu_tooltip(ctx, "Lets your loaded game be sent to the other player when they need it.");
 		state = mui_np_recv_rom;
 		if (mu_checkbox(ctx, "RECEIVE ROMS", &state)){
 			mui_np_recv_rom = state;
 		}
+		mu_tooltip(ctx, "Lets you accept a game sent by the other player.");
 
 		{
 			auint sync_choice = (mui_np_sync_mode >= NETPLAY_ROM_SYNC_OFF && mui_np_sync_mode <= NETPLAY_ROM_SYNC_ALWAYS) ? (auint)mui_np_sync_mode : (auint)NETPLAY_ROM_SYNC_MISMATCH;
 			if (mui_labeled_choice_popup(ctx, "SYNC", "np_sync_mode_popup", mui_np_sync_mode_names[sync_choice], mui_np_sync_mode_names, 4U, &sync_choice, 64, 148)){
 				mui_np_sync_mode = (int)sync_choice;
 			}
+			mui_choice_tip(ctx, "When the host sends its game to the other player.\nMISSING: only if they have none loaded.\nMISMATCH: also if theirs differs.\nALWAYS: every time.");
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_label(ctx, mui_np_status);
@@ -8312,18 +8707,23 @@ static void mui_build_netplay_window(mu_Context* ctx)
 		if (mu_button_ex(ctx, "1. SIMPLE NETPLAY", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_PLAY_ONLINE);
 		}
+		mu_tooltip(ctx, "Host, join or find a match through the lobby server.");
 		if (mu_button_ex(ctx, "2. MANUAL ONLINE", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_NETPLAY_START);
 		}
+		mu_tooltip(ctx, "Connect directly by address, or through a relay with a room code.");
 		if (mu_button_ex(ctx, "3. LOBBY", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_LOBBY);
 		}
+		mu_tooltip(ctx, "Seats, ready status and chat for the current match.");
 		if (mu_button_ex(ctx, "4. SETTINGS", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_NETPLAY_SETTINGS);
 		}
+		mu_tooltip(ctx, "Player name, input delay, rollback and game sharing.");
 		if (mu_button_ex(ctx, "5. STATUS", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_NETPLAY_STATUS);
 		}
+		mu_tooltip(ctx, "Ping and other details of the current connection.");
 		if (st.connected){
 			if (mu_button_ex(ctx, "6. DISCONNECT", 0, 0)){
 				mui_window_open(ctx, MUI_WIN_NETPLAY_DISCONNECT);
@@ -8360,7 +8760,8 @@ static void mui_build_lobby_window(mu_Context* ctx)
 				strncpy(mui_np_name, lb.local_name, sizeof(mui_np_name) - 1U);
 				mui_np_name[sizeof(mui_np_name) - 1U] = 0;
 			}
-			mu_label(ctx, "PRE-MATCH LOBBY. HOST ASSIGNS SEATS. BOTH SIDES READY. HOST STARTS MATCH. SEAT CHANGES CLEAR READY.");
+			mu_label(ctx, "PRE-MATCH LOBBY");
+			mu_tooltip(ctx, "Host assigns seats. Both sides ready. Host starts the match.\nSeat changes clear ready.");
 			if (!st.connected){
 				mu_label(ctx, "CONNECT IN NETPLAY FIRST.");
 			}else{
@@ -8401,20 +8802,12 @@ static void mui_build_lobby_window(mu_Context* ctx)
 					mui_apply_netplay_config();
 					snprintf(mui_lobby_status, sizeof(mui_lobby_status), "UPDATED NAME AND PAD LABELS");
 				}
+				mu_tooltip(ctx, "Sends your name and pad names to the other player.");
 				mu_label(ctx, "");
 				{
 					auint p;
-					for (p = 0U; p < ROLLBACK_MAX_PLAYERS; p += 4U){
-						mu_layout_row(ctx, 8, (int[]){ mui_get_text_width("PAD1", -1) + 8, 82, mui_get_text_width("PAD2", -1) + 8, 82, mui_get_text_width("PAD3", -1) + 8, 82, mui_get_text_width("PAD4", -1) + 8, 82 }, 24);
-						mu_label(ctx, (p + 0U) == 0U ? "PAD1" : (p + 0U) == 1U ? "PAD2" : (p + 0U) == 2U ? "PAD3" : (p + 0U) == 3U ? "PAD4" : (p + 0U) == 4U ? "PAD5" : (p + 0U) == 5U ? "PAD6" : (p + 0U) == 6U ? "PAD7" : "PAD8");
-						if ((p + 0U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 0U], (int)sizeof(mui_np_pad_labels[p + 0U])); else mu_label(ctx, "");
-						mu_label(ctx, (p + 1U) == 0U ? "PAD1" : (p + 1U) == 1U ? "PAD2" : (p + 1U) == 2U ? "PAD3" : (p + 1U) == 3U ? "PAD4" : (p + 1U) == 4U ? "PAD5" : (p + 1U) == 5U ? "PAD6" : (p + 1U) == 6U ? "PAD7" : "PAD8");
-						if ((p + 1U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 1U], (int)sizeof(mui_np_pad_labels[p + 1U])); else mu_label(ctx, "");
-						mu_label(ctx, (p + 2U) == 0U ? "PAD1" : (p + 2U) == 1U ? "PAD2" : (p + 2U) == 2U ? "PAD3" : (p + 2U) == 3U ? "PAD4" : (p + 2U) == 4U ? "PAD5" : (p + 2U) == 5U ? "PAD6" : (p + 2U) == 6U ? "PAD7" : "PAD8");
-						if ((p + 2U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 2U], (int)sizeof(mui_np_pad_labels[p + 2U])); else mu_label(ctx, "");
-						mu_label(ctx, (p + 3U) == 0U ? "PAD1" : (p + 3U) == 1U ? "PAD2" : (p + 3U) == 2U ? "PAD3" : (p + 3U) == 3U ? "PAD4" : (p + 3U) == 4U ? "PAD5" : (p + 3U) == 5U ? "PAD6" : (p + 3U) == 6U ? "PAD7" : "PAD8");
-						if ((p + 3U) < ROLLBACK_MAX_PLAYERS) mu_textbox(ctx, mui_np_pad_labels[p + 3U], (int)sizeof(mui_np_pad_labels[p + 3U])); else mu_label(ctx, "");
-					}
+					(void)p;
+					mui_pad_name_rows(ctx);
 				}
 
 				if (lb.is_host){
@@ -8426,6 +8819,7 @@ static void mui_build_lobby_window(mu_Context* ctx)
 					netplay_lobby_set_ready(lb.local_ready ? FALSE : TRUE);
 					mui_lobby_status[0] = 0;
 				}
+				mu_tooltip(ctx, "Tells the other player you are ready. Seat changes clear it.");
 				if (lb.is_host){
 					if (mu_button(ctx, "AUTO SPLIT")){
 						auint hp = 0U;
@@ -8441,6 +8835,7 @@ static void mui_build_lobby_window(mu_Context* ctx)
 						}
 						snprintf(mui_lobby_status, sizeof(mui_lobby_status), "APPLIED ALTERNATING HOST/GUEST SPLIT; READY RESET");
 					}
+					mu_tooltip(ctx, "Deals the seats out in turn: host, guest, host, guest.");
 					if (mu_button(ctx, "START MATCH")){
 						if (netplay_lobby_start_match()){
 							snprintf(mui_lobby_status, sizeof(mui_lobby_status), "MATCH STARTED");
@@ -8465,18 +8860,22 @@ static void mui_build_lobby_window(mu_Context* ctx)
 							(void)netplay_lobby_set_seat(i, NETPLAY_LOBBY_OWNER_HOST, lb.seat_pad_index[i]);
 							snprintf(mui_lobby_status, sizeof(mui_lobby_status), "Host took P%u; ready reset", (unsigned)(i + 1U));
 						}
+						mu_tooltip(ctx, "Gives this seat to the host.");
 						if (mu_button(ctx, "GUEST")){
 							(void)netplay_lobby_set_seat(i, NETPLAY_LOBBY_OWNER_GUEST, lb.seat_pad_index[i]);
 							snprintf(mui_lobby_status, sizeof(mui_lobby_status), "Guest assigned to P%u; ready reset", (unsigned)(i + 1U));
 						}
+						mu_tooltip(ctx, "Gives this seat to the guest.");
 						if (mu_button(ctx, "NONE")){
 							(void)netplay_lobby_set_seat(i, NETPLAY_LOBBY_OWNER_NONE, 0U);
 							snprintf(mui_lobby_status, sizeof(mui_lobby_status), "Cleared P%u; ready reset", (unsigned)(i + 1U));
 						}
+						mu_tooltip(ctx, "Leaves this seat empty.");
 						if (mu_button(ctx, "PAD+")){
 							(void)netplay_lobby_set_seat(i, lb.seat_owner_peer[i], (lb.seat_pad_index[i] + 1U) % ROLLBACK_MAX_PLAYERS);
 							snprintf(mui_lobby_status, sizeof(mui_lobby_status), "Advanced pad on P%u; ready reset", (unsigned)(i + 1U));
 						}
+						mu_tooltip(ctx, "Steps through which of the owner's pads plays this seat.");
 						mu_label(ctx, (lb.seat_owner_peer[i] == NETPLAY_LOBBY_OWNER_NONE) ? "UNASSIGNED" : "");
 						if (lb.pending_request_valid[i]){
 							char reqbuf[128];
@@ -8510,6 +8909,7 @@ static void mui_build_lobby_window(mu_Context* ctx)
 								snprintf(mui_lobby_status, sizeof(mui_lobby_status), "REQUEST FAILED FOR P%u", (unsigned)(i + 1U));
 							}
 						}
+						mu_tooltip(ctx, "Asks the host for this seat.");
 						if (mu_button(ctx, "RELEASE")){
 							if (netplay_lobby_request_seat(i, NETPLAY_LOBBY_OWNER_NONE, 0U)){
 								snprintf(mui_lobby_status, sizeof(mui_lobby_status), "REQUESTED RELEASE OF P%u", (unsigned)(i + 1U));
@@ -8517,9 +8917,11 @@ static void mui_build_lobby_window(mu_Context* ctx)
 								snprintf(mui_lobby_status, sizeof(mui_lobby_status), "RELEASE REQUEST FAILED FOR P%u", (unsigned)(i + 1U));
 							}
 						}
+						mu_tooltip(ctx, "Asks the host to take you off this seat.");
 						if (mu_button(ctx, "PAD+")){
 							mui_lobby_req_pad[i] = (mui_lobby_req_pad[i] + 1U) % ROLLBACK_MAX_PLAYERS;
 						}
+						mu_tooltip(ctx, "Steps through which of your pads to ask for.");
 						{
 							char reqbuf[64];
 							snprintf(reqbuf, sizeof(reqbuf), "REQUEST %s", mui_np_pad_labels[mui_lobby_req_pad[i]][0] ? mui_np_pad_labels[mui_lobby_req_pad[i]] : "Pad");
@@ -8541,7 +8943,7 @@ static void mui_build_lobby_window(mu_Context* ctx)
 					}
 				}
 				mu_end_panel(ctx);
-				mu_layout_row(ctx, 3, (int[]){ mui_get_text_width("Chat", -1) + 8, -1, mui_button_width("Send") }, 24);
+				mui_row_fill(ctx, 3, (int[]){ mui_get_text_width("Chat", -1) + 8, 0, mui_button_width("Send") }, 24);
 				mu_label(ctx, "CHAT");
 				mu_textbox(ctx, mui_lobby_chat_input, (int)sizeof(mui_lobby_chat_input));
 				if (mu_button(ctx, "SEND")){
@@ -8646,7 +9048,7 @@ static void mui_build_tool_mem_window(mu_Context* ctx, mui_window_id_t win_id, a
 	digits = (size > 0x10000U) ? 6U : ((size > 0x1000U) ? 4U : 3U);
 	if (size == 0U){
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
-		mu_label(ctx, "Memory region unavailable for current ROM/runtime state.");
+		mu_text(ctx, "Memory region unavailable for current ROM/runtime state.");
 		mui_window_end(ctx, win_id);
 		return;
 	}
@@ -8687,6 +9089,7 @@ static void mui_build_tool_mem_window(mu_Context* ctx, mui_window_id_t win_id, a
 	mu_layout_row(ctx, 4, (int[]){ mui_get_text_width("Base", -1) + 8, 86, mui_get_text_width("Sel", -1) + 8, -1 }, 24);
 	mu_label(ctx, "Base");
 	mu_textbox_ex(ctx, base_text, 15, MU_OPT_ALIGNCENTER);
+	mu_tooltip(ctx, "The first address shown, in hex.");
 	mu_label(ctx, "Sel");
 	sel_addr = mui_tool_parse_hex(mui_tool_mem_edit_addr, 0U);
 	if (size != 0U){
@@ -8738,15 +9141,18 @@ static void mui_build_tool_mem_window(mu_Context* ctx, mui_window_id_t win_id, a
 		if (mu_button(ctx, "Sel")){
 			mui_tool_sync_edit_fields(region, mui_tool_parse_hex(mui_tool_mem_edit_addr, 0U));
 		}
+		mu_tooltip(ctx, "Reads the byte at Addr into Val.");
 		mu_label(ctx, "Addr");
 		mu_textbox_ex(ctx, mui_tool_mem_edit_addr, (int)sizeof(mui_tool_mem_edit_addr), MU_OPT_ALIGNCENTER);
 		mu_label(ctx, "Val");
 		mu_textbox_ex(ctx, mui_tool_mem_edit_value, (int)sizeof(mui_tool_mem_edit_value), MU_OPT_ALIGNCENTER);
+		mu_tooltip(ctx, "The new byte value, in hex.");
 		if (mu_button(ctx, "Write")){
 			auint write_addr = mui_tool_parse_hex(mui_tool_mem_edit_addr, 0U);
 			mainui_debug_set_mem_region_byte(region, write_addr, mui_tool_parse_hex(mui_tool_mem_edit_value, 0U));
 			mui_tool_sync_edit_fields(region, write_addr);
 		}
+		mu_tooltip(ctx, "Writes Val to Addr.");
 		mu_label(ctx, editable ? "Click any byte above to load Addr/Val." : "");
 	}
 	mui_window_end(ctx, win_id);
@@ -8768,28 +9174,34 @@ static void mui_build_tool_screenshot_window(mu_Context* ctx)
  if (mu_checkbox(ctx, "INCLUDE GUI", &include_gui)){
   mainui_set_screenshot_include_gui(include_gui ? TRUE : FALSE);
  }
+ mu_tooltip(ctx, "Captures the whole window, menus included, instead of the exact game image.");
  if(mu_checkbox(ctx,"BYPASS FILTERS",&bypass))mainui_set_screenshot_bypass_filters(bypass?TRUE:FALSE);
+ mu_tooltip(ctx, "Saves the exact game image, without display filters. The size settings below apply only when this is on.");
  for(i=0U;i<SHOT_PRESET_COUNT;i++)presets[i]=shot_preset_name(i);
  if(mui_labeled_choice_popup(ctx,"PRESET","shot_preset",shot_preset_name(preset),presets,SHOT_PRESET_COUNT,&preset,128,244)){
   w=shot_preset_width(preset);y=shot_preset_y(preset);mainui_set_screenshot_scale(w,y,s);
  }
+ mui_choice_tip(ctx, "Sets X WIDTH and Y SCALE together.");
  choice=0U;for(i=0U;i<SHOT_WIDTH_COUNT;i++){widths[i]=shot_width_name(i);if(shot_width(i)==w)choice=i;}
  snprintf(custom,sizeof(custom),"%u",(unsigned)w);
  if(mui_labeled_choice_popup(ctx,"X WIDTH","shot_x",shot_width(choice)==w?widths[choice]:custom,widths,SHOT_WIDTH_COUNT,&choice,128,244)){
   w=shot_width(choice);mainui_set_screenshot_scale(w,y,s);
  }
+ mui_choice_tip(ctx, "Width of the saved image. 1440 gives one column per CPU cycle.");
  choice=y-1U;
  if(mui_labeled_choice_popup(ctx,"Y SCALE","shot_y",ys[choice],ys,10U,&choice,128,244)){
   y=choice+1U;mainui_set_screenshot_scale(w,y,s);
  }
+ mui_choice_tip(ctx, "How many times each line is repeated.");
  if(mui_labeled_choice_popup(ctx,"SAMPLE X","shot_sampling",samplings[s],samplings,3U,&s,128,244))mainui_set_screenshot_scale(w,y,s);
+ mui_choice_tip(ctx, "How the image is resized sideways.\nNEAREST: exact colors, but can lose thin detail.\nAREA: best for shrinking.\nLINEAR: softens.");
  mu_layout_row(ctx,1,(int[]){-1},20);
  if(include_gui||!bypass)mu_label(ctx,"Scale: bypass only");
  else mu_label(ctx,"Full cycle window");
  if (mu_button(ctx, "SAVE NOW")){
   mui_screenshot_pending = TRUE;
  }
- mu_label(ctx, mui_toolshot_status);
+ mu_label(ctx, mui_fresh_status(mui_toolshot_status));
  mui_window_end(ctx, MUI_WIN_SCREENSHOT);
 }
 
@@ -8810,23 +9222,26 @@ static void mui_build_tool_video_window(mu_Context* ctx)
 			mui_pending_file_target = MUI_FILE_TARGET_VIDEO_DUMP;
 			mui_filedialog_open_save(&mui_cfg_file_dialog, "SELECT VIDEO OUTPUT FILE", mui_toolvideo_file, ".mp4");
 		}
-		mu_layout_row(ctx, 2, (int[]){ 150, -1 }, 24);
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		{
 			int auto_inc = mainui_get_video_dump_autoinc() ? 1 : 0;
 			if (mu_checkbox(ctx, "AUTO INCREMENT", &auto_inc)){
 				mainui_set_video_dump_autoinc(auto_inc ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Numbers each new video so it does not replace the last one.");
 		}
 		{
 			int reset_first = mainui_get_video_dump_reset_first() ? 1 : 0;
 			if (mu_checkbox(ctx, "RESET FIRST", &reset_first)){
 				mainui_set_video_dump_reset_first(reset_first ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Resets the game when recording starts, so the video begins from a reset.");
 		}
 		mu_layout_row(ctx,1,(int[]){-1},22);
 		{
 			int omit=mainui_get_video_dump_omit_messages()?1:0;
 			if(mu_checkbox(ctx,"OMIT MESSAGES",&omit))mainui_set_video_dump_omit_messages(omit?TRUE:FALSE);
+			mu_tooltip(ctx, "Leaves on-screen emulator messages out of the video.");
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
 		mu_label(ctx, mainui_get_video_dump_status());
@@ -8854,24 +9269,25 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
  if (!mui_window_begin(ctx, MUI_WIN_INPUT_CAPTURE)){ return; }
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
 #ifdef ENABLE_ICAP
- mu_label(ctx, "Input captures (.cic, CZINPUT v1/v2; eight slots)");
+ mu_label(ctx, "INPUT CAPTURES");
+ mu_tooltip(ctx, "Input captures: .cic files, CZINPUT v1/v2, eight slots.");
  mu_checkbox(ctx, "RESET BEFORE RECORDING", &mui_input_reset_first);
- mu_label(ctx, "Playback restores its recorded starting state.");
- mu_label(ctx, "Movie saves stay private; reload ROM afterward.");
+ mu_tooltip(ctx, "New recordings start from a game reset. Off: they start at the current frame.");
 #ifdef ENABLE_IREP
  mui_config_file_row(ctx, "PLAYBACK FILE", mui_input_replay_file,
                      (int)sizeof(mui_input_replay_file), NULL,
                      MUI_FILE_TARGET_INPUT_REPLAY, ".cic;.cap;*", "SELECT INPUT PLAYBACK FILE");
+ mui_row_tip(ctx, "The recording that PLAY FROM BEGINNING plays.");
 #ifdef ENABLE_VCAP
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
  mu_checkbox(ctx, "RECORD VIDEO", &mui_input_record_video);
- mu_label(ctx, "Video uses Tools > Dump Video output settings.");
+ mu_tooltip(ctx, "Video uses Tools > Dump Video output settings.");
  if (mui_input_record_video){ mu_label(ctx, mainui_get_video_dump_status()); }
 #else
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
  mu_label(ctx, "Video recording is disabled in this build.");
 #endif
- if (mu_button(ctx, "PLAY FROM BEGINNING")){
+ if (mui_button_tip(ctx, "PLAY FROM BEGINNING", "Playback restores its recorded starting state.\nMovie saves stay private; reload the ROM afterward.")){
   boole video = FALSE;
 #ifdef ENABLE_VCAP
   video = mui_input_record_video ? TRUE : FALSE;
@@ -8888,18 +9304,18 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
 #endif
  mui_separator(ctx);
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
- if(mu_button(ctx, mainui_get_input_movie_compact() ? "RECORDING MODE: COMPACT" : "RECORDING MODE: FULL DEBUG")){
+ if(mui_button_tip(ctx, mainui_get_input_movie_compact() ? "RECORDING MODE: COMPACT" : "RECORDING MODE: FULL DEBUG", "Click to change mode. Both retain every event/check.")){
   mainui_set_input_movie_compact(!mainui_get_input_movie_compact());
  }
- mu_label(ctx, "Click mode to change. Both retain every event/check.");
- mu_label(ctx, "INPUT RECORDING OUTPUT (existing file is replaced)");
- mu_layout_row(ctx, 2, (int[]){ 292, mui_button_width("BROWSE") }, 22);
+ mu_label(ctx, "INPUT RECORDING OUTPUT");
+ mu_tooltip(ctx, "An existing file is replaced.");
+ mui_row_fill(ctx, 2, (int[]){ 0, mui_button_width("BROWSE") }, 22);
  mu_textbox(ctx, mui_input_record_file, (int)sizeof(mui_input_record_file));
  if (mu_button(ctx, "BROWSE")){
   mui_pending_file_target = MUI_FILE_TARGET_INPUT_RECORD;
   mui_filedialog_open_save(&mui_cfg_file_dialog, "SELECT INPUT RECORDING OUTPUT", mui_input_record_file, ".cic");
  }
- mu_layout_row(ctx, 2, (int[]){ -1, -1 }, 24);
+ mui_row_fill(ctx, 2, (int[]){ 0, 0 }, 24);
  if (mu_button(ctx, "RECORD INPUT")){
   if (mainui_start_input_record(mui_input_record_file, mui_input_reset_first ? TRUE : FALSE)){
    mui_toolcap_status[0] = 0;
@@ -8943,14 +9359,17 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 	aps = mui_esp_count_discovered_aps(es);
 	{
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "LIVE ESP RUNTIME VIEW. USE THE TABS BELOW TO KEEP IT READABLE ON SMALLER DISPLAYS.");
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("CORE"), mui_button_width("NETWORK"), mui_button_width("LINKS"), -1 }, 22);
-		if (mu_button(ctx, "CORE")){ mui_esp_monitor_tab = 0U; }
-		if (mu_button(ctx, "NETWORK")){ mui_esp_monitor_tab = 1U; }
-		if (mu_button(ctx, "LINKS")){ mui_esp_monitor_tab = 2U; }
+		if (mui_tab_button(ctx, "CORE", (mui_esp_monitor_tab == 0U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 0U; }
+		mu_tooltip(ctx, "Live ESP state: route, model, UART and AT command state.");
+		if (mui_tab_button(ctx, "NETWORK", (mui_esp_monitor_tab == 1U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 1U; }
+		mu_tooltip(ctx, "Live ESP Wi-Fi and network state.");
+		if (mui_tab_button(ctx, "LINKS", (mui_esp_monitor_tab == 2U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 2U; }
+		mu_tooltip(ctx, "ESP connection slots: state, protocol and port.");
 		if (mu_button(ctx, "OPEN TRACE")){
 			mainui_open_web_tool("serial");
 		}
+		mui_separator(ctx);
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (es == NULL){
 			mu_label(ctx, "ESP STATE UNAVAILABLE.");
@@ -8958,7 +9377,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			return;
 		}
 		if (mui_esp_monitor_tab == 0U){
-			mu_label(ctx, "CORE");
 			snprintf(line, sizeof(line), "ROUTE: %s", mui_serial_route_name(mainui_get_serial_route()));
 			mu_label(ctx, line);
 			snprintf(line, sizeof(line), "MODEL: %s", mui_serial_esp_name(mainui_get_serial_esp_model()));
@@ -8994,7 +9412,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			mu_label(ctx, line);
 		}
 		if (mui_esp_monitor_tab == 1U){
-			mu_label(ctx, "NETWORK");
 			snprintf(line, sizeof(line), "STA SSID: %s", es->wifi_name[0] ? (char const*)es->wifi_name : "(NONE)");
 			mu_label(ctx, line);
 			snprintf(line, sizeof(line), "RSSI: %d", (int)es->wifi_rssi);
@@ -9049,7 +9466,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			}
 		}
 		if (mui_esp_monitor_tab == 2U){
-			mu_label(ctx, "LINKS");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
 			mu_begin_panel(ctx, "esp_monitor_links_panel");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
@@ -9137,7 +9553,7 @@ static void mui_build_tool_input_trace_window(mu_Context* ctx)
 		auint start_line;
 		auint i;
 
-		mu_layout_row(ctx, 4, (int[]){ 120, 80, 110, 96 }, 24);
+		mu_layout_row(ctx, 4, (int[]){ mui_button_width("STOP TRACE"), mui_button_width("CLEAR"), mui_button_width("EXPORT VIEW"), mui_button_width("EXPORT ALL") }, 24);
 		if (mu_button(ctx, mainui_get_input_trace_enabled() ? "STOP TRACE" : "ARM TRACE")){
 			mainui_set_input_trace_enabled(mainui_get_input_trace_enabled() ? FALSE : TRUE);
 			snprintf(mui_input_trace_status, sizeof(mui_input_trace_status), "%s", mainui_get_input_trace_enabled() ? "INPUT TRACE ARMED" : "INPUT TRACE STOPPED");
@@ -9155,6 +9571,7 @@ static void mui_build_tool_input_trace_window(mu_Context* ctx)
 				snprintf(mui_input_trace_status, sizeof(mui_input_trace_status), "FAILED TO WRITE INPUT-TRACE.TXT");
 			textgui_log_add(mui_input_trace_status);
 		}
+		mu_tooltip(ctx, "Saves the lines that pass the filters below to input-trace.txt.");
 		if (mu_button(ctx, "EXPORT ALL")){
 			if (mui_input_trace_export_filtered("input-trace-all.txt", FALSE))
 				snprintf(mui_input_trace_status, sizeof(mui_input_trace_status), "WROTE INPUT-TRACE-ALL.TXT");
@@ -9162,20 +9579,26 @@ static void mui_build_tool_input_trace_window(mu_Context* ctx)
 				snprintf(mui_input_trace_status, sizeof(mui_input_trace_status), "FAILED TO WRITE INPUT-TRACE-ALL.TXT");
 			textgui_log_add(mui_input_trace_status);
 		}
+		mu_tooltip(ctx, "Saves every line to input-trace-all.txt.");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(status_line, sizeof(status_line), "FRAMES/EVENTS: %u / %u", (unsigned)line_count, (unsigned)cap);
 		mu_label(ctx, status_line);
 		mu_label(ctx, "SHOWS PER-FRAME PACKET SNAPSHOTS");
 		mu_label(ctx, "PLUS APPLIED TAP/KEYBOARD EVENTS.");
 		mu_label(ctx, mainui_get_input_trace_enabled() ? "CAPTURE IS RUNNING." : "CAPTURE IS STOPPED.");
-		if (mui_input_trace_status[0] != 0){ mu_label(ctx, mui_input_trace_status); }
+		if (mui_fresh_status(mui_input_trace_status)[0] != 0){ mu_label(ctx, mui_input_trace_status); }
 
-		mu_layout_row(ctx, 5, (int[]){ 90, 76, 76, 56, 56 }, 20);
+		mu_layout_row(ctx, 5, (int[]){ mui_checkbox_width("FRAMES"), mui_checkbox_width("TAP"), mui_checkbox_width("KBD"), mui_checkbox_width("P1"), mui_checkbox_width("P2") }, 20);
 		mu_checkbox(ctx, "FRAMES", &mui_input_trace_show_frames);
+		mu_tooltip(ctx, "Shows what each port sent every frame.");
 		mu_checkbox(ctx, "TAP", &mui_input_trace_show_tap);
+		mu_tooltip(ctx, "Shows multitap slot changes and probes.");
 		mu_checkbox(ctx, "KBD", &mui_input_trace_show_kbd);
+		mu_tooltip(ctx, "Shows keyboard data.");
 		mu_checkbox(ctx, "P1", &mui_input_trace_show_p1);
+		mu_tooltip(ctx, "Shows lines for port 1.");
 		mu_checkbox(ctx, "P2", &mui_input_trace_show_p2);
+		mu_tooltip(ctx, "Shows lines for port 2.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
 		mu_begin_panel(ctx, "input_trace_panel");
@@ -9222,12 +9645,13 @@ static void mui_build_tool_serial_trace_window(mu_Context* ctx)
 		char* cp;
 		cu_esp_tcp_serial_diag_t tcp_diag;
 
-		mu_layout_row(ctx, 4, (int[]){ 120, 80, 140, 120 }, 24);
+		mu_layout_row(ctx, 4, (int[]){ mui_button_width("STOP TRACE"), mui_button_width("CLEAR"), mui_button_width("EXPORT COOKED"), mui_button_width("EXPORT RAW") }, 24);
 		if (mu_button(ctx, cu_esp_serial_trace_get_enabled() ? "STOP TRACE" : "ARM TRACE")){
 			cu_esp_serial_trace_set_enabled(cu_esp_serial_trace_get_enabled() ? FALSE : TRUE);
 			snprintf(mui_trace_status, sizeof(mui_trace_status), "%s", cu_esp_serial_trace_get_enabled() ? "TRACE ARMED" : "TRACE STOPPED");
 			textgui_log_add(cu_esp_serial_trace_get_enabled() ? "SERIAL TRACE ARMED" : "SERIAL TRACE STOPPED");
 		}
+		mu_tooltip(ctx, "Trace uses a fixed ring buffer and is cheap when stopped.");
 		if (mu_button(ctx, "CLEAR")){
 			cu_esp_serial_trace_clear();
 			snprintf(mui_trace_status, sizeof(mui_trace_status), "TRACE CLEARED");
@@ -9258,7 +9682,7 @@ static void mui_build_tool_serial_trace_window(mu_Context* ctx)
 		}else{
 			mu_label(ctx, "TRACE STOPPED.");
 		}
-		if (mui_trace_status[0] != 0){ mu_label(ctx, mui_trace_status); }
+		if (mui_fresh_status(mui_trace_status)[0] != 0){ mu_label(ctx, mui_trace_status); }
 
 		snprintf(route_line, sizeof(route_line), "ROUTE: %s", mui_serial_route_name(mainui_get_serial_route()));
 		mu_label(ctx, route_line);
@@ -9266,7 +9690,7 @@ static void mui_build_tool_serial_trace_window(mu_Context* ctx)
 		mu_label(ctx, profile_line);
 		cu_esp_serial_trace_get_uart_status(uart_line, (auint)sizeof(uart_line));
 		for (cp = uart_line; *cp != 0; ++cp){ *cp = (char)toupper((unsigned char)(*cp)); }
-		mu_label(ctx, uart_line);
+		mu_text(ctx, uart_line);
 		cu_esp_serial_trace_get_counts(&avr_tx_count, &avr_rx_count, &backend_tx_count, &backend_rx_count, &cfg_count);
 		snprintf(status_line, sizeof(status_line), "EVENTS: %u / %u", (unsigned)evt_count, (unsigned)cap);
 		mu_label(ctx, status_line);
@@ -9306,7 +9730,6 @@ static void mui_build_tool_serial_trace_window(mu_Context* ctx)
 				cu_esp_tcp_serial_diag_get_log_path());
 			mu_label(ctx, status_line);
 		}
-		mu_label(ctx, "TRACE USES A FIXED RING BUFFER AND IS CHEAP WHEN STOPPED.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
 		mu_begin_panel(ctx, "serial_trace_panel");
@@ -9334,6 +9757,7 @@ static void mui_build_tools_window(mu_Context* ctx)
 	if (mu_button(ctx, "SHORTCUTS")){
 		mui_shortcuts_begin(); mui_window_open(ctx, MUI_WIN_SHORTCUTS); mui_state.show_tools = FALSE;
 	}
+	mu_tooltip(ctx, "Change the emulator's keyboard and controller shortcuts.");
 #ifdef HANDHELD_PLAYER_MENU
 	/* Player-only handheld: no memory editors, capture tools or local browser. */
 	if (mu_button_ex(ctx, "VIEW CHEATS", 0, 0)){
@@ -9365,6 +9789,7 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_DUMP_VIDEO);
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Record the game to a video file.");
 #else
 		mui_disabled_button(ctx, "2. DUMP VIDEO");
 #endif
@@ -9373,6 +9798,7 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_INPUT_CAPTURE);
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Record your button presses and play them back.");
 #else
 		mui_disabled_button(ctx, "3. INPUT FILES");
 #endif
@@ -9381,26 +9807,31 @@ static void mui_build_tools_window(mu_Context* ctx)
 				mui_state.show_tools = FALSE;
 			}
 		}
+		mu_tooltip(ctx, "Look through the game's program memory. Read-only.");
 		if (mu_button_ex(ctx, "5. SRAM EDIT", 0, 0)){
 			if (mui_try_open_tool_mem_window(ctx, MAINUI_DBG_MEM_SRAM)){
 				mui_state.show_tools = FALSE;
 			}
 		}
+		mu_tooltip(ctx, "View and change the game's working memory.");
 		if (mu_button_ex(ctx, "6. SPI RAM EDIT", 0, 0)){
 			if (mui_try_open_tool_mem_window(ctx, MAINUI_DBG_MEM_SPIRAM)){
 				mui_state.show_tools = FALSE;
 			}
 		}
+		mu_tooltip(ctx, "View and change the extra RAM chip.");
 		if (mu_button_ex(ctx, "7. EEPROM EDIT", 0, 0)){
 			if (mui_try_open_tool_mem_window(ctx, MAINUI_DBG_MEM_EEPROM)){
 				mui_state.show_tools = FALSE;
 			}
 		}
+		mu_tooltip(ctx, "View and change the saved-data memory.");
 #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
 		if (mu_button_ex(ctx, "8. WEB DEBUGGER", 0, 0)){
 			mainui_open_web_tool("debugger");
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Opens in your web browser.");
 #else
 		mui_disabled_button(ctx, "8. WEB DEBUGGER");
 #endif
@@ -9412,27 +9843,33 @@ static void mui_build_tools_window(mu_Context* ctx)
 			mui_window_open(ctx, MUI_WIN_SEARCH_CHEATS);
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Find the address of a value such as lives or score.");
 		if (mu_button_ex(ctx, "A. INPUT TRACE", 0, 0)){
 			mui_window_open(ctx, MUI_WIN_INPUT_TRACE);
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "See what each controller port sends, frame by frame.");
 #ifdef ENABLE_API_SERVER
 		if (mu_button_ex(ctx, "B. WEB SERIAL", 0, 0)){
 			mainui_open_web_tool("serial");
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Opens in your web browser.");
 		if (mu_button_ex(ctx, "C. WEB NETWORK", 0, 0)){
 			mainui_open_web_tool("network");
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Opens in your web browser.");
 		if (mu_button_ex(ctx, "D. WEB SD CARD", 0, 0)){
 			mainui_open_web_tool("sd");
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Opens in your web browser.");
 		if (mu_button_ex(ctx, "E. WEB AUDIO", 0, 0)){
 			mainui_open_web_tool("audio");
 			mui_state.show_tools = FALSE;
 		}
+		mu_tooltip(ctx, "Opens in your web browser.");
 #else
 		mui_disabled_button(ctx, "B. WEB SERIAL");
 		mui_disabled_button(ctx, "C. WEB NETWORK");
@@ -9475,6 +9912,7 @@ static void mui_build_quick_window(mu_Context* ctx)
 		if (mu_button(ctx, mainui_get_recent_roms_frozen() ? "FREEZE LIST: ON" : "FREEZE LIST: OFF")){
 			mainui_set_recent_roms_frozen(mainui_get_recent_roms_frozen() ? FALSE : TRUE);
 		}
+		mu_tooltip(ctx, "ON keeps this list as it is, so newly loaded games are not added.");
 		if (mu_button(ctx, "CLEAR LIST")){
 			mainui_clear_recent_roms();
 		}
@@ -9783,6 +10221,8 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	mui_refresh_visibility();
 	if (!mui_state.bar_visible && !mui_state.bar_pinned){ return; }
 
+	mui_state.ctx->tooltip_bounds = mu_rect(0, 0, (int)mui_state.texw, (int)mui_state.texh);
+	mui_state.ctx->tooltip_off = mainui_get_gui_hover_help() ? 0 : 1;
 	mu_begin(mui_state.ctx);
 	mui_build_topbar(mui_state.ctx);
 	if (mui_filedialog_is_open(&mui_rom_dialog) || mui_filedialog_is_open(&mui_dir_dialog) || mui_filedialog_is_open(&mui_cfg_file_dialog)){

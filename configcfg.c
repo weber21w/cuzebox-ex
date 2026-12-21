@@ -173,6 +173,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->gui_gamepad_enable = TRUE;
 	cfg->gui_gamepad_speed_pct = 50U;
 	cfg->gui_pause_while_open = TRUE;
+	cfg->gui_hover_help = TRUE;
 	cfg->frame_rate_limiter = TRUE;
 	cfg->emulation_speed_pct = 100U;
 #ifdef ENABLE_GUI_VKEYBOARD
@@ -357,6 +358,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "# GuiGamepadSpeed: host GUI cursor speed percentage\n");
 	fprintf(f, "GuiGamepadSpeed=%u\n", (unsigned)cfg->gui_gamepad_speed_pct);
 	fprintf(f, "GuiPauseWhileOpen=%u\n", cfg->gui_pause_while_open ? 1U : 0U);
+	fprintf(f, "GuiHoverHelp=%u\n", cfg->gui_hover_help ? 1U : 0U);
 	fprintf(f, "GuiVirtualKeyboard=%u\n", cfg->gui_virtual_keyboard ? 1U : 0U);
 	fprintf(f, "EmulationSpeed=%u\n", cfg->emulation_speed_pct);
 	fprintf(f, "FrameRateLimiter=%u\n", cfg->frame_rate_limiter ? 1U : 0U);
@@ -634,6 +636,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->gui_gamepad_speed_pct = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "GuiPauseWhileOpen") == 0){
 			cfg->gui_pause_while_open = appcfg_parse_bool(val, cfg->gui_pause_while_open);
+		}else if (strcmp(key, "GuiHoverHelp") == 0){
+			cfg->gui_hover_help = appcfg_parse_bool(val, cfg->gui_hover_help);
 		}else if (strcmp(key, "GuiVirtualKeyboard") == 0){
 			cfg->gui_virtual_keyboard = appcfg_parse_bool(val, cfg->gui_virtual_keyboard);
 		}else if (strcmp(key, "FrameRateLimiter") == 0){

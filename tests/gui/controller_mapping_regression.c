@@ -208,8 +208,8 @@ int main(void)
  mui_open_config_page(mui_state.ctx, 1); mui_input_cfg_tab=2;
  mui_vdev_selected=ids[0]; mui_vdev_editor_synced=FALSE;
  draw(); draw();
- const char* pages[]={"DEVICE","PORTS","BINDINGS","HAPTICS"};
- for(unsigned page=0;page<4;++page){
+ const char* pages[]={"DEVICE","BINDINGS","HAPTICS"};
+ for(unsigned page=0;page<3;++page){
   CHECK(click(pages[page])==0,"virtual-device page accessible"); draw(); draw();
   SDL_Surface* snapshot=SDL_CreateRGBSurfaceFrom(canvas,640,560,32,640*4,0xff0000,0xff00,0xff,0);
   char filename[48]; snprintf(filename,sizeof(filename),"input-%u.bmp",page);

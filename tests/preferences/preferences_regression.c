@@ -24,6 +24,8 @@ static int roundtrip(void)
 	expected.gui_gamepad_enable = !expected.gui_gamepad_enable;
 	expected.gui_gamepad_speed_pct = 125U;
 	expected.gui_pause_while_open = !expected.gui_pause_while_open;
+	CHECK(expected.gui_hover_help, "hover help defaults on");
+	expected.gui_hover_help = FALSE;
 	expected.gui_virtual_keyboard = !expected.gui_virtual_keyboard;
 	expected.frame_rate_limiter = !expected.frame_rate_limiter;
 	expected.frame_merge = !expected.frame_merge;
@@ -142,6 +144,7 @@ static int roundtrip(void)
 	CHECK(memcmp(&expected.gui_gamepad_enable, &loaded.gui_gamepad_enable, sizeof(expected.gui_gamepad_enable)) == 0, "gui_gamepad_enable round trip");
 	CHECK(memcmp(&expected.gui_gamepad_speed_pct, &loaded.gui_gamepad_speed_pct, sizeof(expected.gui_gamepad_speed_pct)) == 0, "gui_gamepad_speed_pct round trip");
 	CHECK(memcmp(&expected.gui_pause_while_open, &loaded.gui_pause_while_open, sizeof(expected.gui_pause_while_open)) == 0, "gui_pause_while_open round trip");
+	CHECK(loaded.gui_hover_help == FALSE, "gui_hover_help round trip");
 	CHECK(memcmp(&expected.gui_virtual_keyboard, &loaded.gui_virtual_keyboard, sizeof(expected.gui_virtual_keyboard)) == 0, "gui_virtual_keyboard round trip");
 	CHECK(memcmp(&expected.frame_rate_limiter, &loaded.frame_rate_limiter, sizeof(expected.frame_rate_limiter)) == 0, "frame_rate_limiter round trip");
 	CHECK(memcmp(&expected.frame_merge, &loaded.frame_merge, sizeof(expected.frame_merge)) == 0, "frame_merge round trip");

@@ -2921,6 +2921,11 @@ boole mainui_get_gui_pause_while_open(void)
 	return main_cfg.gui_pause_while_open;
 }
 
+boole mainui_get_gui_hover_help(void)
+{
+	return main_cfg.gui_hover_help;
+}
+
 boole mainui_get_gui_virtual_keyboard(void)
 {
 	return main_cfg.gui_virtual_keyboard;
@@ -4267,6 +4272,14 @@ void mainui_set_gui_pause_while_open(boole enable)
 	if (main_cfg.gui_pause_while_open == enable){ return; }
 	main_cfg.gui_pause_while_open = enable;
 	main_system_message(enable ? "PAUSE WHILE GUI OPEN ENABLED" : "PAUSE WHILE GUI OPEN DISABLED");
+	main_cfg_mark_dirty();
+}
+
+void mainui_set_gui_hover_help(boole enable)
+{
+	if (main_cfg.gui_hover_help == enable){ return; }
+	main_cfg.gui_hover_help = enable;
+	main_system_message(enable ? "HOVER HELP ENABLED" : "HOVER HELP DISABLED");
 	main_cfg_mark_dirty();
 }
 
