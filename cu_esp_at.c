@@ -3646,6 +3646,42 @@ static void cu_esp_at_unroom(sint8 *cmd){
 	cu_esp_txp_error();
 }
 
+static void cu_esp_at_unreturn(sint8 *cmd){
+	const char *suffix=(const char *)cmd+11; /* after "AT+UNRETURN" */
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		char rom[16]={0};
+		auint sticky=0;
+		char line[48];
+		cu_uzenet_unreturn_query(rom, sizeof(rom), &sticky);
+		snprintf(line, sizeof(line), "+UNRETURN:\"%s\",%u\r\n\r\nOK\r\n", rom, (unsigned)sticky);
+		cu_esp_txp(line);
+		return;
+	}
+	if(suffix[0]=='=' && suffix[1]=='"'){
+		const char *p=suffix+2;
+		const char *q=strchr(p,'"');
+		if(q && (size_t)(q-p)<=12u){
+			char rom[13];
+			unsigned long sticky=0;
+			const char *tail=q+1;
+			memcpy(rom,p,(size_t)(q-p));
+			rom[q-p]='\0';
+			if(*tail==','){
+				char *end=NULL;
+				sticky=strtoul(tail+1,&end,10);
+				if(end==tail+1 || sticky>1ul){cu_esp_txp_error();return;}
+				tail=end;
+			}
+			if(strspn(tail,"\r\n")==strlen(tail) && cu_uzenet_unreturn_set(rom,(auint)sticky)==0){
+				cu_esp_txp("\r\nOK\r\n");
+				return;
+			}
+		}
+	}
+	cu_esp_txp_error();
+}
+
 static void cu_esp_at_coproc(sint8 *cmd){
 	const char *suffix=(const char *)cmd+9;
 	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
@@ -4105,6 +4141,7 @@ typedef enum{
 	CU_AT_ID_UNLINK,
 	CU_AT_ID_UNMUX,
 	CU_AT_ID_UNROOM,
+	CU_AT_ID_UNRETURN,
 	CU_AT_ID_UZFW,
 	CU_AT_ID_COPROC,
 	CU_AT_ID_GSLP,
@@ -4264,6 +4301,7 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UNDIAG", CU_AT_ID_UNDIAG),
 	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
 	CU_AT_ENTRY("UNMUX", CU_AT_ID_UNMUX),
+	CU_AT_ENTRY("UNRETURN", CU_AT_ID_UNRETURN),
 	CU_AT_ENTRY("UNROOM", CU_AT_ID_UNROOM),
 	CU_AT_ENTRY("UZFW", CU_AT_ID_UZFW),
 	CU_AT_ENTRY("WPS", CU_AT_ID_WPS),
@@ -4360,6 +4398,7 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
 		case CU_AT_ID_UNMUX: cu_esp_at_unmux(cmd_buf); return;
 		case CU_AT_ID_UNROOM: cu_esp_at_unroom(cmd_buf); return;
+		case CU_AT_ID_UNRETURN: cu_esp_at_unreturn(cmd_buf); return;
 		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
 		case CU_AT_ID_COPROC: cu_esp_at_coproc(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;

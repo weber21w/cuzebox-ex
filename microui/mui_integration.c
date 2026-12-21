@@ -1180,6 +1180,11 @@ static const char* mui_esp_softap_mode_names[] = {
 	"ENABLE"
 };
 
+static const char* mui_bootloader_version_names[] = {
+	"V6 (UZENET)",
+	"V5 (CLASSIC)"
+};
+
 static const char* mui_esp_model_names[] = {
 	"ESP8266",
 	"ESP32",
@@ -6320,6 +6325,15 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				mainui_set_resident_bootloader_enable(state ? TRUE : FALSE);
 			}
 			mu_tooltip(ctx, "Installs the built-in bootloader, or the override file, when a .UZE game loads. Games using Bootlib need it. HEX loads are unaffected.");
+			{
+				auint bl_idx = (mainui_get_resident_bootloader_version() == CU_BOOTLOADER_VERSION_V5) ? 1U : 0U;
+				if (mui_labeled_choice_popup(ctx, "BOOTLOADER", "bootloader_version_popup", mui_bootloader_version_names[bl_idx], mui_bootloader_version_names, 2U, &bl_idx, 132, 220)){
+					auint next_ver = (bl_idx == 1U) ? CU_BOOTLOADER_VERSION_V5 : CU_BOOTLOADER_VERSION_V6;
+					mainui_set_resident_bootloader_version(next_ver);
+					mui_system_message((next_ver == CU_BOOTLOADER_VERSION_V5) ? "BOOTLOADER: V5 (APPLIES ON RESET)" : "BOOTLOADER: V6 (APPLIES ON RESET)");
+				}
+				mui_choice_tip(ctx, "Built-in bootloader image. V6 (UZENET) uses the ESP8266 thin-client UI with themes, keyboard, mouse, and online catalog. V5 (CLASSIC) is the standalone SD menu. Applies on reset.");
+			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			state = mainui_get_fast_flash() ? 1 : 0;
 			if (mu_checkbox(ctx, "FAST FLASH", &state)){

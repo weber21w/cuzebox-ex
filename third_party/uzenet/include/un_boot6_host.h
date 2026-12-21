@@ -19,7 +19,7 @@ extern "C" {
 /* Handshake & sync constants (BL6-RPC v1) */
 #define BL6_PROBE_ESC          0x1Bu
 #define BL6_TICK_MAGIC         0xB6u
-#define BL6_TICK_LEN           7u   /* [B6][flags][joy_lo][joy_hi][ext_lo][ext_hi][audio_rd_pair] */
+#define BL6_TICK_LEN           8u   /* [B6][flags][joy_lo][joy_hi][ext_lo][ext_hi][audio_rd_pair][kb_scan] */
 
 #define BL6_BAUD_CFG_1790K     0u   /* U2X=0, UBRR=0 -> 1,789,772 baud (default) */
 #define BL6_BAUD_CFG_895K      1u   /* U2X=0, UBRR=1 ->   894,886 baud */
@@ -30,22 +30,29 @@ extern "C" {
 #define BL6_BAUD_895K          894886u
 #define BL6_BAUD_3580K         3579545u
 
-/* ATmega644 Thin-Client SRAM Memory Map (spec §4) */
-#define BL6_COLS               45u
+/* ATmega644 Thin-Client SRAM Memory Map (38x24 Full 6x8 Seamless RAM Font, 1:1 UZENET.UZE match) */
+#define BL6_COLS               38u
 #define BL6_ROWS               24u
-#define BL6_VRAM_SIZE          (BL6_COLS * BL6_ROWS) /* 1,080 bytes */
+#define BL6_VRAM_SIZE          (BL6_COLS * BL6_ROWS) /* 912 bytes */
 
-#define BL6_ADDR_VRAM          0x0100u
-#define BL6_ADDR_PAL_FG        0x0540u
-#define BL6_ADDR_PAL_BG        0x0550u
-#define BL6_ADDR_LINECOL       0x0560u
-#define BL6_ADDR_ICON_BUF      0x0620u
-#define BL6_ADDR_UI_CTRL       0x0720u
-#define BL6_ADDR_AUDIO_BUF     0x0800u
+#define BL6_ADDR_RAM_FONT      0x0100u
+#define BL6_RAM_FONT_SIZE      1024u   /* 8 rows x 128 glyphs, row-interleaved (pages 0x01..0x04) */
+#define BL6_ADDR_VRAM          0x0500u
+#define BL6_ADDR_LINECOL       0x0890u
+#define BL6_ADDR_PAL_FG        0x0950u
+#define BL6_ADDR_PAL_BG        0x0960u
+#define BL6_ADDR_UI_CTRL       0x0970u
+#define BL6_ADDR_ICON_BUF      0x0A00u
+#define BL6_ADDR_CUR_BUF       0x0B00u
+#define BL6_CUR_BUF_SIZE       180u    /* 18x10 RGB332 ESP-composited cursor window (page 0x0B) */
+#define BL6_CUR_W              8u
+#define BL6_CUR_H              10u
+#define BL6_CUR_HIDDEN         200u    /* Safe hidden Y (>= 192, never wraps into < 16) */
+#define BL6_ADDR_AUDIO_BUF     0x0C00u
 #define BL6_AUDIO_BUF_SIZE     512u    /* 256 pairs x 2 B = ~2 frames @ 15.18 kHz 8-bit PCM */
 #define BL6_AUDIO_SAMPLE_RATE  15180u  /* 253 HSYNC scanlines/frame x 60 Hz */
 #define BL6_RAM_WRITE_LO       0x0100u
-#define BL6_RAM_WRITE_HI       0x0A00u /* Exclusive upper bound (protects res_sd_sector @ 0x0A00) */
+#define BL6_RAM_WRITE_HI       0x0E00u /* Exclusive upper bound (protects res_sd_sector @ 0x0E00) */
 
 #define BL6_MAX_FLASH_PAGES    240u    /* 0x0000..0xEFFF (protects 0xF000+ BL6) */
 #define BL6_EEPROM_BOOT_ADDR   0x0016u /* 0 = stay in loader, nonzero = boot app */
@@ -68,15 +75,18 @@ enum {
 #define BL6_FLAG_SD_OK         (1u << 0)
 #define BL6_FLAG_MOUSE         (1u << 1)
 #define BL6_FLAG_OP_ERR        (1u << 2)
+#define BL6_FLAG_KBD           (1u << 3)
 
 /* ui_ctrl[16] offsets & flags */
-#define BL6_CTRL_ICON_Y        0u
-#define BL6_CTRL_ICON_X_COL    1u
-#define BL6_CTRL_HL_LINE       2u
+#define BL6_CTRL_ICON_Y        0u      /* 0..176, or 200 (BL6_CUR_HIDDEN) */
+#define BL6_CTRL_CUR_COL_P1    1u      /* cur_col + 1 (1..36) for 18x10 RGB332 cursor */
+#define BL6_CTRL_ICON_X_COL    1u      /* Legacy alias */
+#define BL6_CTRL_HL_LINE       2u      /* 0..184, or 200 (BL6_CUR_HIDDEN) */
 #define BL6_CTRL_HL_COLOR      3u
 #define BL6_CTRL_VIDEO_FLAGS   4u
 #define BL6_CTRL_PROGRESS_PX   5u
 #define BL6_CTRL_AUDIO_WR_PAIR 6u      /* Atomic 8-bit write cursor in 2-sample pairs (0..255) */
+#define BL6_CTRL_CUR_Y         7u      /* 0..191, or 200 (BL6_CUR_HIDDEN) */
 
 /* Built-in ESP8266 UI sound effects (synthesized at 15.18 kHz 8-bit PCM) */
 enum {
@@ -163,13 +173,20 @@ typedef enum {
     BL6_STATE_RELEASED
 } UnBoot6State;
 
+/* Bootloader 6 version & UI limits */
+#define BL6_VERSION_STR        "BL6 v6.0"
+
 /* High-level host phase */
 typedef enum {
     BL6_PHASE_INIT = 0,
     BL6_PHASE_SCAN_MBR,
     BL6_PHASE_SCAN_VBR,
     BL6_PHASE_SCAN_ROOT,
+    BL6_PHASE_SCAN_DIR_FAT,
     BL6_PHASE_SCAN_UZE_HDR,
+    BL6_PHASE_LOAD_THEME_FAT,
+    BL6_PHASE_LOAD_THEME_S1,
+    BL6_PHASE_LOAD_THEME_S2,
     BL6_PHASE_READ_BOOT_PREF,
     BL6_PHASE_LOAD_ICON,
     BL6_PHASE_SYNC_ONLINE,
@@ -185,9 +202,12 @@ typedef enum {
     BL6_PHASE_BOOTING
 } UnBoot6Phase;
 
-#define BL6_MAX_ROMS           48u
-#define BL6_MAX_ONLINE         48u
+#define BL6_MAX_ROMS           128u
+#define BL6_MAX_ONLINE         64u
 #define BL6_LIST_VISIBLE_ROWS  15u
+#define BL6_MAX_FAVS           12u
+#define BL6_MAX_DIR_DEPTH      4u
+#define BL6_MAX_SD_THEMES      4u
 
 /* Online catalog / updater protocol constants (exact match to uzenet-api & uzenet-roms) */
 #define BL6_RUCAT3_MAGIC       "RUCAT3\0\0"
@@ -210,9 +230,77 @@ typedef enum {
 #define BL6_T5_CHECK_NEWER     3u
 
 enum {
-    BL6_VIEW_SD     = 0u,
-    BL6_VIEW_ONLINE = 1u
+    BL6_VIEW_SD       = 0u,
+    BL6_VIEW_ONLINE   = 1u,
+    BL6_VIEW_SETTINGS = 2u,
+    BL6_VIEW_COLORS   = 3u
 };
+
+enum {
+    BL6_FILTER_ALL = 0u,
+    BL6_FILTER_FAV = 1u,
+    BL6_FILTER_UPD = 2u,
+    BL6_FILTER_COUNT = 3u
+};
+
+enum {
+    BL6_SFX_MODE_OFF   = 0u,
+    BL6_SFX_MODE_SFX   = 1u,
+    BL6_SFX_MODE_MUSIC = 2u
+};
+
+enum {
+    BL6_THEME_DEFAULT    = 0u, /* Auto-loaded UZENET.UZE if present, else UzeNet Blue */
+    BL6_THEME_BLUE       = 1u, /* UzeNet Blue */
+    BL6_THEME_BOOTLOADER = 2u, /* CUEX Bootloader (warm copper/mahogany) */
+    BL6_THEME_CHILL      = 3u, /* CUEX Chill (slate-teal / ocean) */
+    BL6_THEME_RAVE       = 4u, /* CUEX Rave (deep violet / neon magenta) */
+    BL6_THEME_SNOW       = 5u, /* CUEX Snow (light frosted ice) */
+    BL6_THEME_D3THADD3R  = 6u, /* CUEX D3thAdd3r (black / crimson red) */
+    BL6_THEME_CRT_AMBER  = 7u, /* CUEX CRT Amber */
+    BL6_THEME_UZEBOX     = 8u, /* CUEX Uzebox Classic (crimson / gold) */
+    BL6_THEME_NEUTRAL    = 9u, /* CUEX Neutral (studio charcoal) */
+    BL6_THEME_CUSTOM     = 10u,/* User RGB332 custom colors */
+    BL6_THEME_COUNT      = 11u
+};
+
+#define BL6_SETTINGS_COUNT     8u
+#define BL6_LAN_PUSH_PORT      6060u
+
+/* Persistent user preferences (stored in ESP8266 NVS or CUzeBox-EX prefs file) */
+#define BL6_PREFS_MAGIC        0x364C4255u /* "UBL6" */
+#define BL6_PREFS_VERSION      2u
+
+typedef struct {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  theme_preset;
+    uint8_t  sfx_mode;          /* BL6_SFX_MODE_* */
+    uint8_t  auto_update;
+    uint8_t  auto_flash_single;
+    uint8_t  custom_fg;         /* RGB332 custom text color */
+    uint8_t  custom_bg;         /* RGB332 custom background color */
+    uint8_t  custom_accent;     /* RGB332 custom header/highlight color */
+    uint8_t  fav_count;
+    char     favs[BL6_MAX_FAVS][13];
+    /* v2 additions (backward-compatible with v1 blobs) */
+    uint8_t  lan_push;          /* 0 = OFF (default), 1 = listen on LAN TCP :6060 */
+    uint8_t  return_sticky;     /* 0 = one-shot return_rom, 1 = sticky shell return */
+    char     return_rom[13];    /* Optional 8.3 SD ROM to auto-boot on next reset (e.g. "UNOS.UZE") */
+} UnBoot6Prefs;
+
+typedef struct {
+    uint32_t size;              /* Total .UZE bytes in incoming LAN push */
+    uint32_t crc32;             /* Optional IEEE CRC32 (0 = skip check) */
+    char     save_name[13];     /* Empty = direct OP_FLASH_PAGE; non-empty = save to SD + boot */
+    char     title[29];         /* Optional display title */
+} UnBoot6LanReq;
+
+typedef struct {
+    char     name[13];          /* 8.3 filename (e.g. "NEON.THM" or "UZENET.UZE") */
+    uint32_t cluster;
+    uint8_t  is_uze;            /* 1 = UZENET.UZE (offset 0xF200), 0 = 1024B raw .THM */
+} UnBoot6SdTheme;
 
 enum {
     BL6_NET_SRC_NONE    = 0u,
@@ -231,6 +319,8 @@ typedef struct {
     uint32_t dir_lba;      /* LBA of root directory sector holding this entry */
     uint8_t  dir_slot;     /* Entry index 0..15 inside dir_lba */
     uint8_t  has_icon;
+    uint8_t  is_dir;       /* 1 if SD subdirectory or ".." */
+    uint8_t  is_fav;       /* 1 if starred favorite */
     uint8_t  online_idx;   /* Index into online[] or 0xFF if unmatched */
     uint8_t  update_avail; /* 1 if newer/different build exists online */
 } UnBoot6RomEntry;
@@ -265,6 +355,14 @@ typedef struct {
     /* Optional: UzeNet Room Tunnel 5 (uzenet-roms) binary send/recv */
     int (*tunnel5_send)(void *ctx, const uint8_t *payload, size_t len);
     int (*tunnel5_recv)(void *ctx, uint8_t *dst, size_t cap);
+    /* Optional: persistent user preferences (ESP8266 NVS / CUzeBox-EX prefs file) */
+    bool (*load_prefs)(void *ctx, UnBoot6Prefs *out);
+    bool (*save_prefs)(void *ctx, const UnBoot6Prefs *in);
+    /* Optional: LAN Dev Push (TCP :6060 POST /run & POST /run?save=NAME.UZE) */
+    bool (*lan_poll)(void *ctx, UnBoot6LanReq *out_req);
+    int  (*lan_read)(void *ctx, uint32_t offset, uint8_t *dst, size_t len);
+    void (*lan_finish)(void *ctx, bool ok, uint16_t pages_written,
+                       uint16_t pages_unchanged, const char *err_msg);
     void *ctx;
 } UnBoot6Io;
 
@@ -286,7 +384,7 @@ typedef struct {
     uint16_t     joy_cur;
     uint16_t     joy_prev;
     uint16_t     ext_cur;
-    int16_t      mouse_x;       /* 0..269 px (45*6) */
+    int16_t      mouse_x;       /* 0..227 px (38*6) */
     int16_t      mouse_y;       /* 0..191 px (24*8) */
     uint8_t      mouse_active;
     uint8_t      audio_rd_pair; /* Latest AVR OCR0B ring read cursor (0..255 pairs) */
@@ -297,8 +395,12 @@ typedef struct {
     uint16_t     audio_total;   /* Initial SFX duration for envelope decay */
     uint8_t      audio_sfx_kind;
     uint8_t      boot_sfx_played;
+    uint32_t     music_phase1;  /* Ambient chiptune lead phase */
+    uint32_t     music_phase2;  /* Ambient chiptune bass phase */
+    uint16_t     music_tick;    /* Samples remaining in current arpeggio step */
+    uint8_t      music_step;    /* 0..15 arpeggio step index */
 
-    /* FAT16 / FAT32 geometry discovered via OP_SD_READ */
+    /* FAT16 / FAT32 geometry & subdirectory navigation discovered via OP_SD_READ */
     uint8_t      sd_ok;
     uint8_t      sd_flags;
     uint8_t      is_fat32;
@@ -309,17 +411,29 @@ typedef struct {
     uint32_t     root_sectors;  /* FAT16 root sector count */
     uint32_t     root_clus;     /* FAT32 root cluster */
     uint32_t     data_lba;
+    uint32_t     cur_dir_clus;  /* 0 = FAT16 root, >= 2 = FAT32 root or subdir */
+    uint32_t     scan_dir_clus; /* Current cluster while walking multi-cluster dir */
+    uint32_t     dir_stack[BL6_MAX_DIR_DEPTH];
+    uint8_t      dir_depth;
+    char         cur_dir_name[13];
     uint32_t     scan_lba;
     uint16_t     scan_sec_idx;
     uint8_t      scan_dir_sec[512];
     uint8_t      scan_entry_idx;
+    uint8_t      sd_retry_ticks;
+    uint8_t      initial_scan_done;
 
-    /* Cached SD ROM catalog */
+    /* Cached SD ROM catalog & active selection details */
     UnBoot6RomEntry    roms[BL6_MAX_ROMS];
     uint8_t            rom_count;
     uint8_t            sel_idx;
     uint8_t            scroll_top;
+    uint8_t            sd_filter;      /* BL6_FILTER_* */
     uint8_t            icon_loaded_idx;
+    char               sel_desc1[33];  /* 2-line .UZE description (0x153..0x172) */
+    char               sel_desc2[33];  /* 2-line .UZE description (0x173..0x192) */
+    uint8_t            nav_hold_ticks; /* D-pad hold-to-repeat counter */
+    uint16_t           nav_hold_mask;
     uint8_t            boot_pref_val; /* Cached AVR EEPROM[0x16] */
     uint8_t            boot_pref_dirty;
     uint8_t            pending_boot_reason;
@@ -380,14 +494,62 @@ typedef struct {
     uint8_t      sdw_status;
     uint8_t      sdw_done;
 
-    /* Display shadow & dirty tracking */
+    /* Display shadow, 6x8 RAM font, UZENET.UZE 1:1 theme & Settings state */
+    uint8_t      ram_font[BL6_RAM_FONT_SIZE];
+    uint8_t      pal_fg[16];
+    uint8_t      pal_bg[16];
+    uint8_t      linecol[192];
     uint8_t      vram[BL6_VRAM_SIZE];
     uint8_t      icon_buf[256];
+    uint8_t      icon_raw[256];
+    uint8_t      cur_buf[BL6_CUR_BUF_SIZE];
     uint8_t      ui_ctrl[16];
     uint8_t      theme_sent;
+    uint8_t      font_dirty;
+    uint8_t      font_send_page;
+    uint8_t      font_is_custom; /* 1 when ram_font holds SD UZENET.UZE/.THM glyphs */
     uint8_t      vram_dirty;
+    uint8_t      vram_send_row;
     uint8_t      icon_dirty;
+    uint8_t      icon_cur_overlap;
+    uint8_t      cur_dirty;
     uint8_t      ctrl_dirty;
+    uint8_t      theme_preset;
+    uint8_t      sd_theme_found;
+    uint32_t     sd_theme_cluster;
+    uint32_t     sd_theme_cur_clus;
+    uint16_t     sd_theme_sec_rem;
+    uint32_t     sd_theme_fat_lba;
+    uint32_t     sd_theme_s1_lba;
+    uint32_t     sd_theme_s2_lba;
+    uint8_t      sd_theme_raw[1024]; /* Cached 1024B theme (UZENET.UZE or .THM) */
+    UnBoot6SdTheme sd_themes[BL6_MAX_SD_THEMES];
+    uint8_t      sd_theme_count;
+    uint8_t      sd_theme_active;    /* Active index in sd_themes[] when theme_preset==0 */
+    uint8_t      sfx_enabled;        /* Legacy alias: nonzero iff sfx_mode != OFF */
+    uint8_t      sfx_mode;           /* BL6_SFX_MODE_* (OFF / SFX / MUSIC) */
+    uint8_t      auto_flash_single;  /* BL5 single-ROM auto-flash toggle */
+    uint8_t      custom_fg;          /* RGB332 custom text color */
+    uint8_t      custom_bg;          /* RGB332 custom background color */
+    uint8_t      custom_accent;      /* RGB332 custom accent/highlight color */
+    uint8_t      color_sel;          /* 0..8 inside BL6_VIEW_COLORS */
+    uint8_t      fav_count;
+    char         favs[BL6_MAX_FAVS][13];
+    uint8_t      settings_sel;
+    uint8_t      prev_view_mode;
+    uint8_t      kb_scan;
+    uint8_t      kb_up;
+    uint8_t      kb_ext;
+    uint8_t      kb_pause;
+    /* Return-to-ROM (AT+UNRETURN) & LAN Dev Push (:6060) state */
+    uint8_t      lan_push;
+    uint8_t      return_sticky;
+    char         return_rom[13];
+    uint32_t     return_boot_cluster;
+    char         lan_ip[16];
+    uint8_t      lan_dl_active;
+    char         lan_filename[13];
+    uint32_t     lan_crc32;
     char         status_msg[46];
 } UnBoot6Host;
 
@@ -438,6 +600,9 @@ uint32_t un_boot6_baud_rate(uint8_t baud_cfg);
 
 /* Trigger a built-in UI sound effect (streamed at 15.18 kHz 8-bit PCM) */
 void un_boot6_play_sfx(UnBoot6Host *h, uint8_t sfx);
+
+/* Set the station IPv4 string shown in Settings for LAN Dev Push (:6060) */
+void un_boot6_set_lan_ip(UnBoot6Host *h, const char *ip);
 
 #ifdef __cplusplus
 }

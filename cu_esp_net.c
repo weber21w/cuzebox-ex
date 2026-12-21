@@ -4704,7 +4704,7 @@ static void cu_esp_factory_defaults_state(cu_state_esp_t *st)
 		st->mdns_port = 0u;
 		st->sysmsg_flags = 0u;
 		st->adc = 1024u;
-		st->at_firmware_profile = CU_ESP_AT_FW_ESPAT_230;
+		st->at_firmware_profile = CU_ESP_AT_FW_UZENET;
 		st->sysstore_mode = 1u;
 		st->syslog_enabled = 0u;
 		st->ipv6_enabled = 0u;

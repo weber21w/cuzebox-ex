@@ -159,6 +159,7 @@ boole mainui_save_screenshot_gui(uint32 const* pixels, auint pitch, auint width,
 char const* mainui_get_save_path(void);
 char const* mainui_get_controllerdb_path(void);
 boole mainui_get_resident_bootloader_enable(void);
+auint mainui_get_resident_bootloader_version(void);
 boole mainui_get_api_server_enable(void);
 void mainui_set_api_server_enable(boole enable);
 boole mainui_get_fast_flash(void);
@@ -330,6 +331,7 @@ void mainui_set_save_path(char const* path);
 void mainui_set_controllerdb_path(char const* path);
 boole mainui_reload_controllerdb_now(void);
 void mainui_set_resident_bootloader_enable(boole enable);
+void mainui_set_resident_bootloader_version(auint version);
 void mainui_set_fast_flash(boole enable);
 void mainui_set_resident_bootloader_file(char const* path);
 void mainui_set_remote_roms_host(char const* host);

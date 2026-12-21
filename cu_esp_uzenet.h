@@ -24,6 +24,8 @@ int cu_uzenet_unmux_start(const char *sid_hex, const char *key_hex, const char *
 int cu_uzenet_unmux_open(auint sid, auint svc, const char *target);
 int cu_uzenet_unmux_close(auint sid, boole is_rst, auint err_code);
 int cu_uzenet_unmux_send(auint sid, const char *data, auint flags);
+void cu_uzenet_unreturn_query(char *out_rom, auint out_cap, auint *out_sticky);
+int cu_uzenet_unreturn_set(const char *rom, auint sticky);
 auint cu_esp_set_baud_rate(auint baud);
 #else
 static inline void cu_uzenet_set_config_path(const char *path){(void)path;}
@@ -47,5 +49,7 @@ static inline int cu_uzenet_unmux_start(const char *s,const char *k,const char *
 static inline int cu_uzenet_unmux_open(auint s,auint v,const char *t){(void)s;(void)v;(void)t;return -1;}
 static inline int cu_uzenet_unmux_close(auint s,boole r,auint e){(void)s;(void)r;(void)e;return -1;}
 static inline int cu_uzenet_unmux_send(auint s,const char *d,auint f){(void)s;(void)d;(void)f;return -1;}
+static inline void cu_uzenet_unreturn_query(char *r,auint c,auint *st){if(r&&c)r[0]=0;if(st)*st=0;}
+static inline int cu_uzenet_unreturn_set(const char *r,auint st){(void)r;(void)st;return -1;}
 #endif
 #endif

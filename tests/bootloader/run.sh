@@ -22,7 +22,7 @@ COMMON=(-std=gnu17 -O2 -ffunction-sections -fdata-sections -DHEADLESS=1 -DFLAG_N
   "$ROOT/tests/bootloader/resident_bootloader_regression.c" \
   "$ROOT/cu_avr.c" "$ROOT/cu_avrc.c" "$ROOT/cu_avrfg.c" \
   -Wl,--gc-sections -o "$TMP/resident_bootloader_regression"
-"$TMP/resident_bootloader_regression" "$ROOT/Bootloader.hex"
+"$TMP/resident_bootloader_regression" "$ROOT/Bootloader.hex" "$ROOT/Bootloader6.hex"
 
 "$CC_BIN" -std=gnu17 -O2 -DHEADLESS=1 -DFLAG_NOCONSOLE=1 -I"$TMP/include" -I"$ROOT" \
   "$ROOT/tests/bootloader/eeprom_default_regression.c" "$ROOT/eepdump.c" "$ROOT/filesys.c" \

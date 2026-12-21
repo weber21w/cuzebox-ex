@@ -22,6 +22,9 @@
 
 #define APPCFG_VERSION 1U
 
+#define CU_BOOTLOADER_VERSION_V5 5U
+#define CU_BOOTLOADER_VERSION_V6 6U
+
 typedef struct{
 	auint type;
 	auint host_index;
@@ -143,6 +146,7 @@ typedef struct{
 	char controller_identity[GINPUT_MAX_CONTROLLERS][GINPUT_IDENTITY_CAP];
 	char  controllerdb_path[APPCFG_PATH_MAX];
 	boole resident_bootloader_enable;
+	auint resident_bootloader_version; /* CU_BOOTLOADER_VERSION_V5 (5) or CU_BOOTLOADER_VERSION_V6 (6, default) */
 	boole fast_flash;
 	int   fuse[4];      /* Low, high, extended fuse, lock bits; -1: automatic */
 	boole spm_boot_only;

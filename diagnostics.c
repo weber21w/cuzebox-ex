@@ -402,14 +402,14 @@ static boole write_bundle(void)
  fprintf(f,",\"checkpoint_frame\":%llu,\"checkpoint_execution_sequence\":%llu,\"checkpoint_input_sequence\":%llu,"
   "\"execution_dropped\":%llu,\"input_dropped\":%llu,\"events_dropped\":%llu,\"screenshot\":%s,"
   "\"replay_complete\":false,\"settings\":{\"interlace_mode\":%u,\"interlace_method\":%u,\"tv_sync_pll\":%u,"
-  "\"tv_sync_recovery\":%u,\"tv_sync_strength\":%u,\"serial_route\":%u,\"resident_bootloader\":%u,\"spi_ram_bytes\":%u},",
+  "\"tv_sync_recovery\":%u,\"tv_sync_strength\":%u,\"serial_route\":%u,\"resident_bootloader\":%u,\"resident_bootloader_version\":%u,\"spi_ram_bytes\":%u},",
   (unsigned long long)checkpoint_frame[oldest],(unsigned long long)checkpoint_execution[oldest],(unsigned long long)checkpoint_inputs[oldest],
   (unsigned long long)(instruction_count>EXEC_CAP?instruction_count-EXEC_CAP:0),
   (unsigned long long)(input_count>INPUT_CAP?input_count-INPUT_CAP:0),
   (unsigned long long)(event_count>EVENT_CAP?event_count-EVENT_CAP:0),screenshot?"true":"false",
   mainui_get_interlace_mode(),mainui_get_interlace_presentation(),mainui_get_tv_sync_pll(),
   mainui_get_tv_sync_recovery(),mainui_get_tv_sync_strength(),mainui_get_serial_route(),
-  mainui_get_resident_bootloader_enable(),cu_spir_get_state()->size);
+  mainui_get_resident_bootloader_enable(),mainui_get_resident_bootloader_version(),cu_spir_get_state()->size);
  cu_spisd_model_t sd; mainui_get_sd_timing_model(&sd);
 #ifdef ENABLE_ICAP
  fputs("\"movie_status\":",f); json_string(f,capture_get_status());

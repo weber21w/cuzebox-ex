@@ -12,6 +12,8 @@ static UnBoot6Host *boot6_ctx;
 static uint8_t boot6_probe_pos;
 static uint32_t boot6_pending_baud;
 static bool boot6_release_pending;
+static UnBoot6Prefs boot6_mem_prefs;
+static bool boot6_has_mem_prefs;
 
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
 static CURL *boot6_curl;
@@ -88,6 +90,118 @@ static int cu_boot6_io_http_get_range(void *ctx, const char *path, uint32_t offs
     return (int)buf.used;
 }
 #endif
+
+static bool cu_boot6_io_load_prefs(void *ctx, UnBoot6Prefs *out)
+{
+    (void)ctx;
+    if (!out) {
+        return false;
+    }
+    const char *path = getenv("CUZEBOX_BL6_PREFS_PATH");
+    if (path && path[0]) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            memset(out, 0, sizeof(*out));
+            size_t got = fread(out, 1u, sizeof(*out), f);
+            fclose(f);
+            if (got >= offsetof(UnBoot6Prefs, lan_push)) {
+                boot6_mem_prefs = *out;
+                boot6_has_mem_prefs = true;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (boot6_has_mem_prefs) {
+        *out = boot6_mem_prefs;
+        return true;
+    }
+    return false;
+}
+
+static bool cu_boot6_io_save_prefs(void *ctx, const UnBoot6Prefs *in)
+{
+    (void)ctx;
+    if (!in) {
+        return false;
+    }
+    boot6_mem_prefs = *in;
+    boot6_has_mem_prefs = true;
+    const char *path = getenv("CUZEBOX_BL6_PREFS_PATH");
+    if (!path || !path[0]) {
+        return true;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return false;
+    }
+    size_t wrote = fwrite(in, 1u, sizeof(*in), f);
+    fclose(f);
+    return wrote == sizeof(*in);
+}
+
+static void cu_boot6_default_prefs(UnBoot6Prefs *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->magic = BL6_PREFS_MAGIC;
+    p->version = BL6_PREFS_VERSION;
+    p->theme_preset = BL6_THEME_DEFAULT;
+    p->sfx_mode = BL6_SFX_MODE_SFX;
+    p->custom_fg = 0xFFu;
+    p->custom_bg = 0x00u;
+    p->custom_accent = 0xF8u;
+}
+
+void cu_uzenet_unreturn_query(char *out_rom, auint out_cap, auint *out_sticky)
+{
+    UnBoot6Prefs p;
+    if (!cu_boot6_io_load_prefs(NULL, &p) || p.magic != BL6_PREFS_MAGIC || p.version < 2u) {
+        cu_boot6_default_prefs(&p);
+    }
+    p.return_rom[12] = '\0';
+    if (out_rom && out_cap > 0u) {
+        snprintf(out_rom, out_cap, "%s", p.return_rom);
+    }
+    if (out_sticky) {
+        *out_sticky = p.return_sticky ? 1u : 0u;
+    }
+}
+
+int cu_uzenet_unreturn_set(const char *rom, auint sticky)
+{
+    if (!rom || sticky > 1u) {
+        return -1;
+    }
+    char clean[13];
+    size_t n = 0u;
+    while (rom[n] != '\0') {
+        unsigned char c = (unsigned char)rom[n];
+        if (n >= 12u) {
+            return -1;
+        }
+        if (c >= 'a' && c <= 'z') {
+            c = (unsigned char)(c - 32u);
+        }
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return -1;
+        }
+        clean[n++] = (char)c;
+    }
+    clean[n] = '\0';
+
+    UnBoot6Prefs p;
+    if (!cu_boot6_io_load_prefs(NULL, &p) || p.magic != BL6_PREFS_MAGIC ||
+        (p.version != 1u && p.version != BL6_PREFS_VERSION)) {
+        cu_boot6_default_prefs(&p);
+    }
+    p.magic = BL6_PREFS_MAGIC;
+    p.version = BL6_PREFS_VERSION;
+    memcpy(p.return_rom, clean, sizeof(p.return_rom));
+    p.return_sticky = (clean[0] != '\0' && sticky != 0u) ? 1u : 0u;
+    return cu_boot6_io_save_prefs(NULL, &p) ? 0 : -1;
+}
 
 static bool cu_uzenet_boot6_active(void)
 {
@@ -185,6 +299,8 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
                 io.http_get_range = cu_boot6_io_http_get_range;
             }
 #endif
+            io.load_prefs = cu_boot6_io_load_prefs;
+            io.save_prefs = cu_boot6_io_save_prefs;
             un_boot6_init(boot6_ctx, &io, BL6_BAUD_CFG_1790K);
             un_boot6_feed(boot6_ctx, k_probe, sizeof(k_probe));
         }

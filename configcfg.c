@@ -268,6 +268,7 @@ void appcfg_defaults(app_config_t* cfg)
 	appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, "savestates");
 	appcfg_copy_str(cfg->controllerdb_path, APPCFG_PATH_MAX, "");
 	cfg->resident_bootloader_enable = TRUE;
+	cfg->resident_bootloader_version = CU_BOOTLOADER_VERSION_V6;
 	cfg->fast_flash = TRUE;
 	for (i = 0U; i < 4U; i++){ cfg->fuse[i] = -1; }
 	cfg->spm_boot_only = FALSE;
@@ -467,10 +468,12 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "VideoDumpOmitMessages=%u\n\n", (unsigned)(cfg->video_dump_omit_messages ? 1U : 0U));
 
 	fprintf(f, "# Bootloader / flash persistence\n");
-	fprintf(f, "# ResidentBootloader: retain Bootloader 5 for UZE loads (default on); HEX replaces flash.\n");
+	fprintf(f, "# ResidentBootloader: retain built-in bootloader for UZE loads (default on); HEX replaces flash.\n");
+	fprintf(f, "# ResidentBootloaderVersion: built-in bootloader image: 6=Bootloader 6 (UzeNet, default), 5=Bootloader 5.\n");
 	fprintf(f, "# ResidentBootloaderFile is an optional 4 KiB boot-section override.\n");
 	fprintf(f, "# If the override is absent, the compiled-in image is used.\n");
 	fprintf(f, "ResidentBootloader=%u\n", cfg->resident_bootloader_enable ? 1U : 0U);
+	fprintf(f, "ResidentBootloaderVersion=%u\n", (unsigned)((cfg->resident_bootloader_version == CU_BOOTLOADER_VERSION_V5) ? CU_BOOTLOADER_VERSION_V5 : CU_BOOTLOADER_VERSION_V6));
 	fprintf(f, "FastFlash=%u\n", cfg->fast_flash ? 1U : 0U);
 	fprintf(f, "ResidentBootloaderFile=%s\n\n", cfg->resident_bootloader_file);
 
@@ -805,6 +808,13 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			appcfg_copy_str(cfg->controllerdb_path, APPCFG_PATH_MAX, val);
 		}else if (strcmp(key, "ResidentBootloader") == 0){
 			cfg->resident_bootloader_enable = appcfg_parse_bool(val, cfg->resident_bootloader_enable);
+		}else if (strcmp(key, "ResidentBootloaderVersion") == 0){
+			const char* p = val;
+			if ((p[0] == 'v') || (p[0] == 'V')){ p++; }
+			auint ver = (auint)strtoul(p, NULL, 10);
+			if (ver == CU_BOOTLOADER_VERSION_V5 || ver == CU_BOOTLOADER_VERSION_V6){
+				cfg->resident_bootloader_version = ver;
+			}
 		}else if (strcmp(key, "FastFlash") == 0){
 			cfg->fast_flash = appcfg_parse_bool(val, cfg->fast_flash);
 		}else if (appcfg_fuse_index(key) < 4U){
@@ -988,6 +998,10 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 	if(cfg->screenshot_sampling>2U)cfg->screenshot_sampling=0U;
 	if (cfg->save_path[0] == 0){ appcfg_copy_str(cfg->save_path, APPCFG_PATH_MAX, "savestates"); }
 	if (cfg->log_verbosity > CU_LOG_TRACE){ cfg->log_verbosity = CU_LOG_INFO; }
+	if (cfg->resident_bootloader_version != CU_BOOTLOADER_VERSION_V5 &&
+	    cfg->resident_bootloader_version != CU_BOOTLOADER_VERSION_V6){
+		cfg->resident_bootloader_version = CU_BOOTLOADER_VERSION_V6;
+	}
 	if (cfg->resident_bootloader_file[0] == 0){ appcfg_copy_str(cfg->resident_bootloader_file, APPCFG_PATH_MAX, "Bootloader.hex"); }
 	if (cfg->video_dump_file[0] == 0){
 		appcfg_copy_str(cfg->video_dump_file, APPCFG_PATH_MAX, "video/CAPTURE001.MP4");

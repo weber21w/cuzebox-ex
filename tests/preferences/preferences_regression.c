@@ -81,6 +81,7 @@ static int roundtrip(void)
 	expected.video_dump_reset_first = !expected.video_dump_reset_first;
 	expected.video_dump_omit_messages = FALSE;
 	expected.resident_bootloader_enable = !expected.resident_bootloader_enable;
+	expected.resident_bootloader_version = CU_BOOTLOADER_VERSION_V5;
 	expected.fast_flash = !expected.fast_flash;
 	expected.recent_roms_frozen = !expected.recent_roms_frozen;
 	expected.api_server = !expected.api_server;
@@ -215,6 +216,7 @@ static int roundtrip(void)
 	CHECK(strcmp(expected.save_path, loaded.save_path) == 0, "save_path round trip");
 	CHECK(strcmp(expected.controllerdb_path, loaded.controllerdb_path) == 0, "controllerdb_path round trip");
 	CHECK(memcmp(&expected.resident_bootloader_enable, &loaded.resident_bootloader_enable, sizeof(expected.resident_bootloader_enable)) == 0, "resident_bootloader_enable round trip");
+	CHECK(expected.resident_bootloader_version == loaded.resident_bootloader_version, "resident_bootloader_version round trip");
 	CHECK(expected.fast_flash == loaded.fast_flash, "fast_flash round trip");
 	CHECK(strcmp(expected.resident_bootloader_file, loaded.resident_bootloader_file) == 0, "resident_bootloader_file round trip");
 	CHECK(memcmp(&expected.recent_roms, &loaded.recent_roms, sizeof(expected.recent_roms)) == 0, "recent_roms round trip");

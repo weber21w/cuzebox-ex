@@ -208,6 +208,16 @@ static auint main_cli_api_port = 0U;
 /* --fuse and --spm-boot-only: this process only, never saved (-2 / -1: not given) */
 static int main_cli_fuse[4] = {-2, -2, -2, -2};
 static int main_cli_spm_boot_only = -1;
+static int main_cli_bootloader_version = 0; /* 0=config, 5=v5, 6=v6 */
+
+static auint main_active_bootloader_version(void)
+{
+	auint ver = (main_cli_bootloader_version == (int)CU_BOOTLOADER_VERSION_V5 ||
+	             main_cli_bootloader_version == (int)CU_BOOTLOADER_VERSION_V6)
+	                ? (auint)main_cli_bootloader_version
+	                : main_cfg.resident_bootloader_version;
+	return (ver == CU_BOOTLOADER_VERSION_V5) ? CU_BOOTLOADER_VERSION_V5 : CU_BOOTLOADER_VERSION_V6;
+}
 static boole main_acceleration_active = FALSE;
 static auint main_acceleration_present_tick;
 
@@ -1780,7 +1790,7 @@ void main_netplay_start_state_save(uint8 *dst)
 	auint i;
 	words[0] = ((uint32)rand() << 16) ^ (uint32)rand() ^ (uint32)time(NULL);
 	words[1] = cu_spir_get_state()->size / 65536U;
-	words[2] = main_cfg.resident_bootloader_enable ? 1U : 0U;
+	words[2] = (main_cfg.resident_bootloader_enable ? 1U : 0U) | ((uint32)main_active_bootloader_version() << 8);
 	words[3] = sd->preset;
 	words[4] = sd->init_ms;
 	words[5] = sd->cmd_wait_bytes;
@@ -1867,11 +1877,21 @@ static void main_netplay_sync_reset_start_state(boole is_host)
 	if (main_loaded_rom_path[0] != 0){
 		/* Load with the host's bootloader choice, keeping the saved one. */
 		boole resident = main_cfg.resident_bootloader_enable;
+		auint resident_ver = main_cfg.resident_bootloader_version;
+		int   cli_ver = main_cli_bootloader_version;
 		if (main_np_start_valid){
-			main_cfg.resident_bootloader_enable = main_netplay_get_u32(&(main_np_start_state[MAIN_NP_START_WORDS + 8U])) ? TRUE : FALSE;
+			uint32 w2 = main_netplay_get_u32(&(main_np_start_state[MAIN_NP_START_WORDS + 8U]));
+			auint np_ver = (auint)((w2 >> 8) & 0xFFU);
+			main_cfg.resident_bootloader_enable = (w2 & 1U) ? TRUE : FALSE;
+			if (np_ver == CU_BOOTLOADER_VERSION_V5 || np_ver == CU_BOOTLOADER_VERSION_V6){
+				main_cfg.resident_bootloader_version = np_ver;
+				main_cli_bootloader_version = 0;
+			}
 		}
 		(void)main_load_rom_file_internal(main_loaded_rom_path);
 		main_cfg.resident_bootloader_enable = resident;
+		main_cfg.resident_bootloader_version = resident_ver;
+		main_cli_bootloader_version = cli_ver;
 	}else{
 		if (main_peepch || cu_avr_eeprom_ischanged(TRUE)){
 			if (!main_input_private_storage){ eepdump_save(&(cu_avr_get_state()->eepr[0])); }
@@ -3233,6 +3253,11 @@ boole mainui_get_resident_bootloader_enable(void)
 	return main_cfg.resident_bootloader_enable;
 }
 
+auint mainui_get_resident_bootloader_version(void)
+{
+	return main_active_bootloader_version();
+}
+
 boole mainui_get_api_server_enable(void)
 {
 #ifdef ENABLE_API_SERVER
@@ -3573,6 +3598,14 @@ void mainui_reset_rom(void)
 			main_system_error("ROM RESET FAILED");
 		}
 		return;
+	}
+	if (strcmp(main_rom_name, "Built-in Bootloader") == 0){
+		cu_state_cpu_t* ecpu = cu_avr_get_state();
+		memset(&(ecpu->crom[0]), 0, sizeof(ecpu->crom));
+		main_seed_builtin_bootloader(&(ecpu->crom[0]));
+		(void)main_try_external_bootloader_override(&(ecpu->crom[0]));
+		cu_avr_autofuse(TRUE);
+		main_apply_rom_peripheral_policy(FALSE, NULL);
 	}
 	main_avr_reset();
 	main_netplay_runtime_reset();
@@ -4829,6 +4862,15 @@ void mainui_set_resident_bootloader_enable(boole enable)
 {
 	if (main_cfg.resident_bootloader_enable == enable){ return; }
 	main_cfg.resident_bootloader_enable = enable;
+	main_cfg_mark_dirty();
+}
+
+void mainui_set_resident_bootloader_version(auint version)
+{
+	auint clean = (version == CU_BOOTLOADER_VERSION_V5) ? CU_BOOTLOADER_VERSION_V5 : CU_BOOTLOADER_VERSION_V6;
+	main_cli_bootloader_version = 0;
+	if (main_cfg.resident_bootloader_version == clean){ return; }
+	main_cfg.resident_bootloader_version = clean;
 	main_cfg_mark_dirty();
 }
 
@@ -7826,6 +7868,11 @@ static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t con
         ap_default = main_hex_esp8266_ap;
         esp_default = main_hex_esp8266 || ap_default;
         link_default = main_hex_uzelink;
+        if (!esp_default && !link_default &&
+            strcmp(main_rom_name, "Built-in Bootloader") == 0 &&
+            main_active_bootloader_version() == CU_BOOTLOADER_VERSION_V6){
+            esp_default = TRUE;
+        }
     }
     /* Conflicting defaults resolve to disconnected, regardless of hint order. */
     if(esp_default && !link_default) route = CU_ESP_SERIAL_ESP_MODULE;
@@ -8229,18 +8276,30 @@ static boole main_boot_section_has_data(uint8 const* crom)
 	return FALSE;
 }
 
+static uint8 const* main_builtin_bootloader_image(void)
+{
+#ifdef CU_BUILTIN_BOOTLOADER_V5_CRC32
+	if (main_active_bootloader_version() == CU_BOOTLOADER_VERSION_V5){
+		return &(cu_builtin_bootloader_v5[0]);
+	}
+	return &(cu_builtin_bootloader_v6[0]);
+#else
+	return &(cu_builtin_bootloader[0]);
+#endif
+}
+
 static void main_seed_builtin_bootloader(uint8* crom)
 {
 	if (crom == NULL){ return; }
-	memcpy(&(crom[CU_BUILTIN_BOOTLOADER_ORIGIN]), &(cu_builtin_bootloader[0]), CU_BUILTIN_BOOTLOADER_SIZE);
+	memcpy(&(crom[CU_BUILTIN_BOOTLOADER_ORIGIN]), main_builtin_bootloader_image(), CU_BUILTIN_BOOTLOADER_SIZE);
 }
 
 /*
 ** Attempts to load the configured resident-bootloader file as an override.
-** Missing files are intentionally silent: the compiled-in Bootloader 5 image
-** is the normal source. A present but invalid image is reported and ignored.
-** Only the AVR boot section is copied, so an override can never seed or
-** replace application flash as a side effect.
+** Missing files are intentionally silent: the compiled-in Bootloader v6/v5
+** image is the normal source. A present but invalid image is reported and
+** ignored. Only the AVR boot section is copied, so an override can never seed
+** or replace application flash as a side effect.
 */
 static boole main_try_external_bootloader_override(uint8* crom)
 {
@@ -8267,6 +8326,17 @@ static boole main_try_external_bootloader_override(uint8* crom)
 		print_message("Resident bootloader override invalid; using built-in image: %s\n", main_cfg.resident_bootloader_file);
 		return FALSE;
 	}
+
+#ifdef CU_BUILTIN_BOOTLOADER_V5_CRC32
+	/* Do not let the repo/legacy default Bootloader.hex (stock v5) silently
+	** clobber the built-in Bootloader 6 selection. A customized Bootloader.hex
+	** or any explicitly named override file still takes precedence. */
+	if (main_active_bootloader_version() == CU_BOOTLOADER_VERSION_V6 &&
+	    SDL_strcasecmp(main_cfg.resident_bootloader_file, "Bootloader.hex") == 0 &&
+	    memcmp(&(probe[CU_BUILTIN_BOOTLOADER_ORIGIN]), &(cu_builtin_bootloader_v5[0]), CU_BUILTIN_BOOTLOADER_SIZE) == 0){
+		return FALSE;
+	}
+#endif
 
 	memcpy(&(crom[CU_BUILTIN_BOOTLOADER_ORIGIN]),
 	       &(probe[CU_BUILTIN_BOOTLOADER_ORIGIN]),
@@ -9161,6 +9231,20 @@ int main (int argc, char** argv)
   else if (!strcmp(value, "--unthrottled")){ main_unthrottled = TRUE; }
   else if (!strcmp(value, "--no-update-check")){ startup_no_update_check = TRUE; }
   else if (!strcmp(value, "--spm-boot-only")){ main_cli_spm_boot_only = 1; }
+  else if (!strcmp(value, "--bootloader")){
+   char const* bval;
+   if (++arg >= argc || !argv[arg][0]){
+    fprintf(stderr, "--bootloader requires v5 or v6\n"); return 1;
+   }
+   bval = argv[arg];
+   if (!strcmp(bval, "5") || !strcmp(bval, "v5") || !strcmp(bval, "V5")){
+    main_cli_bootloader_version = (int)CU_BOOTLOADER_VERSION_V5;
+   }else if (!strcmp(bval, "6") || !strcmp(bval, "v6") || !strcmp(bval, "V6")){
+    main_cli_bootloader_version = (int)CU_BOOTLOADER_VERSION_V6;
+   }else{
+    fprintf(stderr, "Invalid --bootloader %s (expected v5 or v6)\n", bval); return 1;
+   }
+  }
   else if (!strcmp(value, "--fuse")){
    static char const* const names[4] = {"low", "high", "ext", "lock"};
    char const* eq;

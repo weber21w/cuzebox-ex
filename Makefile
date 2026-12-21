@@ -209,9 +209,9 @@ regen-web-assets:
 
 BOOTLOADER_GENERATOR      := tools/bootloader_hex_to_c.py
 BOOTLOADER_BUILTIN_HEADER := bootloader_builtin.h
-# Normal trees use Bootloader.hex.  The alternate spellings make the automatic
-# rule friendly to case-sensitive and case-insensitive source layouts.
+# Normal trees use Bootloader.hex (v5) and Bootloader6.hex (v6, default).
 BOOTLOADER_HEX ?= $(firstword $(wildcard Bootloader.hex bootloader.hex BOOTLOADER.hex BOOTLOADER.HEX))
+BOOTLOADER6_HEX ?= $(firstword $(wildcard Bootloader6.hex bootloader6.hex BOOTLOADER6.hex BOOTLOADER6.HEX))
 
 WINDRES ?= windres
 PREFIX  ?= /usr/local
@@ -353,11 +353,12 @@ $(OBD):
 # Maintainers can explicitly refresh/verify it with the targets below.
 .PHONY: regen-bootloader check-bootloader
 ifneq ($(strip $(BOOTLOADER_HEX)),)
+BOOTLOADER_V6_ARGS := $(if $(strip $(BOOTLOADER6_HEX)),--input-v6 "$(BOOTLOADER6_HEX)",)
 regen-bootloader:
-	$(PYTHON) $(BOOTLOADER_GENERATOR) --input "$(BOOTLOADER_HEX)" --output "$(BOOTLOADER_BUILTIN_HEADER)"
+	$(PYTHON) $(BOOTLOADER_GENERATOR) --input "$(BOOTLOADER_HEX)" $(BOOTLOADER_V6_ARGS) --output "$(BOOTLOADER_BUILTIN_HEADER)"
 
 check-bootloader:
-	$(PYTHON) $(BOOTLOADER_GENERATOR) --input "$(BOOTLOADER_HEX)" --output "$(BOOTLOADER_BUILTIN_HEADER)" --check
+	$(PYTHON) $(BOOTLOADER_GENERATOR) --input "$(BOOTLOADER_HEX)" $(BOOTLOADER_V6_ARGS) --output "$(BOOTLOADER_BUILTIN_HEADER)" --check
 else
 regen-bootloader:
 	$(PYTHON) $(BOOTLOADER_GENERATOR) --search-root . --output "$(BOOTLOADER_BUILTIN_HEADER)"

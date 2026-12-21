@@ -27,6 +27,7 @@ int main(void)
  cu_state_cpu_t* cpu = cu_avr_get_state();
  appcfg_defaults(&main_cfg);
  CHECK(main_cfg.resident_bootloader_enable, "resident bootloader defaults on");
+ CHECK(main_cfg.resident_bootloader_version == CU_BOOTLOADER_VERSION_V6, "resident bootloader defaults to v6");
  /* Isolate these fixtures from an optional user override or ROM dump. */
  main_cfg.resident_bootloader_file[0] = 0;
  filesys_setpath("game.hex", NULL, 0U);
@@ -55,7 +56,11 @@ int main(void)
 
  CHECK(main_load_code_rom_file("game.uze", image, &head, &is_uze, &bootpri), "load resident UZE");
  CHECK(is_uze && bootpri, "UZE selects resident reset");
- CHECK(!memcmp(image + CU_BUILTIN_BOOTLOADER_ORIGIN, cu_builtin_bootloader, CU_BUILTIN_BOOTLOADER_SIZE), "UZE retains complete built-in bootloader");
+ CHECK(!memcmp(image + CU_BUILTIN_BOOTLOADER_ORIGIN, cu_builtin_bootloader_v6, CU_BUILTIN_BOOTLOADER_SIZE), "UZE retains complete built-in v6 bootloader by default");
+ main_cfg.resident_bootloader_version = CU_BOOTLOADER_VERSION_V5;
+ CHECK(main_load_code_rom_file("game.uze", image, &head, &is_uze, &bootpri), "load resident UZE with v5");
+ CHECK(is_uze && bootpri && !memcmp(image + CU_BUILTIN_BOOTLOADER_ORIGIN, cu_builtin_bootloader_v5, CU_BUILTIN_BOOTLOADER_SIZE), "UZE retains complete built-in v5 bootloader when selected");
+ main_cfg.resident_bootloader_version = CU_BOOTLOADER_VERSION_V6;
  memcpy(cpu->crom, image, sizeof(image)); cu_avr_autofuse(bootpri); cu_avr_reset();
  CHECK(cpu->pc == 0x7800U, "UZE reset enters bootloader");
  CHECK(main_load_code_rom_file("game.hex", image, &head, &is_uze, &bootpri), "load HEX occupying boot section");

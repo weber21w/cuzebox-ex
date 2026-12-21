@@ -53,15 +53,26 @@ static int load_hex_boot(char const *path, uint8 *boot)
 int main(int argc, char **argv)
 {
     cu_state_cpu_t *cpu = cu_avr_get_state();
-    uint8 external[CU_BUILTIN_BOOTLOADER_SIZE];
+    uint8 external5[CU_BUILTIN_BOOTLOADER_SIZE];
+    uint8 external6[CU_BUILTIN_BOOTLOADER_SIZE];
 
-    if ((argc != 2) || (!load_hex_boot(argv[1], external))){
-        fprintf(stderr, "usage: %s Bootloader.hex\n", argv[0]);
+    if ((argc < 2) || (!load_hex_boot(argv[1], external5))){
+        fprintf(stderr, "usage: %s Bootloader.hex [Bootloader6.hex]\n", argv[0]);
         return 2;
     }
-    if (memcmp(external, cu_builtin_bootloader, CU_BUILTIN_BOOTLOADER_SIZE) != 0){
-        fprintf(stderr, "compiled-in bootloader differs from Bootloader.hex\n");
+    if (memcmp(external5, cu_builtin_bootloader_v5, CU_BUILTIN_BOOTLOADER_SIZE) != 0){
+        fprintf(stderr, "compiled-in v5 bootloader differs from Bootloader.hex\n");
         return 3;
+    }
+    if (argc >= 3){
+        if (!load_hex_boot(argv[2], external6)){
+            fprintf(stderr, "failed to load %s\n", argv[2]);
+            return 2;
+        }
+        if (memcmp(external6, cu_builtin_bootloader_v6, CU_BUILTIN_BOOTLOADER_SIZE) != 0){
+            fprintf(stderr, "compiled-in v6 bootloader differs from Bootloader6.hex\n");
+            return 3;
+        }
     }
 
     memset(cpu, 0, sizeof(*cpu));
