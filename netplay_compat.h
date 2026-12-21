@@ -4,6 +4,6 @@
  */
 #ifndef NETPLAY_COMPAT_H
 #define NETPLAY_COMPAT_H
-#define NETPLAY_COMPAT_ID "0f75adf0"
-#define NETPLAY_COMPAT_SOURCE "0f75adf09ac602da"
+#define NETPLAY_COMPAT_ID "af95bd42"
+#define NETPLAY_COMPAT_SOURCE "af95bd42cd531c64"
 #endif

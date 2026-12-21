@@ -1055,6 +1055,9 @@ void	cu_esp_at_mdns(sint8 *cmd_buf);
 void	cu_esp_at_savetranslink(sint8 *cmd_buf);
 /* Start a saved link held by deferred-link firmware: 1 if it was held. */
 int	cu_esp_unlink_start(void);
+/* UzeNet AT+F / UN_SET_FEATURES mask setter and firmware build ID reader. */
+int	cu_esp_un_f_set(uint16 mask);
+int	cu_esp_at_build_id(uint32 *build);
 
 void	cu_esp_at_ciobaud(sint8 *cmd_buf);
 void	cu_esp_at_cifsr(sint8 *cmd_buf);

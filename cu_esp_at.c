@@ -3383,7 +3383,7 @@ static uint32 cu_esp_at_crc(uint32 c,const uint8 *p,unsigned n){
 	while(n--){c^=*p++;for(unsigned k=0;k<8;k++)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}
 	return c;
 }
-static int cu_esp_at_build_id(uint32 *build){
+int cu_esp_at_build_id(uint32 *build){
 	uint32 seq=0,slot=0x10000u;
 	for(uint32 at=0x9000u;at<=0xa000u;at+=0x1000u){
 		const uint8 *o=cu_esp_rom_read(at,32);
@@ -3554,7 +3554,7 @@ static void cu_esp_at_unlinkdel(sint8 *cmd){
 static int cu_esp_un_disabled(uint16 flag){
 	return esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET && (esp_state.un_rx_mask & flag) != 0u;
 }
-static int cu_esp_un_f_set(uint16 mask){
+int cu_esp_un_f_set(uint16 mask){
 	uint16 old = esp_state.un_rx_mask;
 	if(mask & ~CU_UN_F_SUPPORTED) return 0;
 	if((old ^ mask) & CU_UN_F_NO_SOFTAP){

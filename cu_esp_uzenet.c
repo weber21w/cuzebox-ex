@@ -36,6 +36,8 @@ static uint32_t un_entry_at;
 static uint32_t un_cycle, un_ms, un_remainder;
 static uint32_t un_ack_at, un_last_rx, un_sample_at, un_service_at;
 static uint32_t un_saved_baud, un_pending_baud;
+static uint16_t un_saved_features;
+static uint8_t un_saved_features_valid, un_exit_mode;
 
 uint8_t un_session_set_baud(uint32_t baud, uint32_t *actual)
 {
@@ -44,6 +46,34 @@ uint8_t un_session_set_baud(uint32_t baud, uint32_t *actual)
  if(actual) *actual = target;
  un_pending_baud = target;
  return 1;
+}
+uint8_t un_session_set_features(uint16_t mask, uint16_t *actual)
+{
+ if(!cu_esp_un_f_set(mask)) return 0;
+ if(actual) *actual = cu_esp_get_state()->un_rx_mask;
+ return 1;
+}
+uint8_t un_session_link_ctrl(uint8_t action, uint8_t out[8])
+{
+ cu_state_esp_t *es = cu_esp_get_state();
+ uint32 build = 0u;
+ memset(out, 0, 8);
+ if(action == 1u) (void)cu_esp_unlink_start();
+ out[0] = (es->uzenet_link_enabled != 0u) ? 1u : 0u;
+ out[1] = es->translink_state;
+ out[2] = ((es->state & ESP_AP_CONNECTED) != 0u) ? 1u : 0u;
+ out[3] = (es->link_state[0] == CU_ESP_LS_OPEN &&
+           (es->user_input_mode == ESP_USER_MODE_UNVARNISHED || es->cip_mode)) ? 1u : 0u;
+ (void)cu_esp_at_build_id(&build);
+ out[4] = (uint8_t)build;
+ out[5] = (uint8_t)(build >> 8);
+ out[6] = (uint8_t)(build >> 16);
+ out[7] = (uint8_t)(build >> 24);
+ return 1;
+}
+void un_session_set_exit_mode(uint8_t mode)
+{
+ un_exit_mode = mode ? 1u : 0u;
 }
 
 static uint32_t un_now(void){return un_ms;}
@@ -104,6 +134,7 @@ void cu_uzenet_reset(void)
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
  un_saved_baud=un_pending_baud=0;
+ un_saved_features=0;un_saved_features_valid=un_exit_mode=0;
 }
 static void un_flush_reply(void)
 {
@@ -145,10 +176,20 @@ static void un_exit(void)
  unsigned count=0;
  un_net_close();
  un_pending_baud=0;
- if(un_saved_baud){
-  if(cu_esp_get_state()->baud_rate!=un_saved_baud)(void)cu_esp_set_baud_rate(un_saved_baud);
-  un_saved_baud=0;
+ if(!un_exit_mode){
+  if(un_saved_baud){
+   if(cu_esp_get_state()->baud_rate!=un_saved_baud)(void)cu_esp_set_baud_rate(un_saved_baud);
+  }
+  if(un_saved_features_valid)(void)cu_esp_un_f_set(un_saved_features);
+ }else{
+  cu_state_esp_t *es=cu_esp_get_state();
+  if(es->translink_state==UNSL_HELD && es->uzenet_link_enabled)(void)cu_esp_unlink_start();
+  if(es->link_state[0]==CU_ESP_LS_OPEN){
+   es->cip_mode=1u;es->user_input_mode=ESP_USER_MODE_UNVARNISHED;
+   es->unvarnished_bytes=0u;es->unvarnished_end_cycle=0u;
+  }
  }
+ un_saved_baud=0;un_saved_features_valid=0;un_exit_mode=0;
  while(un_deferred_pop(&un_session,&bytes[count]))count++;
  un_session.active=0;un_session_rx_reset(&un_session);
  un_exiting=un_ack_low=un_entry_pending=false;un_rx_pending_n=0;
@@ -211,7 +252,8 @@ void cu_uzenet_tick(auint cycle)
     un_entry_pending=false;
     un_session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
     un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(es->baud_rate);
-    un_saved_baud=es->baud_rate;un_pending_baud=0;
+    un_saved_baud=es->baud_rate;un_pending_baud=0;un_exit_mode=0;
+    un_saved_features=es->un_rx_mask;un_saved_features_valid=1u;
     un_io_failed=un_exiting=false;un_tx_used=un_tx_pos=0;
     un_session_enter(&un_session);un_ack_low=true;un_ack_at=un_ms;
    }

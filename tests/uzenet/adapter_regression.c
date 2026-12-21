@@ -19,7 +19,11 @@ void cu_esp_txl(const char *p,auint n)
 sint32 cu_esp_process_ipd(void){return 0;}
 void cu_esp_txp(const char *s){cu_esp_txl(s,(auint)strlen(s));}
 /* No held saved link in this harness: the deferred-link start reports none. */
-int cu_esp_unlink_start(void){return 0;}
+static unsigned stub_unlink_calls;
+static uint32 stub_build_id = 0x12345678u;
+int cu_esp_unlink_start(void){stub_unlink_calls++;if(es.translink_state==1u){es.translink_state=2u;return 1;}return 0;}
+int cu_esp_un_f_set(uint16 mask){if(mask&~0x3fffu)return 0;es.un_rx_mask=mask;return 1;}
+int cu_esp_at_build_id(uint32 *build){if(build)*build=stub_build_id;return 1;}
 auint cu_esp_set_baud_rate(auint baud){es.baud_rate=baud;return 0U;}
 sint32 cu_esp_net_send(uint32 sock,sint8 *p,sint32 n,sint32 flags)
 {
@@ -317,9 +321,34 @@ int main(int argc,char **argv)
   request(UN_SET_BAUD,b0,4);assert(decode(&rx)==6 && rx.data[0]==UN_SET_BAUD_REPLY && rx.data[5]==1);
   assert(es.baud_rate==9600 && un_session.tx_batch==1);
   request(UN_SET_BAUD,b115,4);assert(decode(&rx)==6 && es.baud_rate==115200);
+  /* UN_SET_FEATURES (0x0A) */
+  uint8_t fbad[2]={0x00,0x40},fok[2]={0xfe,0x3f};
+  es.un_rx_mask=0;un_saved_features=0;un_saved_features_valid=1u;
+  request(UN_SET_FEATURES,fbad,2);assert(decode(&rx)==3 && rx.data[0]==UN_ERROR && es.un_rx_mask==0);
+  request(UN_SET_FEATURES,fok,2);assert(decode(&rx)==3 && rx.data[0]==UN_SET_FEATURES_REPLY && es.un_rx_mask==0x3ffe);
+  /* UN_LINK_CTRL (0x0B) */
+  uint8_t q0=0,q1=1;
+  es.uzenet_link_enabled=1u;es.translink_state=1u;es.state|=ESP_AP_CONNECTED;stub_unlink_calls=0;
+  request(UN_LINK_CTRL,&q0,1);
+  assert(decode(&rx)==9 && rx.data[0]==UN_LINK_CTRL_REPLY && rx.data[1]==1 && rx.data[2]==1 && rx.data[3]==1 && rx.data[5]==0x78 && rx.data[8]==0x12);
+  request(UN_LINK_CTRL,&q1,1);
+  assert(decode(&rx)==9 && rx.data[0]==UN_LINK_CTRL_REPLY && rx.data[2]==2 && stub_unlink_calls==1);
+  /* UN_EXIT(0) restores baud and features */
  }
  request(UN_EXIT,NULL,0);
- assert(!un_session.active && es.baud_rate==9600 && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
+ assert(!un_session.active && es.baud_rate==9600 && es.un_rx_mask==0 && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
+ /* UN_EXIT(1) keeps baud and feature mask and re-enters passthrough when link 0 is open */
+ output_n=0;entry();
+ {
+  uint8_t b115[4]={0x00,0xc2,0x01,0x00},fok[2]={0xfe,0x3f},em=1;
+  es.baud_rate=9600;un_saved_baud=9600;es.un_rx_mask=0;un_saved_features=0;un_saved_features_valid=1u;
+  es.link_state[0]=CU_ESP_LS_OPEN;es.cip_mode=0;es.user_input_mode=ESP_USER_MODE_AT;
+  request(UN_SET_BAUD,b115,4);assert(decode(&rx)==6 && es.baud_rate==115200);
+  request(UN_SET_FEATURES,fok,2);assert(decode(&rx)==3 && es.un_rx_mask==0x3ffe);
+  request(UN_EXIT,&em,1);
+  assert(!un_session.active && es.baud_rate==115200 && es.un_rx_mask==0x3ffe && es.cip_mode==1u && es.user_input_mode==ESP_USER_MODE_UNVARNISHED);
+ }
+ es.baud_rate=9600;es.un_rx_mask=0;es.cip_mode=0;es.user_input_mode=ESP_USER_MODE_AT;es.link_state[0]=CU_ESP_LS_IDLE;
  output_n=0;
  /* New entry/reset does not carry transaction or FIFO state across sessions. */
  entry();cu_uzenet_reset();assert(!un_session.active && !un_tx_used && !un_rx_count);
