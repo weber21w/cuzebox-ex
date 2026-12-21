@@ -3192,7 +3192,7 @@ btc_done:
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_BAD_LENGTH, hdr->length); return;
             }
             if (out_len > cap) out_len = cap;
-            if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, rsp_op, seq, buf, out_len);
+            if (!(hdr->flags & COPROC_FLAG_NO_ACK) && rsp_op != 0u) send_fn(u, rsp_op, seq, buf, out_len);
             break;
         }
 

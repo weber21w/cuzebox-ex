@@ -24,34 +24,50 @@ extern "C" {
 #endif
 
 #define UN_VOICE_MAX_PEERS      4u     /* Simultaneous remote speakers mixed on ESP */
-#define UN_VOICE_JITTER_CAP     1024u  /* Per-peer PCM ring (power of 2, ~130 ms @ 7867 Hz) */
+#ifndef UN_VOICE_JITTER_CAP
+# if defined(ESP8266)
+#  define UN_VOICE_JITTER_CAP   512u   /* 4.6 KiB total ctx on ESP8266 (~130 ms @ 3933 Hz) */
+# else
+#  define UN_VOICE_JITTER_CAP   1024u  /* Per-peer PCM ring (power of 2, ~130 ms @ 7867 Hz) */
+# endif
+#endif
 #define UN_VOICE_TX_BUNDLE_MAX  264u   /* 2 Uzebox frames (~262 samples = 33.3 ms) */
 #define UN_VOICE_UDP_MAGIC0     0x55u  /* 'U' */
 #define UN_VOICE_UDP_MAGIC1     0x56u  /* 'V' */
 #define UN_VOICE_UDP_HDR_SIZE   14u
 #define UN_VOICE_UDP_MAX_PKT    (UN_VOICE_UDP_HDR_SIZE + 264u)
 #define UN_VOICE_MAX_UART_DATA  144u   /* Max encoded audio bytes in a single VOICE_TICK */
+#define UN_VOICE_RX_AUTO        0xFFu  /* VOICE_TICK.rx_want: auto-fill 1 exact frame */
 
 /* Session modes */
 enum {
-    UN_VOICE_MODE_P2P_UDP   = 0,
-    UN_VOICE_MODE_ROOM_UDP  = 1,
-    UN_VOICE_MODE_SIP_GW    = 2,
-    UN_VOICE_MODE_LOOPBACK  = 3   /* Local self-test: feeds TX directly into peer 0 */
+    UN_VOICE_MODE_P2P_UDP        = 0,
+    UN_VOICE_MODE_ROOM_UDP       = 1,
+    UN_VOICE_MODE_SIP_GW         = 2,
+    UN_VOICE_MODE_LOOPBACK       = 3,  /* Local self-test: feeds TX directly into peer 0 */
+    UN_VOICE_MODE_UZENET_SESSION = 4   /* Auto-bind to active PA7 UzeNet match/room */
 };
 
-/* Codecs */
+/* Codecs (can be paired asymmetrically in uart_codec via UN_VOICE_UART_CODEC(ul, dl)) */
 enum {
-    UN_VOICE_CODEC_ADPCM4   = 1,  /* 4-bit IMA-ADPCM (default: 66 B/frame @ 7867 Hz) */
-    UN_VOICE_CODEC_PCM8     = 2,  /* 8-bit signed linear PCM (zero-CPU AVR playback) */
-    UN_VOICE_CODEC_ULAW8    = 3   /* 8-bit G.711 u-law (VoIP / SIP / WebRTC bridge) */
+    UN_VOICE_CODEC_ADPCM4   = 1,  /* 4-bit IMA-ADPCM (compact: 33 B/frame @ 3933 Hz) */
+    UN_VOICE_CODEC_PCM8     = 2,  /* 8-bit signed linear PCM (ready for SOUND_MIXER add) */
+    UN_VOICE_CODEC_ULAW8    = 3,  /* 8-bit G.711 u-law (VoIP / SIP / WebRTC bridge) */
+    UN_VOICE_CODEC_PCM8_U8  = 4   /* 8-bit unsigned PCM (0..255, zero-XOR direct OCR2A) */
 };
+
+/* Pack asymmetric uplink/downlink UART codecs into 1 byte (high nibble 0 => ul == dl) */
+#define UN_VOICE_UART_CODEC(ul, dl) ((uint8_t)((((uint8_t)(ul) & 0x0Fu) << 4) | ((uint8_t)(dl) & 0x0Fu)))
+#define UN_VOICE_DL_CODEC(c)        ((uint8_t)((c) & 0x0Fu))
+#define UN_VOICE_UL_CODEC(c)        ((uint8_t)((((c) >> 4) & 0x0Fu) ? (((c) >> 4) & 0x0Fu) : ((c) & 0x0Fu)))
 
 /* VOICE_OPEN cfg_flags */
 #define UN_VOICE_CFG_FULL_DUPLEX (1u << 0)
 #define UN_VOICE_CFG_ECHO_DUCK   (1u << 1)
 #define UN_VOICE_CFG_AGC_EN      (1u << 2)
 #define UN_VOICE_CFG_MIX_MULTI   (1u << 3)
+#define UN_VOICE_CFG_TX_VAD      (1u << 4) /* ESP-side uplink noise gate (saves UDP airtime) */
+#define UN_VOICE_CFG_DIRECT_PCM  (1u << 5) /* ESP-paced raw PCM8/U8 UART downlink (1 B AVR RAM) */
 
 /* VOICE_TICK request flags (matches uzemic_protocol.h low bits!) */
 #define UN_VOICE_TX_RESET        (1u << 0)
@@ -60,10 +76,11 @@ enum {
 #define UN_VOICE_RX_RESET_REQ    (1u << 3)
 
 /* VOICE_TICK response status byte */
-#define UN_VOICE_ST_RX_ACTIVE    (1u << 0) /* Someone talking / tone active (duck BGM) */
+#define UN_VOICE_ST_RX_ACTIVE    (1u << 0) /* Someone talking / tone active right now */
 #define UN_VOICE_ST_RX_RESET     (1u << 1) /* Reset AVR downlink ADPCM state before decode */
 #define UN_VOICE_ST_NET_OK       (1u << 2) /* Voice session active & socket open */
-#define UN_VOICE_ST_EVENT_PEND   (1u << 3) /* Call state change pending */
+#define UN_VOICE_ST_DUCK_GAME    (1u << 3) /* Smooth 250 ms hang hint: duck game BGM/SFX */
+#define UN_VOICE_ST_EVENT_PEND   UN_VOICE_ST_DUCK_GAME
 #define UN_VOICE_ST_UNDERRUN     (1u << 4) /* PLC ran due to network loss */
 #define UN_VOICE_ST_PEAK_SHIFT   5u        /* Bits 5..7 = 3-bit VU level (0..7) */
 
@@ -120,7 +137,9 @@ typedef struct {
     un_voice_plat_t plat;
     uint8_t  active;
     uint8_t  mode;
-    uint8_t  uart_codec;
+    uint8_t  uart_codec;      /* Packed UN_VOICE_UART_CODEC(ul, dl) */
+    uint8_t  ul_codec;        /* Effective UART uplink codec (AVR -> ESP) */
+    uint8_t  dl_codec;        /* Effective UART downlink codec (ESP -> AVR) */
     uint8_t  net_codec;
     uint8_t  sample_div;      /* 2 = 7867 Hz, 4 = 3933 Hz, 1 = 15734 Hz */
     uint8_t  cfg_flags;
@@ -142,10 +161,13 @@ typedef struct {
     uint16_t         ul_pcm_count;
     uint16_t         ul_udp_seq;
     uint8_t          ul_talkspurt;
+    uint8_t          ul_vad_hang;     /* ESP-side TX VAD hold frames (0..15) */
 
     /* Downlink mix -> UART encoder */
     un_voice_adpcm_t dl_uart_enc;
     uint8_t          dl_was_active;
+    uint8_t          dl_duck_hang;    /* Smooth game-BGM ducking hold frames (0..15) */
+    uint8_t          direct_was_active; /* DIRECT_PCM silence-tail tracker */
 
     /* Integer dual-sine tone generator (DTMF / dial / ring) */
     uint8_t  tone_id;
@@ -179,6 +201,11 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                       const uint8_t *tx_data, uint8_t tx_len,
                       uint8_t *out_status, uint8_t *out_talkers,
                       uint8_t *out_rx, uint8_t out_rx_cap, uint32_t now_ms);
+
+/* Pull one paced PCM8 / PCM8_U8 downlink sample for UN_VOICE_CFG_DIRECT_PCM mode.
+ * Returns 1 when *out_byte should be transmitted on UART0 (or end-of-talkspurt silence),
+ * or 0 when completely idle (zero UART bytes while silent). */
+int     un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms);
 
 uint8_t un_voice_active_peer_count(const un_voice_ctx_t *v, uint32_t now_ms);
 

@@ -1005,7 +1005,6 @@ int main(void)
 			}
 
 			tx_pkt[0] = (uint8_t)(mic_flags & (UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_PTT_ACTIVE));
-			if (mic_flags & UZEMIC_FLAG_OVERFLOW) tx_pkt[0] |= UZEMIC_FLAG_TX_RESET;
 			tx_pkt[1] = rx_want;
 			if (tick_inflight < 3U && (uint8_t)(uart_tx_wr - uart_tx_rd) < 128U) {
 				cp_send_short(COPROC_CMD_VOICE_TICK, tx_pkt, (uint8_t)(2U + avail));

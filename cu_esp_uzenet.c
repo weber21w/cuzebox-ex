@@ -214,11 +214,13 @@ void cu_uzenet_tick(auint cycle)
   }
   cu_uzenet_unmux_tick();
   cu_uzenet_voice_tick();
+  cu_uzenet_voice_pace((uint32_t)cycle);
   un_servicing=false;return;
  }
  cu_uzenet_unroom_tick();
  cu_uzenet_unmux_tick();
  cu_uzenet_voice_tick();
+ cu_uzenet_voice_pace((uint32_t)cycle);
  cu_uzenet_boot6_tick();
  if(cu_uzenet_boot6_active()){un_servicing=false;return;}
  if(!un_clock_valid){un_cycle=cycle;un_clock_valid=true;}

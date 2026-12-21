@@ -176,12 +176,22 @@ static void uv_wr32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static uint8_t uv_valid_codec(uint8_t c) {
+    return (c >= UN_VOICE_CODEC_ADPCM4 && c <= UN_VOICE_CODEC_PCM8_U8) ? c : UN_VOICE_CODEC_ADPCM4;
+}
+
+static uint16_t uv_preroll_samples(uint8_t sample_div) {
+    uint16_t pr = (uint16_t)(uv_frame_samples(sample_div) * 3u);
+    if (pr > (UN_VOICE_JITTER_CAP / 2u)) pr = (uint16_t)(UN_VOICE_JITTER_CAP / 2u);
+    return pr;
+}
+
 static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
     uint8_t pkt[UN_VOICE_UDP_MAX_PKT];
     uint16_t n = v->ul_pcm_count;
     uint8_t payload_len = 0u;
     un_voice_adpcm_t enc;
-    uint8_t codec = v->net_codec ? v->net_codec : v->uart_codec;
+    uint8_t codec = v->net_codec ? v->net_codec : v->ul_codec;
 
     if (n == 0u) return;
     if (n > UN_VOICE_TX_BUNDLE_MAX) n = UN_VOICE_TX_BUNDLE_MAX;
@@ -192,7 +202,7 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
         if (n & 1u) n--; /* Even sample count for clean nibble packing */
         if (n == 0u) return;
         enc.pred = v->ul_pcm[0];
-        enc.step_index = (v->uart_codec == UN_VOICE_CODEC_ADPCM4) ? v->ul_uart_dec.step_index : 24u;
+        enc.step_index = (v->ul_codec == UN_VOICE_CODEC_ADPCM4) ? v->ul_uart_dec.step_index : 24u;
         if (enc.step_index > 88u) enc.step_index = 88u;
         un_voice_adpcm_t hdr_st = enc;
         for (uint16_t i = 0u; i < n; i += 2u) {
@@ -257,6 +267,8 @@ void un_voice_init(un_voice_ctx_t *v, const un_voice_plat_t *plat) {
     v->rx_gain = 128u;
     v->sample_div = 2u;
     v->uart_codec = UN_VOICE_CODEC_ADPCM4;
+    v->ul_codec = UN_VOICE_CODEC_ADPCM4;
+    v->dl_codec = UN_VOICE_CODEC_ADPCM4;
     v->net_codec = UN_VOICE_CODEC_ADPCM4;
 }
 
@@ -265,16 +277,20 @@ void un_voice_open(un_voice_ctx_t *v, uint8_t mode, uint8_t uart_codec,
                    uint32_t room_id, uint8_t peer_id,
                    uint16_t local_port, uint16_t remote_port) {
     un_voice_plat_t saved_plat;
+    uint8_t dl_c, ul_c;
     if (!v) return;
     saved_plat = v->plat;
     memset(v, 0, sizeof(*v));
     v->plat = saved_plat;
     v->active = 1u;
     v->mode = mode;
-    v->uart_codec = (uart_codec >= UN_VOICE_CODEC_ADPCM4 && uart_codec <= UN_VOICE_CODEC_ULAW8)
-                        ? uart_codec : UN_VOICE_CODEC_ADPCM4;
+    dl_c = uv_valid_codec(UN_VOICE_DL_CODEC(uart_codec));
+    ul_c = uv_valid_codec(UN_VOICE_UL_CODEC(uart_codec));
+    v->dl_codec = dl_c;
+    v->ul_codec = ul_c;
+    v->uart_codec = (ul_c == dl_c) ? dl_c : UN_VOICE_UART_CODEC(ul_c, dl_c);
     v->net_codec = (net_codec >= UN_VOICE_CODEC_ADPCM4 && net_codec <= UN_VOICE_CODEC_ULAW8)
-                       ? net_codec : v->uart_codec;
+                       ? net_codec : UN_VOICE_CODEC_ADPCM4;
     v->sample_div = (sample_div == 1u || sample_div == 2u || sample_div == 4u) ? sample_div : 2u;
     v->cfg_flags = cfg_flags;
     v->room_id = room_id;
@@ -446,9 +462,19 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
     }
 
     /* 1. Determine requested downlink sample count from rx_want */
+    if (rx_want == UN_VOICE_RX_AUTO) {
+        uint16_t fs = uv_frame_samples(v->sample_div);
+        rx_want = (v->dl_codec == UN_VOICE_CODEC_ADPCM4)
+                      ? (uint8_t)((fs + 1u) >> 1)
+                      : (uint8_t)((fs > UN_VOICE_MAX_UART_DATA) ? UN_VOICE_MAX_UART_DATA : fs);
+    }
+    if (v->cfg_flags & UN_VOICE_CFG_DIRECT_PCM) {
+        /* Downlink is paced directly onto UART0 by un_voice_pull_sample() */
+        rx_want = 0u;
+    }
     if (rx_want > UN_VOICE_MAX_UART_DATA) rx_want = UN_VOICE_MAX_UART_DATA;
     if (rx_want > out_rx_cap) rx_want = out_rx_cap;
-    want_samples = (v->uart_codec == UN_VOICE_CODEC_ADPCM4)
+    want_samples = (v->dl_codec == UN_VOICE_CODEC_ADPCM4)
                        ? (uint16_t)((uint16_t)rx_want * 2u)
                        : (uint16_t)rx_want;
     if (want_samples > 288u) want_samples = 288u;
@@ -467,7 +493,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 continue;
             }
             uint16_t avail = uv_peer_used(p);
-            uint16_t preroll = (uint16_t)(uv_frame_samples(v->sample_div) * 3u);
+            uint16_t preroll = uv_preroll_samples(v->sample_div);
             if (!p->primed) {
                 if (avail >= preroll) {
                     p->primed = 1u;
@@ -555,15 +581,19 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             uint32_t mag = (uint32_t)(s < 0 ? -s : s);
             if (mag > peak) peak = mag;
         }
-        if (v->uart_codec == UN_VOICE_CODEC_ADPCM4) {
+        if (v->dl_codec == UN_VOICE_CODEC_ADPCM4) {
             for (uint16_t i = 0u; i + 1u < want_samples; i += 2u) {
                 uint8_t n0 = uv_adpcm_enc(&v->dl_uart_enc, mix[i]);
                 uint8_t n1 = uv_adpcm_enc(&v->dl_uart_enc, mix[i + 1u]);
                 out_rx[rx_bytes++] = (uint8_t)((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
             }
-        } else if (v->uart_codec == UN_VOICE_CODEC_ULAW8) {
+        } else if (v->dl_codec == UN_VOICE_CODEC_ULAW8) {
             for (uint16_t i = 0u; i < want_samples; ++i) {
                 out_rx[rx_bytes++] = uv_ulaw_enc(mix[i]);
+            }
+        } else if (v->dl_codec == UN_VOICE_CODEC_PCM8_U8) {
+            for (uint16_t i = 0u; i < want_samples; ++i) {
+                out_rx[rx_bytes++] = (uint8_t)(((uint16_t)mix[i] >> 8) ^ 0x80u);
             }
         } else {
             for (uint16_t i = 0u; i < want_samples; ++i) {
@@ -573,15 +603,26 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         uint8_t vu3 = (uint8_t)((peak * 7u) / 32767u);
         if (vu3 > 7u) vu3 = 7u;
         status |= (uint8_t)(vu3 << UN_VOICE_ST_PEAK_SHIFT);
+        if (peak >= 1024u) {
+            v->dl_duck_hang = 15u; /* ~250 ms smooth game-BGM ducking hold */
+        }
     } else {
         v->dl_was_active = 0u;
     }
+    if (v->dl_duck_hang > 0u) {
+        status |= UN_VOICE_ST_DUCK_GAME;
+        if (!any_dl || peak < 1024u) v->dl_duck_hang--;
+    }
 
-    /* 4. Decode uplink UART audio -> optional echo ducking -> UDP 2-frame bundle */
+    /* 4. Decode uplink UART audio -> optional TX VAD + echo ducking -> UDP 2-frame bundle */
     if (tx_len > 0u && tx_data && !(v->ctrl_flags & UN_VOICE_CTRL_MUTE_TX)) {
         uint8_t off = 0u;
         uint8_t eff_gain = v->tx_gain;
-        if ((v->ctrl_flags & UN_VOICE_CTRL_ECHO_DUCK) && any_dl) {
+        int16_t dec_tmp[288];
+        uint16_t dec_n = 0u;
+        uint32_t ul_peak = 0u;
+
+        if ((v->ctrl_flags & UN_VOICE_CTRL_ECHO_DUCK) && (any_dl || v->dl_duck_hang > 0u)) {
             eff_gain >>= 2; /* -12 dB speakerphone echo ducking */
         }
         if (tx_flags & UN_VOICE_TX_RESET) {
@@ -594,26 +635,51 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             off = 3u;
         }
         for (uint8_t i = off; i < tx_len; ++i) {
-            if (v->uart_codec == UN_VOICE_CODEC_ADPCM4) {
+            if (v->ul_codec == UN_VOICE_CODEC_ADPCM4) {
                 int16_t s0 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] & 0x0Fu));
                 int16_t s1 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] >> 4));
                 int32_t g0 = ((int32_t)s0 * (int32_t)eff_gain) >> 7;
                 int32_t g1 = ((int32_t)s1 * (int32_t)eff_gain) >> 7;
                 if (g0 > 32767) g0 = 32767; else if (g0 < -32768) g0 = -32768;
                 if (g1 > 32767) g1 = 32767; else if (g1 < -32768) g1 = -32768;
-                if (v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX) v->ul_pcm[v->ul_pcm_count++] = (int16_t)g0;
-                if (v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX) v->ul_pcm[v->ul_pcm_count++] = (int16_t)g1;
+                uint32_t m0 = (uint32_t)(g0 < 0 ? -g0 : g0);
+                uint32_t m1 = (uint32_t)(g1 < 0 ? -g1 : g1);
+                if (m0 > ul_peak) ul_peak = m0;
+                if (m1 > ul_peak) ul_peak = m1;
+                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g0;
+                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g1;
             } else {
-                int16_t s = (v->uart_codec == UN_VOICE_CODEC_ULAW8)
-                                ? uv_ulaw_dec(tx_data[i])
-                                : (int16_t)((int8_t)tx_data[i] << 8);
+                int16_t s;
+                if (v->ul_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(tx_data[i]);
+                else if (v->ul_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((int8_t)(tx_data[i] ^ 0x80u) << 8);
+                else s = (int16_t)((int8_t)tx_data[i] << 8);
                 int32_t g = ((int32_t)s * (int32_t)eff_gain) >> 7;
                 if (g > 32767) g = 32767; else if (g < -32768) g = -32768;
-                if (v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX) v->ul_pcm[v->ul_pcm_count++] = (int16_t)g;
+                uint32_t m = (uint32_t)(g < 0 ? -g : g);
+                if (m > ul_peak) ul_peak = m;
+                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g;
             }
-            bundle_thresh = (uint16_t)(uv_frame_samples(v->sample_div) * 2u);
-            if (bundle_thresh > UN_VOICE_TX_BUNDLE_MAX) bundle_thresh = UN_VOICE_TX_BUNDLE_MAX;
-            if (v->ul_pcm_count >= bundle_thresh) {
+        }
+        {
+            uint8_t gate_open = 1u;
+            if (v->cfg_flags & UN_VOICE_CFG_TX_VAD) {
+                if (ul_peak >= 260u || (tx_flags & UN_VOICE_TX_PTT)) {
+                    v->ul_vad_hang = 12u; /* ~200 ms hang */
+                } else if (v->ul_vad_hang > 0u) {
+                    v->ul_vad_hang--;
+                }
+                gate_open = (v->ul_vad_hang > 0u) ? 1u : 0u;
+            }
+            if (gate_open) {
+                bundle_thresh = (uint16_t)(uv_frame_samples(v->sample_div) * 2u);
+                if (bundle_thresh > UN_VOICE_TX_BUNDLE_MAX) bundle_thresh = UN_VOICE_TX_BUNDLE_MAX;
+                for (uint16_t k = 0u; k < dec_n; ++k) {
+                    if (v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX) v->ul_pcm[v->ul_pcm_count++] = dec_tmp[k];
+                    if (v->ul_pcm_count >= bundle_thresh) {
+                        uv_send_ul_bundle(v, now_ms);
+                    }
+                }
+            } else if (v->ul_pcm_count > 0u) {
                 uv_send_ul_bundle(v, now_ms);
             }
         }
@@ -634,6 +700,73 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
     if (out_status) *out_status = status;
     if (out_talkers) *out_talkers = talkers;
     return rx_bytes;
+}
+
+int un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms) {
+    int32_t acc = 0;
+    uint8_t any = 0u;
+    if (!v || !v->active || !out_byte) return 0;
+
+    if (!(v->ctrl_flags & UN_VOICE_CTRL_MUTE_RX)) {
+        uint16_t preroll = uv_preroll_samples(v->sample_div);
+        for (uint8_t pi = 0u; pi < UN_VOICE_MAX_PEERS; ++pi) {
+            un_voice_peer_t *p = &v->peers[pi];
+            if (!p->used) continue;
+            if ((p->peer_id < 8u) && (v->mute_peer_mask & (uint8_t)(1u << p->peer_id))) {
+                if (p->rd != p->wr) p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
+                continue;
+            }
+            uint16_t avail = uv_peer_used(p);
+            if (!p->primed) {
+                if (avail >= preroll) p->primed = 1u;
+                else continue;
+            }
+            if (p->rd != p->wr) {
+                int16_t s = p->pcm[p->rd];
+                p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
+                p->last_sample = s;
+                p->speaking = 1u;
+                acc += (int32_t)s;
+                any = 1u;
+                if (avail > (UN_VOICE_JITTER_CAP * 3u / 4u) && p->rd != p->wr) {
+                    p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
+                }
+            } else if (p->speaking && (now_ms - p->last_rx_ms) < 80u) {
+                p->last_sample = (int16_t)((p->last_sample * 15) >> 4);
+                acc += (int32_t)p->last_sample;
+                any = 1u;
+            } else {
+                p->speaking = 0u;
+                p->primed = 0u;
+            }
+        }
+        if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
+            acc += (int32_t)uv_next_tone_sample(v);
+            any = 1u;
+        }
+    }
+
+    if (!any) {
+        if (v->direct_was_active) {
+            v->direct_was_active = 0u;
+            *out_byte = (v->dl_codec == UN_VOICE_CODEC_PCM8_U8) ? 0x80u : 0x00u;
+            return 1; /* Emit 1 clean silence byte at end of talkspurt */
+        }
+        return 0;
+    }
+
+    v->direct_was_active = 1u;
+    acc = (acc * (int32_t)v->rx_gain) >> 7;
+    if (acc > 32767) acc = 32767;
+    else if (acc < -32768) acc = -32768;
+    if (v->dl_codec == UN_VOICE_CODEC_PCM8_U8) {
+        *out_byte = (uint8_t)(((uint16_t)(int16_t)acc >> 8) ^ 0x80u);
+    } else if (v->dl_codec == UN_VOICE_CODEC_ULAW8) {
+        *out_byte = uv_ulaw_enc((int16_t)acc);
+    } else {
+        *out_byte = (uint8_t)((uint16_t)(int16_t)acc >> 8);
+    }
+    return 1;
 }
 
 uint8_t un_voice_active_peer_count(const un_voice_ctx_t *v, uint32_t now_ms) {

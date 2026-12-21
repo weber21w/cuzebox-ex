@@ -1206,7 +1206,7 @@ typedef struct COPROC_PACKED {
 
 typedef struct COPROC_PACKED {
     uint8_t  flags;       /* UN_VOICE_TX_* (aligns with UZEMIC_FLAG_*) */
-    uint8_t  rx_want;     /* Max downlink bytes Uzebox can accept (0..144) */
+    uint8_t  rx_want;     /* Max downlink bytes Uzebox can accept (0..144, or 0xFF=auto 1 frame) */
     /* Followed by TX audio bytes (tx_len = hdr.length - 2) */
 } coproc_cmd_voice_tick_t;
 

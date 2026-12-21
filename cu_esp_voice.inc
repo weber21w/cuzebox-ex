@@ -9,22 +9,86 @@ static un_voice_ctx_t    *uv_h_ctx;
 static ESP_SOCKET         uv_h_fd = ESP_INVALID_SOCKET;
 static struct sockaddr_in uv_h_peer;
 static bool               uv_h_peer_valid;
+static uint32_t           uv_h_pace_next_cyc;
+static bool               uv_h_pace_valid;
+
+static uint32_t uv_h_fnv1a(const uint8_t *data, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
 
 static void uv_h_send_udp(void *user, const uint8_t *pkt, uint16_t len) {
     (void)user;
-    if (uv_h_fd == ESP_INVALID_SOCKET || !uv_h_peer_valid || !pkt || !len) return;
-    (void)sendto(uv_h_fd, (const char *)pkt, (int)len, 0,
-                 (struct sockaddr *)&uv_h_peer, sizeof(uv_h_peer));
+    if (uv_h_fd == ESP_INVALID_SOCKET || !pkt || !len) return;
+    if (uv_h_peer_valid) {
+        (void)sendto(uv_h_fd, (const char *)pkt, (int)len, 0,
+                     (struct sockaddr *)&uv_h_peer, sizeof(uv_h_peer));
+        return;
+    }
+    /* In UZENET_SESSION mode without an explicit remote host, fan out to known direct match peers */
+    if (uv_h_ctx && uv_h_ctx->mode == UN_VOICE_MODE_UZENET_SESSION && un_client.state >= UC_BINDING) {
+        for (unsigned i = 0u; i < 4u; ++i) {
+            if (!un_client.peers[i].known) continue;
+            struct sockaddr_in sa;
+            uint16_t pport = (uint16_t)(((uint16_t)un_client.peers[i].address[4] << 8) |
+                                        (uint16_t)un_client.peers[i].address[5]);
+            uint16_t vport = uv_h_ctx->remote_port ? uv_h_ctx->remote_port : (uint16_t)(pport + 1u);
+            if (!vport) continue;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            memcpy(&sa.sin_addr.s_addr, un_client.peers[i].address, 4);
+            sa.sin_port = htons(vport);
+            (void)sendto(uv_h_fd, (const char *)pkt, (int)len, 0,
+                         (struct sockaddr *)&sa, sizeof(sa));
+        }
+    }
 }
 
 static void cu_uzenet_voice_reset(void) {
     ulr_close_sock(&uv_h_fd);
     uv_h_peer_valid = false;
+    uv_h_pace_valid = false;
+    uv_h_pace_next_cyc = 0u;
     memset(&uv_h_peer, 0, sizeof(uv_h_peer));
     if (uv_h_ctx) {
         un_voice_close(uv_h_ctx);
         free(uv_h_ctx);
         uv_h_ctx = NULL;
+    }
+}
+
+boole cu_uzenet_voice_direct_active(void) {
+    return (boole)(uv_h_ctx && uv_h_ctx->active &&
+                   (uv_h_ctx->cfg_flags & UN_VOICE_CFG_DIRECT_PCM) &&
+                   !un_session.active);
+}
+
+static void cu_uzenet_voice_pace(uint32_t now_cycle) {
+    uint32_t step;
+    if (!uv_h_ctx || !uv_h_ctx->active) return;
+    if (!(uv_h_ctx->cfg_flags & UN_VOICE_CFG_DIRECT_PCM)) return;
+    if (un_session.active) return; /* Raw PCM stream requires dedicated UART0 RX */
+    step = 1820u * (uint32_t)(uv_h_ctx->sample_div ? uv_h_ctx->sample_div : 2u);
+    if (!uv_h_pace_valid) {
+        uv_h_pace_next_cyc = now_cycle + step;
+        uv_h_pace_valid = true;
+        return;
+    }
+    if ((int32_t)(now_cycle - uv_h_pace_next_cyc) < 0) return;
+    /* Emit at most 1 byte per tick (and realign if badly stalled) so AVR UDR0 never overruns */
+    if ((int32_t)(now_cycle - uv_h_pace_next_cyc) > (int32_t)(step * 4u)) {
+        uv_h_pace_next_cyc = now_cycle;
+    }
+    uv_h_pace_next_cyc += step;
+    {
+        uint8_t sample_b = 0u;
+        if (un_voice_pull_sample(uv_h_ctx, &sample_b, un_ms)) {
+            un_raw_write(&sample_b, 1u);
+        }
     }
 }
 
@@ -128,6 +192,17 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
                 memcpy(host, payload + sizeof(cmd), copy_n);
             }
 
+            if (cmd.mode == UN_VOICE_MODE_UZENET_SESSION) {
+                if (cmd.room_id == 0u) {
+                    cmd.room_id = (un_client.state >= UC_BINDING)
+                                      ? uv_h_fnv1a(un_client.match, sizeof(un_client.match))
+                                      : 0x554E5631u;
+                }
+                if (cmd.peer_id == 0u && un_client.state >= UC_BINDING) {
+                    cmd.peer_id = un_client.peer;
+                }
+            }
+
             if (cmd.mode != UN_VOICE_MODE_LOOPBACK) {
                 struct sockaddr_in sa;
                 socklen_t salen = (socklen_t)sizeof(sa);
@@ -171,6 +246,7 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
             un_voice_open(uv_h_ctx, cmd.mode, cmd.uart_codec, cmd.net_codec,
                           cmd.sample_div, cmd.cfg_flags, cmd.room_id, cmd.peer_id,
                           bound_port, cmd.remote_port);
+            uv_h_pace_valid = false;
             uv_h_fill_status(&st, 0u);
             memcpy(out_buf, &st, sizeof(st));
             *out_opcode = COPROC_RSP_VOICE_STATUS;
@@ -257,6 +333,12 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
                                      payload + sizeof(cmd), (uint8_t)tx_len,
                                      &rsp.status, &rsp.talkers,
                                      out_buf + sizeof(rsp), max_rx, un_ms);
+                if ((uv_h_ctx->cfg_flags & UN_VOICE_CFG_DIRECT_PCM) && cmd.rx_want == 0u) {
+                    /* Quiet uplink tick: keep UART0 RX 100% raw paced PCM bytes */
+                    *out_opcode = 0u;
+                    *out_len = 0u;
+                    return 0;
+                }
             }
             memcpy(out_buf, &rsp, sizeof(rsp));
             *out_opcode = COPROC_RSP_VOICE_TICK;

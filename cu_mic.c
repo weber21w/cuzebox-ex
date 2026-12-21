@@ -470,7 +470,7 @@ static void cu_mic_port_push_sample(cu_mic_port_t* p, int16_t sample16)
 			p->nibble_half = 0U;
 			if (next_wr == p->rd){
 				p->rd++;
-				p->flags |= (uint8)(UZEMIC_FLAG_OVERFLOW | UZEMIC_FLAG_TX_RESET);
+				p->flags |= UZEMIC_FLAG_OVERFLOW;
 			}
 			p->ring[p->wr] = packed;
 			p->wr = next_wr;

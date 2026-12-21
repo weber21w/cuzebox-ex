@@ -195,6 +195,8 @@ static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
 static void ucp_host_flush_pending(uint32_t now_cycle) {
     if (ucp_tx_pending) {
         if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
+        /* During an active PA7 UzeNet session, never interleave mid-packet with 0x7E frames */
+        if (un_session.active && (un_tx_used > 0u || un_ack_low || !un_output_empty())) return;
         un_raw_write(ucp_tx_q, ucp_tx_q_len);
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
@@ -209,9 +211,11 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
     (void)user;
     uint32_t start_cyc = ucp_last_cycle;
     if (ucp_tx_pending) {
-        /* Pipeline safety: emit the earlier reply before overwriting ucp_tx_q */
-        un_raw_write(ucp_tx_q, ucp_tx_q_len);
-        if ((int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
+        /* Pipeline safety: emit the earlier reply only if it won't split an active 0x7E frame */
+        if (!un_session.active || (un_tx_used == 0u && !un_ack_low && un_output_empty())) {
+            un_raw_write(ucp_tx_q, ucp_tx_q_len);
+            if ((int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
+        }
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
     }
