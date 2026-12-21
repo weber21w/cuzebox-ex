@@ -3175,7 +3175,8 @@ btc_done:
         case COPROC_CMD_VOICE_CTRL:
         case COPROC_CMD_VOICE_DTMF:
         case COPROC_CMD_VOICE_TICK:
-        case COPROC_CMD_VOICE_STATUS: {
+        case COPROC_CMD_VOICE_STATUS:
+        case COPROC_CMD_VOICE_CLIP: {
             if (!ctx->plat.voice_io_fn) {
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
             }

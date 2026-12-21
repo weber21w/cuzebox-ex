@@ -182,7 +182,7 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
                 return 0;
             }
             {
-                un_voice_plat_t pl = { NULL, uv_h_send_udp };
+                un_voice_plat_t pl = { NULL, uv_h_send_udp, ucp_host_flash_read };
                 un_voice_init(uv_h_ctx, &pl);
             }
 
@@ -273,6 +273,30 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
             if (uv_h_ctx && uv_h_ctx->active) {
                 un_voice_ctrl(uv_h_ctx, cmd.tx_gain, cmd.rx_gain,
                               cmd.ctrl_flags, cmd.mute_peer_mask);
+                if (len >= sizeof(cmd) + 1u) {
+                    un_voice_set_fx(uv_h_ctx, payload[sizeof(cmd)]);
+                }
+                if (len >= sizeof(cmd) + 1u + UN_VOICE_MAX_PEERS) {
+                    un_voice_set_peer_gains(uv_h_ctx, payload + sizeof(cmd) + 1u);
+                }
+                uv_h_fill_status(&st, 0u);
+            } else {
+                uv_h_fill_status(&st, 4u);
+            }
+            memcpy(out_buf, &st, sizeof(st));
+            *out_opcode = COPROC_RSP_VOICE_STATUS;
+            *out_len = (uint16_t)sizeof(st);
+            return 0;
+        }
+
+        case COPROC_CMD_VOICE_CLIP: {
+            coproc_cmd_voice_clip_t cmd;
+            coproc_rsp_voice_status_t st;
+            if (len < sizeof(cmd) || out_cap < sizeof(st)) return -1;
+            memcpy(&cmd, payload, sizeof(cmd));
+            if (uv_h_ctx && uv_h_ctx->active) {
+                un_voice_clip(uv_h_ctx, cmd.flash_off, cmd.byte_len,
+                              cmd.codec, cmd.gain, cmd.flags);
                 uv_h_fill_status(&st, 0u);
             } else {
                 uv_h_fill_status(&st, 4u);

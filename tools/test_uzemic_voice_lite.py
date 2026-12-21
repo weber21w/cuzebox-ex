@@ -81,8 +81,10 @@ def main():
                 assert status == 0xAA, f"AVR voice_lite test failed: mailbox={mb}"
                 print(
                     f"PASS: Ultra-lightweight voice modes verified! "
-                    f"asym_pcm8_peak={mb[2]}/127 duck={mb[3]} tx_vad_silenced={mb[4]} "
-                    f"direct_pcm_swing={mb[5]} tail=0x{mb[6]:02X} pa7_coexist={mb[7]}"
+                    f"asym_pcm8_peak={mb[2]}/127 duck={mb[3]} local_talk={mb[8]} "
+                    f"prox_radio_peak={mb[9]} tx_vad_silenced={mb[4]} "
+                    f"flash_clip_peak={mb[10]} direct_pcm_swing={mb[5]} "
+                    f"tail=0x{mb[6]:02X} pa7_coexist={mb[7]}"
                 )
             except Exception:
                 log.flush(); log.seek(0)

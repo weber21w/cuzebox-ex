@@ -165,4 +165,47 @@ static inline void uvc_fill_game_open(coproc_cmd_voice_open_t *out, uint8_t mode
     out->host_len    = 0U;
 }
 
+/* Optional zero-cost helpers (static inline: 0 B Flash/RAM if a game doesn't use them) */
+static inline uint8_t uvc_local_talking(const uvc_state_t *v)
+{
+    return (uint8_t)((v->talkers & UN_VOICE_TALKER_LOCAL) != 0U);
+}
+
+static inline uint8_t uvc_duck_game(const uvc_state_t *v)
+{
+    return (uint8_t)((v->status & UN_VOICE_ST_DUCK_GAME) != 0U);
+}
+
+/* Fill optional extended VOICE_CTRL (9 B: includes fx_mode + per-peer proximity gains).
+ * Games that don't need proximity gain can send just 4 B coproc_cmd_voice_ctrl_t (0 B RAM)! */
+static inline void uvc_fill_ctrl_ext(coproc_cmd_voice_ctrl_ext_t *out,
+                                     uint8_t tx_gain, uint8_t rx_gain,
+                                     uint8_t ctrl_flags, uint8_t mute_peer_mask,
+                                     uint8_t fx_mode,
+                                     uint8_t g0, uint8_t g1, uint8_t g2, uint8_t g3)
+{
+    out->tx_gain = tx_gain;
+    out->rx_gain = rx_gain;
+    out->ctrl_flags = ctrl_flags;
+    out->mute_peer_mask = mute_peer_mask;
+    out->fx_mode = fx_mode;
+    out->peer_gain[0] = g0;
+    out->peer_gain[1] = g1;
+    out->peer_gain[2] = g2;
+    out->peer_gain[3] = g3;
+}
+
+/* Fill COPROC_CMD_VOICE_CLIP to mix an ESP-flash announcer/SFX clip into downlink audio */
+static inline void uvc_fill_clip(coproc_cmd_voice_clip_t *out,
+                                 uint32_t flash_off, uint32_t byte_len,
+                                 uint8_t codec, uint8_t gain, uint8_t flags)
+{
+    out->flash_off = flash_off;
+    out->byte_len  = byte_len;
+    out->codec     = codec;
+    out->gain      = gain;
+    out->flags     = flags;
+    out->reserved  = 0U;
+}
+
 #endif /* UZENET_VOICE_CLIENT_H */

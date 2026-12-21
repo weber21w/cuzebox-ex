@@ -240,6 +240,7 @@ int main(void)
 
         uint8_t peak_s8 = 0U;
         uint8_t duck_seen = 0U;
+        uint8_t local_seen = 0U;
         uint8_t n = 0U;
         for (uint8_t frm = 0U; frm < 20U; ++frm) {
             uint8_t mflags = 0U;
@@ -252,7 +253,8 @@ int main(void)
                 (void)uvc_rx_byte(&g_uvc, b);
                 if (g_uvc.rx_st == 0U && !(UCSR0A & (1U << RXC0))) break;
             }
-            if (g_uvc.status & UN_VOICE_ST_DUCK_GAME) duck_seen = 1U;
+            if (uvc_duck_game(&g_uvc)) duck_seen = 1U;
+            if (uvc_local_talking(&g_uvc)) local_seen = 1U;
             while (uvc_ring_used(&g_uvc) > 0U) {
                 int8_t s = uvc_step_sample(&g_uvc);
                 uint8_t mag = (s < 0) ? (uint8_t)(-s) : (uint8_t)s;
@@ -262,9 +264,45 @@ int main(void)
         }
         MAILBOX[2] = peak_s8;
         MAILBOX[3] = duck_seen;
-        if (peak_s8 < 40U || !duck_seen) fail(3U);
+        MAILBOX[8] = local_seen;
+        if (peak_s8 < 40U || !duck_seen || !local_seen) fail(3U);
 
-        /* Verify TX_VAD gates silence cleanly (send 30 frames of 0-level ADPCM/silence) */
+        /* Verify optional per-peer proximity gain (peer 0 = 32 = 0.25x) + RADIO FX */
+        {
+            coproc_cmd_voice_ctrl_ext_t ext;
+            uint8_t atten_peak = 0U;
+            uvc_fill_ctrl_ext(&ext, 128U, 128U, 0U, 0U, UN_VOICE_FX_RADIO, 32U, 128U, 128U, 128U);
+            cp_send_full(COPROC_CMD_VOICE_CTRL, &ext, sizeof(ext));
+            if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_VOICE_STATUS) {
+                fail(15U);
+            }
+            for (uint8_t frm = 0U; frm < 10U; ++frm) {
+                uint8_t mflags = 0U;
+                n = read_mic_p2(mic_buf, 36U, &mflags);
+                send_short_tick(mflags & UZEMIC_FLAG_TX_RESET, UN_VOICE_RX_AUTO, mic_buf, n);
+                uint8_t b;
+                while (uart_rx_timeout(&b, 1500U)) {
+                    (void)uvc_rx_byte(&g_uvc, b);
+                    if (g_uvc.rx_st == 0U && !(UCSR0A & (1U << RXC0))) break;
+                }
+                while (uvc_ring_used(&g_uvc) > 0U) {
+                    int8_t s = uvc_step_sample(&g_uvc);
+                    uint8_t mag = (s < 0) ? (uint8_t)(-s) : (uint8_t)s;
+                    if (frm >= 4U && mag > atten_peak) atten_peak = mag;
+                }
+                _delay_ms(16);
+            }
+            MAILBOX[9] = atten_peak;
+            /* With peer_gain=32 (0.25x), attenuated peak must be nonzero and well below full peak */
+            if (atten_peak < 4U || atten_peak > (uint8_t)(peak_s8 / 2U)) fail(16U);
+
+            /* Restore unity gain & clean FX for TX_VAD check */
+            uvc_fill_ctrl_ext(&ext, 128U, 128U, 0U, 0U, UN_VOICE_FX_NONE, 128U, 128U, 128U, 128U);
+            cp_send_full(COPROC_CMD_VOICE_CTRL, &ext, sizeof(ext));
+            (void)cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len);
+        }
+
+        /* Verify TX_VAD gates silence cleanly (send 35 frames of 0-level ADPCM/silence) */
         uint8_t vad_silenced = 0U;
         memset(mic_buf, 0, 33U);
         for (uint8_t frm = 0U; frm < 35U; ++frm) {
@@ -282,6 +320,46 @@ int main(void)
         }
         MAILBOX[4] = vad_silenced;
         if (!vad_silenced) fail(4U);
+
+        /* Verify COPROC_CMD_VOICE_CLIP: upload a 64-byte signed PCM8 square clip to ESP flash
+         * and play it back via VOICE_TICK (0 B ATmega644 Flash for audio data!) */
+        {
+            uint8_t fw_pkt[sizeof(coproc_cmd_flash_write_t) + 64U];
+            coproc_cmd_flash_write_t fh;
+            coproc_cmd_voice_clip_t cl;
+            uint8_t clip_peak = 0U;
+            fh.flash_offset = 0x1000UL;
+            fh.byte_len = 64U;
+            fh.reserved = 0U;
+            memcpy(fw_pkt, &fh, sizeof(fh));
+            for (uint8_t i = 0U; i < 64U; ++i) {
+                fw_pkt[sizeof(fh) + i] = (i & 4U) ? (uint8_t)96 : (uint8_t)(int8_t)(-96);
+            }
+            cp_send_full(COPROC_CMD_FLASH_WRITE, fw_pkt, sizeof(fw_pkt));
+            if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_ACK) {
+                fail(17U);
+            }
+            uvc_fill_clip(&cl, 0x1000UL, 64UL, UN_VOICE_CODEC_PCM8, 128U, 0U);
+            cp_send_full(COPROC_CMD_VOICE_CLIP, &cl, sizeof(cl));
+            if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_VOICE_STATUS) {
+                fail(18U);
+            }
+            send_short_tick(0U, UN_VOICE_RX_AUTO, NULL, 0U);
+            {
+                uint8_t b;
+                while (uart_rx_timeout(&b, 1500U)) {
+                    (void)uvc_rx_byte(&g_uvc, b);
+                    if (g_uvc.rx_st == 0U && !(UCSR0A & (1U << RXC0))) break;
+                }
+            }
+            while (uvc_ring_used(&g_uvc) > 0U) {
+                int8_t s = uvc_step_sample(&g_uvc);
+                uint8_t mag = (s < 0) ? (uint8_t)(-s) : (uint8_t)s;
+                if (mag > clip_peak) clip_peak = mag;
+            }
+            MAILBOX[10] = clip_peak;
+            if (clip_peak < 60U) fail(19U);
+        }
 
         cp_send_full(COPROC_CMD_VOICE_CLOSE, NULL, 0U);
         (void)cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len);

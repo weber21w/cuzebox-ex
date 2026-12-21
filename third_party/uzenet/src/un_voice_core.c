@@ -259,6 +259,117 @@ static int16_t uv_next_tone_sample(un_voice_ctx_t *v) {
     return (int16_t)((s1 + s2) >> 2); /* Comfortable -6 dBFS tone level */
 }
 
+static int uv_clip_read_byte(un_voice_ctx_t *v, uint8_t *out) {
+    if (!v->clip_active || !v->plat.flash_read) return 0;
+    if (v->clip_buf_pos >= v->clip_buf_len) {
+        uint32_t rem = (v->clip_pos < v->clip_len) ? (v->clip_len - v->clip_pos) : 0u;
+        if (rem == 0u) {
+            if (v->clip_flags & UN_VOICE_CLIP_LOOP) {
+                v->clip_pos = 0u;
+                v->clip_nib_hi = 0u;
+                uv_adpcm_reset(&v->clip_adpcm);
+                rem = v->clip_len;
+            } else {
+                v->clip_active = 0u;
+                return 0;
+            }
+        }
+        uint16_t want = (rem > sizeof(v->clip_buf)) ? (uint16_t)sizeof(v->clip_buf) : (uint16_t)rem;
+        if (v->plat.flash_read(v->plat.user, v->clip_base + v->clip_pos, v->clip_buf, want) != 0) {
+            v->clip_active = 0u;
+            return 0;
+        }
+        v->clip_pos += want;
+        v->clip_buf_pos = 0u;
+        v->clip_buf_len = (uint8_t)want;
+    }
+    *out = v->clip_buf[v->clip_buf_pos++];
+    return 1;
+}
+
+static int16_t uv_next_clip_sample(un_voice_ctx_t *v, uint8_t *got) {
+    int16_t s = 0;
+    if (!v->clip_active) {
+        if (got) *got = 0u;
+        return 0;
+    }
+    if (v->clip_codec == UN_VOICE_CODEC_ADPCM4) {
+        if (!v->clip_nib_hi) {
+            if (!uv_clip_read_byte(v, &v->clip_cur_byte)) {
+                if (got) *got = 0u;
+                return 0;
+            }
+            s = uv_adpcm_dec(&v->clip_adpcm, (uint8_t)(v->clip_cur_byte & 0x0Fu));
+            v->clip_nib_hi = 1u;
+        } else {
+            s = uv_adpcm_dec(&v->clip_adpcm, (uint8_t)(v->clip_cur_byte >> 4));
+            v->clip_nib_hi = 0u;
+        }
+    } else {
+        uint8_t b = 0u;
+        if (!uv_clip_read_byte(v, &b)) {
+            if (got) *got = 0u;
+            return 0;
+        }
+        if (v->clip_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(b);
+        else if (v->clip_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((int8_t)(b ^ 0x80u) << 8);
+        else s = (int16_t)((int8_t)b << 8);
+    }
+    if (got) *got = 1u;
+    int32_t g = ((int32_t)s * (int32_t)v->clip_gain) >> 7;
+    if (g > 32767) g = 32767;
+    else if (g < -32768) g = -32768;
+    return (int16_t)g;
+}
+
+/* Optional integer voice FX (walkie-talkie radio, robot ring-mod, narrowband telephone) */
+static int16_t uv_apply_fx(un_voice_ctx_t *v, int16_t s) {
+    if (v->fx_mode == UN_VOICE_FX_NONE) return s;
+    if (v->fx_mode == UN_VOICE_FX_RADIO) {
+        /* 1-pole high-pass (~500 Hz) + gentle overdrive soft-clip for walkie-talkie grit */
+        int32_t y = ((int32_t)v->fx_hpf_y * 6 + ((int32_t)s - (int32_t)v->fx_hpf_x) * 6) >> 3;
+        v->fx_hpf_x = s;
+        if (y > 24000) y = 24000 + ((y - 24000) >> 2);
+        else if (y < -24000) y = -24000 + ((y + 24000) >> 2);
+        if (y > 32767) y = 32767;
+        else if (y < -32768) y = -32768;
+        v->fx_hpf_y = (int16_t)y;
+        return (int16_t)y;
+    }
+    if (v->fx_mode == UN_VOICE_FX_ROBOT) {
+        /* 180 Hz integer ring-modulator using uv_sin256 */
+        uint32_t sr = uv_sample_rate(v->sample_div);
+        uint32_t step = (uint32_t)(((uint64_t)180u << 32) / sr);
+        int32_t mod = uv_sin256((uint8_t)(v->fx_mod_phase >> 24));
+        v->fx_mod_phase += step;
+        int32_t y = ((int32_t)s * mod) >> 14;
+        if (y > 32767) y = 32767;
+        else if (y < -32768) y = -32768;
+        return (int16_t)y;
+    }
+    if (v->fx_mode == UN_VOICE_FX_TELEPHONE) {
+        /* Bandpass: HPF (~350 Hz) + 1-pole LPF (~2.4 kHz) */
+        int32_t hp = ((int32_t)v->fx_hpf_y * 7 + ((int32_t)s - (int32_t)v->fx_hpf_x) * 7) >> 3;
+        v->fx_hpf_x = s;
+        if (hp > 32767) hp = 32767; else if (hp < -32768) hp = -32768;
+        v->fx_hpf_y = (int16_t)hp;
+        int32_t lp = ((int32_t)v->fx_lpf_y * 3 + hp * 5) >> 3;
+        v->fx_lpf_y = (int16_t)lp;
+        return (int16_t)lp;
+    }
+    return s;
+}
+
+static int16_t uv_next_roger_sample(un_voice_ctx_t *v) {
+    if (v->fx_roger_left == 0u) return 0;
+    v->fx_roger_left--;
+    uint32_t sr = uv_sample_rate(v->sample_div);
+    uint32_t step = (uint32_t)(((uint64_t)1200u << 32) / sr);
+    int16_t s = (int16_t)(uv_sin256((uint8_t)(v->fx_roger_phase >> 24)) >> 2);
+    v->fx_roger_phase += step;
+    return s;
+}
+
 void un_voice_init(un_voice_ctx_t *v, const un_voice_plat_t *plat) {
     if (!v) return;
     memset(v, 0, sizeof(*v));
@@ -301,6 +412,7 @@ void un_voice_open(un_voice_ctx_t *v, uint8_t mode, uint8_t uart_codec,
                         ? UN_VOICE_CALL_ACTIVE : UN_VOICE_CALL_LISTENING;
     v->tx_gain = 128u;
     v->rx_gain = 128u;
+    for (uint8_t i = 0u; i < UN_VOICE_MAX_PEERS; ++i) v->peer_gain[i] = 128u;
     if (cfg_flags & UN_VOICE_CFG_ECHO_DUCK) v->ctrl_flags |= UN_VOICE_CTRL_ECHO_DUCK;
     uv_adpcm_reset(&v->ul_uart_dec);
     uv_adpcm_reset(&v->dl_uart_enc);
@@ -312,6 +424,8 @@ void un_voice_close(un_voice_ctx_t *v) {
     v->call_state = UN_VOICE_CALL_IDLE;
     v->ul_pcm_count = 0u;
     v->tone_samples_left = 0u;
+    v->clip_active = 0u;
+    v->fx_roger_left = 0u;
     memset(v->peers, 0, sizeof(v->peers));
 }
 
@@ -322,6 +436,41 @@ void un_voice_ctrl(un_voice_ctx_t *v, uint8_t tx_gain, uint8_t rx_gain,
     v->rx_gain = rx_gain;
     v->ctrl_flags = ctrl_flags;
     v->mute_peer_mask = mute_peer_mask;
+}
+
+void un_voice_set_fx(un_voice_ctx_t *v, uint8_t fx_mode) {
+    if (!v) return;
+    v->fx_mode = (fx_mode <= UN_VOICE_FX_TELEPHONE) ? fx_mode : UN_VOICE_FX_NONE;
+    v->fx_hpf_x = 0;
+    v->fx_hpf_y = 0;
+    v->fx_lpf_y = 0;
+    v->fx_roger_left = 0u;
+}
+
+void un_voice_set_peer_gains(un_voice_ctx_t *v, const uint8_t gains[UN_VOICE_MAX_PEERS]) {
+    if (!v || !gains) return;
+    for (uint8_t i = 0u; i < UN_VOICE_MAX_PEERS; ++i) v->peer_gain[i] = gains[i];
+}
+
+void un_voice_clip(un_voice_ctx_t *v, uint32_t flash_off, uint32_t byte_len,
+                   uint8_t codec, uint8_t gain, uint8_t flags) {
+    if (!v) return;
+    if (byte_len == 0u || !v->plat.flash_read) {
+        v->clip_active = 0u;
+        return;
+    }
+    v->clip_base = flash_off;
+    v->clip_len = byte_len;
+    v->clip_pos = 0u;
+    v->clip_codec = uv_valid_codec(codec);
+    v->clip_gain = gain ? gain : 128u;
+    v->clip_flags = flags;
+    v->clip_buf_pos = 0u;
+    v->clip_buf_len = 0u;
+    v->clip_nib_hi = 0u;
+    v->clip_cur_byte = 0u;
+    uv_adpcm_reset(&v->clip_adpcm);
+    v->clip_active = 1u;
 }
 
 void un_voice_dtmf(un_voice_ctx_t *v, uint8_t tone_id, uint16_t duration_ms, uint8_t flags) {
@@ -479,13 +628,15 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                        : (uint16_t)rx_want;
     if (want_samples > 288u) want_samples = 288u;
 
-    /* 2. Mix active peers + local DTMF/call-progress tones */
+    /* 2. Mix active peers (with optional per-peer proximity gain) + FX + clips + tones */
     memset(mix, 0, want_samples * sizeof(int16_t));
     if (!(v->ctrl_flags & UN_VOICE_CTRL_MUTE_RX) && want_samples > 0u) {
+        uint8_t any_peer_now = 0u;
         for (uint8_t pi = 0u; pi < UN_VOICE_MAX_PEERS; ++pi) {
             un_voice_peer_t *p = &v->peers[pi];
             if (!p->used) continue;
-            if ((p->peer_id < 8u) && (v->mute_peer_mask & (uint8_t)(1u << p->peer_id))) {
+            uint8_t pg = (p->peer_id < UN_VOICE_MAX_PEERS) ? v->peer_gain[p->peer_id] : 128u;
+            if (((p->peer_id < 8u) && (v->mute_peer_mask & (uint8_t)(1u << p->peer_id))) || pg == 0u) {
                 /* Drain muted peer without mixing */
                 uint16_t u = uv_peer_used(p);
                 uint16_t drop = (u < want_samples) ? u : want_samples;
@@ -507,7 +658,8 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                     int16_t s = p->last_sample;
                     for (uint16_t i = 0u; i < want_samples; ++i) {
                         s = (int16_t)((s * 15) >> 4);
-                        int32_t acc = (int32_t)mix[i] + (int32_t)s;
+                        int32_t sp = (pg == 128u) ? (int32_t)s : (((int32_t)s * (int32_t)pg) >> 7);
+                        int32_t acc = (int32_t)mix[i] + sp;
                         if (acc > 32767) acc = 32767;
                         else if (acc < -32768) acc = -32768;
                         mix[i] = (int16_t)acc;
@@ -516,6 +668,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                     p->plc_streak++;
                     any_underrun = 1u;
                     any_dl = 1u;
+                    any_peer_now = 1u;
                 } else {
                     p->speaking = 0u;
                     p->primed = 0u;
@@ -526,8 +679,9 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             /* Clock-slip guard: if jitter ring gets > 75% full, drop 1 extra sample */
             uint16_t slip_drop = (avail > (UN_VOICE_JITTER_CAP * 3u / 4u)) ? 1u : 0u;
             any_dl = 1u;
+            any_peer_now = 1u;
             p->speaking = 1u;
-            if (p->peer_id < 8u) talkers |= (uint8_t)(1u << p->peer_id);
+            if (p->peer_id < 7u) talkers |= (uint8_t)(1u << p->peer_id);
             else talkers |= 1u;
 
             for (uint16_t i = 0u; i < want_samples; ++i) {
@@ -541,13 +695,54 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                     p->last_sample = s;
                     any_underrun = 1u;
                 }
-                int32_t acc = (int32_t)mix[i] + (int32_t)s;
+                int32_t sp = (pg == 128u) ? (int32_t)s : (((int32_t)s * (int32_t)pg) >> 7);
+                int32_t acc = (int32_t)mix[i] + sp;
                 if (acc > 32767) acc = 32767;
                 else if (acc < -32768) acc = -32768;
                 mix[i] = (int16_t)acc;
             }
             if (slip_drop && p->rd != p->wr) {
                 p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
+            }
+        }
+
+        /* Apply optional voice FX to peer speech + trigger walkie-talkie roger beep on talkspurt end */
+        if (any_peer_now && v->fx_mode != UN_VOICE_FX_NONE) {
+            for (uint16_t i = 0u; i < want_samples; ++i) {
+                mix[i] = uv_apply_fx(v, mix[i]);
+            }
+        }
+        if (v->fx_mode == UN_VOICE_FX_RADIO) {
+            if (v->fx_peer_was_active && !any_peer_now) {
+                uint32_t sr = uv_sample_rate(v->sample_div);
+                v->fx_roger_left = (uint16_t)((sr * 70u) / 1000u); /* 70 ms 1200 Hz roger beep */
+                v->fx_roger_phase = 0u;
+            }
+            v->fx_peer_was_active = any_peer_now;
+            if (v->fx_roger_left > 0u) {
+                any_dl = 1u;
+                for (uint16_t i = 0u; i < want_samples; ++i) {
+                    int32_t acc = (int32_t)mix[i] + (int32_t)uv_next_roger_sample(v);
+                    if (acc > 32767) acc = 32767;
+                    else if (acc < -32768) acc = -32768;
+                    mix[i] = (int16_t)acc;
+                }
+            }
+        } else {
+            v->fx_peer_was_active = any_peer_now;
+        }
+
+        /* Mix streaming ESP-flash voice/announcer clip if active (0 B ATmega644 Flash!) */
+        if (v->clip_active) {
+            for (uint16_t i = 0u; i < want_samples; ++i) {
+                uint8_t got = 0u;
+                int16_t cs = uv_next_clip_sample(v, &got);
+                if (!got) break;
+                any_dl = 1u;
+                int32_t acc = (int32_t)mix[i] + (int32_t)cs;
+                if (acc > 32767) acc = 32767;
+                else if (acc < -32768) acc = -32768;
+                mix[i] = (int16_t)acc;
             }
         }
 
@@ -671,6 +866,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 gate_open = (v->ul_vad_hang > 0u) ? 1u : 0u;
             }
             if (gate_open) {
+                talkers |= UN_VOICE_TALKER_LOCAL;
                 bundle_thresh = (uint16_t)(uv_frame_samples(v->sample_div) * 2u);
                 if (bundle_thresh > UN_VOICE_TX_BUNDLE_MAX) bundle_thresh = UN_VOICE_TX_BUNDLE_MAX;
                 for (uint16_t k = 0u; k < dec_n; ++k) {
@@ -709,10 +905,12 @@ int un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms) 
 
     if (!(v->ctrl_flags & UN_VOICE_CTRL_MUTE_RX)) {
         uint16_t preroll = uv_preroll_samples(v->sample_div);
+        uint8_t any_peer = 0u;
         for (uint8_t pi = 0u; pi < UN_VOICE_MAX_PEERS; ++pi) {
             un_voice_peer_t *p = &v->peers[pi];
             if (!p->used) continue;
-            if ((p->peer_id < 8u) && (v->mute_peer_mask & (uint8_t)(1u << p->peer_id))) {
+            uint8_t pg = (p->peer_id < UN_VOICE_MAX_PEERS) ? v->peer_gain[p->peer_id] : 128u;
+            if (((p->peer_id < 8u) && (v->mute_peer_mask & (uint8_t)(1u << p->peer_id))) || pg == 0u) {
                 if (p->rd != p->wr) p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
                 continue;
             }
@@ -726,19 +924,31 @@ int un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms) 
                 p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
                 p->last_sample = s;
                 p->speaking = 1u;
-                acc += (int32_t)s;
+                acc += (pg == 128u) ? (int32_t)s : (((int32_t)s * (int32_t)pg) >> 7);
                 any = 1u;
+                any_peer = 1u;
                 if (avail > (UN_VOICE_JITTER_CAP * 3u / 4u) && p->rd != p->wr) {
                     p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
                 }
             } else if (p->speaking && (now_ms - p->last_rx_ms) < 80u) {
                 p->last_sample = (int16_t)((p->last_sample * 15) >> 4);
-                acc += (int32_t)p->last_sample;
+                acc += (pg == 128u) ? (int32_t)p->last_sample : (((int32_t)p->last_sample * (int32_t)pg) >> 7);
                 any = 1u;
+                any_peer = 1u;
             } else {
                 p->speaking = 0u;
                 p->primed = 0u;
             }
+        }
+        if (any_peer && v->fx_mode != UN_VOICE_FX_NONE) {
+            if (acc > 32767) acc = 32767;
+            else if (acc < -32768) acc = -32768;
+            acc = (int32_t)uv_apply_fx(v, (int16_t)acc);
+        }
+        if (v->clip_active) {
+            uint8_t got = 0u;
+            int16_t cs = uv_next_clip_sample(v, &got);
+            if (got) { acc += (int32_t)cs; any = 1u; }
         }
         if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
             acc += (int32_t)uv_next_tone_sample(v);

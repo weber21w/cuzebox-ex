@@ -13,6 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__EMSCRIPTEN__)
+# include <emscripten.h>
+# define CU_MIC_HAVE_WEB_CAPTURE 1
+#else
+# define CU_MIC_HAVE_WEB_CAPTURE 0
+#endif
+
 #if defined(SDL_MAJOR_VERSION) && (SDL_MAJOR_VERSION >= 2) && !defined(__EMSCRIPTEN__)
 # if SDL_VERSION_ATLEAST(2, 0, 5)
 #  define CU_MIC_HAVE_SDL2_CAPTURE 1
@@ -89,6 +96,12 @@ static struct{
 	auint             sdl_channels;
 	uint32            sdl_resamp_acc;
 	uint32            sdl_resamp_step; /* Q16.16: CU_MIC_SAMPLE_RATE / sdl_freq */
+	int16_t           stage[CU_MIC_STAGE_CAP];
+	auint             stage_wr;
+	auint             stage_rd;
+#elif CU_MIC_HAVE_WEB_CAPTURE
+	boole             web_started;
+	char              web_status[96];
 	int16_t           stage[CU_MIC_STAGE_CAP];
 	auint             stage_wr;
 	auint             stage_rd;
@@ -269,6 +282,61 @@ static void cu_mic_sdl_ensure_open(void)
 		print_error("UzeMic: failed to open host capture '%s': %s\n",
 			req_name ? req_name : "default", SDL_GetError());
 	}
+}
+#elif CU_MIC_HAVE_WEB_CAPTURE
+EMSCRIPTEN_KEEPALIVE void cu_mic_web_push_pcm(int16_t const* samples, int count)
+{
+	int i;
+	if (!cu_mic_ctx.initialized || (samples == NULL) || (count <= 0)){ return; }
+	for (i = 0; i < count; ++i){
+		auint next_wr = (cu_mic_ctx.stage_wr + 1U) & (CU_MIC_STAGE_CAP - 1U);
+		if (next_wr == cu_mic_ctx.stage_rd){
+			cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_rd + 1U) & (CU_MIC_STAGE_CAP - 1U);
+		}
+		cu_mic_ctx.stage[cu_mic_ctx.stage_wr] = samples[i];
+		cu_mic_ctx.stage_wr = next_wr;
+	}
+}
+
+static void cu_mic_web_ensure_open(void)
+{
+	if (!cu_mic_ctx.allow_host_audio || cu_mic_ctx.web_started){ return; }
+	cu_mic_ctx.web_started = TRUE;
+	cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "WEBAUDIO MIC REQUESTED");
+	EM_ASM({
+		if (typeof window === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+		if (window._cuMicActive) return;
+		window._cuMicActive = true;
+		navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(function(stream) {
+			var AC = window.AudioContext || window.webkitAudioContext;
+			var ctx = new AC();
+			var src = ctx.createMediaStreamSource(stream);
+			var proc = ctx.createScriptProcessor(1024, 1, 1);
+			var step = 7867.0 / ctx.sampleRate;
+			var acc = 0.0;
+			var scratchPtr = Module._malloc(256 * 2);
+			proc.onaudioprocess = function(ev) {
+				var inp = ev.inputBuffer.getChannelData(0);
+				var n = 0;
+				var heap = Module.HEAP16;
+				var base = scratchPtr >> 1;
+				for (var i = 0; i < inp.length; ++i) {
+					acc += step;
+					while (acc >= 1.0 && n < 256) {
+						acc -= 1.0;
+						var s = Math.max(-32768, Math.min(32767, (inp[i] * 32767) | 0));
+						heap[base + n++] = s;
+					}
+				}
+				if (n > 0 && Module._cu_mic_web_push_pcm) {
+					Module._cu_mic_web_push_pcm(scratchPtr, n);
+				}
+			};
+			src.connect(proc);
+			proc.connect(ctx.destination);
+			window._cuMicCtx = ctx;
+		}).catch(function() { window._cuMicActive = false; });
+	});
 }
 #endif
 
@@ -555,6 +623,19 @@ void cu_mic_frame_boundary(void)
 					cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_rd + 1U) & (CU_MIC_STAGE_CAP - 1U);
 				}
 				SDL_UnlockAudioDevice(cu_mic_ctx.sdl_dev);
+			}
+		}
+#elif CU_MIC_HAVE_WEB_CAPTURE
+		if (cu_mic_ctx.allow_host_audio){
+			auint avail_st;
+			cu_mic_web_ensure_open();
+			avail_st = (cu_mic_ctx.stage_wr - cu_mic_ctx.stage_rd) & (CU_MIC_STAGE_CAP - 1U);
+			if (avail_st > (CU_MIC_SAMPLES_PER_FRM * 4U)){
+				cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_wr - CU_MIC_SAMPLES_PER_FRM) & (CU_MIC_STAGE_CAP - 1U);
+			}
+			while ((cu_mic_ctx.stage_rd != cu_mic_ctx.stage_wr) && (count < (UZEMIC_MAX_BURST_BYTES * 2U))){
+				pcm[count++] = cu_mic_ctx.stage[cu_mic_ctx.stage_rd];
+				cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_rd + 1U) & (CU_MIC_STAGE_CAP - 1U);
 			}
 		}
 #endif
@@ -887,6 +968,8 @@ boole cu_mic_is_host_open(void)
 {
 #if CU_MIC_HAVE_SDL2_CAPTURE
 	return (cu_mic_ctx.sdl_dev != 0U) ? TRUE : FALSE;
+#elif CU_MIC_HAVE_WEB_CAPTURE
+	return cu_mic_ctx.web_started;
 #else
 	return FALSE;
 #endif
@@ -896,6 +979,8 @@ char const* cu_mic_get_host_status(void)
 {
 #if CU_MIC_HAVE_SDL2_CAPTURE
 	return cu_mic_ctx.sdl_status[0] ? cu_mic_ctx.sdl_status : "CLOSED";
+#elif CU_MIC_HAVE_WEB_CAPTURE
+	return cu_mic_ctx.web_status[0] ? cu_mic_ctx.web_status : "IDLE";
 #else
 	return "UNSUPPORTED";
 #endif

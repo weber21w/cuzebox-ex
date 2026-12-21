@@ -506,6 +506,7 @@ static uint8_t  net_mode = 0U;     /* 0=LOOPBACK, 1=PEER A (44100->44101), 2=PEE
 static uint8_t  codec_preset = 0U; /* 0=ADPCM4 7867, 1=ADPCM4 3933, 2=PCM8 7867 */
 static uint8_t  mic_muted = 0U;
 static uint8_t  echo_duck = 0U;
+static uint8_t  fx_mode = 0U;      /* 0=CLEAN, 1=RADIO, 2=ROBOT, 3=PHONE */
 static uint8_t  key_row = 0U;
 static uint8_t  key_col = 0U;
 static uint8_t  rx_vu = 0U;
@@ -547,6 +548,8 @@ static void configure_mic_hardware(void)
 	(void)ubus_xfer_p2(0U);
 	ubus_idle();
 }
+
+static void apply_voice_ctrl(void);
 
 static void start_call(void)
 {
@@ -591,6 +594,7 @@ static void start_call(void)
 	memcpy(open_req + sizeof(cmd), host, 9U);
 	cp_send_full(COPROC_CMD_VOICE_OPEN, open_req, sizeof(open_req));
 	call_active = 1U;
+	if (fx_mode != 0U || mic_muted || echo_duck) apply_voice_ctrl();
 	tick_inflight = 0U;
 	tick_stale_frames = 0U;
 	rx_mode = 0U;
@@ -612,13 +616,14 @@ static void stop_call(void)
 
 static void apply_voice_ctrl(void)
 {
-	coproc_cmd_voice_ctrl_t ctrl;
-	ctrl.tx_gain = 128U;
-	ctrl.rx_gain = 128U;
-	ctrl.ctrl_flags = (mic_muted ? UN_VOICE_CTRL_MUTE_TX : 0U) |
-	                  (echo_duck ? UN_VOICE_CTRL_ECHO_DUCK : 0U);
-	ctrl.mute_peer_mask = 0U;
-	cp_send_full(COPROC_CMD_VOICE_CTRL, &ctrl, sizeof(ctrl));
+	uint8_t ctrl[5];
+	ctrl[0] = 128U; /* tx_gain */
+	ctrl[1] = 128U; /* rx_gain */
+	ctrl[2] = (mic_muted ? UN_VOICE_CTRL_MUTE_TX : 0U) |
+	          (echo_duck ? UN_VOICE_CTRL_ECHO_DUCK : 0U);
+	ctrl[3] = 0U;   /* mute_peer_mask */
+	ctrl[4] = fx_mode;
+	cp_send_full(COPROC_CMD_VOICE_CTRL, ctrl, sizeof(ctrl));
 }
 
 static void send_dtmf_tone(uint8_t tone_id, uint16_t ms)
@@ -807,7 +812,12 @@ static void draw_ui(void)
 	row_fg[20] = COL_WHITE; row_bg[20] = COL_BLACK;
 	scr_puts(20, 1, "X / Y : MUTE MIC / CODEC RATE ");
 	row_fg[21] = COL_GRAY;  row_bg[21] = COL_BLACK;
-	scr_puts(21, 1, "L     : ECHO DUCK  RCTRL: PTT ");
+	scr_puts(21, 1, "L:DUCK  R:FX(");
+	if (fx_mode == 0U)      scr_puts(21, 14, "CLEAN) ");
+	else if (fx_mode == 1U) scr_puts(21, 14, "RADIO) ");
+	else if (fx_mode == 2U) scr_puts(21, 14, "ROBOT) ");
+	else                    scr_puts(21, 14, "PHONE) ");
+	scr_puts(21, 21, "RCTRL:PTT ");
 }
 
 static void hw_init(void)
@@ -948,6 +958,10 @@ int main(void)
 				}
 				if (edge & BTN_L) {
 					echo_duck ^= 1U;
+					if (call_active) apply_voice_ctrl();
+				}
+				if (edge & BTN_R) {
+					fx_mode = (uint8_t)((fx_mode + 1U) & 3U);
 					if (call_active) apply_voice_ctrl();
 				}
 				if (edge & BTN_A) {

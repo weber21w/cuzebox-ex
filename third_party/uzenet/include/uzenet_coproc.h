@@ -152,6 +152,7 @@ enum {
     COPROC_CMD_VOICE_DTMF    = 0x73,
     COPROC_CMD_VOICE_TICK    = 0x74,
     COPROC_CMD_VOICE_STATUS  = 0x75,
+    COPROC_CMD_VOICE_CLIP    = 0x76,
     COPROC_CMD_EXIT          = 0xFF
 };
 
@@ -1196,7 +1197,28 @@ typedef struct COPROC_PACKED {
     uint8_t  rx_gain;        /* 0..255 (128 = 1.0x unity) */
     uint8_t  ctrl_flags;     /* UN_VOICE_CTRL_* */
     uint8_t  mute_peer_mask; /* Bitmask of muted peers 0..7 */
+    /* Optional trailing fields (0 B AVR RAM when omitted):
+     *   byte 4:     fx_mode (UN_VOICE_FX_*)
+     *   bytes 5..8: peer_gain[4] (0=muted, 128=1.0x, 255=~2.0x) */
 } coproc_cmd_voice_ctrl_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  tx_gain;
+    uint8_t  rx_gain;
+    uint8_t  ctrl_flags;
+    uint8_t  mute_peer_mask;
+    uint8_t  fx_mode;        /* UN_VOICE_FX_* */
+    uint8_t  peer_gain[4];   /* Optional per-peer proximity gain */
+} coproc_cmd_voice_ctrl_ext_t;
+
+typedef struct COPROC_PACKED {
+    uint32_t flash_off;      /* Offset in ESP 4 MiB flash */
+    uint32_t byte_len;       /* Length in bytes (0 = stop clip) */
+    uint8_t  codec;          /* UN_VOICE_CODEC_ADPCM4 / PCM8 / PCM8_U8 / ULAW8 */
+    uint8_t  gain;           /* 0..255 (0 or 128 = 1.0x unity) */
+    uint8_t  flags;          /* UN_VOICE_CLIP_* */
+    uint8_t  reserved;
+} coproc_cmd_voice_clip_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  tone_id;     /* '0'-'9','*','#','A'-'D' or UN_VOICE_TONE_* */

@@ -98,6 +98,21 @@ enum {
 #define UN_VOICE_CTRL_MUTE_RX    (1u << 1)
 #define UN_VOICE_CTRL_ECHO_DUCK  (1u << 2)
 
+/* Optional VOICE_CTRL fx_mode (applied on ESP8266, zero AVR cost) */
+enum {
+    UN_VOICE_FX_NONE      = 0,  /* Clean speech */
+    UN_VOICE_FX_RADIO     = 1,  /* Walkie-talkie HPF + soft clip + 1200 Hz roger beep */
+    UN_VOICE_FX_ROBOT     = 2,  /* 180 Hz integer ring-modulator (sci-fi/robot) */
+    UN_VOICE_FX_TELEPHONE = 3   /* Warm narrowband telephone bandpass */
+};
+
+/* VOICE_TICK talkers bitmask: bits 0..6 = remote seats, bit 7 = local mic active */
+#define UN_VOICE_TALKER_LOCAL    (1u << 7)
+
+/* VOICE_CLIP flags */
+#define UN_VOICE_CLIP_LOOP       (1u << 0)
+#define UN_VOICE_CLIP_TX_NET     (1u << 1)
+
 /* VOICE_DTMF special tone IDs (ASCII '0'-'9','*','#','A'-'D' also accepted) */
 #define UN_VOICE_TONE_STOP       0x00u
 #define UN_VOICE_TONE_DIAL       0x01u /* 350 + 440 Hz continuous */
@@ -131,6 +146,7 @@ typedef struct {
 typedef struct {
     void *user;
     void (*send_udp)(void *user, const uint8_t *pkt, uint16_t len);
+    int  (*flash_read)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
 } un_voice_plat_t;
 
 typedef struct {
@@ -149,11 +165,37 @@ typedef struct {
     uint16_t local_port;
     uint16_t remote_port;
 
-    /* Runtime controls */
+    /* Runtime controls (peer_gain defaults to 128 = 1.0x; optional on AVR!) */
     uint8_t  tx_gain;         /* 0..255 (128 = 1.0x unity) */
     uint8_t  rx_gain;         /* 0..255 (128 = 1.0x unity) */
     uint8_t  ctrl_flags;
     uint8_t  mute_peer_mask;
+    uint8_t  fx_mode;         /* UN_VOICE_FX_* */
+    uint8_t  peer_gain[UN_VOICE_MAX_PEERS]; /* Optional per-peer spatial/proximity gain */
+
+    /* Downlink FX state (walkie-talkie HPF/LPF/roger-beep, robot ring-mod) */
+    int16_t  fx_hpf_x;
+    int16_t  fx_hpf_y;
+    int16_t  fx_lpf_y;
+    uint32_t fx_mod_phase;
+    uint16_t fx_roger_left;
+    uint32_t fx_roger_phase;
+    uint8_t  fx_peer_was_active;
+
+    /* Streaming ESP-flash voice/announcer clip playback (0 B ATmega644 Flash!) */
+    uint8_t  clip_active;
+    uint8_t  clip_codec;
+    uint8_t  clip_gain;
+    uint8_t  clip_flags;
+    uint32_t clip_base;
+    uint32_t clip_len;
+    uint32_t clip_pos;
+    uint8_t  clip_buf[64];
+    uint8_t  clip_buf_pos;
+    uint8_t  clip_buf_len;
+    uint8_t  clip_nib_hi;
+    uint8_t  clip_cur_byte;
+    un_voice_adpcm_t clip_adpcm;
 
     /* Uplink UART decode -> UDP bundle encoder */
     un_voice_adpcm_t ul_uart_dec;
@@ -190,6 +232,10 @@ void    un_voice_open(un_voice_ctx_t *v, uint8_t mode, uint8_t uart_codec,
 void    un_voice_close(un_voice_ctx_t *v);
 void    un_voice_ctrl(un_voice_ctx_t *v, uint8_t tx_gain, uint8_t rx_gain,
                       uint8_t ctrl_flags, uint8_t mute_peer_mask);
+void    un_voice_set_fx(un_voice_ctx_t *v, uint8_t fx_mode);
+void    un_voice_set_peer_gains(un_voice_ctx_t *v, const uint8_t gains[UN_VOICE_MAX_PEERS]);
+void    un_voice_clip(un_voice_ctx_t *v, uint32_t flash_off, uint32_t byte_len,
+                      uint8_t codec, uint8_t gain, uint8_t flags);
 void    un_voice_dtmf(un_voice_ctx_t *v, uint8_t tone_id, uint16_t duration_ms, uint8_t flags);
 
 /* Feed an incoming Wi-Fi/UDP voice datagram into the matching peer's jitter buffer */
