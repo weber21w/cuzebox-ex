@@ -43,4 +43,7 @@ void un_session_rx_reset(UnSession *s);
 /* Optional transport backend. Requests and replies stay UART grant driven. */
 uint8_t un_session_extension(uint8_t type,const uint8_t *payload,uint8_t length);
 uint8_t un_session_can_exit(void);
+/* Optional in-session baud switch (0 restores entry baud). Reply is sent at
+ * the old baud before the platform drains TX and switches. */
+uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual_out);
 #endif

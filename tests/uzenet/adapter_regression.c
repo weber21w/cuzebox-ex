@@ -307,8 +307,19 @@ int main(int argc,char **argv)
  assert(us_profile_read(0,loaded)==5 && !memcmp(loaded,"ALICE",5));
  /* Resume the transport exercise after the deliberate reset above. */
  entry();cu_esp_txl("AT\r\n",4);
+ {
+  uint8_t b115[4]={0x00,0xc2,0x01,0x00},b0[4]={0,0,0,0},bbad[4]={100,0,0,0};
+  es.baud_rate=9600;un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(9600);
+  un_saved_baud=9600;
+  request(UN_SET_BAUD,bbad,4);assert(decode(&rx)==3 && rx.data[0]==UN_ERROR && es.baud_rate==9600);
+  request(UN_SET_BAUD,b115,4);assert(decode(&rx)==6 && rx.data[0]==UN_SET_BAUD_REPLY && rx.data[5]==12);
+  assert(es.baud_rate==115200 && un_session.tx_batch==12);
+  request(UN_SET_BAUD,b0,4);assert(decode(&rx)==6 && rx.data[0]==UN_SET_BAUD_REPLY && rx.data[5]==1);
+  assert(es.baud_rate==9600 && un_session.tx_batch==1);
+  request(UN_SET_BAUD,b115,4);assert(decode(&rx)==6 && es.baud_rate==115200);
+ }
  request(UN_EXIT,NULL,0);
- assert(!un_session.active && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
+ assert(!un_session.active && es.baud_rate==9600 && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
  output_n=0;
  /* New entry/reset does not carry transaction or FIFO state across sessions. */
  entry();cu_uzenet_reset();assert(!un_session.active && !un_tx_used && !un_rx_count);

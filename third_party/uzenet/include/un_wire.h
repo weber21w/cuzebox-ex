@@ -16,6 +16,8 @@
 #define UN_FAULT_REPLY 0x87
 #define UN_ECHO 8
 #define UN_ECHO_REPLY 0x88
+#define UN_SET_BAUD 9
+#define UN_SET_BAUD_REPLY 0x89
 /* Opt-in full-duplex compact snapshots. Independent of request/reply tags. */
 #define UN_SNAPSHOT_WRITE 0x31
 #define UN_SNAPSHOT_FRAME 0xb2

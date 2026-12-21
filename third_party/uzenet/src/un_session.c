@@ -4,6 +4,9 @@ __attribute__((weak)) uint8_t un_session_extension(uint8_t type,const uint8_t *p
     (void)type;(void)p;(void)n;return 0;
 }
 __attribute__((weak)) uint8_t un_session_can_exit(void) {return 1;}
+__attribute__((weak)) uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual_out) {
+    (void)baud;(void)actual_out;return 0;
+}
 uint8_t un_trigger_sample(UnTrigger *t,uint8_t high,uint32_t now) {
     uint32_t elapsed=now-t->since;
     switch(t->phase) {
@@ -81,6 +84,18 @@ uint8_t un_session_dispatch(UnSession *s,uint8_t n) {
     } else if(type==UN_EXIT && n==1) {
         if(un_session_can_exit()){un_send(0x83,0,0);return 1;}
         reply[0]=type;reply[1]=2;un_send(UN_ERROR,reply,2);
+    } else if(type==UN_SET_BAUD && n==5) {
+        uint32_t baud=(uint32_t)s->rx.data[1]|((uint32_t)s->rx.data[2]<<8)|
+                      ((uint32_t)s->rx.data[3]<<16)|((uint32_t)s->rx.data[4]<<24);
+        uint32_t actual=0;
+        if(un_session_set_baud(baud,&actual)) {
+            reply[0]=(uint8_t)actual;reply[1]=(uint8_t)(actual>>8);
+            reply[2]=(uint8_t)(actual>>16);reply[3]=(uint8_t)(actual>>24);
+            reply[4]=UN_PA7_TX_BATCH_FOR_BAUD(actual);
+            un_send(UN_SET_BAUD_REPLY,reply,5);
+        } else {
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        }
     } else if(type==UN_PULL && n==2 && s->rx.data[1]>=6) {
         /* Budget is encoded bytes, so escaping cannot exceed the grant. */
         uint8_t budget=(s->rx.data[1]-6)/2,used=0;

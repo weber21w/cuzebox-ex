@@ -35,6 +35,16 @@ static bool un_clock_valid, un_servicing, un_entry_pending;
 static uint32_t un_entry_at;
 static uint32_t un_cycle, un_ms, un_remainder;
 static uint32_t un_ack_at, un_last_rx, un_sample_at, un_service_at;
+static uint32_t un_saved_baud, un_pending_baud;
+
+uint8_t un_session_set_baud(uint32_t baud, uint32_t *actual)
+{
+ uint32_t target = baud ? baud : un_saved_baud;
+ if(target < 9600u || target > 2000000u) return 0;
+ if(actual) *actual = target;
+ un_pending_baud = target;
+ return 1;
+}
 
 static uint32_t un_now(void){return un_ms;}
 static bool un_line_high(void)
@@ -93,6 +103,7 @@ void cu_uzenet_reset(void)
  un_exiting=un_ack_low=un_io_failed=un_raw_output=false;
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
+ un_saved_baud=un_pending_baud=0;
 }
 static void un_flush_reply(void)
 {
@@ -133,6 +144,11 @@ static void un_exit(void)
  uint8_t bytes[UN_DEFERRED_BYTES];
  unsigned count=0;
  un_net_close();
+ un_pending_baud=0;
+ if(un_saved_baud){
+  if(cu_esp_get_state()->baud_rate!=un_saved_baud)(void)cu_esp_set_baud_rate(un_saved_baud);
+  un_saved_baud=0;
+ }
  while(un_deferred_pop(&un_session,&bytes[count]))count++;
  un_session.active=0;un_session_rx_reset(&un_session);
  un_exiting=un_ack_low=un_entry_pending=false;un_rx_pending_n=0;
@@ -195,6 +211,7 @@ void cu_uzenet_tick(auint cycle)
     un_entry_pending=false;
     un_session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
     un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(es->baud_rate);
+    un_saved_baud=es->baud_rate;un_pending_baud=0;
     un_io_failed=un_exiting=false;un_tx_used=un_tx_pos=0;
     un_session_enter(&un_session);un_ack_low=true;un_ack_at=un_ms;
    }
@@ -217,6 +234,11 @@ void cu_uzenet_tick(auint cycle)
     uint8_t byte=un_rx[un_rx_head++];un_rx_head%=sizeof(un_rx);un_rx_count--;
     un_last_rx=un_ms;un_receive_byte(byte);
     un_flush_reply();
+   }
+   if(un_pending_baud && !un_tx_used && !un_io_failed && un_output_empty()){
+    uint32_t target=un_pending_baud;un_pending_baud=0;
+    if(!cu_esp_set_baud_rate(target))
+     un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(target);
    }
    if(un_exiting && !un_tx_used && !un_io_failed && un_output_empty() && !un_line_high())un_exit();
   }
