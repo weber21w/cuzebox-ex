@@ -3754,6 +3754,12 @@ auint cu_esp_set_baud_rate(auint baud){
 	esp_state.baud_rate = baud;
 	esp_state.baud_divisor = ubrr;
 	esp_state.uart_baud_bits_module = ubrr;
+	if(!esp_state.uart_synchronous &&
+	   esp_state.uart_baud_bits == esp_state.uart_baud_bits_module &&
+	   esp_state.uart_data_bits == 8u &&
+	   esp_state.uart_stop_bits == 1u &&
+	   esp_state.uart_parity == 0u)
+		esp_state.uart_scramble = 0u;
 	return 0;
 }
 

@@ -182,12 +182,15 @@ static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
 }
 
 static void ucp_host_flush_pending(uint32_t now_cycle) {
-    if (!ucp_tx_pending) return;
-    if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
-    un_raw_write(ucp_tx_q, ucp_tx_q_len);
-    ucp_tx_pending = false;
-    ucp_tx_q_len = 0;
-    if (ucp_ctx && ucp_ctx->exit_requested) cu_uzenet_coproc_exit();
+    if (ucp_tx_pending) {
+        if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
+        un_raw_write(ucp_tx_q, ucp_tx_q_len);
+        ucp_tx_pending = false;
+        ucp_tx_q_len = 0;
+    }
+    if (ucp_ctx && ucp_ctx->exit_requested && un_output_empty()) {
+        cu_uzenet_coproc_exit();
+    }
 }
 
 static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
@@ -373,11 +376,14 @@ void cu_uzenet_coproc_exit(void) {
 }
 
 int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, boole borrow_net) {
-    (void)param;
     if (!cu_uzenet_enabled() || un_session.active || ucp_active) return -1;
     if (mode != COPROC_XPORT_UART && mode != COPROC_XPORT_HBLANK_1B && mode != COPROC_XPORT_HBLANK_3B)
         return -1;
     if (!ucp_host_ensure(mode, arena_bytes, borrow_net != FALSE)) return -1;
+    if (param > 0 && !ucp_saved_baud) {
+        cu_state_esp_t *es = cu_esp_get_state();
+        if (es) ucp_saved_baud = (uint32_t)es->baud_rate;
+    }
     un_raw_write((const uint8_t *)"\r\nOK\r\n", 6u);
     ucp_active = true;
     return 0;
@@ -393,7 +399,7 @@ static bool ucp_host_rx_byte(uint8_t byte) {
         ucp_reply_flags = ucp_rx->hdr.flags;
         coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
                              ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
-        if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending) cu_uzenet_coproc_exit();
+        if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
     }
     return true;
 }
@@ -405,7 +411,7 @@ static bool ucp_host_mux_byte(uint8_t byte) {
             ucp_reply_flags = ucp_rx->hdr.flags;
             coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
                                  ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
-            if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending) cu_uzenet_coproc_exit();
+            if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
         }
         return true;
     }
