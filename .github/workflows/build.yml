@@ -92,6 +92,8 @@ jobs:
         run: make -j2 TSYS=linux -f tests/preferences/Makefile controller-mapping-test device-input-test
       - name: Keyboard and controller shortcut regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile shortcuts-test
+      - name: GUI layout, hover help, search and identity regressions
+        run: make -j2 TSYS=linux -f tests/preferences/Makefile layout-audit-test tooltip-test filter-width-test uzenet-identity-test lean-preferences-test
       - name: Cheat editor Save regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile cheats-test update-check-test update-install-test match-replay-test
       - name: Input playback and video regression
@@ -116,6 +118,21 @@ jobs:
           make -j2 TSYS=linux FLAG_HEADLESS=1 OBD=_obj_/compile-headless OUT=_obj_/compile-headless/cuzebox
           python3 tools/test_headless_api.py _obj_/compile-headless/cuzebox
           python3 tools/test_input_movie_api.py _obj_/compile-headless/cuzebox
+      - name: API without netplay
+        run: |
+          make -j2 TSYS=linux FLAG_NETPLAY=0 OBD=_obj_/no-netplay OUT=_obj_/no-netplay/cuzebox
+          python3 tools/test_headless_api.py _obj_/no-netplay/cuzebox
+      - name: API, debugger, SD and web tool host regressions
+        run: |
+          for t in api_multiclient embedded_web_server web_debugger_bridge \
+                   audio_analysis audio_debug debug_memory_gate debug_timing uart_logic_capture \
+                   sd_fault sd_fs_history sd_payload sd_replay sd_stress_runner sd_timing \
+                   sd_timing_analysis sd_trace rocknix_launcher; do
+            echo "== test_$t.py"
+            python3 "tools/test_$t.py"
+          done
+          python3 tools/test_config_path.py ./cuzebox
+          node tools/test_screenshot_web_controls.js
       - name: Audio capture API regression
         run: |
           python3 tools/test_audio_capture_api.py ./cuzebox

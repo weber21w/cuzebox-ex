@@ -28,6 +28,12 @@ HARNESS = r'''
 #define TEST_SLEEP_MS(ms) usleep((useconds_t)((ms) * 1000U))
 #endif
 #include "api_server.h"
+#include "configcfg.h"
+#include "cu_ufile.h"
+#include "diagnostics.h"
+#include "netplay.h"
+#include "textgui.h"
+#include "update_check.h"
 #include "mainui.h"
 #include "cu_avr.h"
 #include "cu_ctr.h"
@@ -226,6 +232,36 @@ static auint g_save_slot=0U; void savestate_set_slot(auint s){g_save_slot=s%10U;
 #undef USET
 #undef SGET
 #undef SSET
+
+/* Commands this test does not exercise only need to link. */
+int appcfg_parse_fuse(const char* s,int d){(void)s;return d;}
+auint cu_avr_boot_start(void){return 0U;} auint cu_avr_reset_vector(void){return 0U;}
+auint cu_avr_fuse_get(auint i){(void)i;return 0xFFU;} boole cu_avr_fuse_get_user(auint i,auint* v){(void)i;if(v)*v=0xFFU;return FALSE;} void cu_avr_fuse_set_user(auint i,int v){(void)i;(void)v;}
+boole cu_avr_get_spm_boot_only(void){return FALSE;} void cu_avr_set_spm_boot_only(boole e){(void)e;}
+void cu_avr_ram_init_get(auint* m,uint32* s,uint32* l){if(m)*m=0U;if(s)*s=0U;if(l)*l=0U;} void cu_avr_ram_init_set(auint m,uint32 s){(void)m;(void)s;}
+void cu_avr_reset_info(auint* c,auint* p,auint* y,uint64_t n[CU_AVR_RESET_CAUSES]){if(c)*c=0U;if(p)*p=0U;if(y)*y=0U;if(n)memset(n,0,sizeof(n[0])*CU_AVR_RESET_CAUSES);}
+void cu_avr_spi_timing_get(auint* m,auint* j,uint32* s,uint64_t* d){if(m)*m=0U;if(j)*j=0U;if(s)*s=0U;if(d)*d=0U;} void cu_avr_spi_timing_set(auint m,auint j,uint32 s){(void)m;(void)j;(void)s;}
+boole cu_avr_watchpoint_get_value(auint s,auint* v){(void)s;if(v)*v=0U;return FALSE;} void cu_avr_watchpoint_value(auint s,boole e,auint v){(void)s;(void)e;(void)v;}
+void cu_ctr_setslot_packet_override(auint p,auint s,boole e,auint k,auint b){(void)p;(void)s;(void)e;(void)k;(void)b;}
+uint32 cu_ufile_crc32(uint8 const* d,auint n){(void)d;(void)n;return 0U;}
+boole diagnostics_gate;
+void diagnostics_stack_floor(unsigned f,boole b){(void)f;(void)b;} void diagnostics_stack_probe(boole r,boole e){(void)r;(void)e;} void diagnostics_stack_probe_json(char* r,unsigned n){if(r&&n)r[0]=0;}
+boole mainui_capture_framebuffer_bmp(uint8** d,auint* n,auint* w,auint* h){(void)d;(void)n;(void)w;(void)h;return FALSE;}
+boole mainui_debug_get_breakpoint(auint a){(void)a;return FALSE;}
+boole mainui_get_allow_spectators(void){return FALSE;} void mainui_set_allow_spectators(boole e){(void)e;}
+boole mainui_get_check_for_updates(void){return FALSE;} void mainui_set_check_for_updates(boole e){(void)e;}
+auint mainui_get_effective_emulation_speed_pct(void){return 100U;} auint mainui_get_emulation_speed_pct(void){return 100U;} void mainui_set_emulation_speed_pct(auint p){(void)p;}
+boole mainui_get_save_match_replays(void){return FALSE;} void mainui_set_save_match_replays(boole e){(void)e;}
+boole mainui_match_replay_active(void){return FALSE;} boole mainui_match_replay_play(char const* p){(void)p;return FALSE;} void mainui_match_replay_progress(auint* f,auint* n){if(f)*f=0U;if(n)*n=0U;}
+char const* mainui_match_replay_status(void){return "";} void mainui_match_replay_stop(void){}
+auint mainui_match_result(auint* f){if(f)*f=0U;return 0U;} void mainui_match_result_hint(auint r){(void)r;}
+boole mainui_match_spectate(char const* l,char const* r){(void)l;(void)r;return FALSE;} char const* mainui_match_spectate_code(void){return "";} int mainui_match_spectate_state(void){return 0;}
+void mainui_reset_mcu(boole a){(void)a;}
+void netplay_get_config(netplay_config_t* c){if(c)memset(c,0,sizeof(*c));} void netplay_get_status(netplay_status_t* s){if(s)memset(s,0,sizeof(*s));}
+boole netplay_share_replay(char const* l,char const* p){(void)l;(void)p;return FALSE;} int netplay_share_state(void){return 0;} char const* netplay_share_status(void){return "";} char const* netplay_share_url(void){return "";}
+auint netplay_stream_spectators(void){return 0U;}
+boole textgui_log_history_get(auint q,char* t,auint n,boole* s){(void)q;(void)t;(void)n;(void)s;return FALSE;} auint textgui_log_history_next(void){return 0U;}
+char const* update_check_newer(void){return "";} char const* update_check_state(void){return "";}
 
 int main(int argc, char** argv){
     auint port = (argc > 1) ? (auint)strtoul(argv[1], NULL, 0) : 24680U;

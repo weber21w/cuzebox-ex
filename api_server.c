@@ -34,11 +34,10 @@
 #ifdef ENABLE_ESP
 #include "cu_esp.h"
 #endif
-#ifdef ENABLE_NETPLAY
+/* Without netplay these still declare the stubs netplay.c provides. */
 #include "netplay.h"
 #include "netplay_quick.h"
 #include "textgui.h"
-#endif
 #ifdef ENABLE_MICROUI
 #include "microui/mui_integration.h"
 #endif

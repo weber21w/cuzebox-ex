@@ -38,6 +38,8 @@ int main(void)
  auint ids[8], mask, bits; uint32 packet;
  app_config_t loaded;
  SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
+ /* A pad plugged into the test machine must not take a slot; virtual pads have no USB ID. */
+ SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x0000/0x0000");
  CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) == 0, "SDL controller subsystem");
  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
  for (auint i = 0; i < 8; ++i){

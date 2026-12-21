@@ -49,6 +49,8 @@ int main(void)
  b[SHORTCUT_FRAME].controller = 1U; b[SHORTCUT_PAUSE].controller = 7U;
  CHECK(!shortcuts_conflict(b, &a, &other), "different specific controllers may share a chord");
  SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
+ /* A pad plugged into the test machine must not take a slot; virtual pads have no USB ID. */
+ SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x0000/0x0000");
  CHECK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) == 0, "SDL dummy input init");
  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
  int device = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
