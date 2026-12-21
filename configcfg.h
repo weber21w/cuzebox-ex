@@ -41,6 +41,7 @@ typedef struct{
 	boole haptic_accept_any;
 	auint haptic_binding;
 	auint haptic_id;
+	boole mic_enabled;
 	auint low16;
 	auint high16;
 	auint sm_scale_x_pct;
@@ -87,6 +88,12 @@ typedef struct{
 	auint audio_monitor_width;
 	auint audio_reverb;
 	auint audio_master_volume;
+	auint mic_source;
+	char  mic_device[128];
+	char  mic_wav_path[APPCFG_PATH_MAX];
+	boole mic_ptt_only;
+	boole mic_vad_enabled;
+	auint mic_gain_pct;
 	boole mouse_enable;
 	auint mouse_scale;
 	boole mouse_trap_cursor;

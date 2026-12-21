@@ -285,6 +285,12 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->api_server_port = API_SERVER_DEFAULT_PORT;
 	cfg->cheats_enabled = TRUE;
 	cfg->cheats_autoloadsave = TRUE;
+	cfg->mic_source = 0U;
+	cfg->mic_device[0] = 0;
+	cfg->mic_wav_path[0] = 0;
+	cfg->mic_ptt_only = FALSE;
+	cfg->mic_vad_enabled = FALSE;
+	cfg->mic_gain_pct = 100U;
 	for (i = 0U; i < CU_MULTITAP_MAX_PORTS; i++){
 		cfg->tap_present[i] = FALSE;
 		cfg->tap_active_slot[i] = 0U;
@@ -309,6 +315,7 @@ void appcfg_defaults(app_config_t* cfg)
 		cfg->vdev[i].haptic_accept_any = TRUE;
 		cfg->vdev[i].haptic_binding = CU_VDEV_INVALID;
 		cfg->vdev[i].haptic_id = 0U;
+		cfg->vdev[i].mic_enabled = FALSE;
 		cfg->vdev[i].low16 = 0U;
 		cfg->vdev[i].high16 = 0U;
 		cfg->vdev[i].sm_scale_x_pct = 100U;
@@ -550,6 +557,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 		fprintf(f, "VDevHapticAcceptAny%u=%u\n", (unsigned)i, v->haptic_accept_any ? 1U : 0U);
 		fprintf(f, "VDevHapticBinding%u=%u\n", (unsigned)i, (unsigned)v->haptic_binding);
 		fprintf(f, "VDevHapticId%u=%u\n", (unsigned)i, (unsigned)v->haptic_id);
+		fprintf(f, "VDevMicEnabled%u=%u\n", (unsigned)i, v->mic_enabled ? 1U : 0U);
 		fprintf(f, "VDevLow16%u=%u\n", (unsigned)i, (unsigned)v->low16);
 		fprintf(f, "VDevHigh16%u=%u\n", (unsigned)i, (unsigned)v->high16);
 		fprintf(f, "VDevSmScaleXPct%u=%u\n", (unsigned)i, (unsigned)v->sm_scale_x_pct);
@@ -567,6 +575,13 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 		}
 	}
 	fprintf(f, "\n");
+	fprintf(f, "# UzeMic virtual microphone\n");
+	fprintf(f, "MicSource=%u\n", (unsigned)cfg->mic_source);
+	fprintf(f, "MicDevice=%s\n", cfg->mic_device);
+	fprintf(f, "MicWavPath=%s\n", cfg->mic_wav_path);
+	fprintf(f, "MicPttOnly=%u\n", cfg->mic_ptt_only ? 1U : 0U);
+	fprintf(f, "MicVadEnabled=%u\n", cfg->mic_vad_enabled ? 1U : 0U);
+	fprintf(f, "MicGainPct=%u\n\n", (unsigned)cfg->mic_gain_pct);
 
 #ifdef ENABLE_ESP
 	if (cu_esp_config_live_ready()){
@@ -893,6 +908,21 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 		}else if (strncmp(key, "VDevHapticId", 12) == 0){
 			auint id = (auint)strtoul(key + 12, NULL, 0);
 			if (id < CU_VDEV_MAX){ cfg->vdev[id].haptic_id = (auint)strtoul(val, NULL, 0); }
+		}else if (strncmp(key, "VDevMicEnabled", 14) == 0){
+			auint id = (auint)strtoul(key + 14, NULL, 0);
+			if (id < CU_VDEV_MAX){ cfg->vdev[id].mic_enabled = appcfg_parse_bool(val, cfg->vdev[id].mic_enabled); }
+		}else if (strcmp(key, "MicSource") == 0){
+			cfg->mic_source = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "MicDevice") == 0){
+			appcfg_copy_str(cfg->mic_device, sizeof(cfg->mic_device), val);
+		}else if (strcmp(key, "MicWavPath") == 0){
+			appcfg_copy_str(cfg->mic_wav_path, sizeof(cfg->mic_wav_path), val);
+		}else if (strcmp(key, "MicPttOnly") == 0){
+			cfg->mic_ptt_only = appcfg_parse_bool(val, cfg->mic_ptt_only);
+		}else if (strcmp(key, "MicVadEnabled") == 0){
+			cfg->mic_vad_enabled = appcfg_parse_bool(val, cfg->mic_vad_enabled);
+		}else if (strcmp(key, "MicGainPct") == 0){
+			cfg->mic_gain_pct = (auint)strtoul(val, NULL, 0);
 		}else if (strncmp(key, "VDevLow16", 9) == 0){
 			auint id = (auint)strtoul(key + 9, NULL, 0);
 			if (id < CU_VDEV_MAX){ cfg->vdev[id].low16 = (auint)strtoul(val, NULL, 0); }
@@ -1007,6 +1037,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 		appcfg_copy_str(cfg->video_dump_file, APPCFG_PATH_MAX, "video/CAPTURE001.MP4");
 	}
 	if (cfg->api_server_port == 0U){ cfg->api_server_port = API_SERVER_DEFAULT_PORT; }
+	if (cfg->mic_source > 3U){ cfg->mic_source = 0U; }
+	if (cfg->mic_gain_pct > 400U){ cfg->mic_gain_pct = 100U; }
 	for (i = 0U; i < CU_MULTITAP_MAX_PORTS; i++){
 		if (cfg->tap_active_slot[i] >= CU_MULTITAP_MAX_SLOTS){ cfg->tap_active_slot[i] = 0U; }
 		for (auint s = 0U; s < CU_MULTITAP_MAX_SLOTS; s++){
@@ -1018,7 +1050,7 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 		if (cfg->vdev[i].name[0] == 0 && cfg->vdev[i].used){
 			appcfg_copy_str(cfg->vdev[i].name, CU_VDEV_NAME_MAX, "VDEV");
 		}
-		if (cfg->vdev[i].type > CU_VDEV_TYPE_KEYBOARD){ cfg->vdev[i].type = CU_VDEV_TYPE_NONE; }
+		if (cfg->vdev[i].type > CU_VDEV_TYPE_MIC){ cfg->vdev[i].type = CU_VDEV_TYPE_NONE; }
 		if (cfg->vdev[i].haptic_binding > 3U){ cfg->vdev[i].haptic_binding = CU_VDEV_INVALID; }
 		cfg->vdev[i].haptic_id &= 0x07U;
 		cfg->vdev[i].low16 &= 0xFFFFU;

@@ -76,6 +76,7 @@ OBJECTS += $(patsubst third_party/uzenet/src/%.c,$(OBD)/uzenet_%.o,$(UZENET_SOUR
 endif
 OBJECTS += $(OBD)/midi.o
 OBJECTS += $(OBD)/cu_haptic.o
+OBJECTS += $(OBD)/cu_mic.o
 ifeq ($(FLAG_SELFCONT), 0)
 OBJECTS += $(OBD)/cu_vfat.o
 OBJECTS += $(OBD)/cu_spisd.o
@@ -457,6 +458,9 @@ $(OBD)/midi.o: midi.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/cu_haptic.o: cu_haptic.c $(DEPS)
+	$(CC) -c $< -o $@ $(CFSPD)
+
+$(OBD)/cu_mic.o: cu_mic.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/cu_vfat.o: cu_vfat.c $(DEPS)

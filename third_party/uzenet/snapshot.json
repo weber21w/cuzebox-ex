@@ -36,15 +36,17 @@
     "include/un_session.h": "7262128a45423db64c5220097adfb47092a977893b808665f7b3390ecf62bbd3",
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_wire.h": "8b95891842d264ac44ab8fb07ae6d901ec08c1347d5cd99afdaeb20a53e5ac0e",
-    "include/uzenet_coproc.h": "0aff591e6374afafa1a8276be7ada9dde9831b3a7cb846889725553de099732d",
-    "src/uzenet_coproc.c": "56010be3ca36eeb5f17c31b10c4ba533c0d38ff8b3e2e6b0ebf542706617b27f",
+    "include/uzenet_coproc.h": "c5c3a2471f083040c1f3e1fd8f6c015de56a36125dc499ea9711dac87c707838",
+    "src/uzenet_coproc.c": "43a32238f90ee779c46c9c01ef43c8c9da03984ccfe714008317ad567358ca6d",
     "src/uzenet_coproc_cpu.c": "0ab59c61cb032f283f02d9b27266473c3cac5a5d56d2cb7b82511d9f7e14afa7",
     "include/un_room_core.h": "522eedd6a679193fff14d541958bd16ad53f7533b3592f8244b3a41ed98b1d4a",
     "src/un_room_core.c": "83fb5ca3352f1e561329e0a11d111b5a35a26fad0839ccb4bb97f14ee016d602",
     "include/un_mux_core.h": "9ba150873f38a96f5b7629542c8d95b2d43a0460af122570ec470e4147d30687",
     "src/un_mux_core.c": "06ed35bc886439c54ea7b061d8882dd2324fc639e71c7aef7bf3fd40ba5b6704",
     "include/un_boot6_host.h": "78769d51fdbc5ab401e88cc15b32ada2b7f6bb08c6212bc4adb947789b7a928b",
-    "src/un_boot6_host.c": "0d5ec223fab7bf8d1acb1d4c9300167229480715fbef4bb298fa74a78b4d8003"
+    "src/un_boot6_host.c": "0d5ec223fab7bf8d1acb1d4c9300167229480715fbef4bb298fa74a78b4d8003",
+    "include/un_voice_core.h": "cc2661b54790aaad023493db84588e7b2389ea91f77d423f438dbf5fce444480",
+    "src/un_voice_core.c": "4232c87ec294220518a2e12860a4c0d9d46cfac0f583d8a2e6ff0914fd335d0f"
   },
   "hash_format": "sha256-lf"
 }

@@ -22,6 +22,7 @@
 #include "../cu_kbd.h"
 #include "../cu_mouse.h"
 #include "../cu_haptic.h"
+#include "../cu_mic.h"
 
 #include "../ginput.h"
 #include "../cu_esp.h"
@@ -937,6 +938,7 @@ static auint mui_input_layout_guess_mode(auint port)
 	v = cu_vdev_get(vdev_id);
 	if (v == NULL){ return 0U; }
 	if (v->type == CU_VDEV_TYPE_KEYBOARD){ return 3U; }
+	if (v->type == CU_VDEV_TYPE_MIC){ return 5U; }
 	if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 		return (v->options & CU_VDEV_OPT_EXTRA_BTNS) ? 2U : 1U;
 	}
@@ -981,6 +983,11 @@ static void mui_input_layout_apply_mode(auint port, auint mode)
 				id = mui_preset_new_vdev(CU_VDEV_TYPE_PAD16, name);
 				if (id != CU_VDEV_INVALID){ mui_preset_configure_pad(id, (port * 4U) + i); cu_multitap_set_slot_vdev(port, i, id); }
 			}
+			break;
+		case 5U:
+			snprintf(name, sizeof(name), "P%u MIC", (unsigned)(port + 1U));
+			id = mui_preset_new_vdev(CU_VDEV_TYPE_MIC, name);
+			if (id != CU_VDEV_INVALID){ cu_multitap_set_slot_vdev(port, 0U, id); }
 			break;
 		default:
 			break;
@@ -2119,7 +2126,7 @@ static boole mui_draw_port_slot_row(mu_Context* ctx, char const* label, auint po
 /* PORTS tab: what each controller port holds, presets, profiles, diagnostics. */
 static void mui_draw_ports_ui(mu_Context* ctx)
 {
-	static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP" };
+	static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP", "MIC" };
 	static const char* const slot_names[] = { "SLOT 0", "SLOT 1", "SLOT 2", "SLOT 3" };
 	char buf[128];
 	auint i;
@@ -2134,7 +2141,7 @@ static void mui_draw_ports_ui(mu_Context* ctx)
 		mu_push_id(ctx, &port, sizeof(port));
 		mode = mui_input_layout_guess_mode((auint)port);
 		snprintf(buf, sizeof(buf), "P%d PORT", port + 1);
-		if (mui_labeled_choice_popup(ctx, buf, "port_mode_popup", layout_mode_names[mode], layout_mode_names, 5U, &mode, labelw, 168)){
+		if (mui_labeled_choice_popup(ctx, buf, "port_mode_popup", layout_mode_names[mode], layout_mode_names, 6U, &mode, labelw, 168)){
 			mui_input_layout_apply_mode((auint)port, mode);
 			mui_build_vdev_choices();
 		}
@@ -2262,7 +2269,8 @@ static void mui_draw_ports_ui(mu_Context* ctx)
 
 static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 {
-	static const char* const vdev_type_names[] = { "PAD16", "SUPERMOUSE32", "KEYBOARD" };
+	static const char* const vdev_type_names[] = { "PAD16", "SUPERMOUSE32", "KEYBOARD", "MIC" };
+	static const char* const mic_src_names[] = { "HOST MIC", "SINE 440HZ", "WAV FILE", "SILENCE" };
 	static const char* const haptic_names[] = { "NONE", "BIND A", "BIND B", "BOTH" };
 	static const char* const haptic_id_names[] = { "0", "1", "2", "3", "4", "5", "6", "7" };
 	auint page;
@@ -2315,7 +2323,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
     if (page == 0){
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, "VIRTUAL DEVICES");
-	mu_layout_row(ctx, 3, (int[]){ mui_button_width("NEW PAD"), mui_button_width("NEW MOUSE"), mui_button_width("NEW KBD") }, 24);
+	mu_layout_row(ctx, 4, (int[]){ mui_button_width("NEW PAD"), mui_button_width("NEW MOUSE"), mui_button_width("NEW KBD"), mui_button_width("NEW MIC") }, 24);
 	if (mu_button(ctx, "NEW PAD")){
 		auint id = cu_vdev_create(CU_VDEV_TYPE_PAD16, "PAD16");
 		if (id != CU_VDEV_INVALID){
@@ -2379,6 +2387,19 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 		}
 	}
 	mu_tooltip(ctx, "Creates a virtual keyboard. Plug it in under PORTS.");
+	if (mu_button(ctx, "NEW MIC")){
+		auint id = cu_vdev_create(CU_VDEV_TYPE_MIC, "UZEMIC");
+		if (id != CU_VDEV_INVALID){
+			mui_vdev_selected = id;
+			mui_vdev_editor_synced = FALSE;
+			snprintf(mui_vdev_name, sizeof(mui_vdev_name), "UZEMIC %u", (unsigned)(id + 1U));
+			cu_vdev_set_name(id, mui_vdev_name);
+			cfg_changed = TRUE;
+			strncpy(mui_vdev_status, "Created UzeMic virtual device", sizeof(mui_vdev_status) - 1U);
+			mui_vdev_status[sizeof(mui_vdev_status) - 1U] = 0;
+		}
+	}
+	mu_tooltip(ctx, "Creates a virtual ATtiny85 UzeBus microphone. Plug it into P2 or a UzeTap slot under PORTS.");
     mu_layout_row(ctx, 2, (int[]){ 168, 168 }, 24);
 	if (mu_button(ctx, "DUPLICATE")){
 		if (mui_vdev_selected != CU_VDEV_INVALID){
@@ -2437,12 +2458,76 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 		}
 		if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){ type_choice = 1U; }
 		else if (v->type == CU_VDEV_TYPE_KEYBOARD){ type_choice = 2U; }
-		if (mui_labeled_choice_popup(ctx, "TYPE", "vdev_type_popup", vdev_type_names[type_choice], vdev_type_names, 3U, &type_choice, 88, 160)){
-			v->type = (type_choice == 0U) ? CU_VDEV_TYPE_PAD16 : ((type_choice == 1U) ? CU_VDEV_TYPE_SUPERMOUSE32 : CU_VDEV_TYPE_KEYBOARD);
+		else if (v->type == CU_VDEV_TYPE_MIC){ type_choice = 3U; }
+		if (mui_labeled_choice_popup(ctx, "TYPE", "vdev_type_popup", vdev_type_names[type_choice], vdev_type_names, 4U, &type_choice, 88, 160)){
+			if (type_choice == 0U){ v->type = CU_VDEV_TYPE_PAD16; }
+			else if (type_choice == 1U){ v->type = CU_VDEV_TYPE_SUPERMOUSE32; }
+			else if (type_choice == 2U){ v->type = CU_VDEV_TYPE_KEYBOARD; }
+			else { v->type = CU_VDEV_TYPE_MIC; }
 			cfg_changed = TRUE;
 		}
 		mui_choice_tip(ctx, "The kind of controller the game sees.");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		if ((v->type == CU_VDEV_TYPE_PAD16) || (v->type == CU_VDEV_TYPE_SUPERMOUSE32)){
+			state = v->mic_enabled ? 1 : 0;
+			if (mu_checkbox(ctx, "EMBEDDED UZEMIC (UZEBUS 0xA0..0xAF)", &state)){
+				v->mic_enabled = state ? TRUE : FALSE;
+				cfg_changed = TRUE;
+			}
+			mu_tooltip(ctx, "Emulates an ATtiny85 UzeMic built inside this controller alongside normal pad/haptics traffic.");
+		}
+		if ((v->type == CU_VDEV_TYPE_MIC) || v->mic_enabled){
+			auint src_choice = (auint)cu_mic_get_source();
+			auint dev_cnt = cu_mic_get_host_device_count();
+			if (src_choice > 3U){ src_choice = 0U; }
+			mui_separator(ctx);
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			mu_label(ctx, "UZEMIC CAPTURE");
+			if (mui_labeled_choice_popup(ctx, "SOURCE", "uzemic_src_popup", mic_src_names[src_choice], mic_src_names, 4U, &src_choice, 88, 150)){
+				cu_mic_set_source((cu_mic_source_t)src_choice);
+				cfg_changed = TRUE;
+			}
+			mui_choice_tip(ctx, "Audio input source for the virtual ATtiny85 UzeMic.");
+			if ((cu_mic_get_source() == CU_MIC_SRC_HOST) && (dev_cnt > 0U)){
+				char const* dev_labels[17];
+				auint dev_choice = 0U;
+				auint max_devs = (dev_cnt > 16U) ? 16U : dev_cnt;
+				char const* cur_dev = cu_mic_get_host_device();
+				dev_labels[0] = "SYSTEM DEFAULT";
+				for (auint d = 0U; d < max_devs; ++d){
+					char const* nm = cu_mic_get_host_device_name(d);
+					dev_labels[d + 1U] = (nm != NULL) ? nm : "(unnamed)";
+					if ((cur_dev != NULL) && (cur_dev[0] != 0) && (nm != NULL) && (strcmp(cur_dev, nm) == 0)){
+						dev_choice = d + 1U;
+					}
+				}
+				if (mui_labeled_choice_popup(ctx, "HOST MIC", "uzemic_dev_popup", dev_labels[dev_choice], dev_labels, max_devs + 1U, &dev_choice, 88, 220)){
+					cu_mic_set_host_device((dev_choice == 0U) ? "" : dev_labels[dev_choice]);
+					cfg_changed = TRUE;
+				}
+			}
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			state = cu_mic_get_ptt_only() ? 1 : 0;
+			if (mu_checkbox(ctx, "PUSH-TO-TALK ONLY (RIGHT CTRL)", &state)){
+				cu_mic_set_ptt_only(state ? TRUE : FALSE);
+				cfg_changed = TRUE;
+			}
+			state = cu_mic_get_vad_enabled() ? 1 : 0;
+			if (mu_checkbox(ctx, "VOICE ACTIVITY GATE (VAD)", &state)){
+				cu_mic_set_vad_enabled(state ? TRUE : FALSE);
+				cfg_changed = TRUE;
+			}
+			snprintf(buf, sizeof(buf), "VU: %u%%  PTT: %s  P1 BUF: %uB  P2 BUF: %uB",
+				(unsigned)cu_mic_get_vu_pct(),
+				cu_mic_get_ptt_pressed() ? "HELD" : "UP",
+				(unsigned)cu_mic_get_port_ring_used(0U),
+				(unsigned)cu_mic_get_port_ring_used(1U));
+			mu_text(ctx, buf);
+			if (cu_mic_get_source() == CU_MIC_SRC_HOST){
+				snprintf(buf, sizeof(buf), "HOST: %s", cu_mic_get_host_status());
+				mu_text(ctx, buf);
+			}
+		}
 		if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 			auint scale_choice;
 			auint deadzone_choice;

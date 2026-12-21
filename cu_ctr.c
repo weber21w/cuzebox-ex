@@ -5,6 +5,7 @@
 #include "cu_vdev.h"
 #include "cu_gun.h"
 #include "cu_haptic.h"
+#include "cu_mic.h"
 #include "cu_avr.h"
 #include <string.h>
 
@@ -56,9 +57,11 @@ typedef struct{
 #define CU_CTR_UBUS_STOP      0U
 #define CU_CTR_UBUS_TX_START  1U
 #define CU_CTR_UBUS_TX_READY  2U
-#define CU_CTR_UBUS_DEV_NONE  0U
-#define CU_CTR_UBUS_DEV_KBD   1U
-#define CU_CTR_UBUS_DEV_HAP   2U
+#define CU_CTR_UBUS_DEV_NONE     0U
+#define CU_CTR_UBUS_DEV_KBD      1U
+#define CU_CTR_UBUS_DEV_HAP      2U
+#define CU_CTR_UBUS_DEV_MIC      3U
+#define CU_CTR_UBUS_DEV_DISPATCH 4U
 
 static cu_ctr_ubus_port_t cu_ctr_ubus[2];
 
@@ -265,6 +268,9 @@ static void cu_ctr_ubus_reset_port(auint port)
 		return;
 	}
 	/* Key routing outlives the session, see cu_kbd_frame_boundary() */
+	if (cu_ctr_ubus[port].dev_type == CU_CTR_UBUS_DEV_MIC){
+		cu_mic_ubus_begin(port);
+	}
 	memset(&cu_ctr_ubus[port], 0, sizeof(cu_ctr_ubus[port]));
 	cu_ctr_ubus[port].state = CU_CTR_UBUS_STOP;
 	cu_ctr_ubus[port].dev_type = CU_CTR_UBUS_DEV_NONE;
@@ -294,7 +300,39 @@ static boole cu_ctr_slot_is_haptic_vdev(auint player, auint slot)
 	return dev->haptic_enabled ? TRUE : FALSE;
 }
 
-static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole present_kbd, boole present_hap)
+static boole cu_ctr_slot_is_mic_vdev(auint player, auint slot)
+{
+	auint vdev;
+	cu_vdev_t const* dev;
+
+	vdev = cu_multitap_get_slot_vdev(player, slot);
+	if (vdev == CU_VDEV_INVALID){
+		return FALSE;
+	}
+	dev = cu_vdev_get(vdev);
+	if (dev == NULL){
+		return FALSE;
+	}
+	return (dev->type == CU_VDEV_TYPE_MIC) ? TRUE : FALSE;
+}
+
+static boole cu_ctr_slot_has_mic_ubus(auint player, auint slot)
+{
+	auint vdev;
+	cu_vdev_t const* dev;
+
+	vdev = cu_multitap_get_slot_vdev(player, slot);
+	if (vdev == CU_VDEV_INVALID){
+		return FALSE;
+	}
+	dev = cu_vdev_get(vdev);
+	if (dev == NULL){
+		return FALSE;
+	}
+	return ((dev->type == CU_VDEV_TYPE_MIC) || dev->mic_enabled) ? TRUE : FALSE;
+}
+
+static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole present_kbd, boole present_hap, boole present_mic)
 {
 	cu_ctr_ubus_port_t* up;
 	auint data_bit;
@@ -311,7 +349,7 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 	start_prev = prev & 0x0CU;
 	start_curr = curr & 0x0CU;
 
-	if (!present_kbd && !present_hap){
+	if (!present_kbd && !present_hap && !present_mic){
 		if (up->state != CU_CTR_UBUS_STOP){
 			cu_ctr_ubus_reset_port(port);
 		}
@@ -321,11 +359,24 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 	if (up->state == CU_CTR_UBUS_STOP){
 		if ((start_curr == 0x04U) && (start_prev != 0x04U)){
 			up->state = CU_CTR_UBUS_TX_START;
-			up->dev_type = present_kbd ? CU_CTR_UBUS_DEV_KBD : (present_hap ? CU_CTR_UBUS_DEV_HAP : CU_CTR_UBUS_DEV_NONE);
+			if (present_kbd){
+				up->dev_type = CU_CTR_UBUS_DEV_KBD;
+			}else if (present_hap && present_mic){
+				up->dev_type = CU_CTR_UBUS_DEV_DISPATCH;
+			}else if (present_mic){
+				up->dev_type = CU_CTR_UBUS_DEV_MIC;
+			}else if (present_hap){
+				up->dev_type = CU_CTR_UBUS_DEV_HAP;
+			}else{
+				up->dev_type = CU_CTR_UBUS_DEV_NONE;
+			}
 			up->kbd_cmd_hold = 0U;
 			up->payload_seen = 0U;
 			if (up->dev_type == CU_CTR_UBUS_DEV_KBD){
 				cu_kbd_set_vdev_session(port, TRUE);
+			}
+			if (present_mic){
+				cu_mic_ubus_begin(port);
 			}
 		}
 		return 0U;
@@ -349,6 +400,10 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 			up->rx_byte = 0U;
 			if (up->dev_type == CU_CTR_UBUS_DEV_KBD){
 				up->tx_byte = cu_kbd_response_for_port_command(port, up->kbd_cmd_hold) & 0xFFU;
+			}else if (up->dev_type == CU_CTR_UBUS_DEV_MIC){
+				up->tx_byte = cu_mic_ubus_peek_tx(port) & 0xFFU;
+			}else if (up->dev_type == CU_CTR_UBUS_DEV_DISPATCH){
+				up->tx_byte = 0xFFU; /* Hi-Z / pull-up idle while receiving opcode byte 0 */
 			}else{
 				up->tx_byte = 0U;
 			}
@@ -366,13 +421,37 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 
 		if (up->clock == 0U){
 			bytev = up->rx_byte & 0xFFU;
-			if (up->dev_type == CU_CTR_UBUS_DEV_KBD){
+			if (up->dev_type == CU_CTR_UBUS_DEV_DISPATCH){
+				if (present_hap && ((bytev & CU_HAP_WIRE_CLASS_MASK) == CU_HAP_WIRE_CLASS_VALUE)){
+					up->dev_type = CU_CTR_UBUS_DEV_HAP;
+					cu_hap_route_payload_port(port, (uint8)(bytev & 0xFFU));
+					up->payload_seen = 1U;
+					up->clock = 8U;
+				}else if (present_mic && ((bytev & UZEMIC_WIRE_CLASS_MASK) == UZEMIC_WIRE_CLASS_VALUE)){
+					up->dev_type = CU_CTR_UBUS_DEV_MIC;
+					cu_multitap_touch_activity(port, cu_avr_getcycle());
+					if (cu_mic_ubus_on_byte(port, (uint8)bytev)){
+						up->clock = 8U;
+					}else{
+						cu_ctr_ubus_reset_port(port);
+					}
+				}else{
+					cu_ctr_ubus_reset_port(port);
+				}
+			}else if (up->dev_type == CU_CTR_UBUS_DEV_KBD){
 				up->kbd_cmd_hold = bytev;
 				cu_multitap_touch_activity(port, cu_avr_getcycle());
 				if (bytev == KBD_SEND_END){
 					cu_ctr_ubus_reset_port(port);
 				}else{
 					up->clock = 8U;
+				}
+			}else if (up->dev_type == CU_CTR_UBUS_DEV_MIC){
+				cu_multitap_touch_activity(port, cu_avr_getcycle());
+				if (cu_mic_ubus_on_byte(port, (uint8)bytev)){
+					up->clock = 8U;
+				}else{
+					cu_ctr_ubus_reset_port(port);
 				}
 			}else if (up->dev_type == CU_CTR_UBUS_DEV_HAP){
 				if (up->payload_seen == 0U){
@@ -390,9 +469,9 @@ static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole 
 				cu_ctr_ubus_reset_port(port);
 			}
 		}
-	}else if ((start_curr == 0U) && (up->dev_type != CU_CTR_UBUS_DEV_KBD)){
-		/* Keyboard sessions end with KBD_SEND_END: unrelated PORTA writes (SPI RAM
-		** select) may happen while both lines are low. Shared UzeBus session returns to idle when lines do. */
+	}else if ((start_curr == 0U) && (up->dev_type != CU_CTR_UBUS_DEV_KBD) && (up->dev_type != CU_CTR_UBUS_DEV_MIC) && (up->dev_type != CU_CTR_UBUS_DEV_DISPATCH)){
+		/* Keyboard & UzeMic sessions end explicitly (KBD_SEND_END / UZEMIC_CMD_END or fixed-length completion):
+		** unrelated PORTA writes (SPI RAM select) or zero-bit setup may occur while both lines are low. */
 		cu_ctr_ubus_reset_port(port);
 	}
 
@@ -473,6 +552,7 @@ void cu_ctr_reset(void)
 	cu_multitap_reset();
 	cu_kbd_reset_sessions();
 	cu_hap_reset_sessions();
+	cu_mic_reset_sessions();
 	cu_gun_reset();
 }
 
@@ -499,6 +579,8 @@ auint cu_ctr_process(auint prev, auint curr)
 	boole port_use_ctr[2];
 	boole port_kbd_vdev[2];
 	boole port_hap_vdev[2];
+	boole port_mic_vdev[2];
+	boole port_mic_ubus[2];
 	auint ubus_bits[2];
 	boole ubus_idle[2]; /* Before this write: the last bit of a session is not idle */
 
@@ -512,8 +594,10 @@ auint cu_ctr_process(auint prev, auint curr)
 		}
 		port_kbd_vdev[i] = cu_ctr_slot_is_keyboard_vdev(i, slot[i]);
 		port_hap_vdev[i] = cu_ctr_slot_is_haptic_vdev(i, slot[i]);
+		port_mic_vdev[i] = cu_ctr_slot_is_mic_vdev(i, slot[i]);
+		port_mic_ubus[i] = cu_ctr_slot_has_mic_ubus(i, slot[i]);
 		ubus_idle[i] = (cu_ctr_ubus_bus_active(i) == 0U) ? TRUE : FALSE;
-		ubus_bits[i] = cu_ctr_ubus_process_port(i, prev, curr, port_kbd_vdev[i] && (cu_kbd_bypassed == 0U), port_hap_vdev[i]);
+		ubus_bits[i] = cu_ctr_ubus_process_port(i, prev, curr, port_kbd_vdev[i] && (cu_kbd_bypassed == 0U), port_hap_vdev[i], port_mic_ubus[i]);
 		port_use_ctr[i] = TRUE;
 	}
 
@@ -522,11 +606,11 @@ auint cu_ctr_process(auint prev, auint curr)
 		port_use_ctr[1U] = FALSE;
 	}
 
-	/* A selected keyboard virtual device suppresses controller packet output on that port. */
+	/* A selected keyboard or standalone mic virtual device suppresses controller packet output on that port. */
 	for (i = 0U; i < 2U; ++i){
-		if (port_kbd_vdev[i]){
+		if (port_kbd_vdev[i] || port_mic_vdev[i]){
 			port_use_ctr[i] = FALSE;
-			/* Data is low active for controller reads: an idle keyboard must leave
+			/* Data is low active for controller reads: an idle UzeBus-only device must leave
 			** it high or ROMs and the bootloader see every button held. */
 			if (ubus_idle[i] && (cu_ctr_ubus_bus_active(i) == 0U)){ ubus_bits[i] |= ((auint)1U << i); }
 		}

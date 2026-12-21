@@ -83,6 +83,7 @@ static void cu_vdev_clear_slot(cu_vdev_t* v)
 	v->haptic_accept_any = TRUE;
 	v->haptic_binding = CU_VDEV_INVALID;
 	v->haptic_id = 0U;
+	v->mic_enabled = FALSE;
 	v->sm_scale_x_pct = 100U;
 	v->sm_scale_y_pct = 100U;
 	v->sm_deadzone = 0U;
@@ -590,6 +591,7 @@ char const* cu_vdev_type_name(cu_vdev_type_t type)
 		case CU_VDEV_TYPE_PAD16:        return "Pad16";
 		case CU_VDEV_TYPE_SUPERMOUSE32: return "SuperMouse32";
 		case CU_VDEV_TYPE_KEYBOARD:     return "Keyboard";
+		case CU_VDEV_TYPE_MIC:          return "Mic";
 		default:                        return "Unknown";
 	}
 }
