@@ -21,14 +21,21 @@ extern "C" {
 #define BL6_TICK_MAGIC         0xB6u
 #define BL6_TICK_LEN           8u   /* [B6][flags][joy_lo][joy_hi][ext_lo][ext_hi][audio_rd_pair][kb_scan] */
 
-#define BL6_BAUD_CFG_1790K     0u   /* U2X=0, UBRR=0 -> 1,789,772 baud (default) */
-#define BL6_BAUD_CFG_895K      1u   /* U2X=0, UBRR=1 ->   894,886 baud */
-#define BL6_BAUD_CFG_3580K     2u   /* U2X=1, UBRR=0 -> 3,579,545 baud */
+#define BL6_BAUD_CFG_1790K     0u   /* U2X=0, UBRR=0  -> 1,789,772 baud (emulator default) */
+#define BL6_BAUD_CFG_895K      1u   /* U2X=0, UBRR=1  ->   894,886 baud */
+#define BL6_BAUD_CFG_3580K     2u   /* U2X=1, UBRR=0  -> 3,579,545 baud */
+#define BL6_BAUD_CFG_224K      7u   /* U2X=0, UBRR=7  ->   223,722 baud */
+#define BL6_BAUD_CFG_112K      15u  /* U2X=0, UBRR=15 ->   111,861 baud */
+#define BL6_BAUD_CFG_99K       17u  /* U2X=0, UBRR=17 ->    99,432 baud (ESP8266 HW overrun-proof) */
+#define BL6_BAUD_CFG_MAX       20u
 
 #define BL6_BAUD_PROBE         9600u
 #define BL6_BAUD_1790K         1789772u
 #define BL6_BAUD_895K          894886u
 #define BL6_BAUD_3580K         3579545u
+#define BL6_BAUD_224K          223722u
+#define BL6_BAUD_112K          111861u
+#define BL6_BAUD_99K           99432u
 
 /* ATmega644 Thin-Client SRAM Memory Map (38x24 Full 6x8 Seamless RAM Font, 1:1 UZENET.UZE match) */
 #define BL6_COLS               38u
@@ -55,7 +62,11 @@ extern "C" {
 #define BL6_RAM_WRITE_HI       0x0E00u /* Exclusive upper bound (protects res_sd_sector @ 0x0E00) */
 
 #define BL6_MAX_FLASH_PAGES    240u    /* 0x0000..0xEFFF (protects 0xF000+ BL6) */
-#define BL6_EEPROM_BOOT_ADDR   0x0016u /* 0 = stay in loader, nonzero = boot app */
+#define BL6_EEPROM_BOOT_ADDR   0x0016u /* 0 = stay in loader, 1 = boot app, 2 = return-to-ROM armed */
+#define BL6_EEPROM_FLAGS_ADDR  0x0017u /* High nibble 0xA0 magic + BL6_EEFLAG_* option bits */
+#define BL6_EEFLAG_MAGIC       0xA0u
+#define BL6_EEFLAG_SAFE_DELAY  (1u << 0) /* 4.25s BL5 chainload delay on Bootld_Request (default 0=OFF) */
+#define BL6_EEFLAG_NO_SD_CRC   (1u << 1) /* Skip SD CRC16 & use 14.3 MHz SPI (default 0=CRC ON) */
 
 /* BL6-RPC v1 Opcodes (ESP -> AVR) */
 enum {
@@ -188,6 +199,8 @@ typedef enum {
     BL6_PHASE_LOAD_THEME_S1,
     BL6_PHASE_LOAD_THEME_S2,
     BL6_PHASE_READ_BOOT_PREF,
+    BL6_PHASE_READ_EE_FLAGS,
+    BL6_PHASE_REINIT_SD,
     BL6_PHASE_LOAD_ICON,
     BL6_PHASE_SYNC_ONLINE,
     BL6_PHASE_UI,
@@ -202,8 +215,22 @@ typedef enum {
     BL6_PHASE_BOOTING
 } UnBoot6Phase;
 
+/* ESP8266 (__XTENSA__) has ~20 KiB contiguous free DRAM after Wi-Fi/lwIP/AT boot;
+ * keep UnBoot6Host compact (~12 KiB) on Xtensa while desktop/emulator keep 128/64. */
+#ifndef BL6_MAX_ROMS
+#ifdef __XTENSA__
+#define BL6_MAX_ROMS           48u
+#else
 #define BL6_MAX_ROMS           128u
+#endif
+#endif
+#ifndef BL6_MAX_ONLINE
+#ifdef __XTENSA__
+#define BL6_MAX_ONLINE         24u
+#else
 #define BL6_MAX_ONLINE         64u
+#endif
+#endif
 #define BL6_LIST_VISIBLE_ROWS  15u
 #define BL6_MAX_FAVS           12u
 #define BL6_MAX_DIR_DEPTH      4u
@@ -264,7 +291,7 @@ enum {
     BL6_THEME_COUNT      = 11u
 };
 
-#define BL6_SETTINGS_COUNT     8u
+#define BL6_SETTINGS_COUNT     10u
 #define BL6_LAN_PUSH_PORT      6060u
 
 /* Persistent user preferences (stored in ESP8266 NVS or CUzeBox-EX prefs file) */
@@ -309,26 +336,23 @@ enum {
 };
 
 typedef struct {
-    char     name[33];     /* Null-terminated title from .uze header or 8.3 name */
-    char     filename[13]; /* 8.3 filename on SD (e.g. "RADIO.UZE") */
-    char     author[25];   /* Null-terminated author */
-    uint16_t year;
     uint32_t cluster;      /* First cluster on SD */
     uint32_t prog_size;    /* Executable size in bytes from .uze header */
     uint32_t file_size;    /* Directory entry size on SD */
     uint32_t dir_lba;      /* LBA of root directory sector holding this entry */
+    uint16_t year;
     uint8_t  dir_slot;     /* Entry index 0..15 inside dir_lba */
     uint8_t  has_icon;
     uint8_t  is_dir;       /* 1 if SD subdirectory or ".." */
     uint8_t  is_fav;       /* 1 if starred favorite */
     uint8_t  online_idx;   /* Index into online[] or 0xFF if unmatched */
     uint8_t  update_avail; /* 1 if newer/different build exists online */
+    char     name[29];     /* Null-terminated title from .uze header or 8.3 name */
+    char     filename[13]; /* 8.3 filename on SD (e.g. "RADIO.UZE") */
+    char     author[21];   /* Null-terminated author */
 } UnBoot6RomEntry;
 
 typedef struct {
-    char     id[9];        /* 8-byte Room ROM ID + NUL */
-    char     filename[13]; /* 8.3 destination filename + NUL */
-    char     title[29];    /* Display title + NUL */
     uint32_t build;
     uint32_t crc32;
     uint32_t size;
@@ -336,6 +360,9 @@ typedef struct {
     uint8_t  source;       /* BL6_NET_SRC_RUCAT3 or BL6_NET_SRC_TUNNEL5 */
     uint8_t  local_idx;    /* Index into roms[] or 0xFF if not installed on SD */
     uint8_t  update_avail; /* 1 if installed on SD but outdated */
+    char     id[9];        /* 8-byte Room ROM ID + NUL */
+    char     filename[13]; /* 8.3 destination filename + NUL */
+    char     title[25];    /* Display title + NUL */
 } UnBoot6OnlineEntry;
 
 typedef struct {
@@ -418,7 +445,12 @@ typedef struct {
     char         cur_dir_name[13];
     uint32_t     scan_lba;
     uint16_t     scan_sec_idx;
-    uint8_t      scan_dir_sec[512];
+    /* Mutually exclusive 512 B sector work buffers (saves 1,024 B DRAM on ESP8266) */
+    union {
+        uint8_t  scan_dir_sec[512];
+        uint8_t  net_dl_buf[512];
+        uint8_t  sd_inst_dir_buf[512];
+    } sec_u;
     uint8_t      scan_entry_idx;
     uint8_t      sd_retry_ticks;
     uint8_t      initial_scan_done;
@@ -436,6 +468,8 @@ typedef struct {
     uint16_t           nav_hold_mask;
     uint8_t            boot_pref_val; /* Cached AVR EEPROM[0x16] */
     uint8_t            boot_pref_dirty;
+    uint8_t            ee_flags;      /* Cached decoded AVR EEPROM[0x17] low nibble (0 if unset) */
+    uint8_t            ee_flags_op;   /* 0=0x16, 1=0x17 write, 2=0x17 write + reinit SD */
     uint8_t            pending_boot_reason;
     uint32_t           pending_boot_cluster;
 
@@ -460,7 +494,6 @@ typedef struct {
     uint32_t           net_dl_total;
     uint32_t           net_dl_crc;
     uint32_t           net_dl_prog_size;
-    uint8_t            net_dl_buf[512];
     uint16_t           net_dl_buf_fill;
     uint8_t            net_t5_win_active;
     uint32_t           net_t5_win_end;
@@ -477,7 +510,6 @@ typedef struct {
     uint8_t            sd_inst_sec_in_clus;
     uint32_t           sd_inst_dir_lba;
     uint8_t            sd_inst_dir_slot;
-    uint8_t            sd_inst_dir_buf[512];
     uint16_t           sd_inst_fat_scan_idx;
 
     /* Direct OP_FLASH_PAGE streaming state */

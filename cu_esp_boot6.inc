@@ -301,7 +301,15 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
 #endif
             io.load_prefs = cu_boot6_io_load_prefs;
             io.save_prefs = cu_boot6_io_save_prefs;
-            un_boot6_init(boot6_ctx, &io, BL6_BAUD_CFG_1790K);
+            uint8_t bcfg = BL6_BAUD_CFG_1790K;
+            const char *benv = getenv("CUZEBOX_BL6_BAUD_CFG");
+            if (benv && benv[0]) {
+                int v = atoi(benv);
+                if (v >= 0 && v <= (int)BL6_BAUD_CFG_MAX) {
+                    bcfg = (uint8_t)v;
+                }
+            }
+            un_boot6_init(boot6_ctx, &io, bcfg);
             un_boot6_feed(boot6_ctx, k_probe, sizeof(k_probe));
         }
         return TRUE;

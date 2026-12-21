@@ -174,11 +174,17 @@ static void wr_le32(uint8_t *p, uint32_t v)
 
 uint32_t un_boot6_baud_rate(uint8_t baud_cfg)
 {
+    if (baud_cfg == BL6_BAUD_CFG_1790K) {
+        return BL6_BAUD_1790K;
+    }
     if (baud_cfg == BL6_BAUD_CFG_895K) {
         return BL6_BAUD_895K;
     }
     if (baud_cfg == BL6_BAUD_CFG_3580K) {
         return BL6_BAUD_3580K;
+    }
+    if (baud_cfg >= 3u && baud_cfg <= BL6_BAUD_CFG_MAX) {
+        return 28636360u / (16u * ((uint32_t)baud_cfg + 1u));
     }
     return BL6_BAUD_1790K;
 }
@@ -918,13 +924,6 @@ static void ui_draw_box(UnBoot6Host *h, const char *title, uint8_t title_col, bo
         ui_put_glyph(h, r, 2, BL6_GLYPH_BOX_V);
         ui_put_glyph(h, r, 35, BL6_GLYPH_BOX_V);
     }
-    if (with_divider) {
-        ui_put_glyph(h, 13, 2, BL6_GLYPH_BOX_LT);
-        for (uint8_t c = 3u; c <= 34u; ++c) {
-            ui_put_glyph(h, 13, c, BL6_GLYPH_BOX_H);
-        }
-        ui_put_glyph(h, 13, 35, BL6_GLYPH_BOX_RT);
-    }
     ui_put_glyph(h, bot_row, 2, BL6_GLYPH_BOX_BL);
     for (uint8_t c = 3u; c <= 34u; ++c) {
         ui_put_glyph(h, bot_row, c, BL6_GLYPH_BOX_H);
@@ -1003,6 +1002,11 @@ static void ui_render(UnBoot6Host *h)
         /* Centered 34x14 bordered Settings window (rows 3..16, cols 2..35) */
         ui_draw_box(h, " SETTINGS ", 14u, true);
 
+        char info1[32];
+        snprintf(info1, sizeof(info1), "%s  SD:%u  NET:%u",
+                 BL6_VERSION_STR, (unsigned)h->rom_count, (unsigned)h->online_count);
+        ui_puts(h, 4, 4, info1, 30);
+
         const char *labels[BL6_SETTINGS_COUNT] = {
             "Auto-Boot",
             "Auto-Update",
@@ -1011,6 +1015,8 @@ static void ui_render(UnBoot6Host *h)
             "Custom RGB",
             "1-ROM Boot",
             "LAN Push",
+            "Safe Delay",
+            "SD CRC",
             "Online Sync"
         };
         const char *vals[BL6_SETTINGS_COUNT];
@@ -1021,7 +1027,9 @@ static void ui_render(UnBoot6Host *h)
         vals[4] = "EDIT COLORS";
         vals[5] = h->auto_flash_single ? "ON" : "OFF";
         vals[6] = h->lan_push ? "ON (:6060)" : "OFF";
-        vals[7] = h->t5_catalog_active ? "SYNCING..." : "SYNC NOW";
+        vals[7] = (h->ee_flags & BL6_EEFLAG_SAFE_DELAY) ? "ON (4.25S)" : "OFF";
+        vals[8] = (h->ee_flags & BL6_EEFLAG_NO_SD_CRC) ? "OFF (FAST)" : "ON";
+        vals[9] = h->t5_catalog_active ? "SYNCING..." : "SYNC NOW";
 
         for (uint8_t i = 0u; i < BL6_SETTINGS_COUNT; ++i) {
             uint8_t vrow = (uint8_t)(5u + i);
@@ -1033,10 +1041,6 @@ static void ui_render(UnBoot6Host *h)
             ui_puts(h, vrow, 6, line, 28);
         }
 
-        char info1[32];
-        snprintf(info1, sizeof(info1), "%s  SD:%u  NET:%u",
-                 BL6_VERSION_STR, (unsigned)h->rom_count, (unsigned)h->online_count);
-        ui_puts(h, 14, 4, info1, 30);
         char info2[32];
         if (h->lan_ip[0]) {
             snprintf(info2, sizeof(info2), "LAN: %.15s:%u%s",
@@ -1632,7 +1636,7 @@ static void scan_next_dir_entry(UnBoot6Host *h)
 {
     while (h->rom_count < BL6_MAX_ROMS) {
         while (h->scan_entry_idx < 16u) {
-            const uint8_t *ent = h->scan_dir_sec + (size_t)h->scan_entry_idx * 32u;
+            const uint8_t *ent = h->sec_u.scan_dir_sec + (size_t)h->scan_entry_idx * 32u;
             h->scan_entry_idx++;
             if (ent[0] == 0x00u) {
                 finish_sd_scan(h);
@@ -1928,9 +1932,9 @@ static void flush_audio_stream(UnBoot6Host *h)
     if (first > (uint16_t)got) {
         first = (uint16_t)got;
     }
-    send_mem_write(h, (uint16_t)(BL6_ADDR_AUDIO_BUF + off), pcm, first);
+    send_mem_auto(h, (uint16_t)(BL6_ADDR_AUDIO_BUF + off), pcm, first);
     if (got > first) {
-        send_mem_write(h, BL6_ADDR_AUDIO_BUF, pcm + first, (uint16_t)(got - first));
+        send_mem_auto(h, BL6_ADDR_AUDIO_BUF, pcm + first, (uint16_t)(got - first));
     }
     h->audio_wr_pair = (uint8_t)(h->audio_wr_pair + pairs);
     h->ui_ctrl[BL6_CTRL_AUDIO_WR_PAIR] = h->audio_wr_pair;
@@ -2051,12 +2055,12 @@ static bool sync_online_rucat3_http(UnBoot6Host *h)
         }
         uint32_t off = BL6_RUCAT3_HEADER_LEN + (uint32_t)parsed * BL6_RUCAT3_RECORD_LEN;
         size_t want = (size_t)batch * BL6_RUCAT3_RECORD_LEN;
-        int n = h->io.http_get_range(h->io.ctx, "catalog.rum", off, h->net_dl_buf, want, NULL);
+        int n = h->io.http_get_range(h->io.ctx, "catalog.rum", off, h->sec_u.net_dl_buf, want, NULL);
         if (n != (int)want) {
             return false;
         }
         for (uint16_t i = 0u; i < batch; ++i) {
-            const uint8_t *r = h->net_dl_buf + (size_t)i * BL6_RUCAT3_RECORD_LEN;
+            const uint8_t *r = h->sec_u.net_dl_buf + (size_t)i * BL6_RUCAT3_RECORD_LEN;
             UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
             memset(oe, 0, sizeof(*oe));
             memcpy(oe->id, r, 8u);
@@ -2157,7 +2161,7 @@ bool un_boot6_sync_online(UnBoot6Host *h)
     return sync_online_rucat3_http(h);
 }
 
-/* Fetch next 512-byte (or tail) block at h->net_dl_offset into h->net_dl_buf.
+/* Fetch next 512-byte (or tail) block at h->net_dl_offset into h->sec_u.net_dl_buf.
  * Returns bytes fetched (>0), 0 on EOF, or <0 on network error. */
 static int net_dl_fetch_block(UnBoot6Host *h)
 {
@@ -2166,13 +2170,13 @@ static int net_dl_fetch_block(UnBoot6Host *h)
     }
     uint32_t rem = h->net_dl_total - h->net_dl_offset;
     size_t want = rem < 512u ? (size_t)rem : 512u;
-    memset(h->net_dl_buf, 0xFFu, sizeof(h->net_dl_buf));
+    memset(h->sec_u.net_dl_buf, 0xFFu, sizeof(h->sec_u.net_dl_buf));
 
     if (h->lan_dl_active) {
         if (!h->io.lan_read) {
             return -1;
         }
-        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, h->net_dl_buf, want);
+        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
         return (n == (int)want) ? n : -1;
     }
 
@@ -2207,7 +2211,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
                     got + (size_t)clen > want) {
                     return -1;
                 }
-                memcpy(h->net_dl_buf + got, msg + 6u, clen);
+                memcpy(h->sec_u.net_dl_buf + got, msg + 6u, clen);
                 got += clen;
             } else if (msg[0] == BL6_T5_MSG_WINDOW) {
                 h->net_t5_win_active = 0u;
@@ -2223,7 +2227,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
 
     if (h->io.http_get_range) {
         int n = h->io.http_get_range(h->io.ctx, oe->filename, h->net_dl_offset,
-                                     h->net_dl_buf, want, NULL);
+                                     h->sec_u.net_dl_buf, want, NULL);
         return (n == (int)want) ? n : -1;
     }
     return -1;
@@ -2254,7 +2258,7 @@ static void net_flash_send_half(UnBoot6Host *h)
 {
     uint32_t block_start = h->net_dl_offset - (uint32_t)h->net_dl_buf_fill;
     uint16_t page = (uint16_t)((block_start - 512u) / 256u) + (uint16_t)h->net_dl_page_half;
-    const uint8_t *page_ptr = h->net_dl_buf + (size_t)h->net_dl_page_half * 256u;
+    const uint8_t *page_ptr = h->sec_u.net_dl_buf + (size_t)h->net_dl_page_half * 256u;
     if (page >= BL6_MAX_FLASH_PAGES || (uint32_t)page * 256u >= h->net_dl_prog_size) {
         /* Remaining bytes in padded transfer are 0xFF padding; continue CRC32 check */
         h->net_dl_page_half = 0u;
@@ -2264,7 +2268,7 @@ static void net_flash_send_half(UnBoot6Host *h)
                 net_dl_abort(h, "NET DOWNLOAD FAILED");
                 return;
             }
-            h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->net_dl_buf, (size_t)got);
+            h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
             h->net_dl_offset += (uint32_t)got;
         }
         uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
@@ -2311,14 +2315,14 @@ static void net_flash_step_block(UnBoot6Host *h)
     if (h->net_dl_offset == 0u) {
         /* Fetch & validate 512-byte .UZE header first */
         int got = net_dl_fetch_block(h);
-        if (got != 512 || memcmp(h->net_dl_buf, "UZEBOX", 6u) != 0) {
+        if (got != 512 || memcmp(h->sec_u.net_dl_buf, "UZEBOX", 6u) != 0) {
             net_dl_abort(h, "INVALID REMOTE .UZE HEADER");
             return;
         }
-        h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->net_dl_buf, 512u);
+        h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, 512u);
         h->net_dl_offset = 512u;
-        uint32_t psz = rd_le32(h->net_dl_buf + 8u);
-        uint32_t dep_len = rd_le32(h->net_dl_buf + 0x195u);
+        uint32_t psz = rd_le32(h->sec_u.net_dl_buf + 8u);
+        uint32_t dep_len = rd_le32(h->sec_u.net_dl_buf + 0x195u);
         if (psz == 0u || psz > (uint32_t)BL6_MAX_FLASH_PAGES * 256u) {
             net_dl_abort(h, "REMOTE ROM SIZE > 60K");
             return;
@@ -2355,7 +2359,7 @@ static void net_flash_step_block(UnBoot6Host *h)
         net_dl_abort(h, "NET DOWNLOAD FAILED");
         return;
     }
-    h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->net_dl_buf, (size_t)got);
+    h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
     h->net_dl_buf_fill = (uint16_t)got;
     h->net_dl_offset += (uint32_t)got;
     h->net_dl_page_half = 0u;
@@ -2430,7 +2434,7 @@ static void net_sd_write_next_data_sector(UnBoot6Host *h)
         net_dl_abort(h, "NET SD DOWNLOAD FAILED");
         return;
     }
-    h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->net_dl_buf, (size_t)got);
+    h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
     h->net_dl_offset += (uint32_t)got;
 
     uint32_t lba = cluster_to_lba(h, h->sd_inst_clusters[h->sd_inst_clus_pos]) +
@@ -2445,7 +2449,7 @@ static void net_sd_write_next_data_sector(UnBoot6Host *h)
     h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = px;
     send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX), &px, 1u);
     update_flash_bar_vram(h, f64);
-    net_sd_send_one_sector(h, lba, h->net_dl_buf);
+    net_sd_send_one_sector(h, lba, h->sec_u.net_dl_buf);
 }
 
 bool un_boot6_start_online_download(UnBoot6Host *h, uint8_t online_idx,
@@ -2685,8 +2689,9 @@ static bool activate_setting(UnBoot6Host *h, int dir)
 {
     switch (h->settings_sel) {
     case 0u: /* Auto-Boot (AVR EEPROM[0x16]) */
-        h->boot_pref_val = h->boot_pref_val ? 0u : 1u;
+        h->boot_pref_val = (h->boot_pref_val == 1u || h->boot_pref_val == 0xFFu) ? 0u : 1u;
         h->boot_pref_dirty = 1u;
+        h->ee_flags_op = 0u;
         un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
         send_eeprom_rw(h, 1u, BL6_EEPROM_BOOT_ADDR, h->boot_pref_val);
         return true;
@@ -2772,7 +2777,25 @@ static bool activate_setting(UnBoot6Host *h, int dir)
         }
         return false;
 
-    case 7u: /* Online Sync */
+    case 7u: /* BL5 Safe 4.25s Chainload Delay (AVR EEPROM[0x17] bit 0, default OFF) */
+        h->ee_flags ^= BL6_EEFLAG_SAFE_DELAY;
+        h->ee_flags_op = 1u;
+        un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+        snprintf(h->status_msg, sizeof(h->status_msg), "SAFE DELAY: %s",
+                 (h->ee_flags & BL6_EEFLAG_SAFE_DELAY) ? "ON (4.25S)" : "OFF (INSTANT)");
+        send_eeprom_rw(h, 1u, BL6_EEPROM_FLAGS_ADDR, (uint8_t)(BL6_EEFLAG_MAGIC | (h->ee_flags & 0x0Fu)));
+        return true;
+
+    case 8u: /* SD CRC-16 Check (AVR EEPROM[0x17] bit 1 inverted, default ON) */
+        h->ee_flags ^= BL6_EEFLAG_NO_SD_CRC;
+        h->ee_flags_op = h->sd_ok ? 2u : 1u;
+        un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+        snprintf(h->status_msg, sizeof(h->status_msg), "SD CRC: %s",
+                 (h->ee_flags & BL6_EEFLAG_NO_SD_CRC) ? "OFF (FAST 14MHZ)" : "ON");
+        send_eeprom_rw(h, 1u, BL6_EEPROM_FLAGS_ADDR, (uint8_t)(BL6_EEFLAG_MAGIC | (h->ee_flags & 0x0Fu)));
+        return true;
+
+    case 9u: /* Online Sync */
     default:
         (void)un_boot6_sync_online(h);
         un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
@@ -3467,12 +3490,21 @@ static bool on_reply_complete(UnBoot6Host *h)
         uint8_t rc = h->rx_buf[1];
         h->sd_flags = h->rx_buf[2];
         h->sd_ok = (rc == 0u) ? 1u : 0u;
+        if (h->phase == BL6_PHASE_REINIT_SD) {
+            h->phase = BL6_PHASE_UI;
+            ui_render(h);
+            flush_display_updates(h);
+            flush_audio_stream(h);
+            send_end_frame(h);
+            break;
+        }
         if (h->sd_ok) {
             h->phase = BL6_PHASE_SCAN_MBR;
             send_sd_read(h, 0u);
         } else {
             h->rom_count = 0;
             h->phase = BL6_PHASE_READ_BOOT_PREF;
+            h->ee_flags_op = 0u;
             send_eeprom_rw(h, 0u, BL6_EEPROM_BOOT_ADDR, 0u);
         }
         break;
@@ -3551,7 +3583,7 @@ static bool on_reply_complete(UnBoot6Host *h)
                 finish_sd_scan(h);
             }
         } else if (h->phase == BL6_PHASE_SCAN_ROOT) {
-            memcpy(h->scan_dir_sec, sec, 512u);
+            memcpy(h->sec_u.scan_dir_sec, sec, 512u);
             h->scan_entry_idx = 0u;
             scan_next_dir_entry(h);
         } else if (h->phase == BL6_PHASE_SCAN_DIR_FAT) {
@@ -3661,14 +3693,14 @@ static bool on_reply_complete(UnBoot6Host *h)
             h->phase = BL6_PHASE_NET_SD_WRITE_DATA;
             net_sd_write_next_data_sector(h);
         } else if (h->phase == BL6_PHASE_NET_SD_DIR_READ) {
-            memcpy(h->sd_inst_dir_buf, sec, 512u);
+            memcpy(h->sec_u.sd_inst_dir_buf, sec, 512u);
             const char *fname = h->lan_dl_active ? h->lan_filename : h->online[h->net_dl_idx].filename;
             uint32_t fsize = h->net_dl_total;
             uint8_t slot = h->sd_inst_dir_slot;
             if (slot == 0xFFu) {
                 /* Find first empty (0x00) or deleted (0xE5) slot */
                 for (uint8_t i = 0u; i < 16u; ++i) {
-                    uint8_t b0 = h->sd_inst_dir_buf[(size_t)i * 32u];
+                    uint8_t b0 = h->sec_u.sd_inst_dir_buf[(size_t)i * 32u];
                     if (b0 == 0x00u || b0 == 0xE5u) {
                         slot = i;
                         break;
@@ -3678,7 +3710,7 @@ static bool on_reply_complete(UnBoot6Host *h)
                     net_dl_abort(h, "ROOT DIR FULL");
                     break;
                 }
-                uint8_t *ent = h->sd_inst_dir_buf + (size_t)slot * 32u;
+                uint8_t *ent = h->sec_u.sd_inst_dir_buf + (size_t)slot * 32u;
                 memset(ent, 0, 32u);
                 format_83_dir_name(ent, fname);
                 ent[11] = 0x20u; /* Archive attribute */
@@ -3686,11 +3718,11 @@ static bool on_reply_complete(UnBoot6Host *h)
                 wr_le16(ent + 26u, (uint16_t)(h->sd_inst_clusters[0] & 0xFFFFu));
                 wr_le32(ent + 28u, fsize);
             } else {
-                uint8_t *ent = h->sd_inst_dir_buf + (size_t)slot * 32u;
+                uint8_t *ent = h->sec_u.sd_inst_dir_buf + (size_t)slot * 32u;
                 wr_le32(ent + 28u, fsize);
             }
             h->phase = BL6_PHASE_NET_SD_DIR_WRITE;
-            net_sd_send_one_sector(h, h->sd_inst_dir_lba, h->sd_inst_dir_buf);
+            net_sd_send_one_sector(h, h->sd_inst_dir_lba, h->sec_u.sd_inst_dir_buf);
         } else if (h->phase == BL6_PHASE_LOAD_THEME_FAT) {
             /* Walk FAT16/FAT32 cluster chain to UZENET.UZE sectors 121 and 122 (0xF200..0xF5FF) */
             bool ok = true;
@@ -3930,10 +3962,35 @@ static bool on_reply_complete(UnBoot6Host *h)
 
     case BL6_STATE_WAIT_EEPROM: {
         uint8_t rc = h->rx_buf[1];
-        if (rc == 0u) {
-            h->boot_pref_val = h->rx_buf[2];
+        if (h->phase == BL6_PHASE_READ_BOOT_PREF) {
+            if (rc == 0u) {
+                h->boot_pref_val = h->rx_buf[2];
+            }
+            h->boot_pref_dirty = 0u;
+            h->phase = BL6_PHASE_READ_EE_FLAGS;
+            h->ee_flags_op = 1u;
+            send_eeprom_rw(h, 0u, BL6_EEPROM_FLAGS_ADDR, 0u);
+            break;
         }
-        h->boot_pref_dirty = 0u;
+        if (h->ee_flags_op != 0u) {
+            uint8_t op = h->ee_flags_op;
+            h->ee_flags_op = 0u;
+            if (rc == 0u) {
+                uint8_t raw = h->rx_buf[2];
+                h->ee_flags = ((raw & 0xF0u) == BL6_EEFLAG_MAGIC) ? (uint8_t)(raw & 0x0Fu) : 0u;
+            }
+            if (op == 2u) {
+                /* Re-run SD_Init so CMD59 + SPI clock divider apply immediately */
+                h->phase = BL6_PHASE_REINIT_SD;
+                send_sd_init(h);
+                break;
+            }
+        } else {
+            if (rc == 0u) {
+                h->boot_pref_val = h->rx_buf[2];
+            }
+            h->boot_pref_dirty = 0u;
+        }
         if (h->return_boot_cluster >= 2u) {
             uint32_t rclus = h->return_boot_cluster;
             h->return_boot_cluster = 0u;
@@ -4070,7 +4127,7 @@ void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
     if (io) {
         h->io = *io;
     }
-    h->baud_cfg = (baud_cfg <= BL6_BAUD_CFG_3580K) ? baud_cfg : BL6_BAUD_CFG_1790K;
+    h->baud_cfg = (baud_cfg <= BL6_BAUD_CFG_MAX) ? baud_cfg : BL6_BAUD_CFG_1790K;
     h->state = BL6_STATE_PROBE;
     h->phase = BL6_PHASE_INIT;
     h->icon_loaded_idx = 0xFFu;
