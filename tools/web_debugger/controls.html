@@ -23,7 +23,7 @@
 let st={}; const bools=[['display_gameonly','Game-only display'],['fullscreen','Fullscreen'],['system_messages','System messages'],['gui_gamepad','GUI gamepad'],['gui_pause','Pause while GUI open'],['hover_help','Hover help'],['virtual_keyboard','Virtual keyboard'],['frame_limiter','Frame-rate limiter'],['frame_merge','Frame merge'],['tv_sync_pll','TV sync PLL']];
 async function diagCommand(op){try{const r=await api('DIAGNOSTICS '+op);if(r.bundle_path_hex)r.bundle_path=new TextDecoder().decode(Uint8Array.from(r.bundle_path_hex.match(/../g)||[],h=>parseInt(h,16)));$('diagStatus').textContent=JSON.stringify(r,null,2)}catch(e){$('diagStatus').textContent=String(e)}}
 const audbool=[['audio_freqscale','Frequency scaling'],['audio_s16','16-bit output'],['audio_dcblock','DC blocker']];
-const inputbool=[['input_kbuzem','Keyboard UzeMouse'],['player2_alloc','Player 2 allocation'],['mouse','Mouse enabled'],['sd_allow_new_files','SD allow new files'],['resident_bootloader','Resident bootloader'],['recent_frozen','Freeze recent ROM list']];
+const inputbool=[['input_kbuzem','Keyboard UzeMouse'],['player2_alloc','Split gamepads P1/P2'],['mouse','Mouse enabled'],['sd_allow_new_files','SD allow new files'],['resident_bootloader','Resident bootloader'],['recent_frozen','Freeze recent ROM list']];
 function cb(k,l){return `<label><input type=checkbox ${st[k]?'checked':''} onchange="setv('${k}',this.checked?1:0)"> ${esc(l)}</label>`}
 function num(k,l,min=0,max=999){return `<label>${esc(l)} <input type=number min=${min} max=${max} value="${st[k]??0}" onchange="setv('${k}',this.value)"></label>`}
 function txt(k,l){return `<label>${esc(l)} <input size=42 value="${esc(st[k]??'')}" onchange="setv('${k}',this.value)"></label>`}

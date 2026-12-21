@@ -5287,6 +5287,145 @@ void mainui_config_reload_now(void)
 	}
 }
 
+/* Which main_cfg field each labeled setting is, for the changed markers and
+** RESET PAGE. A field without a label is only reset with its page. */
+typedef struct{ uint8 page; char const* label; auint off; auint size; } main_setting_t;
+#define MAIN_SETTING(page, label, field) { page, label, (auint)offsetof(app_config_t, field), (auint)sizeof(((app_config_t*)0)->field) }
+static main_setting_t const main_settings[] = {
+	MAIN_SETTING(0U, "PATH", render_path),
+	MAIN_SETTING(0U, "GAME-ONLY LAYOUT", display_gameonly),
+	MAIN_SETTING(0U, "FULLSCREEN", display_fullscreen),
+	MAIN_SETTING(0U, "ON-SCREEN MESSAGES", display_system_messages),
+	MAIN_SETTING(0U, "LOG LEVEL", log_verbosity),
+	MAIN_SETTING(0U, "GUI GAMEPAD", gui_gamepad_enable),
+	MAIN_SETTING(0U, "GUI CURSOR SPEED", gui_gamepad_speed_pct),
+	MAIN_SETTING(0U, "PAUSE WHILE GUI OPEN", gui_pause_while_open),
+	MAIN_SETTING(0U, "HOVER HELP", gui_hover_help),
+	MAIN_SETTING(0U, "CHECK FOR UPDATES AT START", check_for_updates),
+	MAIN_SETTING(0U, "VIRTUAL KEYBOARD", gui_virtual_keyboard),
+	MAIN_SETTING(0U, "EMULATION SPEED", emulation_speed_pct),
+	MAIN_SETTING(0U, "FRAME RATE LIMITER", frame_rate_limiter),
+	MAIN_SETTING(0U, "SAMPLING", area_weighted_mode),
+	MAIN_SETTING(0U, "FRAME MERGE", frame_merge),
+	MAIN_SETTING(0U, "INTERLACE", interlace_mode),
+	MAIN_SETTING(0U, "INTERLACE", interlace_presentation),
+	MAIN_SETTING(0U, "TV SYNC PLL", tv_sync_pll),
+	MAIN_SETTING(0U, "PLL RECOVERY %", tv_sync_recovery),
+	MAIN_SETTING(0U, "PLL SKEW %", tv_sync_strength),
+	MAIN_SETTING(0U, "PRE", filter_pre_mode),
+	MAIN_SETTING(0U, "SCALER", filter_scale_mode),
+	MAIN_SETTING(0U, "POST", filter_crt_mode),
+	MAIN_SETTING(1U, "KEYBOARD AS UZEBOX CONTROLLER", input_kbuzem),
+	MAIN_SETTING(1U, "SPLIT GAMEPADS P1/P2", input_player2alloc),
+	MAIN_SETTING(1U, "SNES MOUSE OVERRIDE P1", mouse_enable),
+	MAIN_SETTING(1U, NULL, mouse_scale), /* 0 while the override is off */
+	MAIN_SETTING(1U, "TRAP CURSOR FOR SNES MOUSE", mouse_trap_cursor),
+	MAIN_SETTING(1U, "NINTENDO MOUSE SPEED CYCLING", snes_mouse_model),
+	MAIN_SETTING(2U, "SPI RAM", spiram_pages_mode),
+	MAIN_SETTING(2U, "SD TIMING", sd_timing_preset),
+	MAIN_SETTING(2U, "ESP AP", esp_softap_mode),
+	MAIN_SETTING(2U, "RESIDENT BOOTLOADER", resident_bootloader_enable),
+	MAIN_SETTING(2U, "FAST FLASH", fast_flash),
+	MAIN_SETTING(2U, "ALLOW NEW SD FILES", sd_allow_new_files),
+	MAIN_SETTING(2U, "SD SUBFOLDERS", sd_subfolders),
+	MAIN_SETTING(3U, "S16 OUTPUT EXTENSION", audio_s16),
+	MAIN_SETTING(3U, "DC BLOCK", audio_dcblock),
+	MAIN_SETTING(3U, "ENABLE FREQUENCY SCALING", audio_freqscale),
+	MAIN_SETTING(3U, "OUTPUT RATE", audio_output_rate),
+	MAIN_SETTING(3U, "LATENCY", audio_latency),
+	MAIN_SETTING(3U, "RESAMPLER", audio_resampler),
+	MAIN_SETTING(3U, "LOW-PASS", audio_lowpass),
+	MAIN_SETTING(3U, "LP QUALITY", audio_lowpass_quality),
+	MAIN_SETTING(3U, "MONITOR MODE", audio_monitor_mode),
+	MAIN_SETTING(3U, "STEREO WIDTH", audio_monitor_width),
+	MAIN_SETTING(3U, "MON REVERB", audio_reverb),
+	MAIN_SETTING(3U, "VOLUME", audio_master_volume),
+	MAIN_SETTING(4U, "ROM PATH", rom_path),
+	MAIN_SETTING(4U, "SCREENSHOT PATH", screenshot_path),
+	MAIN_SETTING(4U, "STATE PATH", save_path),
+	MAIN_SETTING(4U, "CONTROLLER DB PATH", controllerdb_path),
+	MAIN_SETTING(4U, "BOOTLOADER OVERRIDE", resident_bootloader_file),
+	MAIN_SETTING(5U, "THEME", gui_theme_name),
+	MAIN_SETTING(5U, "THEME FILE", gui_theme_file),
+	MAIN_SETTING(5U, NULL, gui_colors), /* THEME says CUSTOM once one is edited */
+};
+#define MAIN_SETTINGS_COUNT (sizeof(main_settings) / sizeof(main_settings[0]))
+
+static app_config_t const* main_settings_defaults(void)
+{
+	static app_config_t defaults;
+	static boole ready = FALSE;
+	if (!ready){ appcfg_defaults(&defaults); ready = TRUE; }
+	return &defaults;
+}
+
+/* Strings compare as strings: bytes after the end are leftovers. */
+static boole main_setting_changed(main_setting_t const* set)
+{
+	char const* now = (char const*)&main_cfg + set->off;
+	char const* def = (char const*)main_settings_defaults() + set->off;
+	if ((set->page == 4U) || ((set->page == 5U) && (set->label != NULL))){ return (strcmp(now, def) != 0) ? TRUE : FALSE; }
+	return (memcmp(now, def, set->size) != 0) ? TRUE : FALSE;
+}
+
+boole mainui_config_label_changed(auint page, char const* label)
+{
+	auint i;
+	if (label == NULL){ return FALSE; }
+#ifdef ENABLE_ESP /* kept by the ESP code, not in main_cfg */
+	if ((page == 2U) && (strcmp(label, "SERIAL") == 0)){ return (mainui_get_serial_route_selection() != CU_ESP_SERIAL_UZE_HINT) ? TRUE : FALSE; }
+	if ((page == 2U) && (strcmp(label, "ESP MODEL") == 0)){ return (mainui_get_serial_esp_model() > 1U) ? TRUE : FALSE; }
+#endif
+	for (i = 0U; i < MAIN_SETTINGS_COUNT; i++){
+		main_setting_t const* set = &main_settings[i];
+		if ((set->page == page) && (set->label != NULL) && (strcmp(set->label, label) == 0) && main_setting_changed(set)){ return TRUE; }
+	}
+	return FALSE;
+}
+
+boole mainui_config_page_changed(auint page)
+{
+	auint i;
+	if (mainui_config_label_changed(page, "SERIAL") || mainui_config_label_changed(page, "ESP MODEL")){ return TRUE; }
+	for (i = 0U; i < MAIN_SETTINGS_COUNT; i++){
+		if ((main_settings[i].page == page) && main_setting_changed(&main_settings[i])){ return TRUE; }
+	}
+	return FALSE;
+}
+
+void mainui_config_page_reset(auint page)
+{
+	app_config_t const* def = main_settings_defaults();
+	auint spiram = main_cfg.spiram_pages_mode;
+	auint i;
+	main_cfg_capture_runtime();
+#ifdef ENABLE_ESP
+	if (page == 2U){
+		mainui_set_serial_route(CU_ESP_SERIAL_UZE_HINT);
+		mainui_set_serial_esp_model(1U);
+	}
+#endif
+	if (page == 2U){ mainui_set_sd_timing_preset(def->sd_timing_preset); }
+	for (i = 0U; i < MAIN_SETTINGS_COUNT; i++){
+		if (main_settings[i].page != page){ continue; }
+		memcpy((char*)&main_cfg + main_settings[i].off, (char const*)def + main_settings[i].off, main_settings[i].size);
+	}
+	if (page == 4U){ main_cfg.rom_browse_path[0] = 0; }
+	main_speed_phase = 0U;
+	if (page == 0U){
+		/* The GUI is drawing into the screen these settings rebuild. */
+		main_cfg_apply_runtime_later();
+	}else{
+		main_cfg_apply_runtime();
+		main_cfg_mark_dirty();
+	}
+	if (page == 2U){ /* last: its setter reloads the game, but only on a change */
+		main_cfg.spiram_pages_mode = spiram;
+		mainui_set_spiram_pages_mode(def->spiram_pages_mode);
+	}
+	main_system_message("PAGE RESET TO DEFAULTS");
+}
+
 void mainui_config_defaults_now(void)
 {
 	appcfg_defaults(&main_cfg);
@@ -5295,7 +5434,7 @@ void mainui_config_defaults_now(void)
 	strncpy(main_gui_theme_file, "themes/bootloader.cfg", sizeof(main_gui_theme_file) - 1U);
 	main_gui_theme_file[sizeof(main_gui_theme_file) - 1U] = 0;
 #ifdef ENABLE_ESP
-	mainui_set_serial_route(CU_ESP_SERIAL_ESP_MODULE);
+	mainui_set_serial_route(CU_ESP_SERIAL_UZE_HINT);
 	mainui_set_serial_esp_model(1U);
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 	mainui_set_host_serial_device_name("COM3");

@@ -6,6 +6,11 @@ also saved on normal exit. **Reload** reads the saved values; **Defaults** chang
 the live preferences and marks them modified until saved. Recent ROM changes
 save immediately. Crashes or forced termination can lose edits not yet saved.
 
+A small square after a setting's name means it differs from its default.
+**RESET PAGE** at the top of a settings page restores that page only; it asks
+**SURE?** and acts on the second click. On INPUT it covers the SDL DEVS tab;
+ports and virtual devices are kept. **Defaults** restores everything.
+
 | GUI settings | Storage |
 | --- | --- |
 | Video layout, fullscreen, limiter, frame merge, TV sync PLL, rendering and filters | `config.cfg` |

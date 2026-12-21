@@ -165,7 +165,7 @@ $(OBD)/browser_endpoint.o: browser_endpoint.c $(wildcard browser_firmware/includ
 	$(CC) -c -o $@ $< $(CFSPD)
 endif
 
-DEPS     = $(wildcard *.h *.inc microui/*.h) Makefile Make_defines.mk Make_config.mk Make_platform.mk
+DEPS     = $(wildcard *.h *.inc microui/*.h microui/*.inc) Makefile Make_defines.mk Make_config.mk Make_platform.mk
 ifeq ($(TSYS),emscripten)
 DEPS += packaging/uzenet/bootloader_builtin.h
 endif

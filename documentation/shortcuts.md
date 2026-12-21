@@ -39,6 +39,19 @@ global command. A complete recognized shortcut combination is removed from
 gameplay input while held; individual buttons pressed before the combination is
 complete can still reach the game.
 
+## Using the menus from the keyboard
+
+These work while an emulator window is open and cannot be remapped:
+
+| Key | Action |
+| --- | --- |
+| Ctrl+F | Search the settings by name or description; Enter opens the first match |
+| Tab, Shift+Tab | Select the next or previous control and show its hover help |
+| Up, Down | The same, once a control is selected |
+| Space, Enter | Press the selected control |
+| Left, Right | Move the selected slider |
+| Escape | Close the front window |
+
 ## Actions and defaults
 
 The original Escape and F1–F12 shortcuts remain the defaults, including separate

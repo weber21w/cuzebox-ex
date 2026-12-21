@@ -377,6 +377,11 @@ void mainui_config_reload_now(void);
 void mainui_config_defaults_now(void);
 void mainui_touch_gui_config(void);
 void mainui_touch_config(void);
+/* Settings pages, numbered as the GUI's: 0 VIDEO, 1 INPUT, 2 DEVICES, 3 AUDIO,
+** 4 PATHS, 5 GUI. Settings are named by their label there. */
+boole mainui_config_label_changed(auint page, char const* label);
+boole mainui_config_page_changed(auint page);
+void  mainui_config_page_reset(auint page);
 void mainui_get_shortcuts(shortcut_binding_t out[SHORTCUT_COUNT]);
 boole mainui_set_shortcuts(shortcut_binding_t const bindings[SHORTCUT_COUNT]);
 boole mainui_multitap_select_slot(auint port, auint slot);

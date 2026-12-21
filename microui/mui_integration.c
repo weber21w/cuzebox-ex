@@ -162,6 +162,7 @@ typedef struct{
 #endif
 	boole       show_quick;
 	boole       show_statepick;
+	boole       show_find_setting;
 } mui_state_t;
 
 static mui_state_t mui_state;
@@ -174,6 +175,7 @@ typedef enum{
 	MUI_WIN_CFG_VIDEO,
 	MUI_WIN_CFG_INPUT,
 	MUI_WIN_CONTROLLER_MAPPING,
+	MUI_WIN_FIND_SETTING,
 	MUI_WIN_CFG_DEVICES,
 	MUI_WIN_SD_WRITE_WARNING,
 	MUI_WIN_MIC_CONSENT,
@@ -235,6 +237,7 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("VIDEO",          show_config_video,    8,     MUI_BAR_HEIGHT + 10, 456, 572, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("INPUT",          show_config_input,    8,     MUI_BAR_HEIGHT + 10, 560, 480, 0,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("CONTROLLER MAPPING", show_controller_mapping, 12, MUI_BAR_HEIGHT + 6, 500, 500, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
+	MUI_WINDOW_DESC("FIND SETTING",   show_find_setting,    10,    MUI_BAR_HEIGHT + 34, 600, 120, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("DEVICES",        show_config_devices,  8,     MUI_BAR_HEIGHT + 10, 428, 520, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("ALLOW NEW SD FILES?", show_sd_write_warning, 92, MUI_BAR_HEIGHT + 54, 560, 280, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("ALLOW MICROPHONE?", show_mic_consent, 92, MUI_BAR_HEIGHT + 48, 540, 268, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
@@ -2477,7 +2480,12 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 		else if (v->type == CU_VDEV_TYPE_MIC){ type_choice = 3U; }
 		if (mui_labeled_choice_popup(ctx, "TYPE", "vdev_type_popup", vdev_type_names[type_choice], vdev_type_names, 4U, &type_choice, 88, 160)){
 			if (type_choice == 0U){ v->type = CU_VDEV_TYPE_PAD16; }
-			else if (type_choice == 1U){ v->type = CU_VDEV_TYPE_SUPERMOUSE32; }
+			else if (type_choice == 1U){
+				v->type = CU_VDEV_TYPE_SUPERMOUSE32;
+				/* Netplay compares these flags between players, so every new
+				** mouse must carry the same ones. As NEW MOUSE. */
+				v->options |= CU_VDEV_OPT_REL_AXES | CU_VDEV_OPT_EXTRA_BTNS;
+			}
 			else if (type_choice == 2U){ v->type = CU_VDEV_TYPE_KEYBOARD; }
 			else { v->type = CU_VDEV_TYPE_MIC; }
 			cfg_changed = TRUE;
@@ -2547,12 +2555,6 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 		if (v->type == CU_VDEV_TYPE_SUPERMOUSE32){
 			auint scale_choice;
 			auint deadzone_choice;
-			state = (v->options & CU_VDEV_OPT_REL_AXES) ? 1 : 0;
-			if (mu_checkbox(ctx, "HAS RELATIVE AXES", &state)){ if (state) v->options |= CU_VDEV_OPT_REL_AXES; else v->options &= ~CU_VDEV_OPT_REL_AXES; cfg_changed = TRUE; }
-			mu_tooltip(ctx, "Saved with the device, but has no effect at present.");
-			state = (v->options & CU_VDEV_OPT_EXTRA_BTNS) ? 1 : 0;
-			if (mu_checkbox(ctx, "HAS EXTRA DIGITAL BUTTONS", &state)){ if (state) v->options |= CU_VDEV_OPT_EXTRA_BTNS; else v->options &= ~CU_VDEV_OPT_EXTRA_BTNS; cfg_changed = TRUE; }
-			mu_tooltip(ctx, "At present only changes the port name on PORTS (SUPER MOUSE instead of MOUSE).");
 			state = (v->options & CU_VDEV_OPT_LIGHT_SENSE) ? 1 : 0;
 			if (mu_checkbox(ctx, "LIGHT SENSE (LIGHTGUN PROFILE)", &state)){ if (state) v->options |= CU_VDEV_OPT_LIGHT_SENSE; else v->options &= ~CU_VDEV_OPT_LIGHT_SENSE; cfg_changed = TRUE; }
 			mu_tooltip(ctx, "Makes this device a lightgun: it aims with the pointer and sends light-sense bits instead of mouse motion.");
@@ -3202,6 +3204,7 @@ static boole mui_close_topmost_window(void)
 	if (mui_filedialog_is_open(&mui_rom_dialog)){ mui_filedialog_close(&mui_rom_dialog); return TRUE; }
 	if (mui_filedialog_is_open(&mui_dir_dialog)){ mui_filedialog_close(&mui_dir_dialog); return TRUE; }
 	if (mui_filedialog_is_open(&mui_cfg_file_dialog)){ mui_filedialog_close(&mui_cfg_file_dialog); return TRUE; }
+	if (mui_window_is_open(mui_state.ctx, MUI_WIN_FIND_SETTING)){ mui_window_close(mui_state.ctx, MUI_WIN_FIND_SETTING); return TRUE; }
 	if (mui_window_is_open(mui_state.ctx, MUI_WIN_PICK_STATE)){ mui_window_close(mui_state.ctx, MUI_WIN_PICK_STATE); return TRUE; }
 	if (mui_window_is_open(mui_state.ctx, MUI_WIN_RECENT_ROMS)){ mui_window_close(mui_state.ctx, MUI_WIN_RECENT_ROMS); return TRUE; }
 	if (mui_window_is_open(mui_state.ctx, MUI_WIN_ESP_MONITOR)){ mui_window_close(mui_state.ctx, MUI_WIN_ESP_MONITOR); return TRUE; }
@@ -5971,6 +5974,8 @@ static void mui_draw_gui_color_picker_window(mu_Context* ctx)
 	mui_cfg_gui_picker_just_opened = FALSE;
 }
 
+#include "mui_find.inc"
+
 static void mui_build_config_window(mu_Context* ctx)
 {
 	char buf[128];
@@ -5989,6 +5994,7 @@ static void mui_build_config_window(mu_Context* ctx)
 		if (mu_button_ex(ctx, "4. GUI", 0, 0)){ mui_open_config_page(ctx, 5); }
 		if (mu_button_ex(ctx, "5. DEVICES", 0, 0)){ mui_open_config_page(ctx, 2); }
 		if (mu_button_ex(ctx, "6. PATHS", 0, 0)){ mui_open_config_page(ctx, 4); }
+		if (mui_button_tip(ctx, "FIND A SETTING...", "Searches every settings page by name or description. Ctrl+F opens it too.")){ mui_find_open(ctx); }
 		mui_separator(ctx);
 		mu_layout_row(ctx, 3, (int[]){ mui_button_width("SAVE"), mui_button_width("RELOAD"), mui_button_width("DEFAULTS") }, 20);
 		if (mu_button(ctx, "SAVE")){
@@ -6045,9 +6051,8 @@ static void mui_build_config_page_window(mu_Context* ctx)
 		mui_sync_config_buffers();
 	}
 	if (mui_window_begin(ctx, page_win)){
-		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		snprintf(buf, sizeof(buf), "CONFIG: %s", mainui_get_config_dirty() ? "MODIFIED" : "SAVED");
-		mu_label(ctx, buf);
+		mui_mark_begin(ctx, (auint)mui_cfg_page);
+		mui_config_page_header(ctx);
 
 		if (mui_cfg_page == 0){
 			auint render_path = mainui_get_render_path();
@@ -6072,6 +6077,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "FULLSCREEN", &state)){
 				mainui_set_display_fullscreen(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Fills the whole screen. F11 toggles it.");
 #endif
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_system_messages() ? 1 : 0;
@@ -6273,10 +6279,10 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				}
 				mu_tooltip(ctx, "Uses the Uzem emulator's key layout instead of the SNES layout. F8 toggles it.");
 				state = mainui_get_input_player2alloc() ? 1 : 0;
-				if (mu_checkbox(ctx, "KEYBOARD TO PLAYER 2", &state)){
+				if (mu_checkbox(ctx, "SPLIT GAMEPADS P1/P2", &state)){
 					mainui_set_input_player2alloc(state ? TRUE : FALSE);
 				}
-				mu_tooltip(ctx, "Splits gamepads between players: pad 1 is Player 1, pad 2 is Player 2, and a single pad becomes Player 2. Off: every pad drives Player 1. F12 toggles it.");
+				mu_tooltip(ctx, "On: pad 1 is Player 1 and pad 2 is Player 2. A single pad becomes Player 2, leaving Player 1 to the keyboard.\nOff: both pads drive Player 1. F12 toggles it.");
 				state = mainui_get_mouse_enable() ? 1 : 0;
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
@@ -6808,6 +6814,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			mui_sync_config_buffers();
 		}
 		mu_tooltip(ctx, "Resets the settings on every page, not just this one.");
+		mui_mark_end();
 		mui_window_end(ctx, page_win);
 	}
 	mui_draw_gui_color_picker_window(ctx);
@@ -10482,6 +10489,7 @@ int mui_handle_event(SDL_Event const* ev)
 	switch (ev->type){
 		case SDL_MOUSEMOTION:
 			inside = mui_update_mouse_position(ev->motion.x, ev->motion.y);
+			mui_nav_stop();
 			if (!inside){ return 0; }
 			wants_mouse = mui_wants_mouse();
 			if (wants_mouse){
@@ -10492,6 +10500,7 @@ int mui_handle_event(SDL_Event const* ev)
 		case SDL_MOUSEBUTTONDOWN:
 		case SDL_MOUSEBUTTONUP:
 			inside = mui_update_mouse_position(ev->button.x, ev->button.y);
+			mui_nav_stop();
 			if (!inside){
 				/* A scrollbar drag can end outside the emulation viewport. */
 				if (ev->type == SDL_MOUSEBUTTONUP){
@@ -10555,6 +10564,7 @@ int mui_handle_event(SDL_Event const* ev)
 				}
 			}
 			if (!mui_wants_keyboard()){ return 0; }
+			if (mui_nav_key_event(ev)){ return 1; }
 			b = key_map[ev->key.keysym.sym & 0xFF];
 			if (b != 0){
 				if (ev->type == SDL_KEYDOWN){
@@ -10626,6 +10636,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 
 	mui_state.ctx->tooltip_bounds = mu_rect(0, 0, (int)mui_state.texw, (int)mui_state.texh);
 	mui_state.ctx->tooltip_off = mainui_get_gui_hover_help() ? 0 : 1;
+	mui_state.ctx->text_hook = mui_text_hook;
 	mu_begin(mui_state.ctx);
 	mui_build_topbar(mui_state.ctx);
 	if (mui_filedialog_is_open(&mui_rom_dialog) || mui_filedialog_is_open(&mui_dir_dialog) || mui_filedialog_is_open(&mui_cfg_file_dialog)){
@@ -10660,7 +10671,8 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 			}
 		}
 		mui_draw_mic_indicator();
-	mui_gamepad_draw_cursor();
+		mui_nav_follow();
+		mui_gamepad_draw_cursor();
 		return;
 	}
 	mui_build_game_window(mui_state.ctx);
@@ -10668,6 +10680,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	mui_build_config_window(mui_state.ctx);
 	mui_build_config_page_window(mui_state.ctx);
 	mui_build_controller_mapping_window(mui_state.ctx);
+	mui_build_find_window(mui_state.ctx);
 	mui_build_sd_write_warning_window(mui_state.ctx);
 	mui_build_mic_consent_window(mui_state.ctx);
 	mui_build_serial_window(mui_state.ctx);
@@ -10740,6 +10753,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 		}
 	}
 	mui_draw_mic_indicator();
+	mui_nav_follow();
 	mui_gamepad_draw_cursor();
 	mui_refresh_visibility();
  if (mui_screenshot_pending){

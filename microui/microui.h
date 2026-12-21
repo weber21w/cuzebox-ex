@@ -27,6 +27,7 @@
 #define MU_TOOLTIP_DELAY        24  /* frames of hover before help shows */
 #define MU_TOOLTIP_WIDTH        460 /* widest help line, in pixels */
 
+#define MU_NAV_MAX              512
 #define mu_stack(T, n)          struct { int idx; T items[n]; }
 #define mu_min(a, b)            ((a) < (b) ? (a) : (b))
 #define mu_max(a, b)            ((a) > (b) ? (a) : (b))
@@ -167,6 +168,13 @@ typedef struct {
 } mu_Container;
 
 typedef struct {
+  mu_Id id;
+  mu_Rect rect;
+  mu_Container *cnt;    /* the window or panel that scrolls it */
+  mu_Container *root;   /* the window it is in */
+} mu_NavItem;
+
+typedef struct {
   mu_Font font;
   mu_Vec2 size;
   int padding;
@@ -208,6 +216,14 @@ struct mu_Context {
   int tooltip_seen;         /* anchor asked for help this frame */
   char tooltip_text[MU_TOOLTIP_MAX];
   mu_Container tooltip_cnt;
+  /* host hooks, both may be NULL: every control text drawn, every help text
+  ** offered (whether or not it is shown) */
+  void (*text_hook)(mu_Context *ctx, const char *str, mu_Rect rect);
+  void (*tip_hook)(mu_Context *ctx, mu_Rect rect, const char *text);
+  /* keyboard navigation: this frame's controls in layout order */
+  mu_Id nav_id;             /* control outlined as selected, or 0 */
+  int nav_count;
+  mu_NavItem nav_items[MU_NAV_MAX];
   /* stacks */
   mu_stack(char, MU_COMMANDLIST_SIZE) command_list;
   mu_stack(mu_Container*, MU_ROOTLIST_SIZE) root_list;
@@ -248,6 +264,7 @@ void mu_pop_clip_rect(mu_Context *ctx);
 mu_Rect mu_get_clip_rect(mu_Context *ctx);
 int mu_check_clip(mu_Context *ctx, mu_Rect r);
 mu_Container* mu_get_current_container(mu_Context *ctx);
+mu_Container* mu_get_root_container(mu_Context *ctx);
 mu_Container* mu_get_container(mu_Context *ctx, const char *name);
 mu_Container* mu_find_container(mu_Context *ctx, const char *name);
 void mu_bring_to_front(mu_Context *ctx, mu_Container *cnt);

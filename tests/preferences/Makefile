@@ -266,6 +266,14 @@ tooltip-test: $(OBD)/tooltip_regression.exe
 $(OBD)/tooltip_regression.exe: tests/gui/tooltip_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
 	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
+.PHONY: find-setting-test
+find-setting-test: $(OBD)/find_setting_regression.exe
+	mkdir -p $(OBD)/find-setting-run
+	cd $(OBD)/find-setting-run && ../find_setting_regression.exe
+
+$(OBD)/find_setting_regression.exe: tests/gui/find_setting_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
+	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 .PHONY: uzenet-identity-test
 uzenet-identity-test: $(OBD)/uzenet_identity_regression.exe
 	mkdir -p $(OBD)/identity-run

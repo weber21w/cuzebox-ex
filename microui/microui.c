@@ -145,6 +145,7 @@ void mu_begin(mu_Context *ctx) {
   ctx->mouse_delta.x = ctx->mouse_pos.x - ctx->last_mouse_pos.x;
   ctx->mouse_delta.y = ctx->mouse_pos.y - ctx->last_mouse_pos.y;
   ctx->tooltip_seen = 0;
+  ctx->nav_count = 0;
   ctx->frame++;
 }
 
@@ -758,6 +759,7 @@ void mu_draw_control_text(mu_Context *ctx, const char *str, mu_Rect rect,
   }
   mu_draw_text(ctx, font, str, -1, pos, ctx->style->colors[colorid]);
   mu_pop_clip_rect(ctx);
+  if (ctx->text_hook) { ctx->text_hook(ctx, str, rect); }
 }
 
 
@@ -768,7 +770,7 @@ int mu_mouse_over(mu_Context *ctx, mu_Rect rect) {
 }
 
 
-void mu_update_control(mu_Context *ctx, mu_Id id, mu_Rect rect, int opt) {
+static void update_control(mu_Context *ctx, mu_Id id, mu_Rect rect, int opt) {
   int mouseover = mu_mouse_over(ctx, rect);
 
   if (ctx->focus == id) { ctx->updated_focus = 1; }
@@ -788,6 +790,33 @@ void mu_update_control(mu_Context *ctx, mu_Id id, mu_Rect rect, int opt) {
       mu_set_focus(ctx, id);
     }
   }
+}
+
+
+/* The window or popup being laid out, whatever panel is open inside it. */
+mu_Container* mu_get_root_container(mu_Context *ctx) {
+  int i = ctx->container_stack.idx;
+  while (i--) {
+    if (ctx->container_stack.items[i]->head) { return ctx->container_stack.items[i]; }
+  }
+  return NULL;
+}
+
+
+/* A control of the window's content: keyboard navigation can reach it. Title
+** bars, scrollbars and resize corners call update_control() directly. */
+void mu_update_control(mu_Context *ctx, mu_Id id, mu_Rect rect, int opt) {
+  if (!(opt & MU_OPT_NOINTERACT) && ctx->nav_count < MU_NAV_MAX) {
+    mu_NavItem *item = &ctx->nav_items[ctx->nav_count++];
+    item->id = id;
+    item->rect = rect;
+    item->cnt = mu_get_current_container(ctx);
+    item->root = mu_get_root_container(ctx);
+  }
+  if (id && id == ctx->nav_id) {
+    mu_draw_box(ctx, expand_rect(rect, 2), ctx->style->colors[MU_COLOR_TEXT]);
+  }
+  update_control(ctx, id, rect, opt);
 }
 
 
@@ -833,6 +862,7 @@ void mu_tooltip(mu_Context *ctx, const char *text) {
 void mu_tooltip_rect(mu_Context *ctx, mu_Rect r, const char *text) {
   mu_Rect a = ctx->tooltip_anchor;
   int n;
+  if (ctx->tip_hook && text && text[0]) { ctx->tip_hook(ctx, r, text); }
   if (ctx->tooltip_off || !text || !text[0] || !mu_mouse_over(ctx, r)) { return; }
   if (ctx->mouse_down || r.x != a.x || r.y != a.y || r.w != a.w || r.h != a.h) {
     ctx->tooltip_anchor = r;
@@ -1038,6 +1068,10 @@ int mu_slider_ex(mu_Context *ctx, mu_Real *value, mu_Real low, mu_Real high,
   {
     v = low + (ctx->mouse_pos.x - base.x) * (high - low) / base.w;
     if (step) { v = ((long long)((v + step / 2) / step)) * step; }
+  }
+  if (ctx->nav_id == id && ctx->key_pressed & (MU_KEY_LEFT | MU_KEY_RIGHT)) {
+    mu_Real by = step ? step : (high - low) / 20;
+    v += (ctx->key_pressed & MU_KEY_LEFT) ? -by : by;
   }
   /* clamp and store value, update res */
   *value = v = mu_clamp(v, low, high);
@@ -1362,8 +1396,8 @@ static void do_scrollbar(mu_Context *ctx, mu_Container *cnt, mu_Rect *body,
     thumb.x += cnt->scroll.x * mu_max(0, track.w - thumb.w) / mu_max(1, maxscroll);
   }
 
-  mu_update_control(ctx, track_id, track, 0);
-  mu_update_control(ctx, thumb_id, thumb, 0);
+  update_control(ctx, track_id, track, 0);
+  update_control(ctx, thumb_id, thumb, 0);
 
   if (ctx->focus == track_id && ctx->mouse_pressed == MU_MOUSE_LEFT) {
     if (vertical) {
@@ -1491,7 +1525,7 @@ int mu_begin_window_ex(mu_Context *ctx, const char *title, mu_Rect rect, int opt
     /* do title text */
     if (~opt & MU_OPT_NOTITLE) {
       mu_Id id = mu_get_id(ctx, "!title", 6);
-      mu_update_control(ctx, id, tr, opt);
+      update_control(ctx, id, tr, opt);
       mu_draw_control_text(ctx, title, tr, MU_COLOR_TITLETEXT, opt);
       if (id == ctx->focus && ctx->mouse_down == MU_MOUSE_LEFT) {
         cnt->rect.x += ctx->mouse_delta.x;
@@ -1507,7 +1541,7 @@ int mu_begin_window_ex(mu_Context *ctx, const char *title, mu_Rect rect, int opt
       mu_Rect r = mu_rect(tr.x + tr.w - tr.h, tr.y, tr.h, tr.h);
       tr.w -= r.w;
       mu_draw_icon(ctx, MU_ICON_CLOSE, r, ctx->style->colors[MU_COLOR_TITLETEXT]);
-      mu_update_control(ctx, id, r, opt);
+      update_control(ctx, id, r, opt);
       if (ctx->mouse_pressed == MU_MOUSE_LEFT && id == ctx->focus) {
         cnt->open = 0;
       }
@@ -1521,7 +1555,7 @@ int mu_begin_window_ex(mu_Context *ctx, const char *title, mu_Rect rect, int opt
     int sz = ctx->style->title_height;
     mu_Id id = mu_get_id(ctx, "!resize", 7);
     mu_Rect r = mu_rect(rect.x + rect.w - sz, rect.y + rect.h - sz, sz, sz);
-    mu_update_control(ctx, id, r, opt);
+    update_control(ctx, id, r, opt);
     if (id == ctx->focus && ctx->mouse_down == MU_MOUSE_LEFT) {
       cnt->rect.w = mu_max(96, cnt->rect.w + ctx->mouse_delta.x);
       cnt->rect.h = mu_max(64, cnt->rect.h + ctx->mouse_delta.y);

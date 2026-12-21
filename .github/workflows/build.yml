@@ -93,7 +93,7 @@ jobs:
       - name: Keyboard and controller shortcut regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile shortcuts-test
       - name: GUI layout, hover help, search and identity regressions
-        run: make -j2 TSYS=linux -f tests/preferences/Makefile layout-audit-test tooltip-test filter-width-test uzenet-identity-test lean-preferences-test
+        run: make -j2 TSYS=linux -f tests/preferences/Makefile layout-audit-test tooltip-test find-setting-test filter-width-test uzenet-identity-test lean-preferences-test
       - name: Cheat editor Save regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile cheats-test update-check-test update-install-test match-replay-test
       - name: Input playback and video regression
