@@ -43,8 +43,8 @@
     "src/un_room_core.c": "83fb5ca3352f1e561329e0a11d111b5a35a26fad0839ccb4bb97f14ee016d602",
     "include/un_mux_core.h": "9ba150873f38a96f5b7629542c8d95b2d43a0460af122570ec470e4147d30687",
     "src/un_mux_core.c": "06ed35bc886439c54ea7b061d8882dd2324fc639e71c7aef7bf3fd40ba5b6704",
-    "include/un_boot6_host.h": "22085893c940784884635efd26e03026241544829c72142ccf0a32fcd3b1406f",
-    "src/un_boot6_host.c": "1253d3aed0aa80019a9f603dd28c8f602602cc21fc330bedb48f87dff95a513a",
+    "include/un_boot6_host.h": "555a4c798be0dc71bf3884e32cf345d9cb569d2abd712454d260c9ab8e108a4c",
+    "src/un_boot6_host.c": "5783b5c9ee406436b913476aadc90c6607aaa40de972a2589c6e1047aaed1000",
     "include/un_voice_core.h": "cc2661b54790aaad023493db84588e7b2389ea91f77d423f438dbf5fce444480",
     "src/un_voice_core.c": "4232c87ec294220518a2e12860a4c0d9d46cfac0f583d8a2e6ff0914fd335d0f"
   },

@@ -324,9 +324,14 @@ static uint16_t send_mem_auto(UnBoot6Host *h, uint16_t addr, const uint8_t *data
     if (addr < BL6_RAM_WRITE_LO || (uint32_t)addr + (uint32_t)len > BL6_RAM_WRITE_HI || len == 0u) {
         return 0u;
     }
-    uint8_t rle[520];
-    if (len <= 512u) {
-        size_t rlen = un_boot6_rle_encode(data, len, rle, sizeof(rle));
+    uint8_t *rle = h->sec_u.tx_scratch;
+    size_t rle_cap = sizeof(h->sec_u.tx_scratch);
+    if (data >= h->sec_u.tx_scratch && data < h->sec_u.tx_scratch + sizeof(h->sec_u.tx_scratch)) {
+        rle = h->sec_u.tx_scratch + 264u;
+        rle_cap = sizeof(h->sec_u.tx_scratch) - 264u;
+    }
+    if (len <= 912u) {
+        size_t rlen = un_boot6_rle_encode(data, len, rle, rle_cap);
         if (rlen > 0u && rlen < (size_t)len) {
             uint8_t hdr[5];
             hdr[0] = BL6_OP_MEM_RLE;
@@ -831,31 +836,49 @@ static void sd_ensure_valid_sel(UnBoot6Host *h)
     }
 }
 
+static void apply_sd_theme_sectors(UnBoot6Host *h, const uint8_t *s1, const uint8_t *s2)
+{
+    build_default_ram_font(h->ram_font);
+    /* 1:1 UZENET.UZE / .THM theme: transpose 95x8 glyph-major -> row-interleaved ram_font */
+    for (uint8_t g = 0u; g < 95u; ++g) {
+        for (uint8_t r = 0u; r < 8u; ++r) {
+            size_t idx = (size_t)g * 8u + r;
+            h->ram_font[(size_t)r * 128u + g] = (idx < 512u) ? s1[idx] : s2[idx - 512u];
+        }
+    }
+    memcpy(h->pal_fg, s2 + (760u - 512u), 16u);
+    memcpy(h->pal_bg, s2 + (776u - 512u), 16u);
+    memcpy(h->linecol, s2 + (792u - 512u), 192u);
+    h->font_is_custom = 1u;
+    h->theme_sent = 0u;
+    h->font_dirty = 1u;
+    h->font_send_page = 0u;
+    h->vram_dirty = 1u;
+    h->vram_send_row = 0u;
+    h->ctrl_dirty = 1u;
+}
+
 static void apply_theme(UnBoot6Host *h, uint8_t preset)
 {
     if (preset >= BL6_THEME_COUNT) {
         preset = BL6_THEME_DEFAULT;
     }
     h->theme_preset = preset;
-    bool want_custom_font = (preset == BL6_THEME_DEFAULT && h->sd_theme_found);
+    bool keep_custom = (preset == BL6_THEME_DEFAULT && h->sd_theme_found && h->font_is_custom != 0u);
+    if (keep_custom) {
+        h->theme_sent = 0u;
+        h->vram_dirty = 1u;
+        h->vram_send_row = 0u;
+        h->ctrl_dirty = 1u;
+        return;
+    }
     bool need_font_upload = (!h->theme_sent && !h->font_dirty && h->ram_font[3u * 128u + BL6_GLYPH_BOX_H] == 0u) ||
-                            want_custom_font || (h->font_is_custom != 0u);
+                            (h->font_is_custom != 0u);
     if (need_font_upload) {
         build_default_ram_font(h->ram_font);
     }
 
-    if (want_custom_font) {
-        /* 1:1 UZENET.UZE / .THM theme: transpose 95x8 glyph-major -> row-interleaved ram_font */
-        for (uint8_t g = 0u; g < 95u; ++g) {
-            for (uint8_t r = 0u; r < 8u; ++r) {
-                h->ram_font[(size_t)r * 128u + g] = h->sd_theme_raw[(size_t)g * 8u + r];
-            }
-        }
-        memcpy(h->pal_fg, h->sd_theme_raw + 760u, 16u);
-        memcpy(h->pal_bg, h->sd_theme_raw + 776u, 16u);
-        memcpy(h->linecol, h->sd_theme_raw + 792u, 192u);
-        h->font_is_custom = 1u;
-    } else if (preset == BL6_THEME_CUSTOM) {
+    if (preset == BL6_THEME_CUSTOM) {
         uint8_t fg = h->custom_fg;
         uint8_t bg = h->custom_bg;
         uint8_t acc = h->custom_accent;
@@ -1262,7 +1285,7 @@ static void ui_composite_cursor(UnBoot6Host *h)
         h->ui_ctrl[BL6_CTRL_CUR_Y] = BL6_CUR_HIDDEN;
         h->ui_ctrl[BL6_CTRL_CUR_COL_P1] = 1u;
         if (h->icon_cur_overlap) {
-            memcpy(h->icon_buf, h->icon_raw, 256u);
+            memcpy(h->icon_u.icons.icon_buf, h->icon_u.icons.icon_raw, 256u);
             h->icon_dirty = 1u;
             h->icon_cur_overlap = 0u;
         }
@@ -1336,7 +1359,7 @@ static void ui_composite_cursor(UnBoot6Host *h)
     bool over_icon = (icon_y < 192u && my < (int)icon_y + 16 && my + (int)BL6_CUR_H > (int)icon_y &&
                       mx < 24);
     if (over_icon) {
-        memcpy(h->icon_buf, h->icon_raw, 256u);
+        memcpy(h->icon_u.icons.icon_buf, h->icon_u.icons.icon_raw, 256u);
         for (int r = 0; r < (int)BL6_CUR_H; ++r) {
             int y = my + r;
             if (y < (int)icon_y || y >= (int)icon_y + 16) {
@@ -1349,14 +1372,14 @@ static void ui_composite_cursor(UnBoot6Host *h)
                 }
                 int ix = mx + cx;
                 if (ix >= 0 && ix < 16) {
-                    h->icon_buf[(y - (int)icon_y) * 16 + ix] = (sp == 2u) ? 0xFFu : 0x00u;
+                    h->icon_u.icons.icon_buf[(y - (int)icon_y) * 16 + ix] = (sp == 2u) ? 0xFFu : 0x00u;
                 }
             }
         }
         h->icon_dirty = 1u;
         h->icon_cur_overlap = 1u;
     } else if (h->icon_cur_overlap) {
-        memcpy(h->icon_buf, h->icon_raw, 256u);
+        memcpy(h->icon_u.icons.icon_buf, h->icon_u.icons.icon_raw, 256u);
         h->icon_dirty = 1u;
         h->icon_cur_overlap = 0u;
     }
@@ -1387,7 +1410,7 @@ static void flush_display_updates(UnBoot6Host *h)
         budget = (budget > n) ? (uint16_t)(budget - n) : 0u;
     }
     if (h->icon_dirty && budget >= 261u) {
-        uint16_t n = send_mem_auto(h, BL6_ADDR_ICON_BUF, h->icon_buf, sizeof(h->icon_buf));
+        uint16_t n = send_mem_auto(h, BL6_ADDR_ICON_BUF, h->icon_u.icons.icon_buf, sizeof(h->icon_u.icons.icon_buf));
         h->icon_dirty = 0u;
         budget = (budget > n) ? (uint16_t)(budget - n) : 0u;
     }
@@ -1409,15 +1432,15 @@ static void flush_display_updates(UnBoot6Host *h)
     }
     if (h->vram_dirty && budget > 32u) {
         if (h->vram_send_row == 0u) {
-            uint8_t rle[BL6_VRAM_SIZE + 32u];
-            size_t rlen = un_boot6_rle_encode(h->vram, sizeof(h->vram), rle, sizeof(rle));
+            size_t rlen = un_boot6_rle_encode(h->vram, sizeof(h->vram),
+                                              h->sec_u.tx_scratch, sizeof(h->sec_u.tx_scratch));
             if (rlen > 0u && 5u + rlen <= (size_t)budget) {
                 uint8_t hdr[5];
                 hdr[0] = BL6_OP_MEM_RLE;
                 wr_le16(hdr + 1, BL6_ADDR_VRAM);
                 wr_le16(hdr + 3, (uint16_t)sizeof(h->vram));
                 tx_bytes(h, hdr, sizeof(hdr));
-                tx_bytes(h, rle, rlen);
+                tx_bytes(h, h->sec_u.tx_scratch, rlen);
                 h->vram_dirty = 0u;
                 budget = (uint16_t)(budget - (5u + rlen));
             }
@@ -1634,7 +1657,7 @@ static void finish_sd_scan(UnBoot6Host *h)
 /* Advance directory scan (root or subdir) to next .UZE / .THM / folder entry or finish */
 static void scan_next_dir_entry(UnBoot6Host *h)
 {
-    while (h->rom_count < BL6_MAX_ROMS) {
+    while (h->roms && h->rom_count < h->max_roms) {
         while (h->scan_entry_idx < 16u) {
             const uint8_t *ent = h->sec_u.scan_dir_sec + (size_t)h->scan_entry_idx * 32u;
             h->scan_entry_idx++;
@@ -1761,12 +1784,12 @@ static void send_next_flash_page(UnBoot6Host *h)
         send_boot_app(h);
         return;
     }
-    uint8_t page_buf[256];
-    memset(page_buf, 0xFFu, sizeof(page_buf));
+    uint8_t *page_buf = h->sec_u.tx_scratch;
+    memset(page_buf, 0xFFu, 256u);
     if (h->io.rom_read) {
         (void)h->io.rom_read(h->io.ctx, (uint32_t)h->flash_cur_page * 256u, page_buf, 256u);
     }
-    uint16_t crc = un_boot6_crc16(0u, page_buf, sizeof(page_buf));
+    uint16_t crc = un_boot6_crc16(0u, page_buf, 256u);
     uint8_t hdr[2] = { BL6_OP_FLASH_PAGE, (uint8_t)h->flash_cur_page };
     uint8_t crc_le[2];
     wr_le16(crc_le, crc);
@@ -1779,7 +1802,7 @@ static void send_next_flash_page(UnBoot6Host *h)
     update_flash_bar_vram(h, f64);
 
     tx_bytes(h, hdr, sizeof(hdr));
-    tx_bytes(h, page_buf, sizeof(page_buf));
+    tx_bytes(h, page_buf, 256u);
     tx_bytes(h, crc_le, sizeof(crc_le));
     h->state = BL6_STATE_WAIT_FLASH_PAGE;
     h->rx_len = 0;
@@ -1909,7 +1932,7 @@ static void flush_audio_stream(UnBoot6Host *h)
         need_pairs = 132u; /* <= 264 B/frame (~1.47 ms @ 1.79 Mbps) */
     }
 
-    uint8_t pcm[264];
+    uint8_t *pcm = h->sec_u.tx_scratch;
     size_t want = (size_t)need_pairs * 2u;
     size_t got = 0u;
     if (h->io.audio_fill) {
@@ -1982,7 +2005,7 @@ int un_boot6_parse_rucat3(UnBoot6Host *h, const uint8_t *buf, size_t len)
         return -1;
     }
     h->online_count = 0u;
-    for (uint16_t i = 0u; i < count && h->online_count < BL6_MAX_ONLINE; ++i) {
+    for (uint16_t i = 0u; h->online && i < count && h->online_count < h->max_online; ++i) {
         const uint8_t *r = buf + BL6_RUCAT3_HEADER_LEN + (size_t)i * BL6_RUCAT3_RECORD_LEN;
         UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
         memset(oe, 0, sizeof(*oe));
@@ -2032,7 +2055,7 @@ size_t un_boot6_t5_encode_check(uint8_t out[13], const char id[8], uint32_t buil
 
 static bool sync_online_rucat3_http(UnBoot6Host *h)
 {
-    if (!h->io.http_get_range) {
+    if (!h->io.http_get_range || !h->online || h->max_online == 0u) {
         return false;
     }
     uint8_t hdr[BL6_RUCAT3_HEADER_LEN];
@@ -2046,7 +2069,7 @@ static bool sync_online_rucat3_http(UnBoot6Host *h)
         return false;
     }
     h->online_count = 0u;
-    uint16_t lim = count < BL6_MAX_ONLINE ? count : (uint16_t)BL6_MAX_ONLINE;
+    uint16_t lim = count < h->max_online ? count : (uint16_t)h->max_online;
     uint16_t parsed = 0u;
     while (parsed < lim) {
         uint16_t batch = (uint16_t)(lim - parsed);
@@ -2105,7 +2128,7 @@ static bool poll_tunnel5_catalog(UnBoot6Host *h)
             uint8_t fn_len = msg[24];
             uint8_t lbl_len = msg[25];
             if ((size_t)n >= 26u + (size_t)fn_len + (size_t)lbl_len &&
-                h->online_count < BL6_MAX_ONLINE) {
+                h->online && h->online_count < h->max_online) {
                 UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
                 memset(oe, 0, sizeof(*oe));
                 oe->flags = msg[3];
@@ -2417,7 +2440,7 @@ static void net_sd_write_next_data_sector(UnBoot6Host *h)
         if (h->sd_inst_is_new) {
             /* Write updated FAT sector first, then read root dir to insert 8.3 entry */
             h->phase = BL6_PHASE_NET_SD_WRITE_FAT;
-            net_sd_send_one_sector(h, h->fat_cur_lba, h->fat_sec_buf);
+            net_sd_send_one_sector(h, h->fat_cur_lba, h->icon_u.fat_sec_buf);
         } else {
             /* Update existing directory entry size */
             h->phase = BL6_PHASE_NET_SD_DIR_READ;
@@ -2722,6 +2745,14 @@ static bool activate_setting(UnBoot6Host *h, int dir)
                 continue;
             }
             break;
+        }
+        if (cur == (int)BL6_THEME_DEFAULT && h->sd_theme_found && h->sd_theme_count > 0u) {
+            h->theme_preset = BL6_THEME_DEFAULT;
+            prefs_save(h);
+            if (start_sd_theme_load(h, h->sd_theme_active)) {
+                un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+                return true;
+            }
         }
         apply_theme(h, (uint8_t)cur);
         prefs_save(h);
@@ -3625,7 +3656,8 @@ static bool on_reply_complete(UnBoot6Host *h)
             }
             scan_next_dir_entry(h);
         } else if (h->phase == BL6_PHASE_NET_SD_FAT_READ) {
-            memcpy(h->fat_sec_buf, sec, 512u);
+            memcpy(h->icon_u.fat_sec_buf, sec, 512u);
+            h->icon_loaded_idx = 0xFFu;
             if (!h->sd_inst_is_new) {
                 /* Follow existing cluster chain inside FAT sector 0 (FAT16/FAT32) */
                 while (h->sd_inst_clus_count < h->sd_inst_clus_need) {
@@ -3633,11 +3665,11 @@ static bool on_reply_complete(UnBoot6Host *h)
                     uint32_t nxt = 0u;
                     if (h->is_fat32) {
                         if (cur >= 128u) break;
-                        nxt = rd_le32(h->fat_sec_buf + cur * 4u) & 0x0FFFFFFFu;
+                        nxt = rd_le32(h->icon_u.fat_sec_buf + cur * 4u) & 0x0FFFFFFFu;
                         if (nxt >= 0x0FFFFFF8u || nxt < 2u) break;
                     } else {
                         if (cur >= 256u) break;
-                        nxt = rd_le16(h->fat_sec_buf + cur * 2u);
+                        nxt = rd_le16(h->icon_u.fat_sec_buf + cur * 2u);
                         if (nxt >= 0xFFF8u || nxt < 2u) break;
                     }
                     h->sd_inst_clusters[h->sd_inst_clus_count++] = nxt;
@@ -3646,16 +3678,16 @@ static bool on_reply_complete(UnBoot6Host *h)
                 if (h->sd_inst_clus_count < h->sd_inst_clus_need) {
                     uint32_t max_ent = h->is_fat32 ? 128u : 256u;
                     for (uint32_t c = 2u; c < max_ent && h->sd_inst_clus_count < h->sd_inst_clus_need; ++c) {
-                        uint32_t v = h->is_fat32 ? (rd_le32(h->fat_sec_buf + c * 4u) & 0x0FFFFFFFu)
-                                                 : (uint32_t)rd_le16(h->fat_sec_buf + c * 2u);
+                        uint32_t v = h->is_fat32 ? (rd_le32(h->icon_u.fat_sec_buf + c * 4u) & 0x0FFFFFFFu)
+                                                 : (uint32_t)rd_le16(h->icon_u.fat_sec_buf + c * 2u);
                         if (v == 0u) {
                             uint32_t prev = h->sd_inst_clusters[h->sd_inst_clus_count - 1u];
                             if (h->is_fat32) {
-                                wr_le32(h->fat_sec_buf + prev * 4u, c);
-                                wr_le32(h->fat_sec_buf + c * 4u, 0x0FFFFFFFu);
+                                wr_le32(h->icon_u.fat_sec_buf + prev * 4u, c);
+                                wr_le32(h->icon_u.fat_sec_buf + c * 4u, 0x0FFFFFFFu);
                             } else {
-                                wr_le16(h->fat_sec_buf + prev * 2u, (uint16_t)c);
-                                wr_le16(h->fat_sec_buf + c * 2u, 0xFFFFu);
+                                wr_le16(h->icon_u.fat_sec_buf + prev * 2u, (uint16_t)c);
+                                wr_le16(h->icon_u.fat_sec_buf + c * 2u, 0xFFFFu);
                             }
                             h->sd_inst_clusters[h->sd_inst_clus_count++] = c;
                             h->sd_inst_is_new = 1u; /* Must flush updated FAT sector! */
@@ -3666,21 +3698,21 @@ static bool on_reply_complete(UnBoot6Host *h)
                 /* Allocate brand-new cluster chain inside FAT sector 0 */
                 uint32_t max_ent = h->is_fat32 ? 128u : 256u;
                 for (uint32_t c = 2u; c < max_ent && h->sd_inst_clus_count < h->sd_inst_clus_need; ++c) {
-                    uint32_t v = h->is_fat32 ? (rd_le32(h->fat_sec_buf + c * 4u) & 0x0FFFFFFFu)
-                                             : (uint32_t)rd_le16(h->fat_sec_buf + c * 2u);
+                    uint32_t v = h->is_fat32 ? (rd_le32(h->icon_u.fat_sec_buf + c * 4u) & 0x0FFFFFFFu)
+                                             : (uint32_t)rd_le16(h->icon_u.fat_sec_buf + c * 2u);
                     if (v == 0u) {
                         if (h->sd_inst_clus_count > 0u) {
                             uint32_t prev = h->sd_inst_clusters[h->sd_inst_clus_count - 1u];
                             if (h->is_fat32) {
-                                wr_le32(h->fat_sec_buf + prev * 4u, c);
+                                wr_le32(h->icon_u.fat_sec_buf + prev * 4u, c);
                             } else {
-                                wr_le16(h->fat_sec_buf + prev * 2u, (uint16_t)c);
+                                wr_le16(h->icon_u.fat_sec_buf + prev * 2u, (uint16_t)c);
                             }
                         }
                         if (h->is_fat32) {
-                            wr_le32(h->fat_sec_buf + c * 4u, 0x0FFFFFFFu);
+                            wr_le32(h->icon_u.fat_sec_buf + c * 4u, 0x0FFFFFFFu);
                         } else {
-                            wr_le16(h->fat_sec_buf + c * 2u, 0xFFFFu);
+                            wr_le16(h->icon_u.fat_sec_buf + c * 2u, 0xFFFFu);
                         }
                         h->sd_inst_clusters[h->sd_inst_clus_count++] = c;
                     }
@@ -3778,22 +3810,24 @@ static bool on_reply_complete(UnBoot6Host *h)
                 }
             }
         } else if (h->phase == BL6_PHASE_LOAD_THEME_S1) {
-            memcpy(h->sd_theme_raw, sec, 512u);
+            memcpy(h->sec_u.scan_dir_sec, sec, 512u);
             h->phase = BL6_PHASE_LOAD_THEME_S2;
             send_sd_read(h, h->sd_theme_s2_lba);
         } else if (h->phase == BL6_PHASE_LOAD_THEME_S2) {
-            memcpy(h->sd_theme_raw + 512u, sec, 512u);
+            const uint8_t *s1 = h->sec_u.scan_dir_sec;
+            const uint8_t *s2 = sec;
             /* Sanity-check that theme has at least one non-zero glyph byte and palette byte */
             uint8_t has_glyph = 0u;
             uint8_t has_pal = 0u;
             for (size_t i = 0; i < 760u; ++i) {
-                if (h->sd_theme_raw[i] != 0u) {
+                uint8_t b = (i < 512u) ? s1[i] : s2[i - 512u];
+                if (b != 0u) {
                     has_glyph = 1u;
                     break;
                 }
             }
             for (size_t i = 760u; i < 792u; ++i) {
-                if (h->sd_theme_raw[i] != 0u) {
+                if (s2[i - 512u] != 0u) {
                     has_pal = 1u;
                     break;
                 }
@@ -3801,7 +3835,7 @@ static bool on_reply_complete(UnBoot6Host *h)
             if (has_glyph && has_pal) {
                 h->sd_theme_found = 1u;
                 if (h->theme_preset == BL6_THEME_DEFAULT) {
-                    apply_theme(h, BL6_THEME_DEFAULT);
+                    apply_sd_theme_sectors(h, s1, s2);
                 }
             }
             if (h->view_mode == BL6_VIEW_SETTINGS) {
@@ -3823,8 +3857,8 @@ static bool on_reply_complete(UnBoot6Host *h)
                 trim_copy(h->sel_desc1, sizeof(h->sel_desc1), sec + 0x153u, 32u);
                 trim_copy(h->sel_desc2, sizeof(h->sel_desc2), sec + 0x173u, 32u);
                 if (h->roms[h->sel_idx].has_icon) {
-                    memcpy(h->icon_raw, sec + 0x4Eu, 256u);
-                    memcpy(h->icon_buf, h->icon_raw, 256u);
+                    memcpy(h->icon_u.icons.icon_raw, sec + 0x4Eu, 256u);
+                    memcpy(h->icon_u.icons.icon_buf, h->icon_u.icons.icon_raw, 256u);
                     h->icon_dirty = 1u;
                     h->icon_cur_overlap = 0u;
                 }
@@ -4124,6 +4158,10 @@ void un_boot6_set_lan_ip(UnBoot6Host *h, const char *ip)
 void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
 {
     memset(h, 0, sizeof(*h));
+#ifndef __XTENSA__
+    h->max_roms = BL6_MAX_ROMS;
+    h->max_online = BL6_MAX_ONLINE;
+#endif
     if (io) {
         h->io = *io;
     }
@@ -4142,6 +4180,20 @@ void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
     prefs_load(h);
     apply_theme(h, h->theme_preset);
 }
+
+#ifdef __XTENSA__
+void un_boot6_set_storage(UnBoot6Host *h, UnBoot6RomEntry *roms, uint8_t max_roms,
+                          UnBoot6OnlineEntry *online, uint8_t max_online)
+{
+    if (!h) {
+        return;
+    }
+    h->roms = roms;
+    h->max_roms = roms ? max_roms : 0u;
+    h->online = online;
+    h->max_online = online ? max_online : 0u;
+}
+#endif
 
 bool un_boot6_start_flash_rom(UnBoot6Host *h, uint32_t prog_size)
 {

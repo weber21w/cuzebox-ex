@@ -215,18 +215,18 @@ typedef enum {
     BL6_PHASE_BOOTING
 } UnBoot6Phase;
 
-/* ESP8266 (__XTENSA__) has ~20 KiB contiguous free DRAM after Wi-Fi/lwIP/AT boot;
- * keep UnBoot6Host compact (~12 KiB) on Xtensa while desktop/emulator keep 128/64. */
+/* ESP8266 (__XTENSA__) has ~9-12 KiB free heap when SAVETRANSLINK TLS is active;
+ * keep UnBoot6Host core < 4.5 KiB on Xtensa by allocating roms/online separately. */
 #ifndef BL6_MAX_ROMS
 #ifdef __XTENSA__
-#define BL6_MAX_ROMS           48u
+#define BL6_MAX_ROMS           32u
 #else
 #define BL6_MAX_ROMS           128u
 #endif
 #endif
 #ifndef BL6_MAX_ONLINE
 #ifdef __XTENSA__
-#define BL6_MAX_ONLINE         24u
+#define BL6_MAX_ONLINE         16u
 #else
 #define BL6_MAX_ONLINE         64u
 #endif
@@ -445,18 +445,24 @@ typedef struct {
     char         cur_dir_name[13];
     uint32_t     scan_lba;
     uint16_t     scan_sec_idx;
-    /* Mutually exclusive 512 B sector work buffers (saves 1,024 B DRAM on ESP8266) */
+    /* Mutually exclusive 528 B sector / TX RLE / PCM work buffer (avoids >1 KiB stack frames) */
     union {
         uint8_t  scan_dir_sec[512];
         uint8_t  net_dl_buf[512];
         uint8_t  sd_inst_dir_buf[512];
+        uint8_t  tx_scratch[528];
     } sec_u;
     uint8_t      scan_entry_idx;
     uint8_t      sd_retry_ticks;
     uint8_t      initial_scan_done;
 
     /* Cached SD ROM catalog & active selection details */
+#ifdef __XTENSA__
+    UnBoot6RomEntry   *roms;
+#else
     UnBoot6RomEntry    roms[BL6_MAX_ROMS];
+#endif
+    uint8_t            max_roms;
     uint8_t            rom_count;
     uint8_t            sel_idx;
     uint8_t            scroll_top;
@@ -474,7 +480,12 @@ typedef struct {
     uint32_t           pending_boot_cluster;
 
     /* Online ROM catalog & auto-update state (RUCAT3 HTTPS + Tunnel 5) */
+#ifdef __XTENSA__
+    UnBoot6OnlineEntry *online;
+#else
     UnBoot6OnlineEntry online[BL6_MAX_ONLINE];
+#endif
+    uint8_t            max_online;
     uint8_t            online_count;
     uint8_t            online_sel_idx;
     uint8_t            online_scroll_top;
@@ -501,7 +512,6 @@ typedef struct {
     /* Minimal FAT16/FAT32 writer state for SD install/update via OP_SD_WRITE */
     uint32_t           fat_sz_sectors;
     uint32_t           fat_cur_lba;
-    uint8_t            fat_sec_buf[512];
     uint32_t           sd_inst_clusters[64]; /* Up to 64 clusters (>= 64 KiB even @ 1K/clus) */
     uint8_t            sd_inst_clus_count;
     uint8_t            sd_inst_clus_need;
@@ -532,8 +542,14 @@ typedef struct {
     uint8_t      pal_bg[16];
     uint8_t      linecol[192];
     uint8_t      vram[BL6_VRAM_SIZE];
-    uint8_t      icon_buf[256];
-    uint8_t      icon_raw[256];
+    /* Mutually exclusive 512 B icon vs FAT write sector buffer (saves 512 B DRAM) */
+    union {
+        struct {
+            uint8_t icon_buf[256];
+            uint8_t icon_raw[256];
+        } icons;
+        uint8_t fat_sec_buf[512];
+    } icon_u;
     uint8_t      cur_buf[BL6_CUR_BUF_SIZE];
     uint8_t      ui_ctrl[16];
     uint8_t      theme_sent;
@@ -554,7 +570,6 @@ typedef struct {
     uint32_t     sd_theme_fat_lba;
     uint32_t     sd_theme_s1_lba;
     uint32_t     sd_theme_s2_lba;
-    uint8_t      sd_theme_raw[1024]; /* Cached 1024B theme (UZENET.UZE or .THM) */
     UnBoot6SdTheme sd_themes[BL6_MAX_SD_THEMES];
     uint8_t      sd_theme_count;
     uint8_t      sd_theme_active;    /* Active index in sd_themes[] when theme_preset==0 */
@@ -617,6 +632,12 @@ size_t un_boot6_rle_decode(const uint8_t *src, size_t src_len, uint8_t *dst, siz
 
 /* Initialize host context (zero-initializes, sets baud_cfg and IO callbacks) */
 void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg);
+
+#ifdef __XTENSA__
+/* Attach separately allocated catalog arrays on heap-constrained Xtensa targets */
+void un_boot6_set_storage(UnBoot6Host *h, UnBoot6RomEntry *roms, uint8_t max_roms,
+                          UnBoot6OnlineEntry *online, uint8_t max_online);
+#endif
 
 /* Feed bytes received from AVR UART into the BL6 host state machine */
 void un_boot6_feed(UnBoot6Host *h, const uint8_t *data, size_t len);
