@@ -250,6 +250,14 @@ $(OBD)/interlace_regression.exe: tests/gui/interlace_regression.c video_interlac
 	$(CC) -I. -o $@ $< $(filter-out $(OBD)/cu_avr.o,$(PREF_TEST_OBJECTS)) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
 
 # Requires FLAG_OPENSSL=1 and the openssl command-line tool.
+.PHONY: tooltip-test
+tooltip-test: $(OBD)/tooltip_regression.exe
+	mkdir -p $(OBD)/tooltip-run
+	cd $(OBD)/tooltip-run && ../tooltip_regression.exe
+
+$(OBD)/tooltip_regression.exe: tests/gui/tooltip_regression.c main.c microui/mui_integration.c $(GUI_TEST_OBJECTS) $(DEPS)
+	$(CC) -o $@ $< $(GUI_TEST_OBJECTS) $(filter-out -Dmain=SDL_main,$(CFSIZ)) $(filter-out -mwindows -lSDL2main -lmingw32,$(LINKB))
+
 .PHONY: uzenet-identity-test
 uzenet-identity-test: $(OBD)/uzenet_identity_regression.exe
 	mkdir -p $(OBD)/identity-run

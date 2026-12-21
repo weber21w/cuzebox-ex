@@ -536,6 +536,12 @@ static char const* mui_serial_esp_name(auint model);
 static char const* mui_virtual_midi_mode_name(auint mode);
 static void mui_vdev_cancel_learn(char const* status);
 static boole mui_labeled_choice_popup(mu_Context* ctx, const char* label, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int labelw, int choicew);
+static void mui_choice_tip(mu_Context* ctx, const char* text);
+static int mui_button_tip(mu_Context* ctx, const char* label, const char* tip) CU_UNUSED_FN;
+static int mui_tab_button(mu_Context* ctx, const char* label, boole active);
+static int mui_checkbox_width(const char* text);
+static int mui_get_text_width(const char* text, int len);
+static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int width);
 #ifdef ENABLE_NETPLAY
 static void mui_netplay_auto_open_lobby(mu_Context* ctx);
 #endif
@@ -1990,114 +1996,83 @@ static void mui_vdev_poll_learn(void)
 	mui_vdev_learn_last_mask = raw_mask;
 }
 
-
-static void mui_draw_vdev_slot_popup(mu_Context* ctx, char const* label, char const* popup_id, auint* io_vdev)
-{
-	auint choice = mui_vdev_choice_index_from_id(*io_vdev);
-	if (mui_labeled_choice_popup(ctx, label, popup_id, mui_vdev_choice_ptrs[choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &choice, 88, -1)){
-		*io_vdev = mui_vdev_choice_ids[choice];
-	}
-}
-
 #include "mui_controller_mapping.h"
 #include "mui_shortcuts.h"
 
 static auint mui_shortcut_menu_guard;
 boole mui_shortcuts_capture_active(void){ return mui_state.show_shortcuts; }
 
-static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
+static auint mui_vdev_page;   /* VIRT DEV sub-page: 0 DEVICE, 2 BINDINGS, 3 HAPTICS */
+
+/* One port destination: label, virtual device choice, EDIT. */
+static boole mui_draw_port_slot_row(mu_Context* ctx, char const* label, auint port, auint slot, int labelw)
 {
+	int editw = mui_button_width("EDIT");
+	auint vdev = cu_multitap_get_slot_vdev(port, slot);
+	auint choice = mui_vdev_choice_index_from_id(vdev);
+	boole changed = FALSE;
+	mu_push_id(ctx, &slot, (int)sizeof(slot));
+	mu_layout_row(ctx, 3, (int[]){ labelw, -(editw + ctx->style->spacing + 1), editw }, 22);
+	mu_label(ctx, label);
+	if (mui_choice_popup_inline(ctx, "slot_vdev_popup", mui_vdev_choice_ptrs[choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &choice, -1)){
+		cu_multitap_set_slot_vdev(port, slot, mui_vdev_choice_ids[choice]);
+		vdev = mui_vdev_choice_ids[choice];
+		changed = TRUE;
+	}
+	mu_tooltip(ctx, "The virtual device plugged in here. Edit devices under VIRT DEV.");
+	if (vdev != CU_VDEV_INVALID){
+		if (mu_button(ctx, "EDIT")){
+			mui_input_cfg_tab = 2U;
+			mui_vdev_page = 0U;
+			mui_vdev_selected = vdev;
+			mui_vdev_editor_synced = FALSE;
+			mu_get_current_container(ctx)->scroll.y = 0;
+		}
+	}else{
+		(void)mui_disabled_button(ctx, "EDIT");
+	}
+	mu_pop_id(ctx);
+	return changed;
+}
+
+/* PORTS tab: what each controller port holds, presets, profiles, diagnostics. */
+static void mui_draw_ports_ui(mu_Context* ctx)
+{
+	static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP" };
 	static const char* const slot_names[] = { "SLOT 0", "SLOT 1", "SLOT 2", "SLOT 3" };
-	static const char* const vdev_type_names[] = { "PAD16", "SUPERMOUSE32", "KEYBOARD" };
-	static const char* const haptic_names[] = { "NONE", "BIND A", "BIND B", "BOTH" };
-	static const char* const haptic_id_names[] = { "0", "1", "2", "3", "4", "5", "6", "7" };
-	static auint page;
 	char buf[128];
 	auint i;
+	auint mode;
+	auint slots;
 	int port;
-	int state;
+	int labelw = mui_get_text_width("P1 PORT", -1) + ctx->style->padding * 2 + 4;
 	boole cfg_changed = FALSE;
-	cu_vdev_t* v;
 
 	mui_build_vdev_choices();
-	mui_build_host_choices();
-	mui_vdev_poll_learn();
-	if ((mui_vdev_selected != CU_VDEV_INVALID) && (cu_vdev_get(mui_vdev_selected) == NULL)){
-		mui_vdev_selected = CU_VDEV_INVALID;
-		mui_vdev_editor_synced = FALSE;
-	}
-	if ((mui_vdev_selected == CU_VDEV_INVALID) && (mui_vdev_choice_count > 1U)){
-		mui_vdev_selected = mui_vdev_choice_ids[1U];
-		mui_vdev_editor_synced = FALSE;
-	}
-	if (!mui_vdev_editor_synced){
-		mui_sync_vdev_editor();
-	}
-
-    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	{
-		auint selected_choice = mui_vdev_choice_index_from_id(mui_vdev_selected);
-		if (mui_labeled_choice_popup(ctx, "SELECT", "vdev_select_popup", mui_vdev_choice_ptrs[selected_choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &selected_choice, 88, -1)){
-			if (mui_vdev_learn_armed){ mui_vdev_cancel_learn("Learn cancelled"); }
-			mui_vdev_selected = mui_vdev_choice_ids[selected_choice];
-			mui_vdev_editor_synced = FALSE;
-		}
-	}
-    mu_layout_row(ctx, 4, (int[]){ mui_button_width("DEVICE"), mui_button_width("PORTS"), mui_button_width("BINDINGS"), mui_button_width("HAPTICS") }, 24);
-    auint old_page=page;
-    if (mu_button(ctx, "DEVICE")) page=0;
-    if (mu_button(ctx, "PORTS")) page=1;
-    if (mu_button(ctx, "BINDINGS")) page=2;
-    if (mu_button(ctx, "HAPTICS")) page=3;
-    if (old_page != page) mu_get_current_container(ctx)->scroll.y=0;
-    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-    mui_separator(ctx);
-        mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-    if (page == 1){
-    mu_layout_row(ctx, 2, (int[]){ 168, 168 }, 24);
-    if (mu_button(ctx, "SAVE PROFILE")) (void)mainui_input_profile_save_now();
-    if (mu_button(ctx, "LOAD PROFILE")) (void)mainui_input_profile_reload();
-    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-    mu_text(ctx, mainui_input_profile_get_status());
-	mu_label(ctx, "PORT TOPOLOGY");
 	for (port = 0; port < 2; ++port){
 		mu_push_id(ctx, &port, sizeof(port));
-		auint active_slot;
-		state = cu_multitap_get_tap_present((auint)port) ? 1 : 0;
-		snprintf(buf, sizeof(buf), "PORT %d TAP PRESENT", port + 1);
-		if (mu_checkbox(ctx, buf, &state)){
-			cu_multitap_set_tap_present((auint)port, state ? 1U : 0U);
-			cfg_changed = TRUE;
+		mode = mui_input_layout_guess_mode((auint)port);
+		snprintf(buf, sizeof(buf), "P%d PORT", port + 1);
+		if (mui_labeled_choice_popup(ctx, buf, "port_mode_popup", layout_mode_names[mode], layout_mode_names, 5U, &mode, labelw, 168)){
+			mui_input_layout_apply_mode((auint)port, mode);
+			mui_build_vdev_choices();
 		}
-		active_slot = cu_multitap_get_active_slot((auint)port);
-		if (active_slot > 3U){ active_slot = 0U; }
-		if (state){
-			if (mui_labeled_choice_popup(ctx, "ACTIVE SLOT", (port == 0) ? "tap_active_p0" : "tap_active_p1", slot_names[active_slot], slot_names, 4U, &active_slot, 144, 120)){
+		mui_choice_tip(ctx, "Sets up the port with fresh virtual devices for this kind of controller. TAP gives the port a multitap with four slots.");
+		slots = 1U;
+		if (cu_multitap_get_tap_present((auint)port)){
+			auint active_slot = cu_multitap_get_active_slot((auint)port);
+			if (active_slot > 3U){ active_slot = 0U; }
+			if (mui_labeled_choice_popup(ctx, "ACTIVE", "tap_active_popup", slot_names[active_slot], slot_names, 4U, &active_slot, labelw, 120)){
 				cu_multitap_set_active_slot((auint)port, active_slot);
 				cfg_changed = TRUE;
 			}
+			mui_choice_tip(ctx, "The multitap slot being read right now. Games normally switch it themselves.");
+			slots = CU_MULTITAP_MAX_SLOTS;
 		}
-		for (i = 0U; i < CU_MULTITAP_MAX_SLOTS; ++i){
-			auint slot_vdev = cu_multitap_get_slot_vdev((auint)port, i);
-			snprintf(buf, sizeof(buf), "SLOT %u", (unsigned)i);
-			mu_push_id(ctx, &port, (int)sizeof(port));
-			mu_push_id(ctx, &i, (int)sizeof(i));
-			mui_draw_vdev_slot_popup(ctx, buf, "slot_vdev_popup", &slot_vdev);
-			if (slot_vdev != cu_multitap_get_slot_vdev((auint)port, i)){
-				cu_multitap_set_slot_vdev((auint)port, i, slot_vdev);
-				cfg_changed = TRUE;
-			}
-			if (slot_vdev != CU_VDEV_INVALID){
-				mu_layout_row(ctx, 1, (int[]){ 192 }, 20);
-				if (mu_button(ctx, "EDIT DEVICE")){
-					mui_vdev_selected = slot_vdev;
-                    page = 0;
-					mui_vdev_editor_synced = FALSE;
-				}
-			}
-			mu_pop_id(ctx);
-			mu_pop_id(ctx);
+		for (i = 0U; i < slots; ++i){
+			if (mui_draw_port_slot_row(ctx, (slots > 1U) ? slot_names[i] : "DEVICE", (auint)port, i, labelw)){ cfg_changed = TRUE; }
 		}
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (mu_header(ctx, "PORT DIAGNOSTICS")){
 			auint dbg_slot = cu_multitap_get_active_slot((auint)port);
 			auint dbg_vdev = CU_VDEV_INVALID;
@@ -2173,10 +2148,70 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			}
 		}
 		mui_separator(ctx);
-        mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_pop_id(ctx);
 	}
-    }
+	mu_layout_row(ctx, 4, (int[]){ mui_button_width("2P PADS"), mui_button_width("P1 TAP"), mui_button_width("DUAL TAP"), mui_button_width("P1 KBD") }, 24);
+	if (mui_button_tip(ctx, "2P PADS", "A pad on each port.\nReplaces all virtual devices.")){ mui_apply_topology_preset(1U); }
+	if (mui_button_tip(ctx, "P1 TAP", "A multitap with four pads on port 1.\nReplaces all virtual devices.")){ mui_apply_topology_preset(2U); }
+	if (mui_button_tip(ctx, "DUAL TAP", "A multitap with four pads on each port.\nReplaces all virtual devices.")){ mui_apply_topology_preset(3U); }
+	if (mui_button_tip(ctx, "P1 KBD", "Port 1: a multitap with a pad and a keyboard. Port 2: a pad.\nReplaces all virtual devices.")){ mui_apply_topology_preset(4U); }
+	mu_layout_row(ctx, 2, (int[]){ mui_button_width("SAVE PROFILE"), mui_button_width("LOAD PROFILE") }, 24);
+	if (mui_button_tip(ctx, "SAVE PROFILE", "Saves this port setup and the virtual devices as the input profile.")){ (void)mainui_input_profile_save_now(); }
+	if (mui_button_tip(ctx, "LOAD PROFILE", "Reloads the saved input profile.")){ (void)mainui_input_profile_reload(); }
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	mu_text(ctx, mainui_input_profile_get_status());
+	if (cfg_changed){ mainui_touch_config(); }
+}
+
+static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
+{
+	static const char* const vdev_type_names[] = { "PAD16", "SUPERMOUSE32", "KEYBOARD" };
+	static const char* const haptic_names[] = { "NONE", "BIND A", "BIND B", "BOTH" };
+	static const char* const haptic_id_names[] = { "0", "1", "2", "3", "4", "5", "6", "7" };
+	auint page;
+	char buf[128];
+	auint i;
+	int port;
+	int state;
+	boole cfg_changed = FALSE;
+	cu_vdev_t* v;
+
+	mui_build_vdev_choices();
+	mui_build_host_choices();
+	mui_vdev_poll_learn();
+	if ((mui_vdev_selected != CU_VDEV_INVALID) && (cu_vdev_get(mui_vdev_selected) == NULL)){
+		mui_vdev_selected = CU_VDEV_INVALID;
+		mui_vdev_editor_synced = FALSE;
+	}
+	if ((mui_vdev_selected == CU_VDEV_INVALID) && (mui_vdev_choice_count > 1U)){
+		mui_vdev_selected = mui_vdev_choice_ids[1U];
+		mui_vdev_editor_synced = FALSE;
+	}
+	if (!mui_vdev_editor_synced){
+		mui_sync_vdev_editor();
+	}
+
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	{
+		auint selected_choice = mui_vdev_choice_index_from_id(mui_vdev_selected);
+		if (mui_labeled_choice_popup(ctx, "SELECT", "vdev_select_popup", mui_vdev_choice_ptrs[selected_choice], mui_vdev_choice_ptrs, mui_vdev_choice_count, &selected_choice, 88, -1)){
+			if (mui_vdev_learn_armed){ mui_vdev_cancel_learn("Learn cancelled"); }
+			mui_vdev_selected = mui_vdev_choice_ids[selected_choice];
+			mui_vdev_editor_synced = FALSE;
+		}
+	}
+    mu_layout_row(ctx, 3, (int[]){ mui_button_width("DEVICE"), mui_button_width("BINDINGS"), mui_button_width("HAPTICS") }, 24);
+    if ((mui_vdev_page != 0U) && (mui_vdev_page != 2U) && (mui_vdev_page != 3U)){ mui_vdev_page = 0U; }
+    page = mui_vdev_page;
+    if (mui_tab_button(ctx, "DEVICE", page == 0U)) page=0;
+    if (mui_tab_button(ctx, "BINDINGS", page == 2U)) page=2;
+    if (mui_tab_button(ctx, "HAPTICS", page == 3U)) page=3;
+    if (mui_vdev_page != page) mu_get_current_container(ctx)->scroll.y=0;
+    mui_vdev_page = page;
+    mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+    mui_separator(ctx);
+        mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
     if (page == 0){
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 	mu_label(ctx, "VIRTUAL DEVICES");
@@ -2334,7 +2369,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			if (mu_checkbox(ctx, "INVERT X", &state)){ v->sm_invert_x = state ? TRUE : FALSE; cfg_changed = TRUE; }
 			state = v->sm_invert_y ? 1 : 0;
 			if (mu_checkbox(ctx, "INVERT Y", &state)){ v->sm_invert_y = state ? TRUE : FALSE; cfg_changed = TRUE; }
-			mu_layout_row(ctx, 1, (int[]){ 128 }, 20);
+			mu_layout_row(ctx, 1, (int[]){ mui_button_width("RESET TUNING") }, 20);
 			if (mu_button(ctx, "RESET TUNING")){
 				(void)cu_vdev_reset_supermouse_tuning(mui_vdev_selected);
 				cfg_changed = TRUE;
@@ -2345,7 +2380,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
         }
         if (page == 2){
 		mu_label(ctx, "HOST BINDINGS");
-		mu_layout_row(ctx, 2, (int[]){ 132, 132 }, 20);
+		mu_layout_row(ctx, 2, (int[]){ mui_button_width("COPY A->B"), mui_button_width("COPY B->A") }, 20);
 		if (mu_button(ctx, "COPY A->B")){
 			v->binding[1] = v->binding[0];
 			cfg_changed = TRUE;
@@ -2364,15 +2399,14 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 				cu_vdev_set_binding(mui_vdev_selected, i, mui_host_choice_type[host_choice], mui_host_choice_index[host_choice], mui_binding_haptic_defaults(v, i, mui_host_choice_type[host_choice], mui_host_choice_index[host_choice], v->binding[i].flags));
 				cfg_changed = TRUE;
 			}
-			mu_layout_row(ctx, 2, (int[]){ 144, 144 }, 24);
+			/* Game haptics routing is on the HAPTICS page. */
+			mu_layout_row(ctx, 3, (int[]){ mui_checkbox_width("BUTTONS") + 16, mui_checkbox_width("AXES") + 16, mui_checkbox_width("TRIGGER") }, 24);
 			state = (v->binding[i].flags & CU_VDEV_BIND_BUTTONS) ? 1 : 0;
 			if (mu_checkbox(ctx, "BUTTONS", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_BUTTONS; else v->binding[i].flags &= ~CU_VDEV_BIND_BUTTONS; cfg_changed = TRUE; }
 			state = (v->binding[i].flags & CU_VDEV_BIND_AXES) ? 1 : 0;
 			if (mu_checkbox(ctx, "AXES", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_AXES; else v->binding[i].flags &= ~CU_VDEV_BIND_AXES; cfg_changed = TRUE; }
 			state = (v->binding[i].flags & CU_VDEV_BIND_TRIGGER) ? 1 : 0;
 			if (mu_checkbox(ctx, "TRIGGER", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_TRIGGER; else v->binding[i].flags &= ~CU_VDEV_BIND_TRIGGER; cfg_changed = TRUE; }
-			state = (v->binding[i].flags & CU_VDEV_BIND_HAPTIC) ? 1 : 0;
-			if (mu_checkbox(ctx, "HAPTIC", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_HAPTIC; else v->binding[i].flags &= ~CU_VDEV_BIND_HAPTIC; cfg_changed = TRUE; }
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			if ((v->binding[i].type != CU_VDEV_HOST_NONE) && ((v->binding[i].flags & CU_VDEV_BIND_BUTTONS) != 0U) && mu_header(ctx, "BUTTON REMAPPING")){
 				auint src_count = mui_binding_source_count(v->binding[i].type);
@@ -2431,12 +2465,12 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
         }
         if (page == 3){
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-        mu_text(ctx, "TEST HAPTIC tests the host pad. Game rumble also needs the switches and output below.");
 		state = v->haptic_enabled ? 1 : 0;
 		if (mu_checkbox(ctx, "ENABLE GAME HAPTICS", &state)){
 			v->haptic_enabled = state ? TRUE : FALSE;
 			cfg_changed = TRUE;
 		}
+		mu_tooltip(ctx, "Game rumble needs this, an OUTPUT, and SEND GAME HAPTICS TO THIS BINDING on a binding below.");
 		if (v->haptic_enabled){
 			auint haptic_choice = (v->haptic_binding <= 3U) ? v->haptic_binding : 0U;
 			if (mui_labeled_choice_popup(ctx, "OUTPUT", "vdev_haptic_out", haptic_names[haptic_choice], haptic_names, 4U, &haptic_choice, 88, 120)){
@@ -2475,10 +2509,14 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
             if ((v->binding[i].type==CU_VDEV_HOST_GAMECONTROLLER || v->binding[i].type==CU_VDEV_HOST_JOYSTICK) && cu_hap_can_test_host(v->binding[i].host_index)){
                 if(mu_button(ctx,"TEST HAPTIC")) cu_hap_start_host(v->binding[i].host_index, CU_HAP_MOTOR_LO|CU_HAP_MOTOR_HI,250U);
             }else (void)mui_disabled_button(ctx,"TEST HAPTIC");
+            mu_tooltip(ctx, "Tests the host pad only. Game rumble also needs ENABLE GAME HAPTICS, an OUTPUT and the switch above.");
             mu_pop_id(ctx);
         }
         }
 
+	}else if (page != 0U){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+		mu_text(ctx, "NO VIRTUAL DEVICE SELECTED. CREATE ONE ON DEVICE.");
 	}
 	if (cfg_changed){
 		mainui_touch_config();
@@ -3769,6 +3807,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 	auint route;
 	auint esp_model;
 	auint uart_profile;
+	char const* uart_tip;
 	auint virtual_mode;
 	int i;
 	char buf[128];
@@ -3793,7 +3832,6 @@ static void mui_build_serial_window(mu_Context* ctx)
 	virtual_mode = mainui_get_virtual_midi_mode();
 	if (mui_window_begin(ctx, MUI_WIN_SERIAL)){
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "Select where Uzebox UART traffic goes.");
 		mu_label(ctx, "Route");
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 		snprintf(buf, sizeof(buf), "%s%s%s", mui_serial_route_name(mainui_get_serial_route_selection()),
@@ -3802,6 +3840,15 @@ static void mui_build_serial_window(mu_Context* ctx)
         if (mu_button(ctx, buf)){
 			mu_open_popup(ctx, "serial_route_popup");
 		}
+		mu_tooltip(ctx,
+			(route == CU_ESP_SERIAL_LOOPBACK) ?
+				"Select where Uzebox UART traffic goes.\n"
+				"LOOPBACK feeds AVR TX back into AVR RX through the UART model. Useful for self-tests, timing tests, and separating UART bugs from endpoint bugs.\n"
+				"Raw endpoints always use the AVR UDR + shift-register model." :
+			((route == CU_ESP_SERIAL_TCP_SERIAL) || (route == CU_ESP_SERIAL_HOST_SERIAL)) ?
+				"Select where Uzebox UART traffic goes.\n"
+				"Raw endpoints always use the AVR UDR + shift-register model." :
+				"Select where Uzebox UART traffic goes.");
 		{
 			mu_Container* popup = mu_find_container(ctx, "serial_route_popup");
 			if (mu_begin_popup(ctx, "serial_route_popup")){
@@ -3825,7 +3872,12 @@ static void mui_build_serial_window(mu_Context* ctx)
             if(!ok) mui_system_message("Could not save game UART preference.");
             route = mainui_get_serial_route();
         }
+		uart_tip = (route == CU_ESP_SERIAL_ESP_MODULE) ?
+			"FAST keeps host overhead lowest. BALANCED improves pacing. DEBUG adds staged RX timing." :
+			"FAST minimizes host overhead. BALANCED models UART pacing. DEBUG adds staged RX timing and richer error diagnostics.\n"
+			"ESP model settings do not apply to raw UART cable routes.";
 		mu_label(ctx, (route == CU_ESP_SERIAL_ESP_MODULE) ? "UART Profile" : "UART Timing Profile");
+		mu_tooltip(ctx, uart_tip);
 		mu_layout_row(ctx, 3, (int[]){ mui_button_width("PREV"), -1, mui_button_width("NEXT") }, 24);
 		if (mu_button(ctx, "PREV")){
 			if (uart_profile <= CU_UART_PROFILE_FAST){ uart_profile = CU_UART_PROFILE_DEBUG; }
@@ -3835,6 +3887,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 			mui_system_message("UART PROFILE: %s", mui_uart_profile_name(uart_profile));
 		}
 		mu_label(ctx, mui_uart_profile_name(uart_profile));
+		mu_tooltip(ctx, uart_tip);
 		if (mu_button(ctx, "NEXT")){
 			uart_profile++;
 			if (uart_profile > CU_UART_PROFILE_DEBUG){ uart_profile = CU_UART_PROFILE_FAST; }
@@ -3843,13 +3896,6 @@ static void mui_build_serial_window(mu_Context* ctx)
 			mui_system_message("UART PROFILE: %s", mui_uart_profile_name(uart_profile));
 		}
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		if (route == CU_ESP_SERIAL_ESP_MODULE){
-			mu_label(ctx, "FAST keeps host overhead lowest. BALANCED improves pacing. DEBUG adds staged RX timing.");
-		}else{
-			mu_label(ctx, "FAST minimizes host overhead. BALANCED models UART pacing.");
-			mu_label(ctx, "DEBUG adds staged RX timing and richer error diagnostics.");
-			mu_label(ctx, "ESP model settings do not apply to raw UART cable routes.");
-		}
 
 		if (route == CU_ESP_SERIAL_ESP_MODULE){
 			mu_label(ctx, "ESP Module Profile");
@@ -3861,6 +3907,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mui_system_message("ESP MODULE PROFILE: %s", mui_serial_esp_name(esp_model));
 			}
 			mu_label(ctx, mui_serial_esp_name(esp_model));
+			mu_tooltip(ctx, "ESP routing applies live.");
 			if (mu_button(ctx, "NEXT")){
 				esp_model++;
 				if (esp_model > 3U){ esp_model = 1U; }
@@ -3868,11 +3915,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mui_system_message("ESP MODULE PROFILE: %s", mui_serial_esp_name(esp_model));
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "ESP routing applies live.");
 		}else if (route == CU_ESP_SERIAL_HOST_SERIAL){
 			mu_label(ctx, "Host Serial Device");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_host_serial_device, (int)sizeof(mui_cfg_host_serial_device));
+			mu_tooltip(ctx, "Examples: COM3 or /dev/ttyUSB0");
 			mu_layout_row(ctx, 2, (int[]){ mui_button_width("SAVE DEVICE"), -1 }, 24);
 			if (mu_button(ctx, "SAVE DEVICE")){
 				mainui_set_host_serial_device_name(mui_cfg_host_serial_device);
@@ -3881,11 +3928,15 @@ static void mui_build_serial_window(mu_Context* ctx)
 				snprintf(mui_serial_status, sizeof(mui_serial_status), "Host serial device saved");
 				mui_system_message("HOST SERIAL DEVICE SAVED");
 			}
-			mu_label(ctx, "Examples: COM3 or /dev/ttyUSB0");
 		}else if (route == CU_ESP_SERIAL_HOST_MIDI){
 			mu_label(ctx, "Host MIDI Port Name");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_host_midi_port, (int)sizeof(mui_cfg_host_midi_port));
+#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+			mu_tooltip(ctx, "Windows: pick an existing MIDI endpoint name or type one.");
+#else
+			mu_tooltip(ctx, "This backend remains the existing named MIDI backend on this platform.");
+#endif
 #if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
 			mu_layout_row(ctx, 3, (int[]){ mui_button_width("SAVE PORT"), mui_button_width("DETECTED PORTS"), -1 }, 24);
 #else
@@ -3903,17 +3954,18 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mainui_refresh_host_midi_ports();
 				mui_window_open(ctx, MUI_WIN_MIDI_PORTS);
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "Windows: pick an existing MIDI endpoint name or type one.");
-#else
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "This backend remains the existing named MIDI backend on this platform.");
 #endif
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, mainui_get_host_midi_supported() ? "Host MIDI backend ready." : "Host MIDI backend not available in this build.");
 		}else if (route == CU_ESP_SERIAL_VIRTUAL_MIDI){
 			mu_label(ctx, "MIDI ENDPOINT NAME");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			mu_textbox(ctx, mui_cfg_virtual_midi_port, (int)sizeof(mui_cfg_virtual_midi_port));
+#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+			mu_tooltip(ctx, "Windows: MIDI endpoint mode needs WinMM-visible loopback ports. Use Windows MIDI Services Basic MIDI 1.0 Loopback, or loopMIDI for Anvil Studio.");
+#else
+			mu_tooltip(ctx, "CUzeboxEX exports its own MIDI endpoint(s) in this mode.");
+#endif
 			mu_label(ctx, "Mode");
 			mu_layout_row(ctx, 3, (int[]){ mui_button_width("PREV"), -1, mui_button_width("NEXT") }, 24);
 			if (mu_button(ctx, "PREV")){
@@ -3938,12 +3990,6 @@ static void mui_build_serial_window(mu_Context* ctx)
 				mui_system_message("MIDI ENDPOINT SAVED");
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-#if defined(WIN32) || defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
-			mu_label(ctx, "WINDOWS: MIDI ENDPOINT MODE NEEDS WINMM-VISIBLE LOOPBACK PORTS.");
-			mu_label(ctx, "USE WINDOWS MIDI SERVICES BASIC MIDI 1.0 LOOPBACK OR loopMIDI FOR ANVIL STUDIO.");
-#else
-			mu_label(ctx, "CUzeboxEX EXPORTS ITS OWN MIDI ENDPOINT(S) IN THIS MODE.");
-#endif
 			mu_label(ctx, mainui_get_virtual_midi_supported() ? "MIDI ENDPOINT BACKEND READY." : "MIDI ENDPOINT BACKEND NOT AVAILABLE IN THIS BUILD.");
 		}else if (route == CU_ESP_SERIAL_TCP_SERIAL){
 			char status_buf[320];
@@ -3954,11 +4000,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 			uint32 sock_tx_age;
 			mu_layout_row(ctx, 6, (int[]){ mui_button_width("MODE"), mui_button_width("CLIENT"), mui_button_width("SERVER"), mui_button_width("AUTO"), mui_button_width("INTERNET"), mui_button_width("LAN") }, 24);
 			mu_label(ctx, "MODE");
-			if (mu_button(ctx, "CLIENT")){ mui_cfg_tcp_serial_mode = 0; }
-			if (mu_button(ctx, "SERVER")){ mui_cfg_tcp_serial_mode = 1; }
-			if (mu_button(ctx, "AUTO")){ mui_cfg_tcp_serial_mode = 2; }
-			if (mu_button(ctx, "INTERNET")){ mui_cfg_tcp_serial_mode = 3; if (mui_cfg_link_room[0] == 0){ mui_link_random_room(); } }
-			if (mu_button(ctx, "LAN")){ mui_cfg_tcp_serial_mode = 4; }
+			if (mu_button(ctx, "CLIENT")){ mui_cfg_tcp_serial_mode = 0; } mu_tooltip(ctx, "Client mode connects out to a raw TCP endpoint.");
+			if (mu_button(ctx, "SERVER")){ mui_cfg_tcp_serial_mode = 1; } mu_tooltip(ctx, "Server mode listens for one raw TCP client at a time. It binds 0.0.0.0 on the selected port.");
+			if (mu_button(ctx, "AUTO")){ mui_cfg_tcp_serial_mode = 2; } mu_tooltip(ctx, "Auto mode connects if a peer is listening, otherwise listens itself.");
+			if (mu_button(ctx, "INTERNET")){ mui_cfg_tcp_serial_mode = 3; if (mui_cfg_link_room[0] == 0){ mui_link_random_room(); } } mu_tooltip(ctx, "Both players: INTERNET + the SAME room code.");
+			if (mu_button(ctx, "LAN")){ mui_cfg_tcp_serial_mode = 4; } mu_tooltip(ctx, "Pairs with the other CUzeboxEX on your LAN.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, (mui_cfg_tcp_serial_mode == 1) ? "Server mode listens for one raw TCP client at a time." :
 				(mui_cfg_tcp_serial_mode == 2) ? "Auto mode connects if a peer is listening, otherwise listens itself." :
@@ -4051,6 +4097,11 @@ static void mui_build_serial_window(mu_Context* ctx)
 			if (mu_button(ctx, action_label)){
 				mui_apply_tcp_serial_target();
 			}
+			mu_tooltip(ctx, (mui_cfg_tcp_serial_mode == 1) ?
+				"Server mode binds 0.0.0.0 on the selected port.\n"
+				"Same PC: LOCAL AUTO in both windows.\nSame network: LAN in both.\nInternet: INTERNET + same room code in both." :
+				"Use host 127.0.0.1 for same-machine pairing.\n"
+				"Same PC: LOCAL AUTO in both windows.\nSame network: LAN in both.\nInternet: INTERNET + same room code in both.");
 			if (mu_button(ctx, "DISCONNECT")){
 				mui_disconnect_tcp_serial();
 				route = CU_ESP_SERIAL_DISCONNECTED;
@@ -4115,15 +4166,8 @@ static void mui_build_serial_window(mu_Context* ctx)
 				cu_esp_tcp_serial_diag_flush_log();
 				mui_system_message("TCP SERIAL LOG FLUSHED");
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, (mui_cfg_tcp_serial_mode == 1) ? "Server mode binds 0.0.0.0 on the selected port." : "Use host 127.0.0.1 for same-machine pairing.");
-			mu_label(ctx, "Same PC: LOCAL AUTO in both windows.");
-			mu_label(ctx, "Same network: LAN in both.");
-			mu_label(ctx, "Internet: INTERNET + same room code in both.");
 		}else if (route == CU_ESP_SERIAL_LOOPBACK){
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "Loopback feeds AVR TX back into AVR RX through the UART model.");
-			mu_label(ctx, "Useful for self-tests, timing tests, and separating UART bugs from endpoint bugs.");
+			/* nothing to set; Route's hover help explains loopback */
 		}else{
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "Serial is disconnected from all backends.");
@@ -4144,8 +4188,6 @@ static void mui_build_serial_window(mu_Context* ctx)
 		mu_label(ctx, buf);
 		snprintf(buf, sizeof(buf), "UART profile: %s", mui_uart_profile_name(mainui_get_uart_profile()));
 		mu_label(ctx, buf);
-		if (route == CU_ESP_SERIAL_TCP_SERIAL || route == CU_ESP_SERIAL_HOST_SERIAL || route == CU_ESP_SERIAL_LOOPBACK)
-			mu_label(ctx, "Raw endpoints always use the AVR UDR + shift-register model.");
 		mu_label(ctx, mui_serial_status);
 		mui_window_end(ctx, MUI_WIN_SERIAL);
 	}
@@ -4733,8 +4775,7 @@ static void mui_build_online_games_window(mu_Context* ctx)
 			mui_online_this_game = state ? 1 : 0;
 			mui_online_refresh_public_rooms();
 		}
-		/* Any game: the longest waiting match, its game from the library if needed. */
-		if (mu_button(ctx, "QUICK MATCH")){
+		if (mui_button_tip(ctx, "QUICK MATCH", "Joins the longest waiting match in any game, getting its game from the library if needed.")){
 			mui_quick_match(NULL);
 		}
 		mu_label(ctx, "");
@@ -4963,11 +5004,11 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "WATCH A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
 		}
-		/* Uploads one to the lobby's site, for a link that plays it in a browser. */
 		if (mu_button_ex(ctx, "SHARE A REPLAY", 0, (sharing || !netplay_quick_has_library()) ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_SHARE_REPLAY;
 			mui_filedialog_open(&mui_cfg_file_dialog, "SHARE A MATCH REPLAY", mainui_match_replay_dir(), ".cmr");
 		}
+		mu_tooltip(ctx, "Uploads a replay to the lobby's site, for a link that plays it in a browser.");
 		mu_layout_row(ctx, 2, (int[]){ mui_checkbox_width("OTHERS MAY WATCH MY PUBLIC MATCHES"), -1 }, 24);
 		if (mu_checkbox(ctx, "OTHERS MAY WATCH MY PUBLIC MATCHES", &watchers)){ mainui_set_allow_spectators(watchers ? TRUE : FALSE); }
 		if (st->connected && (netplay_stream_spectators() != 0U)){
@@ -5389,10 +5430,12 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 	boole changed = FALSE;
 	char panel_id[96];
 	mu_Container* popup = NULL;
+	mu_Rect button_rect;
 	mu_push_id(ctx, popup_id, (int)strlen(popup_id));
 	if (mu_button(ctx, value)){
 		mu_open_popup(ctx, popup_id);
 	}
+	button_rect = ctx->last_rect;
 	popup = mu_find_container(ctx, popup_id);
 	/* Scroll only if the choices do not fit on the canvas (handhelds) */
 	i = (mui_state.texh > 48U) ? ((mui_state.texh - 48U) / (auint)(24 + ctx->style->spacing)) : 0U;
@@ -5436,14 +5479,56 @@ static boole mui_choice_popup_inline(mu_Context* ctx, const char* popup_id, cons
 		mu_end_popup(ctx);
 	}
 	mu_pop_id(ctx);
+	ctx->last_rect = button_rect;   /* so mu_tooltip() lands on the button, not the list */
 	return changed;
 }
 
+static mu_Rect mui_choice_label_rect;
+
 static boole mui_labeled_choice_popup(mu_Context* ctx, const char* label, const char* popup_id, const char* value, const char* const* names, auint count, auint* io_value, int labelw, int choicew)
 {
-		mu_layout_row(ctx, 2, (int[]){ labelw, choicew }, 22);
+	int pad = ctx->style->padding * 2 + 4;
+	auint n;
+	/* Never cut a label or a choice short of its text. */
+	if (labelw < mui_get_text_width(label, -1) + pad){ labelw = mui_get_text_width(label, -1) + pad; }
+	if (choicew > 0){
+		mu_Container* cnt = mu_get_current_container(ctx);
+		for (n = 0U; n < count; ++n){
+			if (choicew < mui_get_text_width(names[n], -1) + pad){ choicew = mui_get_text_width(names[n], -1) + pad; }
+		}
+		/* ...but never past the window's edge: then fill the row instead. */
+		if ((cnt != NULL) && (labelw + ctx->style->spacing + choicew > cnt->body.w - ctx->style->padding * 2)){ choicew = -1; }
+	}
+	mu_layout_row(ctx, 2, (int[]){ labelw, choicew }, 22);
 	mu_label(ctx, label);
+	mui_choice_label_rect = ctx->last_rect;
 	return mui_choice_popup_inline(ctx, popup_id, value, names, count, io_value, choicew);
+}
+
+/* A tab button: the selected tab draws in the focus colour. */
+static int mui_tab_button(mu_Context* ctx, const char* label, boole active)
+{
+	mu_Color saved = ctx->style->colors[MU_COLOR_BUTTON];
+	int res;
+	if (active){ ctx->style->colors[MU_COLOR_BUTTON] = ctx->style->colors[MU_COLOR_BUTTONFOCUS]; }
+	res = mu_button(ctx, label);
+	ctx->style->colors[MU_COLOR_BUTTON] = saved;
+	return res;
+}
+
+/* A button with hover help. */
+static int mui_button_tip(mu_Context* ctx, const char* label, const char* tip)
+{
+	int res = mu_button(ctx, label);
+	mu_tooltip(ctx, tip);
+	return res;
+}
+
+/* Hover help for the last mui_labeled_choice_popup(): its label and its button. */
+static void mui_choice_tip(mu_Context* ctx, const char* text)
+{
+	mu_tooltip_rect(ctx, mui_choice_label_rect, text);
+	mu_tooltip(ctx, text);
 }
 
 static mu_Rect mui_gui_color_picker_default_rect(void)
@@ -5673,6 +5758,9 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mui_labeled_choice_popup(ctx, "PATH", "display_renderpath_popup", mui_render_path_name(render_path), (const char* const[]){ "POTATO", "CLASSIC 1X", "CLASSIC 2X", "STAGED" }, 4U, &render_path, 104, 184)){
 				mainui_set_render_path(render_path);
 			}
+			mui_choice_tip(ctx, "POTATO: fastest. Disables filters and frame merge.\n"
+				"CLASSIC 1X / 2X: the legacy filtered presentation path.\n"
+				"STAGED: the full pipeline with PRE, SCALER and POST filters.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = mainui_get_display_gameonly() ? 1 : 0;
 			if (mu_checkbox(ctx, "GAME-ONLY LAYOUT", &state)){
@@ -5803,13 +5891,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				}
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			}
-			if (RENDER_PATH_IS_CLASSIC(render_path)){
-				mu_label(ctx, "CLASSIC MODE USES THE LEGACY");
-				mu_label(ctx, "FILTERED PRESENTATION PATH.");
-			}else if (render_path == RENDER_PATH_POTATO){
-				mu_label(ctx, "POTATO DISABLES FILTERS");
-				mu_label(ctx, "AND FRAME MERGE FOR SPEED.");
-			}else{
+			if (RENDER_PATH_IS_STAGED(render_path)){ /* PATH's hover help says what the others do */
 #ifdef ENABLE_DISPLAY_FILTERS
 				pre_filter_mode = mainui_get_filter_pre_mode();
 				if (mui_labeled_choice_popup(ctx, "PRE", "display_prefilter_popup", mui_display_prefilter_name(mainui_get_filter_pre_mode()), (const char* const[]){ "NONE", "SOFT RGB", "S-VIDEO", "COMPOSITE", "RF MOD", "BLACK/WHITE" }, 6U, &pre_filter_mode, 104, 184)){
@@ -5830,44 +5912,34 @@ static void mui_build_config_page_window(mu_Context* ctx)
 #endif
 			}
 		}else if (mui_cfg_page == 1){
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
-			if (mu_button(ctx, "CONTROLLER MAPPING...")){
-				mui_window_close(ctx, MUI_WIN_CFG_INPUT);
-				mui_padmap_begin(); mui_window_open(ctx, MUI_WIN_CONTROLLER_MAPPING);
+			{
+				auint old_tab = mui_input_cfg_tab;
+				if (mui_input_cfg_tab > 2U){ mui_input_cfg_tab = 0U; }
+				mu_layout_row(ctx, 3, (int[]){ mui_button_width("PORTS"), mui_button_width("SDL DEVS"), mui_button_width("VIRT DEV") }, 22);
+				if (mui_tab_button(ctx, "PORTS", mui_input_cfg_tab == 0U)){ mui_input_cfg_tab = 0U; }
+				mu_tooltip(ctx, "What is plugged into each controller port.");
+				if (mui_tab_button(ctx, "SDL DEVS", mui_input_cfg_tab == 1U)){ mui_input_cfg_tab = 1U; }
+				mu_tooltip(ctx, "Your computer's keyboard, mouse and gamepads.");
+				if (mui_tab_button(ctx, "VIRT DEV", mui_input_cfg_tab == 2U)){ mui_input_cfg_tab = 2U; }
+				mu_tooltip(ctx, "Virtual devices: the emulated controllers, and which host input drives each.");
+				if (old_tab != mui_input_cfg_tab){ mu_get_current_container(ctx)->scroll.y = 0; }
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				mui_separator(ctx);
 			}
-			static const char* const input_tab_names[] = { "LAYOUT", "SDL DEVS", "VIRT DEV" };
-			static const char* const layout_mode_names[] = { "JOYPAD", "MOUSE", "SUPER MOUSE", "KEYBOARD", "TAP" };
-			auint layout_mode;
-			auint port;
-			mu_layout_row(ctx, 3, (int[]){ mui_button_width("LAYOUT"), mui_button_width("SDL DEVS"), mui_button_width("VIRT DEV") }, 22);
-			if (mu_button(ctx, "LAYOUT")){ mui_input_cfg_tab = 0U; }
-			if (mu_button(ctx, "SDL DEVS")){ mui_input_cfg_tab = 1U; }
-			if (mu_button(ctx, "VIRT DEV")){ mui_input_cfg_tab = 2U; }
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			snprintf(buf, sizeof(buf), "TAB: %s", input_tab_names[(mui_input_cfg_tab < 3U) ? mui_input_cfg_tab : 0U]);
-			mu_label(ctx, buf);
 			if (mui_input_cfg_tab == 0U){
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "PORT LAYOUT");
-				for (port = 0U; port < 2U; ++port){
-					layout_mode = mui_input_layout_guess_mode(port);
-					snprintf(buf, sizeof(buf), "P%u PORT", (unsigned)(port + 1U));
-					if (mui_labeled_choice_popup(ctx, buf, (port == 0U) ? "input_layout_p1" : "input_layout_p2", layout_mode_names[layout_mode], layout_mode_names, 5U, &layout_mode, 96, 168)){
-						mui_input_layout_apply_mode(port, layout_mode);
-					}
-				}
-				mu_layout_row(ctx, 2, (int[]){ mui_button_width("2P PADS"), mui_button_width("P1 TAP") }, 24);
-				if (mu_button(ctx, "2P PADS")){ mui_apply_topology_preset(1U); }
-				if (mu_button(ctx, "P1 TAP")){ mui_apply_topology_preset(2U); }
-				mu_layout_row(ctx, 2, (int[]){ mui_button_width("DUAL TAP"), mui_button_width("P1 KBD") }, 24);
-				if (mu_button(ctx, "DUAL TAP")){ mui_apply_topology_preset(3U); }
-				if (mu_button(ctx, "P1 KBD")){ mui_apply_topology_preset(4U); }
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, mainui_input_profile_get_status());
+				mui_draw_ports_ui(ctx);
 			}else if (mui_input_cfg_tab == 1U){
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "SDL INPUT DEVICES");
+				auint pads = 0U;
+				mu_layout_row(ctx, 1, (int[]){ mui_button_width("CONTROLLER MAPPING...") }, 24);
+				if (mu_button(ctx, "CONTROLLER MAPPING...")){
+					mui_window_close(ctx, MUI_WIN_CFG_INPUT);
+					mui_padmap_begin(); mui_window_open(ctx, MUI_WIN_CONTROLLER_MAPPING);
+				}
+				mu_tooltip(ctx, "Assign physical gamepads to players and set their buttons.");
+				mu_layout_row(ctx, 1, (int[]){ mui_button_width("FORGET DISCONNECTED") }, 24);
 				if (mu_button(ctx, "FORGET DISCONNECTED")){ ginput_forget_disconnected_controllers(); mainui_touch_config(); }
+				mu_tooltip(ctx, "Clears remembered gamepads that are unplugged and rescans the connected ones.");
+				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				state = mainui_get_input_kbuzem() ? 1 : 0;
 				if (mu_checkbox(ctx, "KEYBOARD AS UZEBOX CONTROLLER", &state)){
 					mainui_set_input_kbuzem(state ? TRUE : FALSE);
@@ -5880,37 +5952,41 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
 				}
+				if (mainui_get_mouse_enable()){
+					/* 1..5; 0 would mean off, which is the checkbox above. */
+					rval = (mu_Real)mainui_get_mouse_scale();
+					if (rval < 1.0f){ rval = 1.0f; }
+					mu_layout_row(ctx, 2, (int[]){ mui_get_text_width("MOUSE SENSITIVITY", -1) + 16, -1 }, 0);
+					mu_label(ctx, "MOUSE SENSITIVITY");
+					if (mu_slider_ex(ctx, &rval, 1.0f, 5.0f, 1.0f, "%.0f", MU_OPT_ALIGNCENTER) & MU_RES_CHANGE){
+						mainui_set_mouse_scale((auint)(rval + 0.5f));
+					}
+					mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+				}
 				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
 				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
 					mainui_touch_config();
 				}
-				/* Off: a Hyperkin Hyper Click, which ignores speed changes. */
 				state = (cu_mouse_get_model() == CU_MOUSE_MODEL_NINTENDO) ? 1 : 0;
 				if (mu_checkbox(ctx, "NINTENDO MOUSE SPEED CYCLING", &state)){
 					cu_mouse_set_model(state ? CU_MOUSE_MODEL_NINTENDO : CU_MOUSE_MODEL_HYPERKIN);
 					mainui_touch_config();
 				}
-				rval = (mu_Real)mainui_get_mouse_scale();
-				mu_layout_row(ctx, 2, (int[]){ 96, -1 }, 0);
-				mu_label(ctx, "MOUSE SEN.");
-				if (mu_slider(ctx, &rval, 0.0f, 5.0f)){
-					mainui_set_mouse_scale((auint)(rval + 0.5f));
-				}
-				mui_build_host_choices();
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 160);
-				mu_begin_panel(ctx, "input_sdl_devices_panel");
-				mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
-				if (mui_host_choice_count <= 1U){
-					mu_label(ctx, "NO SDL GAMEPADS OR JOYSTICKS DETECTED.");
-				}else{
-					for (i = 1U; i < mui_host_choice_count; ++i){
-						mu_label(ctx, mui_host_choice_ptrs[i]);
-					}
-				}
-				mu_end_panel(ctx);
+				mu_tooltip(ctx, "On: a Nintendo SNES mouse, which cycles its speed.\nOff: a Hyperkin Hyper Click, which ignores speed changes.");
+				mui_separator(ctx);
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-				mu_label(ctx, "USE VIRT DEV TO EDIT HOST BINDINGS.");
+				mu_label(ctx, "CONNECTED");
+				mu_tooltip(ctx, "Use VIRT DEV to choose which of these drives each virtual device.");
+				mui_build_host_choices();
+				for (i = 1U; i < mui_host_choice_count; ++i){
+					if (mui_host_choice_type[i] == CU_VDEV_HOST_GAMECONTROLLER){
+						if (!ginput_get_controller_present(mui_host_choice_index[i])){ continue; }
+						pads++;
+					}
+					mu_label(ctx, mui_host_choice_ptrs[i]);
+				}
+				if (pads == 0U){ mu_label(ctx, "NO GAMEPADS CONNECTED."); }
 			}else{
 				mui_draw_multitap_vdev_ui(ctx);
 			}
@@ -5983,7 +6059,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
                                 const char *error = mainui_apply_esp_identity(slot,mui_identity_cert,mui_identity_key,mui_identity_ca);
                                 snprintf(mui_identity_status,sizeof(mui_identity_status),"%s",error ? error : "IDENTITY SAVED; ESP RESTARTED");
                             }
-                            mu_label(ctx, "RESTART ENDS NETWORK PLAY.");
+                            mu_tooltip(ctx, "Saves the identity and restarts the ESP. Restarting ends network play.");
                             {
                                 const char *config = mainui_get_config_path(), *name = config;
                                 for(const char *p = config; *p; ++p) if(*p == '/' || *p == '\\') name = p+1;
@@ -6034,19 +6110,14 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mainui_set_sd_allow_new_files(FALSE);
 				}
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "OFF: EXISTING SD FILES MAY STILL BE MODIFIED.");
-			mu_label(ctx, "CREATE/RESIZE/RENAME/DELETE FILES");
-			mu_label(ctx, "OR FOLDERS REQUIRE THIS OPTION.");
+			mu_tooltip(ctx, "Needed to create, resize, rename or delete SD files or folders.\nOff: existing SD files may still be modified.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			state = mainui_get_sd_subfolders() ? 1 : 0;
 			if (mu_checkbox(ctx, "SD SUBFOLDERS", &state)){
 				mainui_set_sd_subfolders(state ? TRUE : FALSE);
 				mui_system_message("SD SUBFOLDERS: APPLIES ON RESET");
 			}
-			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, "OFF: LOADS HUGE FOLDERS FASTER.");
-			mu_label(ctx, "ALWAYS ON WITH ALLOW NEW SD FILES.");
+			mu_tooltip(ctx, "Off: loads huge folders faster.\nAlways on with ALLOW NEW SD FILES. Applies on reset.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 42);
 			mu_label(ctx, "");
 		}else if (mui_cfg_page == 3){
@@ -7348,6 +7419,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 				mainui_debug_set_symbols_file(mui_dbg_symbols_file);
 				mainui_debug_profile_mark_dirty();
 			}
+			mu_tooltip(ctx, "Format: text prog/data/io...\n.elf and .map files are imported automatically.");
 			if (mu_button(ctx, "Browse")){
 				char startdir[MUI_FILEDIALOG_PATH_CAP];
 				mui_file_dialog_start_dir(startdir, sizeof(startdir), mui_dbg_symbols_file);
@@ -7370,7 +7442,6 @@ static void mui_build_debugger_window(mu_Context* ctx)
 			snprintf(buf, sizeof(buf), "Loaded symbols: %u", (unsigned)mainui_debug_get_symbol_count());
 			mu_label(ctx, buf);
 			mu_label(ctx, mainui_debug_get_symbols_status());
-			mu_label(ctx, "Format: text prog/data/io...  |  .elf auto-import  |  .map auto-import");
 		}
 
 		if (mu_header(ctx, "Program")){
@@ -7467,7 +7538,7 @@ static void mui_build_debugger_window(mu_Context* ctx)
 		}
 
 		if (mu_header(ctx, "Watches")){
-			mu_label(ctx, "Fixed live memory watches. Labels come from imported symbols when available.");
+			mu_tooltip(ctx, "Fixed live memory watches. Labels come from imported symbols when available.");
 			for (i = 0U; i < MAINUI_DBG_VALUE_WATCHES; i++){
 				int en = mui_dbg_watch_enable[i];
 				char const* wlabel;
@@ -7848,8 +7919,7 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 		mu_textbox(ctx, mui_np_port, (int)sizeof(mui_np_port));
 		mu_label(ctx, "LOCAL");
 		mu_textbox(ctx, mui_np_local_port, (int)sizeof(mui_np_local_port));
-		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "LEAVE LOCAL BLANK FOR AUTO CLIENT PORT.");
+		mu_tooltip(ctx, "Leave LOCAL blank for an automatic client port.");
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("HOST GAME"), mui_button_width("JOIN GAME"), mui_button_width("LOBBY..."), -1 }, 24);
 		if (mu_button(ctx, "HOST GAME")){
 			mui_apply_netplay_config();
@@ -7891,11 +7961,9 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 		mu_textbox(ctx, mui_np_relay_port, (int)sizeof(mui_np_relay_port));
 		mu_label(ctx, "ROOM");
 		mu_textbox(ctx, mui_np_room_code, (int)sizeof(mui_np_room_code));
-		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-		mu_label(ctx, "HOST RELAY CREATES A ROOM.");
-		mu_label(ctx, "JOIN RELAY USES THE ROOM CODE.");
+		mu_tooltip(ctx, "HOST RELAY creates a room. JOIN RELAY uses the room code.");
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("HOST RELAY"), mui_button_width("JOIN RELAY"), mui_button_width("LOBBY..."), -1 }, 24);
-		if (mu_button(ctx, "HOST RELAY")){
+		if (mui_button_tip(ctx, "HOST RELAY", "Creates a relay room.")){
 			auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 			auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 			mui_apply_netplay_config();
@@ -7905,7 +7973,7 @@ static void mui_build_netplay_start_window(mu_Context* ctx)
 				snprintf(mui_np_status, sizeof(mui_np_status), "FAILED TO OPEN RELAY HOST VIA %s:%u", mui_np_relay_host, (unsigned)relay_port);
 			}
 		}
-		if (mu_button(ctx, "JOIN RELAY")){
+		if (mui_button_tip(ctx, "JOIN RELAY", "Joins the relay room in ROOM.")){
 			auint relay_port = mui_parse_u32_field(mui_np_relay_port, 43810U, 65535U);
 			auint local_port = mui_parse_u32_field(mui_np_local_port, 0U, 65535U);
 			mui_apply_netplay_config();
@@ -8360,7 +8428,8 @@ static void mui_build_lobby_window(mu_Context* ctx)
 				strncpy(mui_np_name, lb.local_name, sizeof(mui_np_name) - 1U);
 				mui_np_name[sizeof(mui_np_name) - 1U] = 0;
 			}
-			mu_label(ctx, "PRE-MATCH LOBBY. HOST ASSIGNS SEATS. BOTH SIDES READY. HOST STARTS MATCH. SEAT CHANGES CLEAR READY.");
+			mu_label(ctx, "PRE-MATCH LOBBY");
+			mu_tooltip(ctx, "Host assigns seats. Both sides ready. Host starts the match.\nSeat changes clear ready.");
 			if (!st.connected){
 				mu_label(ctx, "CONNECT IN NETPLAY FIRST.");
 			}else{
@@ -8856,8 +8925,6 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
 #ifdef ENABLE_ICAP
  mu_label(ctx, "Input captures (.cic, CZINPUT v1/v2; eight slots)");
  mu_checkbox(ctx, "RESET BEFORE RECORDING", &mui_input_reset_first);
- mu_label(ctx, "Playback restores its recorded starting state.");
- mu_label(ctx, "Movie saves stay private; reload ROM afterward.");
 #ifdef ENABLE_IREP
  mui_config_file_row(ctx, "PLAYBACK FILE", mui_input_replay_file,
                      (int)sizeof(mui_input_replay_file), NULL,
@@ -8865,13 +8932,13 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
 #ifdef ENABLE_VCAP
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
  mu_checkbox(ctx, "RECORD VIDEO", &mui_input_record_video);
- mu_label(ctx, "Video uses Tools > Dump Video output settings.");
+ mu_tooltip(ctx, "Video uses Tools > Dump Video output settings.");
  if (mui_input_record_video){ mu_label(ctx, mainui_get_video_dump_status()); }
 #else
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
  mu_label(ctx, "Video recording is disabled in this build.");
 #endif
- if (mu_button(ctx, "PLAY FROM BEGINNING")){
+ if (mui_button_tip(ctx, "PLAY FROM BEGINNING", "Playback restores its recorded starting state.\nMovie saves stay private; reload the ROM afterward.")){
   boole video = FALSE;
 #ifdef ENABLE_VCAP
   video = mui_input_record_video ? TRUE : FALSE;
@@ -8888,10 +8955,9 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
 #endif
  mui_separator(ctx);
  mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
- if(mu_button(ctx, mainui_get_input_movie_compact() ? "RECORDING MODE: COMPACT" : "RECORDING MODE: FULL DEBUG")){
+ if(mui_button_tip(ctx, mainui_get_input_movie_compact() ? "RECORDING MODE: COMPACT" : "RECORDING MODE: FULL DEBUG", "Click to change mode. Both retain every event/check.")){
   mainui_set_input_movie_compact(!mainui_get_input_movie_compact());
  }
- mu_label(ctx, "Click mode to change. Both retain every event/check.");
  mu_label(ctx, "INPUT RECORDING OUTPUT (existing file is replaced)");
  mu_layout_row(ctx, 2, (int[]){ 292, mui_button_width("BROWSE") }, 22);
  mu_textbox(ctx, mui_input_record_file, (int)sizeof(mui_input_record_file));
@@ -9783,6 +9849,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	mui_refresh_visibility();
 	if (!mui_state.bar_visible && !mui_state.bar_pinned){ return; }
 
+	mui_state.ctx->tooltip_bounds = mu_rect(0, 0, (int)mui_state.texw, (int)mui_state.texh);
 	mu_begin(mui_state.ctx);
 	mui_build_topbar(mui_state.ctx);
 	if (mui_filedialog_is_open(&mui_rom_dialog) || mui_filedialog_is_open(&mui_dir_dialog) || mui_filedialog_is_open(&mui_cfg_file_dialog)){
