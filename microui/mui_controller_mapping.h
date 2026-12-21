@@ -226,6 +226,7 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
    mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
    int stick = mui_padmap.options[host].left_stick;
    if (mu_checkbox(ctx, "LEFT STICK AS D-PAD", &stick)){ mui_padmap.options[host].left_stick = stick; }
+   mu_tooltip(ctx, "The left stick acts as the D-pad once pushed past the DEAD ZONE.");
    static char const* const dz_names[] = {"10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%"};
    auint dz = mui_padmap.options[host].deadzone / 10U;
    dz = dz < 1U ? 0U : dz > 9U ? 8U : dz - 1U;

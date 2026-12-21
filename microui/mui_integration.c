@@ -58,6 +58,28 @@ static void mui_row_fill(mu_Context* ctx, int items, int* widths, int height)
 	mu_layout_row(ctx, items, widths, height);
 }
 
+/* A one-off status message ("THEME FILE SAVED") shows for a few seconds
+** after it last changed, then the line goes quiet. The text itself is kept. */
+#define MUI_STATUS_SHOW_MS 8000U
+static char const* mui_fresh_status(char const* text)
+{
+	static struct { char const* p; uint32 hash; uint32 since; } seen[16];
+	uint32 hash = 2166136261u;
+	uint32 now = (uint32)SDL_GetTicks();
+	char const* c;
+	unsigned i, slot = 0U;
+	if ((text == NULL) || (text[0] == 0)){ return ""; }
+	for (c = text; *c != 0; c++){ hash = (hash ^ (uint8)(*c)) * 16777619u; }
+	for (i = 0U; i < 16U; i++){
+		if (seen[i].p == text){ slot = i; break; }
+		if (seen[i].p == NULL){ slot = i; seen[i].p = text; seen[i].hash = hash + 1U; break; }
+		if ((now - seen[i].since) > (now - seen[slot].since)){ slot = i; }   /* reuse the oldest */
+	}
+	if (i == 16U){ seen[slot].p = text; seen[slot].hash = hash + 1U; }
+	if (seen[slot].hash != hash){ seen[slot].hash = hash; seen[slot].since = now; }
+	return ((now - seen[slot].since) < MUI_STATUS_SHOW_MS) ? text : "";
+}
+
 static int mui_disabled_button(mu_Context* ctx, const char* label)
 {
 	mu_Rect r = mu_layout_next(ctx);
@@ -2213,7 +2235,7 @@ static void mui_draw_ports_ui(mu_Context* ctx)
 	if (mui_button_tip(ctx, "SAVE PROFILE", "Saves this port setup and the virtual devices as the input profile.")){ (void)mainui_input_profile_save_now(); }
 	if (mui_button_tip(ctx, "LOAD PROFILE", "Reloads the saved input profile.")){ (void)mainui_input_profile_reload(); }
 	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	mu_text(ctx, mainui_input_profile_get_status());
+	mu_text(ctx, mui_fresh_status(mainui_input_profile_get_status()));
 	if (cfg_changed){ mainui_touch_config(); }
 }
 
@@ -2395,10 +2417,13 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			auint deadzone_choice;
 			state = (v->options & CU_VDEV_OPT_REL_AXES) ? 1 : 0;
 			if (mu_checkbox(ctx, "HAS RELATIVE AXES", &state)){ if (state) v->options |= CU_VDEV_OPT_REL_AXES; else v->options &= ~CU_VDEV_OPT_REL_AXES; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Saved with the device, but has no effect at present.");
 			state = (v->options & CU_VDEV_OPT_EXTRA_BTNS) ? 1 : 0;
 			if (mu_checkbox(ctx, "HAS EXTRA DIGITAL BUTTONS", &state)){ if (state) v->options |= CU_VDEV_OPT_EXTRA_BTNS; else v->options &= ~CU_VDEV_OPT_EXTRA_BTNS; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "At present only changes the port name on PORTS (SUPER MOUSE instead of MOUSE).");
 			state = (v->options & CU_VDEV_OPT_LIGHT_SENSE) ? 1 : 0;
 			if (mu_checkbox(ctx, "LIGHT SENSE (LIGHTGUN PROFILE)", &state)){ if (state) v->options |= CU_VDEV_OPT_LIGHT_SENSE; else v->options &= ~CU_VDEV_OPT_LIGHT_SENSE; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Makes this device a lightgun: it aims with the pointer and sends light-sense bits instead of mouse motion.");
 			mui_separator(ctx);
         mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			mu_label(ctx, "SUPERMOUSE TUNING");
@@ -2420,8 +2445,10 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
             mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			state = v->sm_invert_x ? 1 : 0;
 			if (mu_checkbox(ctx, "INVERT X", &state)){ v->sm_invert_x = state ? TRUE : FALSE; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Reverses horizontal mouse motion.");
 			state = v->sm_invert_y ? 1 : 0;
 			if (mu_checkbox(ctx, "INVERT Y", &state)){ v->sm_invert_y = state ? TRUE : FALSE; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Reverses vertical mouse motion.");
 			mu_layout_row(ctx, 1, (int[]){ mui_button_width("RESET TUNING") }, 20);
 			if (mu_button(ctx, "RESET TUNING")){
 				(void)cu_vdev_reset_supermouse_tuning(mui_vdev_selected);
@@ -2456,10 +2483,13 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 			mu_layout_row(ctx, 3, (int[]){ mui_checkbox_width("BUTTONS") + 16, mui_checkbox_width("AXES") + 16, mui_checkbox_width("TRIGGER") }, 24);
 			state = (v->binding[i].flags & CU_VDEV_BIND_BUTTONS) ? 1 : 0;
 			if (mu_checkbox(ctx, "BUTTONS", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_BUTTONS; else v->binding[i].flags &= ~CU_VDEV_BIND_BUTTONS; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Passes this binding's buttons to the virtual device.");
 			state = (v->binding[i].flags & CU_VDEV_BIND_AXES) ? 1 : 0;
 			if (mu_checkbox(ctx, "AXES", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_AXES; else v->binding[i].flags &= ~CU_VDEV_BIND_AXES; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "Passes mouse movement as X/Y motion. Mouse bindings only.");
 			state = (v->binding[i].flags & CU_VDEV_BIND_TRIGGER) ? 1 : 0;
 			if (mu_checkbox(ctx, "TRIGGER", &state)){ if (state) v->binding[i].flags |= CU_VDEV_BIND_TRIGGER; else v->binding[i].flags &= ~CU_VDEV_BIND_TRIGGER; cfg_changed = TRUE; }
+			mu_tooltip(ctx, "The left mouse button pulls the lightgun trigger. Needs LIGHT SENSE.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			if ((v->binding[i].type != CU_VDEV_HOST_NONE) && ((v->binding[i].flags & CU_VDEV_BIND_BUTTONS) != 0U) && mu_header(ctx, "BUTTON REMAPPING")){
 				auint src_count = mui_binding_source_count(v->binding[i].type);
@@ -2536,6 +2566,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 				v->haptic_accept_any = state ? TRUE : FALSE;
 				cfg_changed = TRUE;
 			}
+			mu_tooltip(ctx, "Plays rumble whatever device ID the game sends. Off: only the selected HAPTIC ID.");
 			if (!v->haptic_accept_any){
 				auint haptic_id_choice = v->haptic_id & 0x07U;
 				if (mui_labeled_choice_popup(ctx, "HAPTIC ID", "vdev_haptic_id", haptic_id_names[haptic_id_choice], haptic_id_names, 8U, &haptic_id_choice, 88, 96)){
@@ -2558,6 +2589,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
                 else v->binding[i].flags &= ~CU_VDEV_BIND_HAPTIC;
                 cfg_changed=TRUE;
             }
+            mu_tooltip(ctx, "Sends game rumble to this binding's controller. Also needs ENABLE GAME HAPTICS and an OUTPUT.");
             mu_layout_row(ctx, 1, (int[]){ 168 }, 24);
             if ((v->binding[i].type==CU_VDEV_HOST_GAMECONTROLLER || v->binding[i].type==CU_VDEV_HOST_JOYSTICK) && cu_hap_can_test_host(v->binding[i].host_index)){
                 if(mu_button(ctx,"TEST HAPTIC")) cu_hap_start_host(v->binding[i].host_index, CU_HAP_MOTOR_LO|CU_HAP_MOTOR_HI,250U);
@@ -2575,7 +2607,7 @@ static void mui_draw_multitap_vdev_ui(mu_Context* ctx)
 		mainui_touch_config();
 	}
     mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-	mu_text(ctx, mui_vdev_status);
+	mu_text(ctx, mui_vdev_learn_armed ? mui_vdev_status : mui_fresh_status(mui_vdev_status));
 }
 
 static mui_window_id_t mui_cfg_page_to_window_id(int page)
@@ -4128,6 +4160,7 @@ static void mui_build_serial_window(mu_Context* ctx)
 			if (mui_cfg_tcp_serial_mode <= 1){
 				mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 				mu_checkbox(ctx, "AUTO RECONNECT", &mui_cfg_tcp_serial_auto_reconnect);
+				mu_tooltip(ctx, "Retries the TCP serial connection after it drops. AUTO and LAN modes always retry.");
 			}
 			tcp_state = mainui_get_tcp_serial_state();
 			if (mui_cfg_tcp_serial_mode == 3){
@@ -5053,6 +5086,7 @@ static void mui_match_replay_controls(mu_Context* ctx, netplay_status_t const* s
 		boole sharing = (netplay_share_state() == NETPLAY_SHARE_BUSY) ? TRUE : FALSE;
 		mu_layout_row(ctx, 1, (int[]){ mui_checkbox_width("SAVE EACH MATCH") }, 24);
 		if (mu_checkbox(ctx, "SAVE EACH MATCH", &save)){ mainui_set_save_match_replays(save ? TRUE : FALSE); }
+		mu_tooltip(ctx, "Saves every online match as a replay. Matches under 5 seconds are not kept.");
 		mu_layout_row(ctx, 2, (int[]){ mui_button_width("WATCH A REPLAY"), mui_button_width("SHARE A REPLAY") }, 24);
 		if (mu_button_ex(ctx, "WATCH A REPLAY", 0, st->enabled ? MU_OPT_NOINTERACT : 0)){
 			mui_pending_file_target = MUI_FILE_TARGET_MATCH_REPLAY;
@@ -5821,6 +5855,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "GAME-ONLY LAYOUT", &state)){
 				mainui_set_display_gameonly(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows only the game picture, without the border and status lights. F3 toggles it.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 #ifdef TARGET_EMSCRIPTEN
 			mu_label(ctx, "FULLSCREEN: USE PAGE BUTTON");
@@ -5835,6 +5870,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "ON-SCREEN MESSAGES", &state)){
 				mainui_set_system_messages(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows emulator notices in the bottom-left corner. Off hides them.");
 			{
 				static const char* const levels[] = { "OFF", "ERRORS", "INFO", "DEBUG", "TRACE" };
 				auint level = mainui_get_log_verbosity();
@@ -5848,6 +5884,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "GUI GAMEPAD", &state)){
 				mainui_set_gui_gamepad_enable(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Lets a game controller open this menu and move its cursor.");
 			{
 				auint gui_speed_choice;
 				static const char* const mui_gui_speed_names[] = { "25%", "50%", "75%", "100%", "125%", "150%", "200%" };
@@ -5885,6 +5922,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "VIRTUAL KEYBOARD", &state)){
 				mainui_set_gui_virtual_keyboard(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Shows an on-screen keyboard when a text box is selected, for typing without a keyboard.");
 #endif
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 			{
@@ -5901,6 +5939,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "FRAME RATE LIMITER", &state)){
 				mainui_set_frame_rate_limiter(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Holds the game to real-time speed. Off runs as fast as possible and stops audio frequency scaling. F4 toggles it.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
             {
                 auint sampling = mainui_get_area_weighted_mode();
@@ -5914,6 +5953,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "FRAME MERGE", &state)){
 				mainui_set_frame_merge(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Blends each frame with the one before to cancel flicker, at the cost of slight motion blur. Classic render paths only.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
             {
                 auint mode=mainui_get_interlace_mode();
@@ -5930,6 +5970,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "TV SYNC PLL", &state)){
 				mainui_set_tv_sync_pll(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Imitates how a TV locks onto horizontal sync: sudden timing changes skew the picture until it settles.");
 			if (mainui_get_tv_sync_pll()){
 				float recovery = (float)mainui_get_tv_sync_recovery();
 				float strength = (float)mainui_get_tv_sync_strength();
@@ -5999,14 +6040,17 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				if (mu_checkbox(ctx, "KEYBOARD AS UZEBOX CONTROLLER", &state)){
 					mainui_set_input_kbuzem(state ? TRUE : FALSE);
 				}
+				mu_tooltip(ctx, "Uses the Uzem emulator's key layout instead of the SNES layout. F8 toggles it.");
 				state = mainui_get_input_player2alloc() ? 1 : 0;
 				if (mu_checkbox(ctx, "KEYBOARD TO PLAYER 2", &state)){
 					mainui_set_input_player2alloc(state ? TRUE : FALSE);
 				}
+				mu_tooltip(ctx, "Splits gamepads between players: pad 1 is Player 1, pad 2 is Player 2, and a single pad becomes Player 2. Off: every pad drives Player 1. F12 toggles it.");
 				state = mainui_get_mouse_enable() ? 1 : 0;
 				if (mu_checkbox(ctx, "SNES MOUSE OVERRIDE P1", &state)){
 					mainui_set_mouse_enable(state ? TRUE : FALSE);
 				}
+				mu_tooltip(ctx, "Replaces Player 1's controller with an SNES mouse driven by your mouse.");
 				if (mainui_get_mouse_enable()){
 					/* 1..5; 0 would mean off, which is the checkbox above. */
 					rval = (mu_Real)mainui_get_mouse_scale();
@@ -6023,6 +6067,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
 					mainui_touch_config();
 				}
+				mu_tooltip(ctx, "While an SNES mouse is in use and the menu is closed, keeps the pointer captured in the window.");
 				state = (cu_mouse_get_model() == CU_MOUSE_MODEL_NINTENDO) ? 1 : 0;
 				if (mu_checkbox(ctx, "NINTENDO MOUSE SPEED CYCLING", &state)){
 					cu_mouse_set_model(state ? CU_MOUSE_MODEL_NINTENDO : CU_MOUSE_MODEL_HYPERKIN);
@@ -6149,6 +6194,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "RESIDENT BOOTLOADER", &state)){
 				mainui_set_resident_bootloader_enable(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Installs the built-in bootloader, or the override file, when a .UZE game loads. Games using Bootlib need it. HEX loads are unaffected.");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
 			state = mainui_get_fast_flash() ? 1 : 0;
 			if (mu_checkbox(ctx, "FAST FLASH", &state)){
@@ -6178,14 +6224,17 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "S16 OUTPUT EXTENSION", &state)){
 				mainui_set_audio_s16(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "16-bit sound output. Off uses 8-bit.");
 			state = mainui_get_audio_dcblock() ? 1 : 0;
 			if (mu_checkbox(ctx, "DC BLOCK", &state)){
 				mainui_set_audio_dcblock(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Filters a constant offset out of the sound output.");
 			state = mainui_get_audio_freqscale() ? 1 : 0;
 			if (mu_checkbox(ctx, "ENABLE FREQUENCY SCALING", &state)){
 				mainui_set_audio_freqscale(state ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Nudges the playback rate to keep the sound buffer full and avoid crackles. Needs FRAME RATE LIMITER.");
 			audio_output_rate = mainui_get_audio_output_rate();
 			if (audio_output_rate > AUDIO_OUTRATE_96000){ audio_output_rate = AUDIO_OUTRATE_48000; }
 			if (mui_labeled_choice_popup(ctx, "OUTPUT RATE", "audio_output_rate_popup", audio_output_rate_names[audio_output_rate], audio_output_rate_names, 3U, &audio_output_rate, 184, 196)){
@@ -6315,7 +6364,7 @@ static void mui_build_config_page_window(mu_Context* ctx)
 				mui_filedialog_open(&mui_cfg_file_dialog, "EXPORT THEME FILE", startdir, ".cfg;*");
 			}
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
-			mu_label(ctx, mui_cfg_gui_theme_status);
+			mu_label(ctx, mui_fresh_status(mui_cfg_gui_theme_status));
 			{
 				int lw = 0, sw = mui_get_text_width("#FFFFFF", -1) + 14, pairs;
 				mu_Container* cnt = mu_get_current_container(ctx);
@@ -6804,14 +6853,15 @@ static void mui_build_cheats_window(mu_Context* ctx)
 		if (mu_checkbox(ctx, "Auto Load/Save", &state)){
 			mainui_set_cheats_autoloadsave(state ? TRUE : FALSE);
 		}
+		mu_tooltip(ctx, "Loads this game's cheat file when it starts and saves changes automatically.");
 
 		mu_layout_row(ctx, 6, (int[]){ mui_button_width("U8"), mui_button_width("S8"), mui_button_width("U16"), mui_button_width("S16"), mui_button_width("U32"), mui_button_width("S32") }, 20);
-		if (mu_button_ex(ctx, "U8", 0, (mui_cheat_value_type == 0) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 0; }
-		if (mu_button_ex(ctx, "S8", 0, (mui_cheat_value_type == 1) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 1; }
-		if (mu_button_ex(ctx, "U16", 0, (mui_cheat_value_type == 2) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 2; }
-		if (mu_button_ex(ctx, "S16", 0, (mui_cheat_value_type == 3) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 3; }
-		if (mu_button_ex(ctx, "U32", 0, (mui_cheat_value_type == 4) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 4; }
-		if (mu_button_ex(ctx, "S32", 0, (mui_cheat_value_type == 5) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_value_type = 5; }
+		if (mui_tab_button(ctx, "U8", (mui_cheat_value_type == 0) ? TRUE : FALSE)){ mui_cheat_value_type = 0; }
+		if (mui_tab_button(ctx, "S8", (mui_cheat_value_type == 1) ? TRUE : FALSE)){ mui_cheat_value_type = 1; }
+		if (mui_tab_button(ctx, "U16", (mui_cheat_value_type == 2) ? TRUE : FALSE)){ mui_cheat_value_type = 2; }
+		if (mui_tab_button(ctx, "S16", (mui_cheat_value_type == 3) ? TRUE : FALSE)){ mui_cheat_value_type = 3; }
+		if (mui_tab_button(ctx, "U32", (mui_cheat_value_type == 4) ? TRUE : FALSE)){ mui_cheat_value_type = 4; }
+		if (mui_tab_button(ctx, "S32", (mui_cheat_value_type == 5) ? TRUE : FALSE)){ mui_cheat_value_type = 5; }
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		snprintf(buf, sizeof(buf), "%s: %s", mainui_get_cheat_dirty() ? "unsaved" : "saved", mainui_get_cheat_path());
@@ -6891,6 +6941,7 @@ static void mui_build_cheats_window(mu_Context* ctx)
 		if (mu_checkbox(ctx, "X", &state)){
 			mui_cheat_compare_used = state;
 		}
+		mu_tooltip(ctx, "The cheat writes only while memory equals COMP.");
 		mu_textbox(ctx, mui_cheat_compare, (int)sizeof(mui_cheat_compare));
 
 		memset(&ent, 0, sizeof(ent));
@@ -6956,12 +7007,12 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 	}
 
 		mu_layout_row(ctx, 6, (int[]){ mui_button_width("U8"), mui_button_width("S8"), mui_button_width("U16"), mui_button_width("S16"), mui_button_width("U32"), mui_button_width("S32") }, 20);
-		if (mu_button_ex(ctx, "U8", 0, (mui_cheat_search_value_type == 0) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(0); }
-		if (mu_button_ex(ctx, "S8", 0, (mui_cheat_search_value_type == 1) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(1); }
-		if (mu_button_ex(ctx, "U16", 0, (mui_cheat_search_value_type == 2) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(2); }
-		if (mu_button_ex(ctx, "S16", 0, (mui_cheat_search_value_type == 3) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(3); }
-		if (mu_button_ex(ctx, "U32", 0, (mui_cheat_search_value_type == 4) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(4); }
-		if (mu_button_ex(ctx, "S32", 0, (mui_cheat_search_value_type == 5) ? MU_OPT_HOLDFOCUS : 0)){ mui_cheat_search_set_type(5); }
+		if (mui_tab_button(ctx, "U8", (mui_cheat_search_value_type == 0) ? TRUE : FALSE)){ mui_cheat_search_set_type(0); }
+		if (mui_tab_button(ctx, "S8", (mui_cheat_search_value_type == 1) ? TRUE : FALSE)){ mui_cheat_search_set_type(1); }
+		if (mui_tab_button(ctx, "U16", (mui_cheat_search_value_type == 2) ? TRUE : FALSE)){ mui_cheat_search_set_type(2); }
+		if (mui_tab_button(ctx, "S16", (mui_cheat_search_value_type == 3) ? TRUE : FALSE)){ mui_cheat_search_set_type(3); }
+		if (mui_tab_button(ctx, "U32", (mui_cheat_search_value_type == 4) ? TRUE : FALSE)){ mui_cheat_search_set_type(4); }
+		if (mui_tab_button(ctx, "S32", (mui_cheat_search_value_type == 5) ? TRUE : FALSE)){ mui_cheat_search_set_type(5); }
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 20);
 		state = mui_cheat_search_pause_while_active;
@@ -6969,6 +7020,7 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 			mui_cheat_search_pause_while_active = state;
 			mui_cheat_search_sync_pause();
 		}
+		mu_tooltip(ctx, "Pauses the game while this window is open.");
 
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 208);
 		mu_begin_panel(ctx, "cheat_search_panel");
@@ -7025,6 +7077,7 @@ static void mui_build_cheat_search_window(mu_Context* ctx)
 		if (mu_checkbox(ctx, "BY", &state)){
 			mui_cheat_search_use_by = state;
 		}
+		mu_tooltip(ctx, "GREATER and LESS keep only values that changed by exactly this amount.");
 		mu_textbox_ex(ctx, mui_cheat_search_by_value, (int)sizeof(mui_cheat_search_by_value), MU_OPT_ALIGNCENTER);
 
 		if (mu_button(ctx, "ADD CHEAT")){
@@ -8199,10 +8252,12 @@ static void mui_build_netplay_settings_window(mu_Context* ctx)
 		if (mu_checkbox(ctx, "SEND ROMS", &state)){
 			mui_np_send_rom = state;
 		}
+		mu_tooltip(ctx, "Lets your loaded game be sent to the other player when they need it.");
 		state = mui_np_recv_rom;
 		if (mu_checkbox(ctx, "RECEIVE ROMS", &state)){
 			mui_np_recv_rom = state;
 		}
+		mu_tooltip(ctx, "Lets you accept a game sent by the other player.");
 
 		{
 			auint sync_choice = (mui_np_sync_mode >= NETPLAY_ROM_SYNC_OFF && mui_np_sync_mode <= NETPLAY_ROM_SYNC_ALWAYS) ? (auint)mui_np_sync_mode : (auint)NETPLAY_ROM_SYNC_MISMATCH;
@@ -8891,6 +8946,7 @@ static void mui_build_tool_screenshot_window(mu_Context* ctx)
  if (mu_checkbox(ctx, "INCLUDE GUI", &include_gui)){
   mainui_set_screenshot_include_gui(include_gui ? TRUE : FALSE);
  }
+ mu_tooltip(ctx, "Captures the whole window, menus included, instead of the exact game image.");
  if(mu_checkbox(ctx,"BYPASS FILTERS",&bypass))mainui_set_screenshot_bypass_filters(bypass?TRUE:FALSE);
  for(i=0U;i<SHOT_PRESET_COUNT;i++)presets[i]=shot_preset_name(i);
  if(mui_labeled_choice_popup(ctx,"PRESET","shot_preset",shot_preset_name(preset),presets,SHOT_PRESET_COUNT,&preset,128,244)){
@@ -8912,7 +8968,7 @@ static void mui_build_tool_screenshot_window(mu_Context* ctx)
  if (mu_button(ctx, "SAVE NOW")){
   mui_screenshot_pending = TRUE;
  }
- mu_label(ctx, mui_toolshot_status);
+ mu_label(ctx, mui_fresh_status(mui_toolshot_status));
  mui_window_end(ctx, MUI_WIN_SCREENSHOT);
 }
 
@@ -8945,6 +9001,7 @@ static void mui_build_tool_video_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "RESET FIRST", &reset_first)){
 				mainui_set_video_dump_reset_first(reset_first ? TRUE : FALSE);
 			}
+			mu_tooltip(ctx, "Resets the game when recording starts, so the video begins from a reset.");
 		}
 		mu_layout_row(ctx,1,(int[]){-1},22);
 		{
@@ -8980,6 +9037,7 @@ static void mui_build_tool_inputcap_window(mu_Context* ctx)
  mu_label(ctx, "INPUT CAPTURES");
  mu_tooltip(ctx, "Input captures: .cic files, CZINPUT v1/v2, eight slots.");
  mu_checkbox(ctx, "RESET BEFORE RECORDING", &mui_input_reset_first);
+ mu_tooltip(ctx, "New recordings start from a game reset. Off: they start at the current frame.");
 #ifdef ENABLE_IREP
  mui_config_file_row(ctx, "PLAYBACK FILE", mui_input_replay_file,
                      (int)sizeof(mui_input_replay_file), NULL,
@@ -9066,12 +9124,16 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 	{
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		mu_layout_row(ctx, 4, (int[]){ mui_button_width("CORE"), mui_button_width("NETWORK"), mui_button_width("LINKS"), -1 }, 22);
-		if (mu_button(ctx, "CORE")){ mui_esp_monitor_tab = 0U; }
-		if (mu_button(ctx, "NETWORK")){ mui_esp_monitor_tab = 1U; }
-		if (mu_button(ctx, "LINKS")){ mui_esp_monitor_tab = 2U; }
+		if (mui_tab_button(ctx, "CORE", (mui_esp_monitor_tab == 0U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 0U; }
+		mu_tooltip(ctx, "Live ESP state: route, model, UART and AT command state.");
+		if (mui_tab_button(ctx, "NETWORK", (mui_esp_monitor_tab == 1U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 1U; }
+		mu_tooltip(ctx, "Live ESP Wi-Fi and network state.");
+		if (mui_tab_button(ctx, "LINKS", (mui_esp_monitor_tab == 2U) ? TRUE : FALSE)){ mui_esp_monitor_tab = 2U; }
+		mu_tooltip(ctx, "ESP connection slots: state, protocol and port.");
 		if (mu_button(ctx, "OPEN TRACE")){
 			mainui_open_web_tool("serial");
 		}
+		mui_separator(ctx);
 		mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 		if (es == NULL){
 			mu_label(ctx, "ESP STATE UNAVAILABLE.");
@@ -9079,7 +9141,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			return;
 		}
 		if (mui_esp_monitor_tab == 0U){
-			mu_label(ctx, "CORE");
 			snprintf(line, sizeof(line), "ROUTE: %s", mui_serial_route_name(mainui_get_serial_route()));
 			mu_label(ctx, line);
 			snprintf(line, sizeof(line), "MODEL: %s", mui_serial_esp_name(mainui_get_serial_esp_model()));
@@ -9115,7 +9176,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			mu_label(ctx, line);
 		}
 		if (mui_esp_monitor_tab == 1U){
-			mu_label(ctx, "NETWORK");
 			snprintf(line, sizeof(line), "STA SSID: %s", es->wifi_name[0] ? (char const*)es->wifi_name : "(NONE)");
 			mu_label(ctx, line);
 			snprintf(line, sizeof(line), "RSSI: %d", (int)es->wifi_rssi);
@@ -9170,7 +9230,6 @@ static void mui_build_tool_esp_monitor_window(mu_Context* ctx)
 			}
 		}
 		if (mui_esp_monitor_tab == 2U){
-			mu_label(ctx, "LINKS");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, -1);
 			mu_begin_panel(ctx, "esp_monitor_links_panel");
 			mu_layout_row(ctx, 1, (int[]){ -1 }, 24);
@@ -9289,7 +9348,7 @@ static void mui_build_tool_input_trace_window(mu_Context* ctx)
 		mu_label(ctx, "SHOWS PER-FRAME PACKET SNAPSHOTS");
 		mu_label(ctx, "PLUS APPLIED TAP/KEYBOARD EVENTS.");
 		mu_label(ctx, mainui_get_input_trace_enabled() ? "CAPTURE IS RUNNING." : "CAPTURE IS STOPPED.");
-		if (mui_input_trace_status[0] != 0){ mu_label(ctx, mui_input_trace_status); }
+		if (mui_fresh_status(mui_input_trace_status)[0] != 0){ mu_label(ctx, mui_input_trace_status); }
 
 		mu_layout_row(ctx, 5, (int[]){ mui_checkbox_width("FRAMES"), mui_checkbox_width("TAP"), mui_checkbox_width("KBD"), mui_checkbox_width("P1"), mui_checkbox_width("P2") }, 20);
 		mu_checkbox(ctx, "FRAMES", &mui_input_trace_show_frames);
@@ -9380,7 +9439,7 @@ static void mui_build_tool_serial_trace_window(mu_Context* ctx)
 		}else{
 			mu_label(ctx, "TRACE STOPPED.");
 		}
-		if (mui_trace_status[0] != 0){ mu_label(ctx, mui_trace_status); }
+		if (mui_fresh_status(mui_trace_status)[0] != 0){ mu_label(ctx, mui_trace_status); }
 
 		snprintf(route_line, sizeof(route_line), "ROUTE: %s", mui_serial_route_name(mainui_get_serial_route()));
 		mu_label(ctx, route_line);
