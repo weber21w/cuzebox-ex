@@ -159,6 +159,8 @@ typedef struct {
   mu_Rect rect;
   mu_Rect body;
   mu_Vec2 content_size;
+  int fills_height;   /* a row stretched to the bottom last frame (height < 0) */
+  int fill_seen;
   mu_Vec2 scroll;
   int zindex;
   int open;

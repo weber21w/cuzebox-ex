@@ -230,8 +230,8 @@ static void mui_build_controller_mapping_window(mu_Context* ctx)
    auint dz = mui_padmap.options[host].deadzone / 10U;
    dz = dz < 1U ? 0U : dz > 9U ? 8U : dz - 1U;
    if (mui_labeled_choice_popup(ctx, "DEAD ZONE", "padmap_deadzone", dz_names[dz], dz_names, 9U, &dz, 160, 120)){ mui_padmap.options[host].deadzone = (dz + 1U) * 10U; }
-  }else{ mu_label(ctx, "Choose a physical controller above."); }
+  }else{ mu_layout_row(ctx, 1, (int[]){ -1 }, 0); mu_text(ctx, "Choose a physical controller above."); }
  }
- mu_layout_row(ctx, 1, (int[]){ -1 }, 18); mu_label(ctx, mui_padmap.status);
+ mu_layout_row(ctx, 1, (int[]){ -1 }, 0); mu_text(ctx, mui_padmap.status);
  mui_window_end(ctx, MUI_WIN_CONTROLLER_MAPPING);
 }

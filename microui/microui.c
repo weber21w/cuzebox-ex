@@ -692,7 +692,10 @@ mu_Rect mu_layout_next(mu_Context *ctx) {
     if (res.w == 0) { res.w = style->size.x + style->padding * 2; }
     if (res.h == 0) { res.h = style->size.y + style->padding * 2; }
     if (res.w <  0) { res.w += layout->body.w - res.x + 1; }
-    if (res.h <  0) { res.h += layout->body.h - res.y + 1; }
+    if (res.h <  0) {
+      res.h += layout->body.h - res.y + 1;
+      if (ctx->container_stack.idx > 0) { mu_get_current_container(ctx)->fill_seen = 1; }
+    }
 
     layout->item_index++;
   }
@@ -1469,6 +1472,8 @@ int mu_begin_window_ex(mu_Context *ctx, const char *title, mu_Rect rect, int opt
   push(ctx->id_stack, id);
 
   if (cnt->rect.w == 0) { cnt->rect = rect; }
+  cnt->fills_height = cnt->fill_seen;
+  cnt->fill_seen = 0;
   begin_root_container(ctx, cnt);
   rect = body = cnt->rect;
 
