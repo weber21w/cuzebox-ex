@@ -27,7 +27,8 @@ typedef enum{
 	CU_VDEV_TYPE_NONE = 0,
 	CU_VDEV_TYPE_PAD16,
 	CU_VDEV_TYPE_SUPERMOUSE32,
-	CU_VDEV_TYPE_KEYBOARD
+	CU_VDEV_TYPE_KEYBOARD,
+	CU_VDEV_TYPE_MIC
 } cu_vdev_type_t;
 
 typedef enum{
@@ -54,6 +55,7 @@ typedef struct{
 	boole               haptic_accept_any;
 	auint               haptic_binding;
 	auint               haptic_id;
+	boole               mic_enabled;
 	cu_vdev_binding_t   binding[CU_VDEV_MAX_BINDINGS];
 
 	/* Packet-oriented runtime state */

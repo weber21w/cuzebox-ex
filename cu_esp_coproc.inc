@@ -157,6 +157,17 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_FLASH_WRITE:
             cyc += 60000u + (uint32_t)req->length * 16u;
             break;
+        case COPROC_CMD_VOICE_TICK:
+            /* ~45 ESP8266 cycles/sample for ADPCM decode + multi-peer mix + encode */
+            cyc += 600u + (uint32_t)(req->length + rsp_len) * 90u;
+            break;
+        case COPROC_CMD_VOICE_OPEN:
+        case COPROC_CMD_VOICE_CLOSE:
+        case COPROC_CMD_VOICE_CTRL:
+        case COPROC_CMD_VOICE_DTMF:
+        case COPROC_CMD_VOICE_STATUS:
+            cyc += 800u;
+            break;
         default:
             cyc += (uint32_t)(req->length + rsp_len) * 8u;
             break;
@@ -292,6 +303,22 @@ static int cu_uzenet_unmux_bridge_io(const coproc_cmd_umx_io_t *cmd,
                                    coproc_rsp_umx_io_t *out, uint8_t *out_data,
                                    uint16_t out_cap, uint16_t *out_len);
 
+static int cu_uzenet_voice_bridge_io(uint8_t opcode,
+                                     const uint8_t *payload, uint16_t len,
+                                     uint8_t *out_opcode,
+                                     uint8_t *out_buf, uint16_t out_cap,
+                                     uint16_t *out_len);
+
+static int ucp_host_voice_io(void *user, uint8_t opcode,
+                             const uint8_t *payload, uint16_t len,
+                             uint8_t *out_opcode,
+                             uint8_t *out_buf, uint16_t out_cap,
+                             uint16_t *out_len) {
+    (void)user;
+    return cu_uzenet_voice_bridge_io(opcode, payload, len,
+                                     out_opcode, out_buf, out_cap, out_len);
+}
+
 static int ucp_host_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
                            const uint8_t *data, uint16_t data_len,
                            coproc_rsp_umx_io_t *out, uint8_t *out_data,
@@ -336,6 +363,7 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
     plat.flash_read_fn = ucp_host_flash_read;
     plat.set_baud_fn = ucp_host_set_baud;
     plat.umx_io_fn = ucp_host_umx_io;
+    plat.voice_io_fn = ucp_host_voice_io;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
     coproc_ctx_init(ctx, &plat, arena, arena_bytes);
     ctx->owns_arena = owns_arena;

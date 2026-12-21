@@ -223,6 +223,7 @@ uint32_t coproc_ctx_capabilities(const coproc_ctx_t *ctx) {
     if (ctx->plat.flash_info_fn && ctx->plat.flash_read_fn) caps |= COPROC_CAP_FLASH_CACHE;
     if (ctx->plat.cpu_mhz >= 160u) caps |= COPROC_CAP_CPU_160MHZ;
     if (ctx->plat.umx_io_fn) caps |= COPROC_CAP_UMX_BRIDGE;
+    if (ctx->plat.voice_io_fn) caps |= COPROC_CAP_VOICE;
     return caps;
 }
 
@@ -3166,6 +3167,32 @@ btc_done:
             if (out_len > COPROC_UMX_MAX_DATA) out_len = COPROC_UMX_MAX_DATA;
             memcpy(buf, &rsp, sizeof(rsp));
             send_fn(u, COPROC_RSP_UMX_IO, seq, buf, (uint16_t)(sizeof(rsp) + out_len));
+            break;
+        }
+
+        case COPROC_CMD_VOICE_OPEN:
+        case COPROC_CMD_VOICE_CLOSE:
+        case COPROC_CMD_VOICE_CTRL:
+        case COPROC_CMD_VOICE_DTMF:
+        case COPROC_CMD_VOICE_TICK:
+        case COPROC_CMD_VOICE_STATUS: {
+            if (!ctx->plat.voice_io_fn) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
+            }
+            uint16_t cap = (uint16_t)(sizeof(coproc_rsp_voice_tick_t) + COPROC_VOICE_MAX_DATA);
+            if (cap < sizeof(coproc_rsp_voice_status_t)) cap = (uint16_t)sizeof(coproc_rsp_voice_status_t);
+            uint8_t *buf = ensure_scratch(ctx, cap);
+            if (!buf) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, 0); return;
+            }
+            uint8_t rsp_op = COPROC_RSP_VOICE_STATUS;
+            uint16_t out_len = 0;
+            if (ctx->plat.voice_io_fn(u, hdr->opcode, payload, hdr->length,
+                                      &rsp_op, buf, cap, &out_len) != 0) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_BAD_LENGTH, hdr->length); return;
+            }
+            if (out_len > cap) out_len = cap;
+            if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, rsp_op, seq, buf, out_len);
             break;
         }
 

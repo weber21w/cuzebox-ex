@@ -52,6 +52,7 @@
 #endif
 #include "cu_ufile.h"
 #include "cu_haptic.h"
+#include "cu_mic.h"
 #include "cu_hfile.h"
 #include "cu_avr.h"
 #ifdef TARGET_EMSCRIPTEN
@@ -209,6 +210,11 @@ static auint main_cli_api_port = 0U;
 static int main_cli_fuse[4] = {-2, -2, -2, -2};
 static int main_cli_spm_boot_only = -1;
 static int main_cli_bootloader_version = 0; /* 0=config, 5=v5, 6=v6 */
+static boole main_cli_mic_p2 = FALSE;
+static int   main_cli_mic_source = -1;
+static char const* main_cli_mic_wav = NULL;
+static char const* main_cli_mic_device = NULL;
+static int   main_cli_mic_ptt = -1;
 
 static auint main_active_bootloader_version(void)
 {
@@ -1031,6 +1037,7 @@ static void main_cfg_capture_virtual_runtime(void)
 		dst->haptic_accept_any = src->haptic_accept_any;
 		dst->haptic_binding = src->haptic_binding;
 		dst->haptic_id = src->haptic_id;
+		dst->mic_enabled = src->mic_enabled;
 		dst->low16 = src->low16;
 		dst->high16 = src->high16;
 		dst->sm_scale_x_pct = src->sm_scale_x_pct;
@@ -1082,6 +1089,7 @@ static void main_cfg_apply_virtual_runtime(void)
 		vtmp.haptic_accept_any = main_cfg.vdev[id].haptic_accept_any;
 		vtmp.haptic_binding = main_cfg.vdev[id].haptic_binding;
 		vtmp.haptic_id = main_cfg.vdev[id].haptic_id;
+		vtmp.mic_enabled = main_cfg.vdev[id].mic_enabled;
 		vtmp.low16 = main_cfg.vdev[id].low16 & 0xFFFFU;
 		vtmp.high16 = main_cfg.vdev[id].high16 & 0xFFFFU;
 		vtmp.sm_scale_x_pct = main_cfg.vdev[id].sm_scale_x_pct;
@@ -1105,6 +1113,14 @@ static void main_cfg_apply_virtual_runtime(void)
 		cu_multitap_set_active_slot(port, main_cfg.tap_active_slot[port]);
 		for (slot = 0U; slot < CU_MULTITAP_MAX_SLOTS; slot++){
 			cu_multitap_set_slot_vdev(port, slot, main_cfg.tap_slot_vdev[port][slot]);
+		}
+	}
+	if (main_cli_mic_p2){
+		auint mic_id = cu_vdev_create(CU_VDEV_TYPE_MIC, "P2 MIC");
+		if (mic_id != CU_VDEV_INVALID){
+			cu_multitap_set_tap_present(1U, 0U);
+			cu_multitap_set_active_slot(1U, 0U);
+			cu_multitap_set_slot_vdev(1U, 0U, mic_id);
 		}
 	}
 }
@@ -1207,6 +1223,12 @@ static void main_cfg_capture_runtime(void)
 	main_cfg.version = APPCFG_VERSION;
 	main_cfg.cheats_enabled = cheats_get_master_enabled();
 	main_cfg.cheats_autoloadsave = cheats_get_autoloadsave();
+	if (main_cli_mic_source < 0){ main_cfg.mic_source = (auint)cu_mic_get_source(); }
+	if (main_cli_mic_device == NULL){ main_copy_str(main_cfg.mic_device, sizeof(main_cfg.mic_device), cu_mic_get_host_device()); }
+	if (main_cli_mic_wav == NULL){ main_copy_str(main_cfg.mic_wav_path, sizeof(main_cfg.mic_wav_path), cu_mic_get_wav_path()); }
+	if (main_cli_mic_ptt < 0){ main_cfg.mic_ptt_only = cu_mic_get_ptt_only(); }
+	main_cfg.mic_vad_enabled = cu_mic_get_vad_enabled();
+	main_cfg.mic_gain_pct = cu_mic_get_gain_pct();
 }
 
 static void main_cfg_mark_dirty(void)
@@ -1464,6 +1486,12 @@ static void main_cfg_apply_runtime(void)
 #endif
 	cheats_set_master_enabled(main_cfg.cheats_enabled);
 	cheats_set_autoloadsave(main_cfg.cheats_autoloadsave);
+	cu_mic_set_host_device((main_cli_mic_device != NULL) ? main_cli_mic_device : main_cfg.mic_device);
+	cu_mic_set_wav_path((main_cli_mic_wav != NULL) ? main_cli_mic_wav : main_cfg.mic_wav_path);
+	cu_mic_set_source((cu_mic_source_t)((main_cli_mic_source >= 0) ? (auint)main_cli_mic_source : main_cfg.mic_source));
+	cu_mic_set_ptt_only((main_cli_mic_ptt >= 0) ? (main_cli_mic_ptt != 0) : main_cfg.mic_ptt_only);
+	cu_mic_set_vad_enabled(main_cfg.mic_vad_enabled);
+	cu_mic_set_gain_pct(main_cfg.mic_gain_pct);
 	main_cfg_capture_runtime();
 }
 
@@ -3428,7 +3456,7 @@ uint32 mainui_get_input_topology_hash(void)
 			}
 			h = main_hash_step(h, (uint32)v->type);
 			h = main_hash_step(h, (uint32)v->options);
-			h = main_hash_step(h, v->haptic_enabled ? 1U : 0U);
+			h = main_hash_step(h, (v->haptic_enabled ? 1U : 0U) | (v->mic_enabled ? 2U : 0U));
 		}
 	}
 	return h;
@@ -9051,6 +9079,7 @@ static void main_loop(void)
 	  main_input_trace_ctx_frame = main_np_session_active ? main_np_frame : (auint)main_frame_counter;
 	  main_input_trace_ctx_phase = "LIVE";
 	  cu_kbd_frame_boundary();
+	  cu_mic_frame_boundary();
 	  main_input_trace_ctx_valid = FALSE;
 	  if (!main_np_session_active){
 		  main_input_trace_log_frame_summary((auint)main_frame_counter, "LIVE");
@@ -9231,6 +9260,43 @@ int main (int argc, char** argv)
   else if (!strcmp(value, "--unthrottled")){ main_unthrottled = TRUE; }
   else if (!strcmp(value, "--no-update-check")){ startup_no_update_check = TRUE; }
   else if (!strcmp(value, "--spm-boot-only")){ main_cli_spm_boot_only = 1; }
+  else if (!strcmp(value, "--mic-p2")){ main_cli_mic_p2 = TRUE; }
+  else if (!strcmp(value, "--mic-ptt")){ main_cli_mic_ptt = 1; }
+  else if (!strcmp(value, "--mic-source")){
+   if (++arg >= argc || !argv[arg][0]){
+    fprintf(stderr, "--mic-source requires host|sine|wav|silence\n"); return 1;
+   }
+   if (!strcmp(argv[arg], "host")){ main_cli_mic_source = (int)CU_MIC_SRC_HOST; }
+   else if (!strcmp(argv[arg], "sine")){ main_cli_mic_source = (int)CU_MIC_SRC_SINE; }
+   else if (!strcmp(argv[arg], "wav")){ main_cli_mic_source = (int)CU_MIC_SRC_WAV; }
+   else if (!strcmp(argv[arg], "silence")){ main_cli_mic_source = (int)CU_MIC_SRC_SILENCE; }
+   else { fprintf(stderr, "Invalid --mic-source %s (expected host|sine|wav|silence)\n", argv[arg]); return 1; }
+  }
+  else if (!strcmp(value, "--mic-wav")){
+   if (++arg >= argc || !argv[arg][0]){
+    fprintf(stderr, "--mic-wav requires a path\n"); return 1;
+   }
+   main_cli_mic_wav = argv[arg];
+   if (main_cli_mic_source < 0){ main_cli_mic_source = (int)CU_MIC_SRC_WAV; }
+  }
+  else if (!strcmp(value, "--mic-device")){
+   if (++arg >= argc || !argv[arg][0]){
+    fprintf(stderr, "--mic-device requires a device name\n"); return 1;
+   }
+   main_cli_mic_device = argv[arg];
+   if (main_cli_mic_source < 0){ main_cli_mic_source = (int)CU_MIC_SRC_HOST; }
+  }
+  else if (!strcmp(value, "--mic-list")){
+   cu_mic_init(TRUE);
+   auint cnt = cu_mic_get_host_device_count();
+   printf("SDL2 host capture devices (%u):\n", (unsigned)cnt);
+   for (auint di = 0U; di < cnt; ++di){
+    char const* nm = cu_mic_get_host_device_name(di);
+    printf("  [%u] %s\n", (unsigned)di, nm ? nm : "(unnamed)");
+   }
+   cu_mic_quit();
+   return 0;
+  }
   else if (!strcmp(value, "--bootloader")){
    char const* bval;
    if (++arg >= argc || !argv[arg][0]){
@@ -9306,7 +9372,13 @@ int main (int argc, char** argv)
           "                  (the saved CheckForUpdates setting is unchanged)\n"
           "  --fuse NAME=VALUE  Set an ATmega644 fuse for this run: low, high, ext or\n"
           "                  lock, to a byte (0xD2) or auto. Repeat for several\n"
-          "  --spm-boot-only SPM only works from the boot section, as on hardware\n");
+          "  --spm-boot-only SPM only works from the boot section, as on hardware\n"
+          "  --mic-p2        Attach a virtual UzeMic device to Player 2 for this run\n"
+          "  --mic-source S  Select UzeMic audio source: host, sine, wav, or silence\n"
+          "  --mic-wav PATH  Load a looping PCM WAV file as the UzeMic test source\n"
+          "  --mic-device N  Select a specific host microphone capture device by name\n"
+          "  --mic-list      List available SDL2 host microphone devices and exit\n"
+          "  --mic-ptt       Require Push-to-Talk (Right Ctrl) to stream UzeMic audio\n");
    return 0;
   }else if (value[0] == '-' || startup_has_path){
    fprintf(stderr, "Unknown argument or extra ROM: %s\n", value); return 1;
@@ -9462,6 +9534,7 @@ int main (int argc, char** argv)
  for (auint i = 0U; i < GINPUT_MAX_CONTROLLERS; ++i){ ginput_set_controller_identity(i, main_cfg.controller_identity[i]); ginput_set_controller_options(i, main_cfg.controller_options[i]); }
  if (!main_headless){ (void)(ginput_init()); }
  cu_hap_init(!main_headless);
+ cu_mic_init(!main_headless);
  cu_kbd_set_enqueue_hook(main_netplay_kbd_enqueue_hook);
 	cu_kbd_set_visible_hook(main_input_trace_kbd_visible_byte);
  main_cfg_apply_runtime();
@@ -9571,6 +9644,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
  }
 
  cu_hap_quit();
+ cu_mic_quit();
  if (!main_headless){ ginput_quit(); }
  audio_quit();
  web_server_shutdown();

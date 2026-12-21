@@ -16,6 +16,8 @@
 *.a
 *.exe
 *.log
+*.elf
+demos/uzenetphone/uzenetphone.bin
 __pycache__/
 *.py[cod]
 

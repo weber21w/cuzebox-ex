@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include "cu_ctr.h"
 #include "cu_kbd.h"
+#include "cu_mic.h"
 #include "cu_mouse.h"
 #include "cu_gun.h"
 #include "cu_multitap.h"
@@ -540,6 +541,9 @@ void  ginput_sendevent(SDL_Event const* ev)
  if ((ev->type) == SDL_KEYDOWN || (ev->type) == SDL_KEYUP){
   press = ((ev->type) == SDL_KEYDOWN);
   ginput_host_set_keyboard_key(ev->key.keysym.sym, press);
+  if (!cu_kbd_capture_active() && (ev->key.keysym.sym == SDLK_RCTRL)){
+   cu_mic_set_ptt_pressed(press);
+  }
   press = FALSE;
  }
 

@@ -64,6 +64,7 @@ void un_put(uint8_t byte)
 #include "cu_esp_coproc.inc"
 #include "cu_esp_lan_room.inc"
 #include "cu_esp_mux.inc"
+#include "cu_esp_voice.inc"
 #include "cu_esp_boot6.inc"
 
 boole cu_uzenet_enabled(void)
@@ -78,6 +79,7 @@ void cu_uzenet_reset(void)
  cu_uzenet_coproc_exit();
  cu_uzenet_unroom_reset();
  cu_uzenet_unmux_reset();
+ cu_uzenet_voice_reset();
  cu_uzenet_boot6_reset();
  un_net_disconnect();
  memset(&un_session,0,sizeof(un_session));
@@ -154,10 +156,12 @@ void cu_uzenet_tick(auint cycle)
    un_remainder=(uint32_t)(sc%ESP_UZEBOX_CORE_FREQUENCY);
   }
   cu_uzenet_unmux_tick();
+  cu_uzenet_voice_tick();
   un_servicing=false;return;
  }
  cu_uzenet_unroom_tick();
  cu_uzenet_unmux_tick();
+ cu_uzenet_voice_tick();
  cu_uzenet_boot6_tick();
  if(cu_uzenet_boot6_active()){un_servicing=false;return;}
  if(!un_clock_valid){un_cycle=cycle;un_clock_valid=true;}

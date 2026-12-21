@@ -19,6 +19,7 @@ extern "C" {
 #define COPROC_CAP_COLLIDE_RAY  (1u << 3)  /* Batch raycast & broadphase AABB */
 #define COPROC_CAP_MATH_NOISE   (1u << 4)  /* Batch atan2/hypot/2D noise      */
 #define COPROC_CAP_SPATIAL_SFX  (1u << 5)  /* 3D sound attenuation -> triggers*/
+#define COPROC_CAP_VOICE        (1u << 6)  /* Real-time VoIP/voice chat mixer */
 #define COPROC_CAP_HBLANK_BURST (1u << 7)  /* 9us PD1/PD0 HBLANK shift mode   */
 #define COPROC_CAP_INTERNAL_FB  (1u << 8)  /* On-ESP8266 1/2/4/8bpp + HAM4 FB */
 #define COPROC_CAP_BYTECODE_VM  (1u << 9)  /* 16-bit Q16.16 register VM       */
@@ -145,6 +146,12 @@ enum {
     COPROC_CMD_FLASH_WRITE   = 0x51,
     COPROC_CMD_FLASH_LOAD    = 0x52,
     COPROC_CMD_UMX_IO        = 0x60,
+    COPROC_CMD_VOICE_OPEN    = 0x70,
+    COPROC_CMD_VOICE_CLOSE   = 0x71,
+    COPROC_CMD_VOICE_CTRL    = 0x72,
+    COPROC_CMD_VOICE_DTMF    = 0x73,
+    COPROC_CMD_VOICE_TICK    = 0x74,
+    COPROC_CMD_VOICE_STATUS  = 0x75,
     COPROC_CMD_EXIT          = 0xFF
 };
 
@@ -173,6 +180,8 @@ enum {
     COPROC_RSP_MMIO_LOG_COMPACT = 0xC2, /* count * { uint8_t off, uint8_t val } */
     COPROC_RSP_FLASH_INFO    = 0xD0,
     COPROC_RSP_UMX_IO        = 0xE0,
+    COPROC_RSP_VOICE_STATUS  = 0xE1,
+    COPROC_RSP_VOICE_TICK    = 0xE2,
     COPROC_RSP_ERROR         = 0xFE
 };
 
@@ -1163,6 +1172,60 @@ typedef struct COPROC_PACKED {
     uint8_t  pending;    /* queued events remaining after this reply */
 } coproc_rsp_umx_io_t;
 
+/* =========================================================================
+ * 9. Voice Chat / UzeNetPhone Coprocessor Service (COPROC_CMD_VOICE_*)
+ * ========================================================================= */
+#define COPROC_VOICE_MAX_DATA 144u
+
+typedef struct COPROC_PACKED {
+    uint8_t  mode;        /* 0=P2P_UDP, 1=ROOM_UDP, 2=SIP_GW, 3=LOOPBACK */
+    uint8_t  uart_codec;  /* 1=ADPCM4, 2=PCM8, 3=ULAW8 */
+    uint8_t  net_codec;   /* 0=match uart_codec, else 1..3 */
+    uint8_t  sample_div;  /* 2=7867 Hz, 4=3933 Hz, 1=15734 Hz */
+    uint8_t  cfg_flags;   /* UN_VOICE_CFG_* */
+    uint8_t  peer_id;     /* Local slot 0..7 or 0xFF */
+    uint16_t local_port;  /* UDP bind port (0 = ephemeral) */
+    uint16_t remote_port; /* Remote UDP port (0 = listen-only) */
+    uint32_t room_id;     /* Room/session token (0 = P2P) */
+    uint8_t  host_len;    /* Length of trailing ASCII IPv4/hostname */
+    uint8_t  reserved;
+} coproc_cmd_voice_open_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  tx_gain;        /* 0..255 (128 = 1.0x unity) */
+    uint8_t  rx_gain;        /* 0..255 (128 = 1.0x unity) */
+    uint8_t  ctrl_flags;     /* UN_VOICE_CTRL_* */
+    uint8_t  mute_peer_mask; /* Bitmask of muted peers 0..7 */
+} coproc_cmd_voice_ctrl_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  tone_id;     /* '0'-'9','*','#','A'-'D' or UN_VOICE_TONE_* */
+    uint8_t  flags;       /* UN_VOICE_DTMF_LOCAL / TX_NET */
+    uint16_t duration_ms; /* Duration in ms (0 = stop) */
+} coproc_cmd_voice_dtmf_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  flags;       /* UN_VOICE_TX_* (aligns with UZEMIC_FLAG_*) */
+    uint8_t  rx_want;     /* Max downlink bytes Uzebox can accept (0..144) */
+    /* Followed by TX audio bytes (tx_len = hdr.length - 2) */
+} coproc_cmd_voice_tick_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  err_code;    /* 0 = OK, else nonzero */
+    uint8_t  call_state;  /* UN_VOICE_CALL_* */
+    uint8_t  peer_count;  /* Active remote peers */
+    uint8_t  uart_codec;  /* Active UART codec */
+    uint16_t local_port;  /* Bound UDP port */
+    uint8_t  sample_div;  /* Active HSYNC divider */
+    uint8_t  reserved;
+} coproc_rsp_voice_status_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  status;      /* UN_VOICE_ST_* (bits 5..7 = 3-bit VU meter) */
+    uint8_t  talkers;     /* Active speaker bitmask (bits 0..7) */
+    /* Followed by RX mixed audio bytes (rx_len = hdr.length - 2) */
+} coproc_rsp_voice_tick_t;
+
 typedef void (*coproc_send_fn_t)(void *user, uint8_t opcode, uint8_t seq,
                                  const void *data, uint16_t len);
 
@@ -1184,6 +1247,12 @@ typedef struct {
                           const uint8_t *data, uint16_t data_len,
                           coproc_rsp_umx_io_t *out, uint8_t *out_data,
                           uint16_t out_cap, uint16_t *out_len);
+    /* Optional real-time voice chat / VoIP coprocessor service. */
+    int      (*voice_io_fn)(void *user, uint8_t opcode,
+                            const uint8_t *payload, uint16_t len,
+                            uint8_t *out_opcode,
+                            uint8_t *out_buf, uint16_t out_cap,
+                            uint16_t *out_len);
     uint16_t cpu_mhz;      /* >=160 advertises COPROC_CAP_CPU_160MHZ */
     uint16_t plat_reserved;
 } coproc_platform_t;
