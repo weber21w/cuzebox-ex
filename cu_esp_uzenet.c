@@ -61,6 +61,10 @@ void un_put(uint8_t byte)
 }
 
 #include "cu_esp_uzenet_net.inc"
+#include "cu_esp_coproc.inc"
+#include "cu_esp_lan_room.inc"
+#include "cu_esp_mux.inc"
+#include "cu_esp_boot6.inc"
 
 boole cu_uzenet_enabled(void)
 {
@@ -71,6 +75,10 @@ boole cu_uzenet_enabled(void)
 }
 void cu_uzenet_reset(void)
 {
+ cu_uzenet_coproc_exit();
+ cu_uzenet_unroom_reset();
+ cu_uzenet_unmux_reset();
+ cu_uzenet_boot6_reset();
  un_net_disconnect();
  memset(&un_session,0,sizeof(un_session));
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
@@ -100,6 +108,7 @@ static bool un_full_duplex(void)
 }
 static void un_receive_byte(uint8_t byte)
 {
+ if(ucp_host_mux_byte(byte))return;
  if(!un_full_duplex()){un_exiting=un_session_byte(&un_session,byte)!=0;return;}
  uint8_t n=un_receive(&un_session.rx,byte);
  if(!n)return;
@@ -132,6 +141,25 @@ void cu_uzenet_tick(auint cycle)
 {
  if(!cu_uzenet_enabled() || un_servicing)return;
  un_servicing=true;
+ ucp_last_cycle=(uint32_t)cycle;
+ ucp_host_flush_pending((uint32_t)cycle);
+ ucp_host_pa7_poll();
+ if(ucp_active){
+  if(!un_clock_valid){un_cycle=cycle;un_clock_valid=true;}
+  uint32_t d=(uint32_t)(cycle-un_cycle);
+  if(d<=0x7fffffffU){
+   un_cycle=cycle;
+   uint64_t sc=(uint64_t)d*1000U+un_remainder;
+   un_ms+=(uint32_t)(sc/ESP_UZEBOX_CORE_FREQUENCY);
+   un_remainder=(uint32_t)(sc%ESP_UZEBOX_CORE_FREQUENCY);
+  }
+  cu_uzenet_unmux_tick();
+  un_servicing=false;return;
+ }
+ cu_uzenet_unroom_tick();
+ cu_uzenet_unmux_tick();
+ cu_uzenet_boot6_tick();
+ if(cu_uzenet_boot6_active()){un_servicing=false;return;}
  if(!un_clock_valid){un_cycle=cycle;un_clock_valid=true;}
  uint32_t delta=(uint32_t)(cycle-un_cycle);
  /* A lazily serviced UART completion can carry an earlier cycle timestamp.
@@ -201,12 +229,14 @@ auint cu_uzenet_pina(auint value,auint cycle)
 {
  if(!cu_uzenet_enabled())return value;
  cu_uzenet_tick(cycle);
- return (value&~0x80U)|((un_line_high()&&!un_ack_low)?0x80U:0U);
+ return (value&~0x80U)|((un_line_high()&&!un_ack_low&&!ucp_host_pa7_irq_low())?0x80U:0U);
 }
 boole cu_uzenet_uart_write(uint8 byte,auint cycle)
 {
  if(!cu_uzenet_enabled())return FALSE;
  cu_uzenet_tick(cycle);
+ if(ucp_host_rx_byte(byte))return TRUE;
+ if(cu_uzenet_boot6_rx_byte(byte))return TRUE;
  if(!un_session.active)return FALSE;
  if(un_rx_count==sizeof(un_rx)){un_session_rx_reset(&un_session);un_io_failed=true;}
  else{un_rx[(un_rx_head+un_rx_count)%sizeof(un_rx)]=byte;un_rx_count++;}
@@ -214,7 +244,8 @@ boole cu_uzenet_uart_write(uint8 byte,auint cycle)
 }
 boole cu_uzenet_stock_write(const char *bytes,auint length)
 {
- if(un_raw_output || !cu_uzenet_enabled() || (!un_session.active&&!un_capture))return FALSE;
+ if(un_raw_output || !cu_uzenet_enabled() || (!un_session.active&&!un_capture&&!ucp_active&&!cu_uzenet_boot6_active()))return FALSE;
+ if(ucp_active || cu_uzenet_boot6_active())return TRUE;
  while(length--){
   if(un_capture)(void)un_net_tap((uint8_t)*bytes++);
   else if(un_defer(&un_session,(const uint8_t *)bytes++,1)!=1)un_io_failed=true;

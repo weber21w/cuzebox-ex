@@ -646,7 +646,7 @@ static uint8 cu_esp_serial_trace_health_flags(void)
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_TX_DISABLED;
 	if(!esp_state.uart_rx_enabled)
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_RX_DISABLED;
-	if(esp_rules && (!esp_state.uart_baud_bits || (esp_state.uart_baud_bits != esp_state.uart_baud_bits_module)))
+	if(esp_rules && (esp_state.uart_baud_bits != esp_state.uart_baud_bits_module))
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_BAD_BAUD;
 	if(esp_rules && ((esp_state.uart_data_bits != 8u) || (esp_state.uart_stop_bits != 1u) || (esp_state.uart_parity != 0u)))
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_BAD_FORMAT;
@@ -1632,8 +1632,7 @@ void cu_esp_uzebox_modify(auint port, auint val, auint cycle)
 		esp_state.uart_rx_enabled = 0u;
 	}
 
-	if(esp_rules && (!esp_state.uart_baud_bits ||
-	   (esp_state.uart_baud_bits != esp_state.uart_baud_bits_module) ||
+	if(esp_rules && ((esp_state.uart_baud_bits != esp_state.uart_baud_bits_module) ||
 	   (esp_state.uart_data_bits != 8u) ||
 	   (esp_state.uart_stop_bits != 1u) ||
 	   (esp_state.uart_parity != 0u))){

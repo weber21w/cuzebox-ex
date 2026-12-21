@@ -3541,10 +3541,159 @@ static void cu_esp_at_uzfw(sint8 *cmd){
 	else cu_esp_txp_error();
 }
 
+auint cu_esp_set_baud_rate(auint baud);
+
+static void cu_esp_at_unmux(sint8 *cmd){
+	const char *suffix=(const char *)cmd+8; /* "AT+UNMUX" */
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		auint en=0, conn=0, port=0, open_n=0;
+		char line[48];
+		cu_uzenet_unmux_query(&en, &conn, &port, &open_n);
+		snprintf(line, sizeof(line), "+UNMUX:%u,%u,%u,%u\r\n\r\nOK\r\n",
+		         (unsigned)en, (unsigned)conn, (unsigned)port, (unsigned)open_n);
+		cu_esp_txp(line);
+		return;
+	}
+	if(suffix[0]=='='){
+		char buf[160];
+		size_t slen = strlen(suffix + 1);
+		while(slen && (suffix[1 + slen - 1]=='\r' || suffix[1 + slen - 1]=='\n')) slen--;
+		if(slen == 0 || slen >= sizeof(buf)){cu_esp_txp_error();return;}
+		memcpy(buf, suffix + 1, slen); buf[slen] = '\0';
+		/* Split up to 5 comma-separated fields (unquote optional "..." strings) */
+		char *tok[5] = {0};
+		int nt = 0;
+		char *p = buf;
+		while(nt < 5){
+			if(*p == '"'){
+				p++; tok[nt++] = p;
+				while(*p && *p != '"') p++;
+				if(*p == '"') *p++ = '\0';
+				if(*p == ',') p++; else break;
+			} else {
+				tok[nt++] = p;
+				while(*p && *p != ',') p++;
+				if(*p == ',') *p++ = '\0'; else break;
+			}
+		}
+		if(nt == 1 && strcmp(tok[0], "0") == 0){
+			cu_uzenet_unmux_reset();
+			cu_esp_txp("\r\nOK\r\n");
+			return;
+		}
+		if(nt == 5 && strcmp(tok[0], "1") == 0){
+			unsigned long port = strtoul(tok[4], NULL, 10);
+			if(cu_uzenet_unmux_start(tok[1], tok[2], tok[3], (auint)port) == 0){
+				cu_esp_txp("\r\nOK\r\n");
+				return;
+			}
+		} else if((nt == 3 || nt == 4) && strcmp(tok[0], "2") == 0){
+			unsigned long sid = strtoul(tok[1], NULL, 10);
+			unsigned long svc = strtoul(tok[2], NULL, 10);
+			if(cu_uzenet_unmux_open((auint)sid, (auint)svc, nt == 4 ? tok[3] : NULL) == 0){
+				cu_esp_txp("\r\nOK\r\n");
+				return;
+			}
+		} else if((nt == 2 || nt == 3) && strcmp(tok[0], "3") == 0){
+			unsigned long sid = strtoul(tok[1], NULL, 10);
+			unsigned long err = nt == 3 ? strtoul(tok[2], NULL, 10) : 0;
+			if(cu_uzenet_unmux_close((auint)sid, nt == 3 ? TRUE : FALSE, (auint)err) == 0){
+				cu_esp_txp("\r\nOK\r\n");
+				return;
+			}
+		} else if((nt == 3 || nt == 4) && strcmp(tok[0], "4") == 0){
+			unsigned long sid = strtoul(tok[1], NULL, 10);
+			unsigned long fl  = nt == 4 ? strtoul(tok[3], NULL, 10) : 0;
+			if(cu_uzenet_unmux_send((auint)sid, tok[2], (auint)fl) == 0){
+				cu_esp_txp("\r\nOK\r\n");
+				return;
+			}
+		}
+	}
+	cu_esp_txp_error();
+}
+
+static void cu_esp_at_unroom(sint8 *cmd){
+	const char *suffix=(const char *)cmd+9;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		auint mode=0, slot=0, seats=0, port=0;
+		char line[48];
+		cu_uzenet_unroom_query(&mode, &slot, &seats, &port);
+		snprintf(line, sizeof(line), "+UNROOM:%u,%u,%u,%u\r\n\r\nOK\r\n",
+		         (unsigned)mode, (unsigned)slot, (unsigned)seats, (unsigned)port);
+		cu_esp_txp(line);
+		return;
+	}
+	if(suffix[0]=='='){
+		unsigned long mode=0, slot=0;
+		char *end=NULL;
+		mode=strtoul(suffix+1,&end,10);
+		if(end==suffix+1){cu_esp_txp_error();return;}
+		if(*end==','){
+			char *end2=NULL;
+			slot=strtoul(end+1,&end2,10);
+			if(end2==end+1){cu_esp_txp_error();return;}
+			end=end2;
+		}
+		if(strspn(end,"\r\n")!=strlen(end)){cu_esp_txp_error();return;}
+		if(cu_uzenet_unroom_set((auint)mode,(auint)slot)==0){
+			cu_esp_txp("\r\nOK\r\n");
+			return;
+		}
+	}
+	cu_esp_txp_error();
+}
+
+static void cu_esp_at_coproc(sint8 *cmd){
+	const char *suffix=(const char *)cmd+9;
+	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
+	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
+		cu_esp_txp("+COPROC:1,1\r\n\r\nOK\r\n");
+		return;
+	}
+	if(suffix[0]=='='){
+		unsigned long mode=0, param=0, arena=0, borrow=0;
+		char *end=NULL;
+		mode=strtoul(suffix+1,&end,10);
+		if(end==suffix+1){cu_esp_txp_error();return;}
+		if(*end==','){
+			char *end2=NULL;
+			param=strtoul(end+1,&end2,10);
+			if(end2==end+1){cu_esp_txp_error();return;}
+			end=end2;
+			if(*end==','){
+				char *end3=NULL;
+				arena=strtoul(end+1,&end3,10);
+				if(end3==end+1){cu_esp_txp_error();return;}
+				end=end3;
+				if(*end==','){
+					char *end4=NULL;
+					borrow=strtoul(end+1,&end4,10);
+					if(end4==end+1){cu_esp_txp_error();return;}
+					end=end4;
+				}
+			}
+		}
+		if(strspn(end,"\r\n")!=strlen(end)){cu_esp_txp_error();return;}
+		if(mode==0){
+			cu_uzenet_coproc_exit();
+			cu_esp_txp("\r\nOK\r\n");
+			return;
+		}
+		if(cu_uzenet_coproc_enter_ex((auint)mode,(auint)param,(auint)arena,borrow?TRUE:FALSE)==0){
+			if(param>0) (void)cu_esp_set_baud_rate((auint)param);
+			return;
+		}
+	}
+	cu_esp_txp_error();
+}
+
 /* ------------------------------------------------------------------------- */
 /* Baud helpers                                                               */
 /* ------------------------------------------------------------------------- */
-static auint cu_esp_set_baud_rate(auint baud){
+auint cu_esp_set_baud_rate(auint baud){
 	if(!baud)
 		return 1;
 
@@ -3954,7 +4103,10 @@ typedef enum{
 	CU_AT_ID_UNCRASH,
 	CU_AT_ID_UNDIAG,
 	CU_AT_ID_UNLINK,
+	CU_AT_ID_UNMUX,
+	CU_AT_ID_UNROOM,
 	CU_AT_ID_UZFW,
+	CU_AT_ID_COPROC,
 	CU_AT_ID_GSLP,
 	CU_AT_ID_IPR,
 	CU_AT_ID_MDNS,
@@ -4047,6 +4199,7 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("CIPV6", CU_AT_ID_CIPV6),
 	CU_AT_ENTRY("CIUPDATE", CU_AT_ID_CIUPDATE),
 	CU_AT_ENTRY("CMD", CU_AT_ID_CMD),
+	CU_AT_ENTRY("COPROC", CU_AT_ID_COPROC),
 	CU_AT_ENTRY("CWAPPROTO", CU_AT_ID_CWAPPROTO),
 	CU_AT_ENTRY("CWAUTOCONN", CU_AT_ID_CWAUTOCONN),
 	CU_AT_ENTRY("CWDHCP", CU_AT_ID_CWDHCP),
@@ -4110,6 +4263,8 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UNCRASH", CU_AT_ID_UNCRASH),
 	CU_AT_ENTRY("UNDIAG", CU_AT_ID_UNDIAG),
 	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
+	CU_AT_ENTRY("UNMUX", CU_AT_ID_UNMUX),
+	CU_AT_ENTRY("UNROOM", CU_AT_ID_UNROOM),
 	CU_AT_ENTRY("UZFW", CU_AT_ID_UZFW),
 	CU_AT_ENTRY("WPS", CU_AT_ID_WPS),
 };
@@ -4203,7 +4358,10 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
 		case CU_AT_ID_UNDIAG: cu_esp_at_undiag(cmd_buf); return;
 		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
+		case CU_AT_ID_UNMUX: cu_esp_at_unmux(cmd_buf); return;
+		case CU_AT_ID_UNROOM: cu_esp_at_unroom(cmd_buf); return;
 		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
+		case CU_AT_ID_COPROC: cu_esp_at_coproc(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;
 		case CU_AT_ID_IPR: cu_esp_at_ipr(cmd_buf); return;
 		case CU_AT_ID_MDNS: cu_esp_at_mdns(cmd_buf); return;
