@@ -167,6 +167,7 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_VOICE_DTMF:
         case COPROC_CMD_VOICE_STATUS:
         case COPROC_CMD_VOICE_CLIP:
+        case COPROC_CMD_VOICE_DIAL:
             cyc += 800u;
             break;
         default:

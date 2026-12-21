@@ -153,6 +153,7 @@ enum {
     COPROC_CMD_VOICE_TICK    = 0x74,
     COPROC_CMD_VOICE_STATUS  = 0x75,
     COPROC_CMD_VOICE_CLIP    = 0x76,
+    COPROC_CMD_VOICE_DIAL    = 0x77,
     COPROC_CMD_EXIT          = 0xFF
 };
 
@@ -183,6 +184,7 @@ enum {
     COPROC_RSP_UMX_IO        = 0xE0,
     COPROC_RSP_VOICE_STATUS  = 0xE1,
     COPROC_RSP_VOICE_TICK    = 0xE2,
+    COPROC_RSP_VOICE_DIAL    = 0xE3,
     COPROC_RSP_ERROR         = 0xFE
 };
 
@@ -1247,6 +1249,30 @@ typedef struct COPROC_PACKED {
     uint8_t  talkers;     /* Active speaker bitmask (bits 0..7) */
     /* Followed by RX mixed audio bytes (rx_len = hdr.length - 2) */
 } coproc_rsp_voice_tick_t;
+
+enum {
+    COPROC_VOICE_DIAL_INFO   = 0,  /* Query server PSTN trunk & daily quota */
+    COPROC_VOICE_DIAL_CALL   = 1,  /* Dial ASCII digits via UzeNet Phone GW */
+    COPROC_VOICE_DIAL_HANGUP = 2,  /* Hang up active PSTN call */
+    COPROC_VOICE_DIAL_DTMF   = 3,  /* Send RFC 4733 DTMF digit */
+    COPROC_VOICE_DIAL_POLL   = 4   /* Poll cached PSTN call/quota state */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_VOICE_DIAL_* */
+    uint8_t  flags;       /* Reserved (0) */
+    uint8_t  digit_len;   /* Length of trailing ASCII digits/DTMF (0..20) */
+    uint8_t  reserved;
+} coproc_cmd_voice_dial_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  err_code;      /* 0=OK, 1=not connected to UzeNet Room, 2=bad arg */
+    uint8_t  call_state;    /* 0=IDLE, 1=DIALING, 2=RINGING, 3=ACTIVE, 4=ENDED, 5=ERROR */
+    uint8_t  trunk_kind;    /* 0=NONE, 1=SHARED, 2=PERSONAL */
+    uint8_t  reason_code;   /* Server PHN_RSN_* reason code */
+    uint16_t remaining_sec; /* Remaining seconds in call or today's shared quota */
+    uint16_t daily_limit;   /* Daily shared trunk limit (0=unlimited/personal) */
+} coproc_rsp_voice_dial_t;
 
 typedef void (*coproc_send_fn_t)(void *user, uint8_t opcode, uint8_t seq,
                                  const void *data, uint16_t len);

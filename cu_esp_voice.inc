@@ -12,6 +12,135 @@ static bool               uv_h_peer_valid;
 static uint32_t           uv_h_pace_next_cyc;
 static bool               uv_h_pace_valid;
 
+/* Server-routed UzeNet Phone (TUNNEL_PHONE = 12) signaling state */
+#define UV_PHN_TUNNEL_ID      12u
+#define UV_PHN_CL_HELLO       0x01u
+#define UV_PHN_CL_DIAL        0x02u
+#define UV_PHN_CL_HANGUP      0x03u
+#define UV_PHN_CL_DTMF        0x04u
+#define UV_PHN_SV_INFO        0x81u
+#define UV_PHN_SV_MEDIA_READY 0x82u
+#define UV_PHN_SV_STATE       0x83u
+
+static coproc_rsp_voice_dial_t uv_h_dial;
+static uint8_t                 uv_h_t12_state; /* 0=wait 0xFC, 1=len, 2=payload */
+static uint8_t                 uv_h_t12_len;
+static uint8_t                 uv_h_t12_pos;
+static uint8_t                 uv_h_t12_buf[64];
+static bool                    uv_h_dial_watch;
+static uint16_t                uv_h_gw_udp_port;
+
+static bool uv_h_resolve_peer(const char *host, uint16_t port);
+
+static const char *uv_h_room_host(void) {
+    cu_state_esp_t *es = cu_esp_get_state();
+    if (es->uzenet_link_host[0]) return (const char *)es->uzenet_link_host;
+    if (es->translink_host[0]) return (const char *)es->translink_host;
+    return "127.0.0.1";
+}
+
+static bool uv_h_send_tunnel12(const uint8_t *payload, uint8_t len) {
+    cu_state_esp_t *es = cu_esp_get_state();
+    uint8_t frame[2u + 32u];
+    if (len == 0u || len > 32u) return false;
+    if (es->link_state[0] != CU_ESP_LS_OPEN && es->uzenet_link_enabled) {
+        (void)cu_esp_unlink_start();
+    }
+    if (es->link_state[0] != CU_ESP_LS_OPEN) return false;
+    frame[0] = (uint8_t)(0xF0u | UV_PHN_TUNNEL_ID);
+    frame[1] = len;
+    memcpy(frame + 2u, payload, len);
+    uv_h_dial_watch = true;
+    return cu_esp_net_send(0, (sint8 *)frame, (sint32)(2u + len), 0) == (sint32)(2u + len);
+}
+
+static void uv_h_handle_phone_msg(const uint8_t *p, uint8_t n) {
+    if (!p || n == 0u) return;
+    switch (p[0]) {
+        case UV_PHN_SV_INFO:
+            if (n >= 11u) {
+                uint16_t dlim = (uint16_t)(((uint16_t)p[3] << 8) | p[4]);
+                uint16_t used = (uint16_t)(((uint16_t)p[5] << 8) | p[6]);
+                uv_h_dial.err_code = 0u;
+                uv_h_dial.trunk_kind = p[2];
+                uv_h_dial.daily_limit = dlim;
+                uv_h_dial.remaining_sec = (p[2] == 1u && dlim > used) ? (uint16_t)(dlim - used) : (p[2] == 2u ? 3600u : 0u);
+                uv_h_gw_udp_port = (uint16_t)(((uint16_t)p[9] << 8) | p[10]);
+            }
+            break;
+        case UV_PHN_SV_MEDIA_READY:
+            if (n >= 11u) {
+                uint32_t tok = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |
+                               ((uint32_t)p[3] << 8) | (uint32_t)p[4];
+                uint16_t port = (uint16_t)(((uint16_t)p[5] << 8) | p[6]);
+                uint8_t codec = p[7];
+                uint16_t rem = (uint16_t)(((uint16_t)p[8] << 8) | p[9]);
+                uv_h_dial.trunk_kind = p[10];
+                uv_h_dial.remaining_sec = rem;
+                uv_h_gw_udp_port = port;
+                if (uv_h_ctx && uv_h_ctx->active) {
+                    uv_h_ctx->mode = UN_VOICE_MODE_SIP_GW;
+                    uv_h_ctx->room_id = tok;
+                    uv_h_ctx->net_codec = codec ? codec : UN_VOICE_CODEC_ULAW8;
+                    uv_h_ctx->remote_port = port;
+                    uv_h_peer_valid = uv_h_resolve_peer(uv_h_room_host(), port);
+                }
+            }
+            break;
+        case UV_PHN_SV_STATE:
+            if (n >= 5u) {
+                uv_h_dial.err_code = 0u;
+                uv_h_dial.call_state = p[1];
+                uv_h_dial.reason_code = p[2];
+                uv_h_dial.remaining_sec = (uint16_t)(((uint16_t)p[3] << 8) | p[4]);
+                if (uv_h_ctx && uv_h_ctx->active) {
+                    if (p[1] == 2u) { /* RINGING */
+                        uv_h_ctx->call_state = UN_VOICE_CALL_RINGING;
+                        un_voice_dtmf(uv_h_ctx, UN_VOICE_TONE_RINGBACK, 4000u, UN_VOICE_DTMF_LOCAL);
+                    } else if (p[1] == 3u) { /* ACTIVE */
+                        uv_h_ctx->call_state = UN_VOICE_CALL_ACTIVE;
+                        un_voice_dtmf(uv_h_ctx, UN_VOICE_TONE_STOP, 0u, UN_VOICE_DTMF_LOCAL);
+                    } else if (p[1] == 4u || p[1] == 5u) { /* ENDED / ERROR */
+                        uv_h_ctx->call_state = UN_VOICE_CALL_IDLE;
+                        if (p[2] == 6u) { /* BUSY */
+                            un_voice_dtmf(uv_h_ctx, UN_VOICE_TONE_BUSY, 1200u, UN_VOICE_DTMF_LOCAL);
+                        } else {
+                            un_voice_dtmf(uv_h_ctx, UN_VOICE_TONE_STOP, 0u, UN_VOICE_DTMF_LOCAL);
+                        }
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void cu_uzenet_voice_room_rx(const uint8_t *bytes, unsigned len) {
+    for (unsigned i = 0u; i < len; ++i) {
+        uint8_t b = bytes[i];
+        if (uv_h_t12_state == 0u) {
+            if (b == (uint8_t)(0xF0u | UV_PHN_TUNNEL_ID)) {
+                uv_h_t12_state = 1u;
+            }
+        } else if (uv_h_t12_state == 1u) {
+            uv_h_t12_len = b;
+            uv_h_t12_pos = 0u;
+            if (uv_h_t12_len == 0u || uv_h_t12_len > sizeof(uv_h_t12_buf)) {
+                uv_h_t12_state = 0u;
+            } else {
+                uv_h_t12_state = 2u;
+            }
+        } else {
+            uv_h_t12_buf[uv_h_t12_pos++] = b;
+            if (uv_h_t12_pos >= uv_h_t12_len) {
+                uv_h_handle_phone_msg(uv_h_t12_buf, uv_h_t12_len);
+                uv_h_t12_state = 0u;
+            }
+        }
+    }
+}
+
 static uint32_t uv_h_fnv1a(const uint8_t *data, size_t n) {
     uint32_t h = 2166136261u;
     for (size_t i = 0u; i < n; ++i) {
@@ -53,6 +182,11 @@ static void cu_uzenet_voice_reset(void) {
     uv_h_peer_valid = false;
     uv_h_pace_valid = false;
     uv_h_pace_next_cyc = 0u;
+    uv_h_t12_state = 0u;
+    uv_h_t12_len = 0u;
+    uv_h_t12_pos = 0u;
+    uv_h_dial_watch = false;
+    memset(&uv_h_dial, 0, sizeof(uv_h_dial));
     memset(&uv_h_peer, 0, sizeof(uv_h_peer));
     if (uv_h_ctx) {
         un_voice_close(uv_h_ctx);
@@ -94,6 +228,9 @@ static void cu_uzenet_voice_pace(uint32_t now_cycle) {
 
 static void cu_uzenet_voice_tick(void) {
     uint8_t pkt[UN_VOICE_UDP_MAX_PKT];
+    if (uv_h_dial_watch && cu_esp_get_state()->link_state[0] == CU_ESP_LS_OPEN) {
+        (void)cu_esp_process_ipd();
+    }
     if (!uv_h_ctx || !uv_h_ctx->active || uv_h_fd == ESP_INVALID_SOCKET) return;
     for (unsigned budget = 0u; budget < 16u; ++budget) {
         struct sockaddr_in from;
@@ -172,7 +309,12 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
             memcpy(&cmd, payload, sizeof(cmd));
             if ((uint16_t)(sizeof(cmd) + cmd.host_len) > len) return -1;
 
-            cu_uzenet_voice_reset();
+            {
+                coproc_rsp_voice_dial_t saved_dial = uv_h_dial;
+                bool keep_dial = (cmd.mode == UN_VOICE_MODE_SIP_GW);
+                cu_uzenet_voice_reset();
+                if (keep_dial) uv_h_dial = saved_dial;
+            }
             uv_h_ctx = (un_voice_ctx_t *)calloc(1, sizeof(*uv_h_ctx));
             if (!uv_h_ctx) {
                 uv_h_fill_status(&st, 1u);
@@ -332,6 +474,56 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
             memcpy(out_buf, &st, sizeof(st));
             *out_opcode = COPROC_RSP_VOICE_STATUS;
             *out_len = (uint16_t)sizeof(st);
+            return 0;
+        }
+
+        case COPROC_CMD_VOICE_DIAL: {
+            coproc_cmd_voice_dial_t cmd;
+            coproc_rsp_voice_dial_t rsp;
+            if (len < sizeof(cmd) || out_cap < sizeof(rsp)) return -1;
+            memcpy(&cmd, payload, sizeof(cmd));
+            if ((uint16_t)(sizeof(cmd) + cmd.digit_len) > len || cmd.digit_len > 20u) {
+                memset(&rsp, 0, sizeof(rsp));
+                rsp.err_code = 2u;
+                memcpy(out_buf, &rsp, sizeof(rsp));
+                *out_opcode = COPROC_RSP_VOICE_DIAL;
+                *out_len = (uint16_t)sizeof(rsp);
+                return 0;
+            }
+            cu_uzenet_voice_tick();
+            if (cmd.op == COPROC_VOICE_DIAL_INFO) {
+                uint8_t msg[2] = { UV_PHN_CL_HELLO, 1u };
+                uv_h_dial.err_code = uv_h_send_tunnel12(msg, sizeof(msg)) ? 0u : 1u;
+            } else if (cmd.op == COPROC_VOICE_DIAL_CALL) {
+                uint8_t msg[3u + 20u];
+                msg[0] = UV_PHN_CL_DIAL;
+                msg[1] = cmd.flags;
+                msg[2] = cmd.digit_len;
+                if (cmd.digit_len > 0u) memcpy(msg + 3u, payload + sizeof(cmd), cmd.digit_len);
+                uv_h_dial.reason_code = 0u;
+                if (uv_h_send_tunnel12(msg, (uint8_t)(3u + cmd.digit_len))) {
+                    uv_h_dial.err_code = 0u;
+                    uv_h_dial.call_state = 1u; /* DIALING */
+                } else {
+                    uv_h_dial.err_code = 1u;
+                    uv_h_dial.call_state = 5u; /* ERROR */
+                }
+            } else if (cmd.op == COPROC_VOICE_DIAL_HANGUP) {
+                uint8_t msg[1] = { UV_PHN_CL_HANGUP };
+                (void)uv_h_send_tunnel12(msg, sizeof(msg));
+                uv_h_dial.call_state = 0u;
+                uv_h_dial.reason_code = 0u;
+                uv_h_dial.err_code = 0u;
+            } else if (cmd.op == COPROC_VOICE_DIAL_DTMF && cmd.digit_len >= 1u) {
+                uint8_t msg[2] = { UV_PHN_CL_DTMF, payload[sizeof(cmd)] };
+                uv_h_dial.err_code = uv_h_send_tunnel12(msg, sizeof(msg)) ? 0u : 1u;
+            } else if (cmd.op == COPROC_VOICE_DIAL_POLL) {
+                /* Just return latest cached state pumped by cu_uzenet_voice_tick() */
+            }
+            rsp = uv_h_dial;
+            memcpy(out_buf, &rsp, sizeof(rsp));
+            *out_opcode = COPROC_RSP_VOICE_DIAL;
+            *out_len = (uint16_t)sizeof(rsp);
             return 0;
         }
 

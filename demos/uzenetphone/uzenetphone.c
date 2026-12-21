@@ -502,11 +502,15 @@ static uint8_t  rx_buf[160];
 static uint8_t  esp_ready = 0U;
 static uint8_t  mic_present = 0U;
 static uint8_t  call_active = 0U;
-static uint8_t  net_mode = 0U;     /* 0=LOOPBACK, 1=PEER A (44100->44101), 2=PEER B (44101->44100) */
+static uint8_t  net_mode = 0U;     /* 0=LOOPBACK, 1=PEER A, 2=PEER B, 3=UZENET PHONE (PSTN) */
 static uint8_t  codec_preset = 0U; /* 0=ADPCM4 7867, 1=ADPCM4 3933, 2=PCM8 7867 */
 static uint8_t  mic_muted = 0U;
 static uint8_t  echo_duck = 0U;
 static uint8_t  fx_mode = 0U;      /* 0=CLEAN, 1=RADIO, 2=ROBOT, 3=PHONE */
+static char     dial_buf[16];
+static uint8_t  dial_len = 0U;
+static coproc_rsp_voice_dial_t pstn_state;
+static uint8_t  pstn_poll_div = 0U;
 static uint8_t  key_row = 0U;
 static uint8_t  key_col = 0U;
 static uint8_t  rx_vu = 0U;
@@ -551,6 +555,20 @@ static void configure_mic_hardware(void)
 
 static void apply_voice_ctrl(void);
 
+static void send_pstn_dial_cmd(uint8_t op, const char *digits, uint8_t dlen)
+{
+	uint8_t req[sizeof(coproc_cmd_voice_dial_t) + 16U];
+	coproc_cmd_voice_dial_t cmd;
+	if (dlen > 16U) dlen = 16U;
+	cmd.op = op;
+	cmd.flags = 0U;
+	cmd.digit_len = dlen;
+	cmd.reserved = 0U;
+	memcpy(req, &cmd, sizeof(cmd));
+	if (dlen && digits) memcpy(req + sizeof(cmd), digits, dlen);
+	cp_send_full(COPROC_CMD_VOICE_DIAL, req, (uint16_t)(sizeof(cmd) + dlen));
+}
+
 static void start_call(void)
 {
 	const char host[] = "127.0.0.1";
@@ -563,19 +581,27 @@ static void start_call(void)
 		cmd.peer_id = 0U;
 		cmd.local_port = 0U;
 		cmd.remote_port = 0U;
+		cmd.net_codec = UN_VOICE_CODEC_ADPCM4;
 	} else if (net_mode == 1U) {
 		cmd.mode = UN_VOICE_MODE_P2P_UDP;
 		cmd.peer_id = 0U;
 		cmd.local_port = 44100U;
 		cmd.remote_port = 44101U;
-	} else {
+		cmd.net_codec = UN_VOICE_CODEC_ADPCM4;
+	} else if (net_mode == 2U) {
 		cmd.mode = UN_VOICE_MODE_P2P_UDP;
 		cmd.peer_id = 1U;
 		cmd.local_port = 44101U;
 		cmd.remote_port = 44100U;
+		cmd.net_codec = UN_VOICE_CODEC_ADPCM4;
+	} else {
+		cmd.mode = UN_VOICE_MODE_SIP_GW;
+		cmd.peer_id = 0U;
+		cmd.local_port = 0U;
+		cmd.remote_port = 57431U;
+		cmd.net_codec = UN_VOICE_CODEC_ULAW8;
 	}
 	cmd.uart_codec = active_uart_codec();
-	cmd.net_codec = UN_VOICE_CODEC_ADPCM4;
 	cmd.sample_div = active_sample_div();
 	cmd.cfg_flags = UN_VOICE_CFG_FULL_DUPLEX | UN_VOICE_CFG_MIX_MULTI |
 	                (echo_duck ? UN_VOICE_CFG_ECHO_DUCK : 0U);
@@ -595,6 +621,9 @@ static void start_call(void)
 	cp_send_full(COPROC_CMD_VOICE_OPEN, open_req, sizeof(open_req));
 	call_active = 1U;
 	if (fx_mode != 0U || mic_muted || echo_duck) apply_voice_ctrl();
+	if (net_mode == 3U && dial_len > 0U) {
+		send_pstn_dial_cmd(COPROC_VOICE_DIAL_CALL, dial_buf, dial_len);
+	}
 	tick_inflight = 0U;
 	tick_stale_frames = 0U;
 	rx_mode = 0U;
@@ -602,6 +631,9 @@ static void start_call(void)
 
 static void stop_call(void)
 {
+	if (net_mode == 3U) {
+		send_pstn_dial_cmd(COPROC_VOICE_DIAL_HANGUP, NULL, 0U);
+	}
 	cp_send_full(COPROC_CMD_VOICE_CLOSE, NULL, 0U);
 	call_active = 0U;
 	tick_inflight = 0U;
@@ -643,6 +675,15 @@ static void handle_coproc_packet(uint8_t op, const uint8_t *data, uint16_t len)
 		memcpy(&pong, data, sizeof(pong));
 		if (pong.capabilities & COPROC_CAP_VOICE) {
 			esp_ready = 1U;
+		}
+	} else if (op == COPROC_RSP_VOICE_DIAL && len >= sizeof(coproc_rsp_voice_dial_t)) {
+		memcpy(&pstn_state, data, sizeof(pstn_state));
+		if (net_mode == 3U && call_active &&
+		    (pstn_state.call_state == 4U || pstn_state.call_state == 5U)) {
+			cp_send_full(COPROC_CMD_VOICE_CLOSE, NULL, 0U);
+			call_active = 0U;
+			tick_inflight = 0U;
+			rx_vu = 0U;
 		}
 	} else if (op == COPROC_RSP_VOICE_TICK && len >= 2U) {
 		uint8_t st = data[0];
@@ -757,13 +798,50 @@ static void draw_ui(void)
 	row_fg[4] = call_active ? COL_LIME : COL_GRAY; row_bg[4] = COL_NAVY;
 	if (net_mode == 0U)      scr_puts(4, 1, "MODE   : LOOPBACK SELF-TEST   ");
 	else if (net_mode == 1U) scr_puts(4, 1, "MODE   : PEER A 44100->44101  ");
-	else                     scr_puts(4, 1, "MODE   : PEER B 44101->44100  ");
+	else if (net_mode == 2U) scr_puts(4, 1, "MODE   : PEER B 44101->44100  ");
+	else                     scr_puts(4, 1, "MODE   : UZENET PHONE (PSTN)  ");
 
 	row_fg[5] = call_active ? COL_YELLOW : COL_GRAY; row_bg[5] = COL_NAVY;
-	scr_puts(5, 1, call_active ? "CALL   : ACTIVE  " : "CALL   : IDLE    ");
-	if (codec_preset == 0U)      scr_puts(5, 18, "ADPCM4 7.8K ");
-	else if (codec_preset == 1U) scr_puts(5, 18, "ADPCM4 3.9K ");
-	else                         scr_puts(5, 18, "PCM8   7.8K ");
+	if (net_mode == 3U) {
+		scr_puts(5, 1, "                              ");
+		if (pstn_state.err_code == 1U) {
+			row_fg[5] = COL_ORANGE;
+			scr_puts(5, 1, "GW     : CONNECT UZENET FIRST ");
+		} else if (pstn_state.call_state == 1U) {
+			scr_puts(5, 1, "PSTN   : DIALING...           ");
+		} else if (pstn_state.call_state == 2U) {
+			scr_puts(5, 1, "PSTN   : RINGING...           ");
+		} else if (pstn_state.call_state == 3U) {
+			row_fg[5] = COL_LIME;
+			scr_puts(5, 1, "PSTN   : ACTIVE  LEFT:");
+			scr_put_u16(5, 23, pstn_state.remaining_sec, 4U);
+			scr_puts(5, 27, "S ");
+		} else if (pstn_state.call_state == 5U) {
+			row_fg[5] = COL_RED;
+			if (pstn_state.reason_code == 1U)      scr_puts(5, 1, "ERR    : GUEST DENIED (PSTN)  ");
+			else if (pstn_state.reason_code == 3U) scr_puts(5, 1, "ERR    : DAILY QUOTA USED UP  ");
+			else if (pstn_state.reason_code == 4U) scr_puts(5, 1, "ERR    : NUMBER BLOCKED       ");
+			else if (pstn_state.reason_code == 5U) scr_puts(5, 1, "ERR    : NO SIP TRUNK SET     ");
+			else if (pstn_state.reason_code == 6U) scr_puts(5, 1, "ERR    : LINE BUSY            ");
+			else if (pstn_state.reason_code == 8U) scr_puts(5, 1, "ERR    : SIP AUTH FAILED      ");
+			else                                   scr_puts(5, 1, "ERR    : CALL FAILED          ");
+		} else if (pstn_state.trunk_kind == 2U) {
+			row_fg[5] = COL_CYAN;
+			scr_puts(5, 1, "TRUNK  : PERSONAL SIP (READY) ");
+		} else if (pstn_state.trunk_kind == 1U) {
+			row_fg[5] = COL_CYAN;
+			scr_puts(5, 1, "TRUNK  : SHARED  LEFT:");
+			scr_put_u16(5, 23, pstn_state.remaining_sec, 4U);
+			scr_puts(5, 27, "S ");
+		} else {
+			scr_puts(5, 1, "TRUNK  : PRESS A TO ENTER NUM ");
+		}
+	} else {
+		scr_puts(5, 1, call_active ? "CALL   : ACTIVE  " : "CALL   : IDLE    ");
+		if (codec_preset == 0U)      scr_puts(5, 18, "ADPCM4 7.8K ");
+		else if (codec_preset == 1U) scr_puts(5, 18, "ADPCM4 3.9K ");
+		else                         scr_puts(5, 18, "PCM8   7.8K ");
+	}
 
 	/* Row 7-9: Live VU meters & buffers */
 	row_fg[7] = mic_muted ? COL_RED : COL_LIME; row_bg[7] = COL_BLACK;
@@ -786,9 +864,17 @@ static void draw_ui(void)
 	scr_puts(9, 25, "DTMF:");
 	vram[9][30] = (uint8_t)(last_dtmf - 0x20U);
 
-	/* Row 11-15: 4x3 Interactive Touch-Tone Keypad */
+	/* Row 11-15: 4x3 Interactive Touch-Tone Keypad / PSTN Dialer */
 	row_fg[11] = COL_WHITE; row_bg[11] = COL_DARK;
-	scr_puts(11, 1, "     TOUCH-TONE DTMF KEYPAD   ");
+	if (net_mode == 3U) {
+		scr_puts(11, 1, "DIAL:                         ");
+		for (uint8_t i = 0U; i < dial_len && i < 15U; ++i) {
+			vram[11][7U + i] = (uint8_t)((uint8_t)dial_buf[i] - 0x20U);
+		}
+		if (!call_active && dial_len < 15U) vram[11][7U + dial_len] = ('_' - 0x20U);
+	} else {
+		scr_puts(11, 1, "     TOUCH-TONE DTMF KEYPAD   ");
+	}
 	for (uint8_t r = 0U; r < 4U; ++r) {
 		uint8_t sr = (uint8_t)(12U + r);
 		row_fg[sr] = COL_YELLOW; row_bg[sr] = COL_DARK;
@@ -806,9 +892,9 @@ static void draw_ui(void)
 	row_fg[17] = COL_CYAN;  row_bg[17] = COL_BLACK;
 	scr_puts(17, 1, "START : CALL / HANG UP        ");
 	row_fg[18] = COL_WHITE; row_bg[18] = COL_BLACK;
-	scr_puts(18, 1, "SELECT: MODE (LOOP/PEER A/B)  ");
+	scr_puts(18, 1, "SELECT: LOOP/PEER A/B/PSTN    ");
 	row_fg[19] = COL_WHITE; row_bg[19] = COL_BLACK;
-	scr_puts(19, 1, "A/B   : DIAL DTMF / DIAL TONE ");
+	scr_puts(19, 1, net_mode == 3U ? "A/B   : ADD DIGIT / BACKSPACE " : "A/B   : DIAL DTMF / DIAL TONE ");
 	row_fg[20] = COL_WHITE; row_bg[20] = COL_BLACK;
 	scr_puts(20, 1, "X / Y : MUTE MIC / CODEC RATE ");
 	row_fg[21] = COL_GRAY;  row_bg[21] = COL_BLACK;
@@ -942,11 +1028,17 @@ int main(void)
 			if (esp_ready) {
 				if (edge & BTN_START) {
 					if (call_active) stop_call();
-					else start_call();
+					else if (net_mode != 3U || dial_len >= 3U) start_call();
 				}
 				if (edge & BTN_SELECT) {
-					net_mode = (uint8_t)((net_mode + 1U) % 3U);
-					if (call_active) start_call();
+					if (call_active && net_mode == 3U) stop_call();
+					net_mode = (uint8_t)((net_mode + 1U) % 4U);
+					if (net_mode == 3U) {
+						if (call_active) stop_call();
+						send_pstn_dial_cmd(COPROC_VOICE_DIAL_INFO, NULL, 0U);
+					} else if (call_active) {
+						start_call();
+					}
 				}
 				if (edge & BTN_Y) {
 					codec_preset = (uint8_t)((codec_preset + 1U) % 3U);
@@ -966,13 +1058,33 @@ int main(void)
 				}
 				if (edge & BTN_A) {
 					last_dtmf = (uint8_t)keypad[key_row][key_col];
-					send_dtmf_tone(last_dtmf, 160U);
+					if (net_mode == 3U) {
+						if (!call_active) {
+							if (dial_len < 15U) dial_buf[dial_len++] = (char)last_dtmf;
+						} else {
+							char d = (char)last_dtmf;
+							send_pstn_dial_cmd(COPROC_VOICE_DIAL_DTMF, &d, 1U);
+							send_dtmf_tone(last_dtmf, 140U);
+						}
+					} else {
+						send_dtmf_tone(last_dtmf, 160U);
+					}
 				}
 				if (edge & BTN_B) {
-					last_dtmf = 'D';
-					send_dtmf_tone(UN_VOICE_TONE_DIAL, 400U);
+					if (net_mode == 3U && !call_active) {
+						if (dial_len > 0U) dial_len--;
+					} else {
+						last_dtmf = 'D';
+						send_dtmf_tone(UN_VOICE_TONE_DIAL, 400U);
+					}
 				}
 			}
+		}
+
+		/* Poll PSTN call/quota state ~4x/sec while in PSTN mode */
+		if (esp_ready && net_mode == 3U && (++pstn_poll_div >= 15U)) {
+			pstn_poll_div = 0U;
+			send_pstn_dial_cmd(COPROC_VOICE_DIAL_POLL, NULL, 0U);
 		}
 
 		/* 4. Per-frame full-duplex Voice Tick (UzeMic -> UART TX, UART RX -> OCR2A ring) */

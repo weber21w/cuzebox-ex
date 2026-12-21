@@ -315,7 +315,8 @@ boole cu_uzenet_uart_write(uint8 byte,auint cycle)
 boole cu_uzenet_stock_write(const char *bytes,auint length)
 {
  if(un_raw_output || !cu_uzenet_enabled() || (!un_session.active&&!un_capture&&!ucp_active&&!cu_uzenet_boot6_active()))return FALSE;
- if(ucp_active || cu_uzenet_boot6_active())return TRUE;
+ if(ucp_active){cu_uzenet_voice_room_rx((const uint8_t *)bytes,(unsigned)length);return TRUE;}
+ if(cu_uzenet_boot6_active())return TRUE;
  while(length--){
   if(un_capture)(void)un_net_tap((uint8_t)*bytes++);
   else if(un_defer(&un_session,(const uint8_t *)bytes++,1)!=1)un_io_failed=true;
