@@ -805,7 +805,8 @@ typedef struct COPROC_PACKED {
  *   r[13] is stack pointer (grows downward inside data slot).
  *   r[15] is program counter (word offset in code slot).
  *   SYS/ADDI (op=0x0): [0x0][rd:4][imm8:8]
- *        rd=0: SYS (0x00=HALT, 0x01=YIELD; 0x02..0xFF reserved no-op).
+ *        rd=0: SYS (0x00=HALT, 0x01=YIELD, 0x02=FB_DRAW(r1=data_off,r2=len)->r1=err;
+ *              0x03..0xFF reserved no-op).
  *        rd=1..15: ADDI r[rd] += (int8_t)imm8, setting Z/N/V/C.
  *   BIT (op=0x7): [0x7][rd:4][ra:4][sub:4]
  *        0=AND r[rd]&r[ra], 1=OR, 2=XOR, 3=NOT(~r[ra]),
@@ -906,7 +907,8 @@ enum {
 
 enum {
     COPROC_VM_SYS_HALT        = 0x00,
-    COPROC_VM_SYS_YIELD       = 0x01
+    COPROC_VM_SYS_YIELD       = 0x01,
+    COPROC_VM_SYS_FB_DRAW     = 0x02
 };
 
 enum {
