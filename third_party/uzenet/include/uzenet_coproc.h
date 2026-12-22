@@ -127,6 +127,7 @@ enum {
     COPROC_CMD_PHYS_BATCH    = 0x18,
     COPROC_CMD_PROC_GEN      = 0x19,
     COPROC_CMD_LIGHTMAP      = 0x1A,
+    COPROC_CMD_RLE_DECODE    = 0x1B, /* PackBits byte-RLE -> slot, blob (0xFF), or FB (0xFE) */
     COPROC_CMD_FB_CONFIG     = 0x20,
     COPROC_CMD_FB_DRAW       = 0x21,
     COPROC_CMD_FB_READ_LINES = 0x22,
@@ -619,8 +620,18 @@ enum {
     COPROC_FB_OP_ROTOZOOM    = 0x0C,
     COPROC_FB_OP_CLIP        = 0x0D,
     COPROC_FB_OP_BLIT_COPY   = 0x0E,
-    COPROC_FB_OP_GLYPH_RUN   = 0x0F
+    COPROC_FB_OP_GLYPH_RUN   = 0x0F,
+    COPROC_FB_OP_POLY_FLAT   = 0x10
 };
+
+#define COPROC_POLY_FLAG_OUTLINE  (1u << 0) /* Stroke closed polygon outline only */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_POLY_FLAT */
+    uint8_t  color;
+    uint8_t  flags;        /* COPROC_POLY_FLAG_* */
+    uint8_t  vcount;       /* 3..64 vertices immediately following: { int16_t x, y; } */
+} coproc_fb_op_poly_flat_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_CLIP (w==0 or h==0 resets to full FB) */
@@ -1010,6 +1021,8 @@ typedef struct COPROC_PACKED {
 #define COPROC_TILE_FLAG_CLEAR_FIRST  (1u << 2) /* Clear target lines to bg_pal[0] */
 #define COPROC_TILE_FLAG_GB_SPR_OFF   (1u << 3) /* Apply OAM offset (x-8, y-16) */
 #define COPROC_TILE_FLAG_SPR_PAL_B4   (1u << 4) /* attr bit 4 selects upper sprite palette */
+#define COPROC_TILE_FLAG_SPR_X2       (1u << 5) /* 2x horizontal sprite expansion */
+#define COPROC_TILE_FLAG_SPR_Y2       (1u << 6) /* 2x vertical sprite expansion */
 #define COPROC_TILE_ATTR_PAL_SEL      (1u << 4)
 #define COPROC_TILE_ATTR_XFLIP        (1u << 5)
 #define COPROC_TILE_ATTR_YFLIP        (1u << 6)
@@ -1104,7 +1117,8 @@ typedef struct COPROC_PACKED {
     uint16_t x_start;      /* X clip start (0 = full width) */
     uint16_t x_count;      /* X clip width (0 = to fb_w) */
     uint16_t attr_off;     /* 1bpp per-tile attr map offset (0xFFFF = none) */
-    uint16_t reserved;
+    uint8_t  spr_w;        /* custom sprite width px (0 => 8; max 64) */
+    uint8_t  spr_h;        /* custom sprite height px (0 => 8 or 16 if 8X16; max 64) */
     uint8_t  bg_pal[16];   /* 1/2/4bpp BG palette LUT */
     uint8_t  spr_pal[16];  /* index 0 is transparent */
 } coproc_cmd_fb_tile_blit_t;

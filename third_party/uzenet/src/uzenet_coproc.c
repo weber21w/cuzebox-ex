@@ -585,6 +585,31 @@ static void btc4_encode_block(const uint8_t *fb, uint16_t w, uint16_t h,
     out[3] = (uint8_t)(mask >> 8);
 }
 
+/* PackBits byte-RLE decoder:
+ *   0x00..0x7F: copy (n+1) literal bytes
+ *   0x81..0xFF: repeat next byte (257-n) times
+ *   0x80:       no-op / pad marker */
+static int rle_decode_packbits(const uint8_t *src, uint32_t src_len,
+                               uint8_t *dst, uint32_t dst_cap) {
+    uint32_t ip = 0, op = 0;
+    while (ip < src_len) {
+        uint8_t b = src[ip++];
+        if (b == 0x80u) continue;
+        if (b < 0x80u) {
+            uint32_t n = (uint32_t)b + 1u;
+            if (ip + n > src_len || op + n > dst_cap) return -1;
+            memcpy(dst + op, src + ip, n);
+            ip += n; op += n;
+        } else {
+            uint32_t n = 257u - (uint32_t)b;
+            if (ip >= src_len || op + n > dst_cap) return -1;
+            memset(dst + op, src[ip++], n);
+            op += n;
+        }
+    }
+    return (int)op;
+}
+
 /* Standard LZ4 block decompression (returns output bytes, or -1 on error) */
 static int lz4_decompress_block(const uint8_t *src, uint32_t src_len,
                                 uint8_t *dst, uint32_t dst_cap) {
@@ -1696,7 +1721,21 @@ static void fb_planar_tile_blit(coproc_ctx_t *ctx, const uint8_t *mem, uint16_t 
     uint8_t is_8x16 = (c->flags & COPROC_TILE_FLAG_SPRITE_8X16) != 0u;
     uint8_t spr_off = (c->flags & COPROC_TILE_FLAG_GB_SPR_OFF) != 0u;
     uint8_t pal_b4 = (c->flags & COPROC_TILE_FLAG_SPR_PAL_B4) != 0u;
-    uint8_t spr_h = is_8x16 ? 16u : 8u;
+    uint8_t spr_x2 = (c->flags & COPROC_TILE_FLAG_SPR_X2) != 0u;
+    uint8_t spr_y2 = (c->flags & COPROC_TILE_FLAG_SPR_Y2) != 0u;
+    uint8_t use_custom_spr = (c->spr_w != 0u || c->spr_h != 0u);
+    uint8_t sw = c->spr_w ? c->spr_w : 8u;
+    if (sw > 64u) sw = 64u;
+    uint8_t spr_h = c->spr_h ? c->spr_h : (is_8x16 ? 16u : 8u);
+    if (spr_h > 64u) spr_h = 64u;
+    uint16_t draw_w = spr_x2 ? (uint16_t)(sw * 2u) : sw;
+    uint16_t draw_h = spr_y2 ? (uint16_t)(spr_h * 2u) : spr_h;
+    uint8_t spr_rb = !use_custom_spr ? row_bytes
+                   : (c->fmt == COPROC_TILE_FMT_1BPP)        ? (uint8_t)((sw + 7u) / 8u)
+                   : (c->fmt == COPROC_TILE_FMT_2BPP_PACKED) ? (uint8_t)((sw + 3u) / 4u)
+                   : (c->fmt == COPROC_TILE_FMT_4BPP_PLANAR) ? (uint8_t)(((sw + 7u) / 8u) * 4u)
+                   : (uint8_t)(((sw + 7u) / 8u) * 2u);
+    uint32_t spr_bytes = use_custom_spr ? (uint32_t)spr_rb * spr_h : (uint32_t)tile_bytes;
     uint8_t spr_n = (c->spr_count > 64u) ? 64u : c->spr_count;
     uint8_t map_w_pow2 = (uint8_t)((map_w_px & (map_w_px - 1u)) == 0u);
     uint8_t map_h_pow2 = (uint8_t)((map_h_px & (map_h_px - 1u)) == 0u);
@@ -1751,27 +1790,39 @@ static void fb_planar_tile_blit(coproc_ctx_t *ctx, const uint8_t *mem, uint16_t 
             int16_t sp_x = (int16_t)mem[oa + 1u] - (spr_off ? 8 : 0);
             uint8_t tile = mem[oa + 2u];
             uint8_t attr = mem[oa + 3u];
-            if ((int16_t)y < sp_y || (int16_t)y >= sp_y + spr_h) continue;
-            uint8_t dy = (uint8_t)((int16_t)y - sp_y);
+            if ((int16_t)y < sp_y || (int16_t)y >= sp_y + (int16_t)draw_h) continue;
+            uint8_t dy = (uint8_t)((uint16_t)((int16_t)y - sp_y) >> (spr_y2 ? 1u : 0u));
             if (attr & COPROC_TILE_ATTR_YFLIP) dy = (uint8_t)((spr_h - 1u) - dy);
-            if (is_8x16) {
+            if (!use_custom_spr && is_8x16) {
                 tile = (uint8_t)((tile & 0xFEu) | (dy >= 8u ? 1u : 0u));
                 dy &= 7u;
             }
-            uint32_t toff = (uint32_t)c->tile_off + (uint32_t)tile * tile_bytes + (uint32_t)dy * row_bytes;
-            if (toff + row_bytes > msz) continue;
+            uint32_t toff = (uint32_t)c->tile_off + (uint32_t)tile * spr_bytes + (uint32_t)dy * spr_rb;
+            if (toff + spr_rb > msz) continue;
             uint8_t xflip = (attr & COPROC_TILE_ATTR_XFLIP) != 0u;
             uint8_t bg_pri = (attr & COPROC_TILE_ATTR_BG_PRI) != 0u;
             uint8_t pal_off = (pal_b4 && (attr & COPROC_TILE_ATTR_PAL_SEL))
                             ? (uint8_t)((c->fmt == COPROC_TILE_FMT_4BPP_PLANAR) ? 8u : 4u)
                             : 0u;
-            for (uint8_t dx = 0; dx < 8u; dx++) {
-                int16_t px = (int16_t)(sp_x + dx);
+            for (uint16_t dx = 0; dx < draw_w; dx++) {
+                int16_t px = (int16_t)(sp_x + (int16_t)dx);
                 if (px < (int16_t)x0 || (uint16_t)px >= x_end) continue;
-                uint8_t bit = xflip ? dx : (uint8_t)(7u - dx);
-                uint8_t cidx = (c->fmt == COPROC_TILE_FMT_1BPP)
-                             ? (uint8_t)((mem[toff] >> bit) & 1u)
-                             : planar_px(mem + toff, c->fmt, bit);
+                uint8_t sx = spr_x2 ? (uint8_t)(dx >> 1) : (uint8_t)dx;
+                if (xflip) sx = (uint8_t)((sw - 1u) - sx);
+                uint8_t cidx;
+                if (!use_custom_spr) {
+                    uint8_t bit = (uint8_t)(7u - sx);
+                    cidx = (c->fmt == COPROC_TILE_FMT_1BPP)
+                         ? (uint8_t)((mem[toff] >> bit) & 1u)
+                         : planar_px(mem + toff, c->fmt, bit);
+                } else if (c->fmt == COPROC_TILE_FMT_1BPP) {
+                    cidx = (uint8_t)((mem[toff + (sx >> 3)] >> (7u - (sx & 7u))) & 1u);
+                } else if (c->fmt == COPROC_TILE_FMT_2BPP_PACKED) {
+                    cidx = (uint8_t)((mem[toff + (sx >> 2)] >> (6u - (sx & 3u) * 2u)) & 3u);
+                } else {
+                    uint8_t pstride = (c->fmt == COPROC_TILE_FMT_4BPP_PLANAR) ? 4u : 2u;
+                    cidx = planar_px(mem + toff + (sx >> 3) * pstride, c->fmt, (uint8_t)(7u - (sx & 7u)));
+                }
                 if (cidx == 0u) continue;
                 if (bg_pri && px < 256 && (bg_nz[px >> 3] & (uint8_t)(1u << (px & 7u)))) continue;
                 dst[px] = c->spr_pal[(cidx + pal_off) & 0x0Fu];
@@ -2191,6 +2242,39 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
             const uint8_t *font = slot_ptr(ctx, gr.font_slot, &fsz);
             if (font) fb_glyph_run(ctx, font, fsz, &gr, payload + pos + sizeof(gr));
             pos = (uint16_t)(pos + sizeof(gr) + gr.count);
+        } else if (op == COPROC_FB_OP_POLY_FLAT && pos + sizeof(coproc_fb_op_poly_flat_t) <= length) {
+            coproc_fb_op_poly_flat_t pf; memcpy(&pf, payload + pos, sizeof(pf));
+            uint32_t vbytes = (uint32_t)pf.vcount * 4u;
+            if (pf.vcount > 64u || pos + sizeof(pf) + vbytes > length) {
+                if (out_err_pos) *out_err_pos = pos;
+                if (out_err_op) *out_err_op = op;
+                if (out_ops) *out_ops = ops;
+                return COPROC_ERR_BAD_LENGTH;
+            }
+            const uint8_t *vp = payload + pos + sizeof(pf);
+            if (pf.vcount >= 3u) {
+                int16_t v0x, v0y, vax, vay, vbx, vby;
+                memcpy(&v0x, vp, 2); memcpy(&v0y, vp + 2, 2);
+                memcpy(&vax, vp + 4, 2); memcpy(&vay, vp + 6, 2);
+                if (pf.flags & COPROC_POLY_FLAG_OUTLINE) {
+                    fb_line(ctx, v0x, v0y, vax, vay, pf.color);
+                    for (uint8_t i = 2u; i < pf.vcount; i++) {
+                        memcpy(&vbx, vp + (uint32_t)i * 4u, 2);
+                        memcpy(&vby, vp + (uint32_t)i * 4u + 2u, 2);
+                        fb_line(ctx, vax, vay, vbx, vby, pf.color);
+                        vax = vbx; vay = vby;
+                    }
+                    fb_line(ctx, vax, vay, v0x, v0y, pf.color);
+                } else {
+                    for (uint8_t i = 2u; i < pf.vcount; i++) {
+                        memcpy(&vbx, vp + (uint32_t)i * 4u, 2);
+                        memcpy(&vby, vp + (uint32_t)i * 4u + 2u, 2);
+                        fb_tri_flat(ctx, v0x, v0y, vax, vay, vbx, vby, pf.color);
+                        vax = vbx; vay = vby;
+                    }
+                }
+            }
+            pos = (uint16_t)(pos + sizeof(pf) + (uint16_t)vbytes);
         } else {
             if (out_err_pos) *out_err_pos = pos;
             if (out_err_op) *out_err_op = op;
@@ -2646,7 +2730,8 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
         }
 
         case COPROC_CMD_DECOMPRESS:
-        case COPROC_CMD_INFLATE: {
+        case COPROC_CMD_INFLATE:
+        case COPROC_CMD_RLE_DECODE: {
             if (hdr->length < sizeof(coproc_cmd_decompress_t)) {
                 send_err_len(send_fn, u, hdr); return;
             }
@@ -2654,20 +2739,39 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
             const uint8_t *src = payload + sizeof(cmd);
             uint32_t src_len = (uint32_t)(hdr->length - sizeof(cmd));
             int is_inf = (hdr->opcode == COPROC_CMD_INFLATE);
-            if (cmd.dst_slot == 0xFFu) {
+            int is_rle = (hdr->opcode == COPROC_CMD_RLE_DECODE);
+            if (is_rle && cmd.dst_slot == 0xFEu) {
+                uint32_t start_off = (uint32_t)cmd.buf_type * ctx->fb_row_stride;
+                if (!ctx->fb_pixels || !ctx->fb_row_stride || start_off >= ctx->fb_bytes) {
+                    send_err_hdr(send_fn, u, hdr, COPROC_ERR_DECOMP_FAIL, cmd.uncompressed_len); return;
+                }
+                uint32_t cap = (uint32_t)(ctx->fb_bytes - start_off);
+                if (cmd.uncompressed_len && cmd.uncompressed_len < cap) cap = cmd.uncompressed_len;
+                int out_n = rle_decode_packbits(src, src_len, ctx->fb_pixels + start_off, cap);
+                if (out_n < 0) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_DECOMP_FAIL, 0); return; }
+                if (out_n > 0) {
+                    uint32_t r0 = cmd.buf_type;
+                    uint32_t r1 = (start_off + (uint32_t)out_n - 1u) / ctx->fb_row_stride;
+                    for (uint32_t ry = r0; ry <= r1 && ry < 256u; ry++)
+                        ctx->fb_dirty_rows[ry >> 3] |= (uint8_t)(1u << (ry & 7u));
+                }
+                if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, COPROC_RSP_ACK, seq, NULL, 0);
+            } else if (cmd.dst_slot == 0xFFu) {
                 if (cmd.uncompressed_len > COPROC_MAX_PAYLOAD) {
                     send_err_hdr(send_fn, u, hdr, COPROC_ERR_DECOMP_FAIL, cmd.uncompressed_len); return;
                 }
                 uint8_t *dst = ensure_scratch(ctx, cmd.uncompressed_len ? cmd.uncompressed_len : 1u);
                 if (!dst) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, cmd.uncompressed_len); return; }
-                int out_n = is_inf ? inflate_raw(ctx, src, src_len, dst, cmd.uncompressed_len)
+                int out_n = is_rle ? rle_decode_packbits(src, src_len, dst, cmd.uncompressed_len)
+                          : is_inf ? inflate_raw(ctx, src, src_len, dst, cmd.uncompressed_len)
                                    : lz4_decompress_block(src, src_len, dst, cmd.uncompressed_len);
                 if (out_n < 0) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_DECOMP_FAIL, 0); return; }
                 send_fn(u, COPROC_RSP_DATA_BLOB, seq, dst, (uint16_t)out_n);
             } else {
                 uint8_t *dst = slot_alloc(ctx, cmd.dst_slot, cmd.buf_type, cmd.uncompressed_len);
                 if (!dst) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, cmd.uncompressed_len); return; }
-                int out_n = is_inf ? inflate_raw(ctx, src, src_len, dst, cmd.uncompressed_len)
+                int out_n = is_rle ? rle_decode_packbits(src, src_len, dst, cmd.uncompressed_len)
+                          : is_inf ? inflate_raw(ctx, src, src_len, dst, cmd.uncompressed_len)
                                    : lz4_decompress_block(src, src_len, dst, cmd.uncompressed_len);
                 if (out_n < 0) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_DECOMP_FAIL, 0); return; }
                 if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, COPROC_RSP_ACK, seq, NULL, 0);
