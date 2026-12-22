@@ -217,6 +217,10 @@ void coproc_ctx_free(coproc_ctx_t *ctx) {
     cp_free(ctx, ctx->fb_pixels);
     cp_free(ctx, ctx->fb_prev);
     cp_free(ctx, ctx->fb_zbuf);
+    cp_free(ctx, ctx->col_clip);
+    ctx->col_clip = NULL;
+    ctx->light_slot = 0xFFu;
+    ctx->light_count = 0u;
     cp_free(ctx, ctx->tx_scratch);
     cp_free(ctx, ctx->pa7_stage);
     cp_free(ctx, ctx->mmio.log_buf);
@@ -2146,6 +2150,129 @@ static int vm_cond_true(const coproc_vm_state_t *vm, uint8_t cond) {
     }
 }
 
+/* =========================================================================
+ * Batched textured raster ops (COPROC_FB_OP_COL_CLIP .. LIGHT_TABLE)
+ * ========================================================================= */
+static int raster_col_clip_alloc(coproc_ctx_t *ctx) {
+    if (ctx->col_clip) return 1;
+    if (!ctx->fb_w) return 0;
+    ctx->col_clip = (int16_t *)cp_alloc(ctx, (size_t)ctx->fb_w * 2u * sizeof(int16_t));
+    if (!ctx->col_clip) return 0;
+    for (uint16_t x = 0; x < ctx->fb_w; x++) {
+        ctx->col_clip[2u * x] = 0;
+        ctx->col_clip[2u * x + 1u] = (int16_t)ctx->fb_h;
+    }
+    return 1;
+}
+
+static const uint8_t *raster_light(coproc_ctx_t *ctx, uint8_t flags, uint8_t light) {
+    if (!(flags & COPROC_RASTER_LIGHT) || !ctx->light_count) return NULL;
+    uint16_t sz = 0;
+    const uint8_t *t = slot_ptr(ctx, ctx->light_slot, &sz);
+    if (!t) return NULL;
+    uint8_t i = light < ctx->light_count ? light : (uint8_t)(ctx->light_count - 1u);
+    if ((uint32_t)(i + 1u) * 256u > sz) return NULL;
+    return t + (uint32_t)i * 256u;
+}
+
+static int raster_clip_column(const coproc_ctx_t *ctx, uint8_t flags, int16_t x,
+                              int32_t *y0, int32_t *y1) {
+    if (x < ctx->clip_x0 || x >= ctx->clip_x1) return 0;
+    if (*y0 < ctx->clip_y0) *y0 = ctx->clip_y0;
+    if (*y1 > ctx->clip_y1) *y1 = ctx->clip_y1;
+    if ((flags & COPROC_RASTER_COLCLIP) && ctx->col_clip) {
+        int32_t t = ctx->col_clip[2u * (uint16_t)x], b = ctx->col_clip[2u * (uint16_t)x + 1u];
+        if (*y0 < t) *y0 = t;
+        if (*y1 > b) *y1 = b;
+    }
+    return *y0 < *y1;
+}
+
+static inline void raster_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c) {
+    if (ctx->blend_mode == COPROC_BLEND_REPLACE && !fb_is_2bpp(ctx)) {
+        ctx->fb_pixels[(uint32_t)y * ctx->fb_w + (uint32_t)x] = c;
+        return;
+    }
+    fb_put(ctx, x, y, c);
+}
+
+static void raster_mark_rows(coproc_ctx_t *ctx, int32_t y0, int32_t y1) {
+    for (int32_t y = y0; y < y1; y++) fb_mark_dirty(ctx, (int16_t)y);
+}
+
+static void raster_col_clip(coproc_ctx_t *ctx, const coproc_fb_op_col_clip_t *op,
+                            const uint8_t *data) {
+    if (!raster_col_clip_alloc(ctx)) return;
+    for (uint16_t i = 0; i < op->count; i++) {
+        uint32_t x = (uint32_t)op->x0 + i;
+        if (x >= ctx->fb_w) break;
+        int16_t *c = ctx->col_clip + 2u * x;
+        if (op->mode == COPROC_COLCLIP_OPEN) {
+            c[0] = 0; c[1] = (int16_t)ctx->fb_h;
+            continue;
+        }
+        coproc_colclip_range_t r; memcpy(&r, data + (size_t)i * sizeof(r), sizeof(r));
+        if (op->mode == COPROC_COLCLIP_SET) {
+            c[0] = r.top; c[1] = r.bottom;
+        } else if (op->mode == COPROC_COLCLIP_INTERSECT) {
+            if (r.top > c[0]) c[0] = r.top;
+            if (r.bottom < c[1]) c[1] = r.bottom;
+        }
+    }
+}
+
+static void raster_tex_columns(coproc_ctx_t *ctx, const coproc_fb_op_tex_columns_t *op,
+                               const uint8_t *data) {
+    uint16_t tsz = 0;
+    const uint8_t *tex = slot_ptr(ctx, op->tex_slot, &tsz);
+    if (!tex || op->log2_h > 8u) return;
+    uint32_t h = 1u << op->log2_h, hmask = h - 1u;
+    for (uint16_t i = 0; i < op->count; i++) {
+        coproc_tex_column_t c; memcpy(&c, data + (size_t)i * sizeof(c), sizeof(c));
+        uint32_t base = (uint32_t)c.col << op->log2_h;
+        if (base + h > tsz) continue;
+        int32_t y0 = c.y0, y1 = c.y1;
+        if (!raster_clip_column(ctx, op->flags, c.x, &y0, &y1)) continue;
+        const uint8_t *src = tex + base;
+        const uint8_t *lt = raster_light(ctx, op->flags, c.light);
+        uint32_t v = (uint32_t)((int64_t)c.v0 + (int64_t)(y0 - c.y0) * c.dv);
+        raster_mark_rows(ctx, y0, y1);
+        for (int32_t y = y0; y < y1; y++, v += (uint32_t)c.dv) {
+            uint8_t px = src[(v >> 16) & hmask];
+            if ((op->flags & COPROC_RASTER_TRANSPARENT) && px == 0u) continue;
+            raster_put(ctx, c.x, (int16_t)y, lt ? lt[px] : px);
+        }
+    }
+}
+
+static void raster_tex_spans(coproc_ctx_t *ctx, const coproc_fb_op_tex_spans_t *op,
+                             const uint8_t *data) {
+    uint16_t tsz = 0;
+    const uint8_t *tex = slot_ptr(ctx, op->tex_slot, &tsz);
+    if (!tex || op->log2_w > 8u || op->log2_h > 8u) return;
+    if (((uint32_t)1u << (op->log2_w + op->log2_h)) > tsz) return;
+    uint32_t wmask = (1u << op->log2_w) - 1u, hmask = (1u << op->log2_h) - 1u;
+    int colclip = (op->flags & COPROC_RASTER_COLCLIP) && ctx->col_clip;
+    for (uint16_t i = 0; i < op->count; i++) {
+        coproc_tex_span_t s; memcpy(&s, data + (size_t)i * sizeof(s), sizeof(s));
+        if (s.y < ctx->clip_y0 || s.y >= ctx->clip_y1) continue;
+        int32_t x0 = s.x0 < ctx->clip_x0 ? ctx->clip_x0 : s.x0;
+        int32_t x1 = s.x1 > ctx->clip_x1 ? ctx->clip_x1 : s.x1;
+        if (x0 >= x1) continue;
+        const uint8_t *lt = raster_light(ctx, op->flags, s.light);
+        uint32_t u = (uint32_t)((int64_t)s.u0 + (int64_t)(x0 - s.x0) * s.du);
+        uint32_t v = (uint32_t)((int64_t)s.v0 + (int64_t)(x0 - s.x0) * s.dv);
+        fb_mark_dirty(ctx, s.y);
+        for (int32_t x = x0; x < x1; x++, u += (uint32_t)s.du, v += (uint32_t)s.dv) {
+            if (colclip && (s.y < ctx->col_clip[2u * (uint32_t)x] ||
+                            s.y >= ctx->col_clip[2u * (uint32_t)x + 1u])) continue;
+            uint8_t px = tex[(((v >> 16) & hmask) << op->log2_w) | ((u >> 16) & wmask)];
+            if ((op->flags & COPROC_RASTER_TRANSPARENT) && px == 0u) continue;
+            raster_put(ctx, (int16_t)x, s.y, lt ? lt[px] : px);
+        }
+    }
+}
+
 /* Non-recursive display-list executor shared by COPROC_CMD_FB_DRAW and
  * COPROC_VM_SYS_FB_DRAW. Returns 0 on success or COPROC_ERR_*. */
 static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
@@ -2437,18 +2564,28 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                     int zwrite = (bb.flags & COPROC_BB_FLAG_ZWRITE) != 0u;
                     int ztest = ((bb.flags & COPROC_BB_FLAG_ZTEST) != 0u || zwrite) &&
                                 (ctx->fb_zbuf != NULL) && !fb_is_2bpp(ctx);
+                    int use_colclip = (bb.flags & COPROC_BB_FLAG_COLCLIP) != 0u && (ctx->col_clip != NULL);
+                    const uint8_t *lt = raster_light(ctx,
+                        (bb.flags & COPROC_BB_FLAG_LIGHT) ? COPROC_RASTER_LIGHT : 0u, bb.light);
                     uint32_t step_x = ((uint32_t)bb.src_w << 16) / bb.dst_w;
                     uint32_t step_y = ((uint32_t)bb.src_h << 16) / bb.dst_h;
-                    for (int32_t yy = cy0; yy < cy1; yy++) {
-                        uint32_t sy = ((uint32_t)(yy - dy0) * step_y) >> 16;
-                        if (sy >= bb.src_h) sy = bb.src_h - 1u;
-                        if (flip_y) sy = (uint32_t)(bb.src_h - 1u) - sy;
-                        uint32_t row_off = (uint32_t)bb.src_offset + sy * bb.sheet_stride;
-                        for (int32_t xx = cx0; xx < cx1; xx++) {
-                            uint32_t sx = ((uint32_t)(xx - dx0) * step_x) >> 16;
-                            if (sx >= bb.src_w) sx = bb.src_w - 1u;
-                            if (flip_x) sx = (uint32_t)(bb.src_w - 1u) - sx;
-                            uint32_t so = row_off + sx;
+                    for (int32_t xx = cx0; xx < cx1; xx++) {
+                        int32_t y0 = cy0, y1 = cy1;
+                        if (use_colclip) {
+                            int32_t ct = ctx->col_clip[2u * (uint32_t)xx];
+                            int32_t cb = ctx->col_clip[2u * (uint32_t)xx + 1u];
+                            if (y0 < ct) y0 = ct;
+                            if (y1 > cb) y1 = cb;
+                            if (y0 >= y1) continue;
+                        }
+                        uint32_t sx = ((uint32_t)(xx - dx0) * step_x) >> 16;
+                        if (sx >= bb.src_w) sx = bb.src_w - 1u;
+                        if (flip_x) sx = (uint32_t)(bb.src_w - 1u) - sx;
+                        for (int32_t yy = y0; yy < y1; yy++) {
+                            uint32_t sy = ((uint32_t)(yy - dy0) * step_y) >> 16;
+                            if (sy >= bb.src_h) sy = bb.src_h - 1u;
+                            if (flip_y) sy = (uint32_t)(bb.src_h - 1u) - sy;
+                            uint32_t so = (uint32_t)bb.src_offset + sy * bb.sheet_stride + sx;
                             if (so >= ssz) continue;
                             uint8_t col = sh[so];
                             if (use_key && col == bb.key_color) continue;
@@ -2457,7 +2594,7 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                                 if (bb.depth >= ctx->fb_zbuf[zi]) continue;
                                 if (zwrite) ctx->fb_zbuf[zi] = bb.depth;
                             }
-                            fb_put(ctx, (int16_t)xx, (int16_t)yy, col);
+                            fb_put(ctx, (int16_t)xx, (int16_t)yy, lt ? lt[col] : col);
                         }
                     }
                 }
@@ -2584,6 +2721,29 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                 }
             }
             pos = (uint16_t)(pos + sizeof(gr));
+        } else if (op == COPROC_FB_OP_COL_CLIP && pos + sizeof(coproc_fb_op_col_clip_t) <= length) {
+            coproc_fb_op_col_clip_t cc; memcpy(&cc, payload + pos, sizeof(cc));
+            uint32_t n = (cc.mode == COPROC_COLCLIP_OPEN) ? 0u : (uint32_t)cc.count * sizeof(coproc_colclip_range_t);
+            if (pos + sizeof(cc) + n > length) goto bad_length;
+            raster_col_clip(ctx, &cc, payload + pos + sizeof(cc));
+            pos = (uint16_t)(pos + sizeof(cc) + n);
+        } else if (op == COPROC_FB_OP_TEX_COLUMNS && pos + sizeof(coproc_fb_op_tex_columns_t) <= length) {
+            coproc_fb_op_tex_columns_t tc; memcpy(&tc, payload + pos, sizeof(tc));
+            uint32_t n = (uint32_t)tc.count * sizeof(coproc_tex_column_t);
+            if (pos + sizeof(tc) + n > length) goto bad_length;
+            raster_tex_columns(ctx, &tc, payload + pos + sizeof(tc));
+            pos = (uint16_t)(pos + sizeof(tc) + n);
+        } else if (op == COPROC_FB_OP_TEX_SPANS && pos + sizeof(coproc_fb_op_tex_spans_t) <= length) {
+            coproc_fb_op_tex_spans_t ts; memcpy(&ts, payload + pos, sizeof(ts));
+            uint32_t n = (uint32_t)ts.count * sizeof(coproc_tex_span_t);
+            if (pos + sizeof(ts) + n > length) goto bad_length;
+            raster_tex_spans(ctx, &ts, payload + pos + sizeof(ts));
+            pos = (uint16_t)(pos + sizeof(ts) + n);
+        } else if (op == COPROC_FB_OP_LIGHT_TABLE && pos + sizeof(coproc_fb_op_light_table_t) <= length) {
+            coproc_fb_op_light_table_t lt; memcpy(&lt, payload + pos, sizeof(lt));
+            ctx->light_slot = lt.slot;
+            ctx->light_count = (lt.slot == 0xFFu) ? 0u : lt.count;
+            pos = (uint16_t)(pos + sizeof(lt));
         } else {
             if (out_err_pos) *out_err_pos = pos;
             if (out_err_op) *out_err_op = op;
@@ -2594,6 +2754,11 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
     }
     if (out_ops) *out_ops = ops;
     return 0;
+bad_length:
+    if (out_err_pos) *out_err_pos = pos;
+    if (out_err_op) *out_err_op = payload[pos];
+    if (out_ops) *out_ops = ops;
+    return COPROC_ERR_BAD_LENGTH;
 }
 
 static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
@@ -3130,6 +3295,10 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
                 if (ctx->fb_prev) { memset(ctx->fb_prev, 0, need); ctx->fb_prev_cap = need; }
             }
             cp_free(ctx, ctx->fb_zbuf);
+    cp_free(ctx, ctx->col_clip);
+    ctx->col_clip = NULL;
+    ctx->light_slot = 0xFFu;
+    ctx->light_count = 0u;
             ctx->fb_zbuf = NULL;
             if (!packed2 && (cfg.flags & COPROC_FB_FLAG_ZBUFFER)) {
                 ctx->fb_zbuf = (uint8_t *)cp_alloc(ctx, bytes);
@@ -3142,6 +3311,10 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
             ctx->blend_mode = COPROC_BLEND_REPLACE;
             ctx->blend_flags = 0u;
             ctx->blend_tint = 0u;
+            ctx->light_slot = 0xFFu;
+            ctx->light_count = 0u;
+            cp_free(ctx, ctx->col_clip);
+            ctx->col_clip = NULL;
             memcpy(ctx->ham_base, cfg.ham_base, 4);
             memcpy(ctx->ham_r, cfg.ham_r_levels, 4);
             memcpy(ctx->ham_g, cfg.ham_g_levels, 4);
@@ -3251,6 +3424,42 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
             uint16_t avail = (uint16_t)(COPROC_MAX_PAYLOAD - sizeof(coproc_rsp_fb_lines_t));
             uint16_t written = 0, lines_done = 0;
             uint8_t mode = req.pack_mode;
+
+            if (mode == COPROC_FB_PACK_CCC) {
+                /* BTC4 blocks laid out as the UzenetTube CCC kernel reads them */
+                if ((req.start_line & 3u) || fb_is_2bpp(ctx)) {
+                    send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, req.start_line); return;
+                }
+                uint16_t bw = (uint16_t)((ctx->fb_w + 3u) / 4u);
+                uint16_t row_bytes = (uint16_t)(bw * 4u);
+                for (uint16_t by = 0; lines_done < req.line_count; by++) {
+                    uint16_t y = (uint16_t)(req.start_line + by * 4u);
+                    if (y >= ctx->fb_h || written + row_bytes > avail) break;
+                    uint8_t *row = dst + written;
+                    for (uint16_t bx = 0; bx < bw; bx++) {
+                        uint8_t blk[4];
+                        btc4_encode_block(ctx->fb_pixels, ctx->fb_w, ctx->fb_h, (uint16_t)(bx * 4u), y, blk);
+                        uint16_t m = (uint16_t)(blk[2] | ((uint16_t)blk[3] << 8));
+                        uint8_t nib[4];
+                        for (uint8_t r = 0; r < 4u; r++) {
+                            uint8_t bits = (uint8_t)((m >> (r * 4u)) & 0x0Fu);
+                            nib[r] = (uint8_t)(((bits & 1u) << 3) | ((bits & 2u) << 1) |
+                                               ((bits & 4u) >> 1) | ((bits & 8u) >> 3));
+                        }
+                        row[2u * bx] = blk[1];
+                        row[2u * bx + 1u] = blk[0];
+                        row[2u * bw + bx] = (uint8_t)((nib[0] << 4) | nib[1]);
+                        row[3u * bw + bx] = (uint8_t)((nib[2] << 4) | nib[3]);
+                    }
+                    written = (uint16_t)(written + row_bytes);
+                    lines_done = (uint16_t)(lines_done + 4u);
+                }
+                if (lines_done > req.line_count) lines_done = req.line_count;
+                coproc_rsp_fb_lines_t rsp = { req.start_line, lines_done, bw, ctx->fb_fmt, mode };
+                memcpy(out, &rsp, sizeof(rsp));
+                send_fn(u, COPROC_RSP_FB_LINES, seq, out, (uint16_t)(sizeof(rsp) + written));
+                break;
+            }
 
             if (mode == COPROC_FB_PACK_BTC4) {
                 uint16_t bw = (uint16_t)((ctx->fb_w + 3u) / 4u);

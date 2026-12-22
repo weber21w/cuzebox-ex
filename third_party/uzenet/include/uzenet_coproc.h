@@ -257,7 +257,8 @@ enum {
     COPROC_FB_PACK_XOR_RLE   = 0x02,
     COPROC_FB_PACK_DIRTY_XOR = 0x03, /* row-dirty bitmask + XOR_RLE changed rows */
     COPROC_FB_PACK_BTC4      = 0x04, /* 4x4 2-color block (4 B/block, optional delta) */
-    COPROC_FB_PACK_DIRTY_RLE = 0x05  /* row-dirty bitmask + RLE (0 B shadow FB) */
+    COPROC_FB_PACK_DIRTY_RLE = 0x05, /* row-dirty bitmask + RLE (0 B shadow FB) */
+    COPROC_FB_PACK_CCC       = 0x06  /* 4x4 2-color, UzenetTube CCC row layout */
 };
 
 #define COPROC_FB_READ_EVEN      (1u << 0) /* interlace: even rows only */
@@ -628,8 +629,82 @@ enum {
     COPROC_FB_OP_BILLBOARD_Z    = 0x12,
     COPROC_FB_OP_PAL_REMAP      = 0x13,
     COPROC_FB_OP_TRI_TEX        = 0x14,
-    COPROC_FB_OP_GRAD_RECT      = 0x15
+    COPROC_FB_OP_GRAD_RECT      = 0x15,
+    COPROC_FB_OP_COL_CLIP       = 0x16, /* Per-column [top, bottom) clip ranges */
+    COPROC_FB_OP_TEX_COLUMNS    = 0x17, /* Batched vertical textured wall columns */
+    COPROC_FB_OP_TEX_SPANS      = 0x18, /* Batched horizontal textured floor/ceiling spans */
+    COPROC_FB_OP_LIGHT_TABLE    = 0x19  /* Select 256B light remap table bank */
 };
+
+#define COPROC_RASTER_TRANSPARENT (1u << 0) /* texel value 0 is not drawn */
+#define COPROC_RASTER_FLIP_X      (1u << 1)
+#define COPROC_RASTER_COLCLIP     (1u << 2) /* also clip to the column clip buffer */
+#define COPROC_RASTER_LIGHT       (1u << 3) /* remap texels through the light table */
+
+enum {
+    COPROC_COLCLIP_OPEN      = 0, /* columns x0..x0+count-1 become [0, fb_h); no data */
+    COPROC_COLCLIP_SET       = 1, /* data: count x {int16 top, int16 bottom} */
+    COPROC_COLCLIP_INTERSECT = 2  /* data as SET; top = max, bottom = min */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_COL_CLIP (0x16) */
+    uint8_t  mode;         /* COPROC_COLCLIP_* */
+    uint16_t x0;
+    uint16_t count;        /* followed by count x coproc_colclip_range_t unless OPEN */
+} coproc_fb_op_col_clip_t;
+
+typedef struct COPROC_PACKED {
+    int16_t  top;          /* first visible row */
+    int16_t  bottom;       /* one past the last visible row */
+} coproc_colclip_range_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_TEX_COLUMNS (0x17) */
+    uint8_t  tex_slot;
+    uint8_t  flags;        /* COPROC_RASTER_* */
+    uint8_t  log2_h;       /* texture height = 1 << log2_h (0..8) */
+    uint16_t count;        /* followed by count x coproc_tex_column_t */
+    uint16_t reserved;
+} coproc_fb_op_tex_columns_t;
+
+typedef struct COPROC_PACKED {
+    int16_t  x;
+    int16_t  y0;           /* first row */
+    int16_t  y1;           /* one past the last row */
+    uint16_t col;          /* texture column */
+    int32_t  v0;           /* Q16.16 texel row at y0 */
+    int32_t  dv;           /* Q16.16 per row */
+    uint8_t  light;        /* light table index (with COPROC_RASTER_LIGHT) */
+    uint8_t  reserved[3];
+} coproc_tex_column_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_TEX_SPANS (0x18) */
+    uint8_t  tex_slot;
+    uint8_t  flags;        /* COPROC_RASTER_* */
+    uint8_t  log2_w;       /* 0..8 */
+    uint8_t  log2_h;       /* 0..8 */
+    uint8_t  reserved;
+    uint16_t count;        /* followed by count x coproc_tex_span_t */
+} coproc_fb_op_tex_spans_t;
+
+typedef struct COPROC_PACKED {
+    int16_t  y;
+    int16_t  x0;           /* first column */
+    int16_t  x1;           /* one past the last column */
+    uint8_t  light;
+    uint8_t  reserved;
+    int32_t  u0, v0;       /* Q16.16 */
+    int32_t  du, dv;       /* Q16.16 per column */
+} coproc_tex_span_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_LIGHT_TABLE (0x19) */
+    uint8_t  slot;         /* 0xFF or count==0 turns light remapping off */
+    uint8_t  count;        /* count x 256B remap tables */
+    uint8_t  reserved;
+} coproc_fb_op_light_table_t;
 
 #define COPROC_TRITEX_FLAG_KEY_TRANS (1u << 0) /* Skip texels equal to key_color */
 #define COPROC_TRITEX_FLAG_WRAP      (1u << 1) /* Wrap UVs modulo tex_w/tex_h (else clamp) */
@@ -668,6 +743,8 @@ typedef struct COPROC_PACKED {
 #define COPROC_BB_FLAG_FLIP_Y    (1u << 2)
 #define COPROC_BB_FLAG_ZTEST     (1u << 3) /* Depth-test against fb_zbuf */
 #define COPROC_BB_FLAG_ZWRITE    (1u << 4) /* Update fb_zbuf on pass (implies ZTEST) */
+#define COPROC_BB_FLAG_COLCLIP   (1u << 5) /* Clip per column to COL_CLIP buffer */
+#define COPROC_BB_FLAG_LIGHT     (1u << 6) /* Remap texels via LIGHT_TABLE[light] */
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_BILLBOARD_Z */
@@ -683,7 +760,7 @@ typedef struct COPROC_PACKED {
     uint8_t  depth;        /* 0..255 Z value when ZTEST/ZWRITE set */
     uint8_t  key_color;    /* Transparent pixel when KEY_TRANS set */
     uint8_t  flags;        /* COPROC_BB_FLAG_* */
-    uint8_t  reserved;
+    uint8_t  light;        /* Light table index (with COPROC_BB_FLAG_LIGHT) */
 } coproc_fb_op_billboard_z_t;
 
 typedef struct COPROC_PACKED {
@@ -1745,6 +1822,9 @@ typedef struct {
     uint8_t             blend_mode;
     uint8_t             blend_flags;
     uint8_t             blend_tint;
+    uint8_t             light_slot;    /* COPROC_FB_OP_LIGHT_TABLE (0xFF = off) */
+    uint8_t             light_count;
+    int16_t            *col_clip;      /* fb_w x {top, bottom}, lazily allocated */
     uint8_t             ham_base[4];
     uint8_t             ham_r[4];
     uint8_t             ham_g[4];
