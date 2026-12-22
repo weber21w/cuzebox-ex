@@ -804,19 +804,32 @@ typedef struct COPROC_PACKED {
  *   r[0] is hardwired 0.
  *   r[13] is stack pointer (grows downward inside data slot).
  *   r[15] is program counter (word offset in code slot).
- *   BIT sub-ops (encoded in rb): 0=AND, 1=OR, 2=XOR, 3=NOT(ra),
- *                                4=SHL, 5=SHR, 6=ASR, 7=CMP(ra, rb_reg? -> use 8..15 for imm4).
- *                                For CMP(rd, ra): rd=0, flags set from r[ra] - r[rb]. Wait:
- *                                Better: BIT encodes [op:4][rd:4][ra:4][sub:4] where
- *                                sub 0=AND r[rd]&r[ra], 1=OR, 2=XOR, 3=NOT(~r[ra]),
- *                                4=SHL r[rd]<<r[ra], 5=SHR, 6=ASR, 7=MOV r[rd]=r[ra],
- *                                8=CMP(r[rd],r[ra]) updating ALU flags!
- *   BR:  [op:4][cond:4][imm8:8] testing ALU flags (set by ADD/SUB/MULQ16/DIVQ16/BIT):
- *        0=EQ(Z), 1=NE(!Z), 2=LT(N), 3=GE(!N), 4=GT(!Z&&!N), 5=LE(Z||N), 6=ALWAYS.
- *   CALL: [op:4][flags:4][imm8:8]
+ *   SYS/ADDI (op=0x0): [0x0][rd:4][imm8:8]
+ *        rd=0: SYS (0x00=HALT, 0x01=YIELD; 0x02..0xFF reserved no-op).
+ *        rd=1..15: ADDI r[rd] += (int8_t)imm8, setting Z/N/V/C.
+ *   BIT (op=0x7): [0x7][rd:4][ra:4][sub:4]
+ *        0=AND r[rd]&r[ra], 1=OR, 2=XOR, 3=NOT(~r[ra]),
+ *        4=SHL r[rd]<<r[ra], 5=SHR, 6=ASR, 7=MOV r[rd]=r[ra],
+ *        8=CMP(r[rd]-r[ra]) updating Z/N/V/C,
+ *        9=MUL (low 32), 10=SDIV, 11=UDIV, 12=SMOD, 13=UMOD,
+ *        14=SXTB((int8_t)r[ra]), 15=ZXTH((uint16_t)r[ra]).
+ *   BR (op=0xE): [0xE][cond:4][imm8:8] testing ALU flags Z/N/V/C:
+ *        ADD/ADDI set Z/N/V/C; SUB/CMP set Z/N/V/C (C=1 on borrow, a<b unsigned);
+ *        LDI/MULQ16/DIVQ16/BIT(except CMP) set Z/N and clear V=0, C=0.
+ *        0=EQ(Z), 1=NE(!Z), 2=LT(N!=V), 3=GE(N==V), 4=GT(!Z&&N==V), 5=LE(Z||N!=V),
+ *        6=ALWAYS, 7=LO(C), 8=HS(!C), 9=HI(!Z&&!C), 10=LS(Z||C),
+ *        11=MI(N), 12=PL(!N), 13=VS(V), 14=VC(!V).
+ *   CALL/EXT (op=0xF): [0xF][flags:4][imm8:8]
  *        flags=0: push return PC to data[sp-2] (sp-=2), pc += (int8_t)imm8.
  *        flags=1: RET (pop PC from data[sp], sp+=2).
  *        flags=2: push return PC, pc = r[imm8 & 0xF].
+ *        flags=3..10: 2-word LD/ST [0xF][flag][dst:4][base:4], [int16_t off16]
+ *          addr = (uint32_t)r[base] + (int16_t)off16:
+ *          3=LD8(u), 4=LD16(s), 5=LD32, 6=ST8, 7=ST16, 8=ST32, 9=LD8S(s), 10=LD16U(u).
+ *        flags=11: 3-word LDI32 [0xF][11][0:4][dst:4], [imm32_lo], [imm32_hi].
+ *        flags=12: 2-word BR16  [0xF][12][0:4][cond:4], [int16_t rel16].
+ *        flags=13: 2-word CALL16 [0xF][13][0:4][0:4], [int16_t rel16].
+ *        (rel16 is relative to the word immediately following rel16.)
  * ========================================================================= */
 enum {
     COPROC_VM_OP_SYS    = 0x0,
@@ -838,15 +851,22 @@ enum {
 };
 
 enum {
-    COPROC_VM_BIT_AND = 0,
-    COPROC_VM_BIT_OR  = 1,
-    COPROC_VM_BIT_XOR = 2,
-    COPROC_VM_BIT_NOT = 3,
-    COPROC_VM_BIT_SHL = 4,
-    COPROC_VM_BIT_SHR = 5,
-    COPROC_VM_BIT_ASR = 6,
-    COPROC_VM_BIT_MOV = 7,
-    COPROC_VM_BIT_CMP = 8
+    COPROC_VM_BIT_AND  = 0,
+    COPROC_VM_BIT_OR   = 1,
+    COPROC_VM_BIT_XOR  = 2,
+    COPROC_VM_BIT_NOT  = 3,
+    COPROC_VM_BIT_SHL  = 4,
+    COPROC_VM_BIT_SHR  = 5,
+    COPROC_VM_BIT_ASR  = 6,
+    COPROC_VM_BIT_MOV  = 7,
+    COPROC_VM_BIT_CMP  = 8,
+    COPROC_VM_BIT_MUL  = 9,
+    COPROC_VM_BIT_SDIV = 10,
+    COPROC_VM_BIT_UDIV = 11,
+    COPROC_VM_BIT_SMOD = 12,
+    COPROC_VM_BIT_UMOD = 13,
+    COPROC_VM_BIT_SXTB = 14,
+    COPROC_VM_BIT_ZXTH = 15
 };
 
 enum {
@@ -856,7 +876,32 @@ enum {
     COPROC_VM_BR_GE     = 3,
     COPROC_VM_BR_GT     = 4,
     COPROC_VM_BR_LE     = 5,
-    COPROC_VM_BR_ALWAYS = 6
+    COPROC_VM_BR_ALWAYS = 6,
+    COPROC_VM_BR_LO     = 7,
+    COPROC_VM_BR_HS     = 8,
+    COPROC_VM_BR_HI     = 9,
+    COPROC_VM_BR_LS     = 10,
+    COPROC_VM_BR_MI     = 11,
+    COPROC_VM_BR_PL     = 12,
+    COPROC_VM_BR_VS     = 13,
+    COPROC_VM_BR_VC     = 14
+};
+
+enum {
+    COPROC_VM_CALL_REL   = 0,
+    COPROC_VM_CALL_RET   = 1,
+    COPROC_VM_CALL_REG   = 2,
+    COPROC_VM_EXT_LD8    = 3,
+    COPROC_VM_EXT_LD16   = 4,
+    COPROC_VM_EXT_LD32   = 5,
+    COPROC_VM_EXT_ST8    = 6,
+    COPROC_VM_EXT_ST16   = 7,
+    COPROC_VM_EXT_ST32   = 8,
+    COPROC_VM_EXT_LD8S   = 9,
+    COPROC_VM_EXT_LD16U  = 10,
+    COPROC_VM_EXT_LDI32  = 11,
+    COPROC_VM_EXT_BR16   = 12,
+    COPROC_VM_EXT_CALL16 = 13
 };
 
 enum {
@@ -1317,8 +1362,8 @@ typedef struct {
     uint8_t  data_slot;
     uint16_t entry_pc;
     uint16_t stack_top;
-    uint8_t  alu_z;
-    uint8_t  alu_n;
+    uint8_t  alu_flags; /* bit0=Z, bit1=N, bit2=V, bit3=C */
+    uint8_t  alu_reserved;
     int32_t  r[16];
 } coproc_vm_state_t;
 

@@ -1935,9 +1935,54 @@ static uint16_t rle_encode_line(const uint8_t *src, uint16_t len, uint8_t *dst, 
 /* =========================================================================
  * 16-Bit Register Q16.16 Bytecode VM & Multi-Fiber Scheduler
  * ========================================================================= */
+#define VM_FLAG_Z 1u
+#define VM_FLAG_N 2u
+#define VM_FLAG_V 4u
+#define VM_FLAG_C 8u
+
 static void vm_set_zn(coproc_vm_state_t *vm, int32_t v) {
-    vm->alu_z = (v == 0) ? 1u : 0u;
-    vm->alu_n = (v < 0) ? 1u : 0u;
+    vm->alu_flags = (uint8_t)(((v == 0) ? VM_FLAG_Z : 0u) |
+                              ((v < 0) ? VM_FLAG_N : 0u));
+}
+
+static void vm_set_add(coproc_vm_state_t *vm, uint32_t ua, uint32_t ub, uint32_t ur) {
+    vm->alu_flags = (uint8_t)(((ur == 0u) ? VM_FLAG_Z : 0u) |
+                              (((int32_t)ur < 0) ? VM_FLAG_N : 0u) |
+                              (((((~(ua ^ ub)) & (ua ^ ur)) >> 31) & 1u) ? VM_FLAG_V : 0u) |
+                              ((ur < ua) ? VM_FLAG_C : 0u));
+}
+
+static void vm_set_sub(coproc_vm_state_t *vm, uint32_t ua, uint32_t ub, uint32_t ur) {
+    vm->alu_flags = (uint8_t)(((ur == 0u) ? VM_FLAG_Z : 0u) |
+                              (((int32_t)ur < 0) ? VM_FLAG_N : 0u) |
+                              (((((ua ^ ub) & (ua ^ ur)) >> 31) & 1u) ? VM_FLAG_V : 0u) |
+                              ((ua < ub) ? VM_FLAG_C : 0u));
+}
+
+static int vm_cond_true(const coproc_vm_state_t *vm, uint8_t cond) {
+    uint8_t f = vm->alu_flags;
+    int z = (f & VM_FLAG_Z) != 0;
+    int n = (f & VM_FLAG_N) != 0;
+    int v = (f & VM_FLAG_V) != 0;
+    int c = (f & VM_FLAG_C) != 0;
+    switch (cond) {
+        case COPROC_VM_BR_EQ:     return z;
+        case COPROC_VM_BR_NE:     return !z;
+        case COPROC_VM_BR_LT:     return n != v;
+        case COPROC_VM_BR_GE:     return n == v;
+        case COPROC_VM_BR_GT:     return (!z && n == v);
+        case COPROC_VM_BR_LE:     return (z || n != v);
+        case COPROC_VM_BR_ALWAYS: return 1;
+        case COPROC_VM_BR_LO:     return c;
+        case COPROC_VM_BR_HS:     return !c;
+        case COPROC_VM_BR_HI:     return (!z && !c);
+        case COPROC_VM_BR_LS:     return (z || c);
+        case COPROC_VM_BR_MI:     return n;
+        case COPROC_VM_BR_PL:     return !n;
+        case COPROC_VM_BR_VS:     return v;
+        case COPROC_VM_BR_VC:     return !v;
+        default:                  return 0;
+    }
 }
 
 static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
@@ -1963,8 +2008,16 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
         uint8_t imm8 = (uint8_t)(ins & 0xFFu);
         switch (op) {
             case COPROC_VM_OP_SYS:
-                if (imm8 == COPROC_VM_SYS_HALT)  { status = COPROC_VM_STATUS_HALTED;  goto done; }
-                if (imm8 == COPROC_VM_SYS_YIELD) { status = COPROC_VM_STATUS_YIELDED; goto done; }
+                if (rd) {
+                    uint32_t ua = (uint32_t)vm->r[rd];
+                    uint32_t ub = (uint32_t)(int32_t)(int8_t)imm8;
+                    uint32_t ur = ua + ub;
+                    vm->r[rd] = (int32_t)ur;
+                    vm_set_add(vm, ua, ub, ur);
+                } else {
+                    if (imm8 == COPROC_VM_SYS_HALT)  { status = COPROC_VM_STATUS_HALTED;  goto done; }
+                    if (imm8 == COPROC_VM_SYS_YIELD) { status = COPROC_VM_STATUS_YIELDED; goto done; }
+                }
                 break;
             case COPROC_VM_OP_LDI8:
                 if (rd) { vm->r[rd] = (int8_t)imm8; vm_set_zn(vm, vm->r[rd]); }
@@ -1975,15 +2028,17 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                 vm->r[15]++;
                 break;
             case COPROC_VM_OP_ADD: {
-                int32_t res = (int32_t)((uint32_t)vm->r[ra] + (uint32_t)vm->r[rb]);
-                if (rd) vm->r[rd] = res;
-                vm_set_zn(vm, res);
+                uint32_t ua = (uint32_t)vm->r[ra], ub = (uint32_t)vm->r[rb];
+                uint32_t ur = ua + ub;
+                if (rd) vm->r[rd] = (int32_t)ur;
+                vm_set_add(vm, ua, ub, ur);
                 break;
             }
             case COPROC_VM_OP_SUB: {
-                int32_t res = (int32_t)((uint32_t)vm->r[ra] - (uint32_t)vm->r[rb]);
-                if (rd) vm->r[rd] = res;
-                vm_set_zn(vm, res);
+                uint32_t ua = (uint32_t)vm->r[ra], ub = (uint32_t)vm->r[rb];
+                uint32_t ur = ua - ub;
+                if (rd) vm->r[rd] = (int32_t)ur;
+                vm_set_sub(vm, ua, ub, ur);
                 break;
             }
             case COPROC_VM_OP_MULQ16: {
@@ -2011,7 +2066,36 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                     case COPROC_VM_BIT_SHR: res = (int32_t)((uint32_t)vm->r[rd] >> sh); break;
                     case COPROC_VM_BIT_ASR: res = vm->r[rd] >> sh; break;
                     case COPROC_VM_BIT_MOV: res = vm->r[ra]; break;
-                    case COPROC_VM_BIT_CMP: vm_set_zn(vm, (int32_t)((uint32_t)vm->r[rd] - (uint32_t)vm->r[ra])); break;
+                    case COPROC_VM_BIT_CMP: {
+                        uint32_t ua = (uint32_t)vm->r[rd], ub = (uint32_t)vm->r[ra];
+                        vm_set_sub(vm, ua, ub, ua - ub);
+                        break;
+                    }
+                    case COPROC_VM_BIT_MUL:
+                        res = (int32_t)((uint32_t)vm->r[rd] * (uint32_t)vm->r[ra]);
+                        break;
+                    case COPROC_VM_BIT_SDIV:
+                        if (vm->r[ra] == 0) { status = COPROC_VM_STATUS_FAULT; *out_fault = 2; goto done; }
+                        res = (vm->r[rd] == (int32_t)0x80000000 && vm->r[ra] == -1) ? vm->r[rd] : (vm->r[rd] / vm->r[ra]);
+                        break;
+                    case COPROC_VM_BIT_UDIV:
+                        if (vm->r[ra] == 0) { status = COPROC_VM_STATUS_FAULT; *out_fault = 2; goto done; }
+                        res = (int32_t)((uint32_t)vm->r[rd] / (uint32_t)vm->r[ra]);
+                        break;
+                    case COPROC_VM_BIT_SMOD:
+                        if (vm->r[ra] == 0) { status = COPROC_VM_STATUS_FAULT; *out_fault = 2; goto done; }
+                        res = (vm->r[rd] == (int32_t)0x80000000 && vm->r[ra] == -1) ? 0 : (vm->r[rd] % vm->r[ra]);
+                        break;
+                    case COPROC_VM_BIT_UMOD:
+                        if (vm->r[ra] == 0) { status = COPROC_VM_STATUS_FAULT; *out_fault = 2; goto done; }
+                        res = (int32_t)((uint32_t)vm->r[rd] % (uint32_t)vm->r[ra]);
+                        break;
+                    case COPROC_VM_BIT_SXTB:
+                        res = (int32_t)(int8_t)(vm->r[ra] & 0xFF);
+                        break;
+                    case COPROC_VM_BIT_ZXTH:
+                        res = (int32_t)(uint16_t)(vm->r[ra] & 0xFFFF);
+                        break;
                     default: break;
                 }
                 if (rb != COPROC_VM_BIT_CMP) {
@@ -2056,34 +2140,85 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                 wr_u32(data + a, (uint32_t)vm->r[rd]);
                 break;
             }
-            case COPROC_VM_OP_BR: {
-                int take = 0;
-                switch (rd) {
-                    case COPROC_VM_BR_EQ:     take = vm->alu_z; break;
-                    case COPROC_VM_BR_NE:     take = !vm->alu_z; break;
-                    case COPROC_VM_BR_LT:     take = vm->alu_n; break;
-                    case COPROC_VM_BR_GE:     take = !vm->alu_n; break;
-                    case COPROC_VM_BR_GT:     take = (!vm->alu_z && !vm->alu_n); break;
-                    case COPROC_VM_BR_LE:     take = (vm->alu_z || vm->alu_n); break;
-                    case COPROC_VM_BR_ALWAYS: take = 1; break;
-                    default: break;
-                }
-                if (take) vm->r[15] += (int8_t)imm8;
+            case COPROC_VM_OP_BR:
+                if (vm_cond_true(vm, rd)) vm->r[15] += (int8_t)imm8;
                 break;
-            }
             case COPROC_VM_OP_CALL: {
-                if (rd == 1u) { /* RET */
+                if (rd == COPROC_VM_CALL_RET) { /* RET */
                     uint32_t sp = (uint32_t)vm->r[13];
                     if (sp > dsz || (uint32_t)(dsz - sp) < 2u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 5; goto done; }
                     vm->r[15] = rd_u16(data + sp);
                     vm->r[13] = (int32_t)(sp + 2u);
-                } else {
+                } else if (rd == COPROC_VM_CALL_REL || rd == COPROC_VM_CALL_REG) {
                     uint32_t sp = (uint32_t)vm->r[13];
                     if (sp < 2u || sp > dsz) { status = COPROC_VM_STATUS_FAULT; *out_fault = 5; goto done; }
                     sp -= 2u;
                     wr_u16(data + sp, (uint16_t)vm->r[15]);
                     vm->r[13] = (int32_t)sp;
-                    vm->r[15] = (rd == 2u) ? (uint16_t)vm->r[imm8 & 0x0Fu] : (int32_t)(vm->r[15] + (int8_t)imm8);
+                    vm->r[15] = (rd == COPROC_VM_CALL_REG) ? (uint16_t)vm->r[rb] : (int32_t)(vm->r[15] + (int8_t)imm8);
+                } else if (rd >= COPROC_VM_EXT_LD8 && rd <= COPROC_VM_EXT_LD16U) {
+                    if ((uint16_t)vm->r[15] >= cwords) { status = COPROC_VM_STATUS_FAULT; *out_fault = 1; goto done; }
+                    int16_t off = (int16_t)rd_u16(cb + (size_t)(uint16_t)vm->r[15] * 2u);
+                    vm->r[15]++;
+                    uint32_t a = (uint32_t)vm->r[rb] + (uint32_t)(int32_t)off;
+                    switch (rd) {
+                        case COPROC_VM_EXT_LD8:
+                            if (a >= dsz) { status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done; }
+                            if (ra) vm->r[ra] = data[a];
+                            break;
+                        case COPROC_VM_EXT_LD8S:
+                            if (a >= dsz) { status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done; }
+                            if (ra) vm->r[ra] = (int8_t)data[a];
+                            break;
+                        case COPROC_VM_EXT_LD16:
+                            if (a > dsz || (uint32_t)(dsz - a) < 2u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done; }
+                            if (ra) vm->r[ra] = (int16_t)rd_u16(data + a);
+                            break;
+                        case COPROC_VM_EXT_LD16U:
+                            if (a > dsz || (uint32_t)(dsz - a) < 2u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done; }
+                            if (ra) vm->r[ra] = (uint16_t)rd_u16(data + a);
+                            break;
+                        case COPROC_VM_EXT_LD32:
+                            if (a > dsz || (uint32_t)(dsz - a) < 4u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done; }
+                            if (ra) vm->r[ra] = rd_i32(data + a);
+                            break;
+                        case COPROC_VM_EXT_ST8:
+                            if (a >= dsz) { status = COPROC_VM_STATUS_FAULT; *out_fault = 4; goto done; }
+                            data[a] = (uint8_t)(vm->r[ra] & 0xFF);
+                            break;
+                        case COPROC_VM_EXT_ST16:
+                            if (a > dsz || (uint32_t)(dsz - a) < 2u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 4; goto done; }
+                            wr_u16(data + a, (uint16_t)vm->r[ra]);
+                            break;
+                        case COPROC_VM_EXT_ST32:
+                            if (a > dsz || (uint32_t)(dsz - a) < 4u) { status = COPROC_VM_STATUS_FAULT; *out_fault = 4; goto done; }
+                            wr_u32(data + a, (uint32_t)vm->r[ra]);
+                            break;
+                        default: break;
+                    }
+                } else if (rd == COPROC_VM_EXT_LDI32) {
+                    if ((uint32_t)(uint16_t)vm->r[15] + 2u > cwords) { status = COPROC_VM_STATUS_FAULT; *out_fault = 1; goto done; }
+                    uint16_t lo = rd_u16(cb + (size_t)(uint16_t)vm->r[15] * 2u);
+                    uint16_t hi = rd_u16(cb + (size_t)(uint16_t)(vm->r[15] + 1) * 2u);
+                    vm->r[15] += 2;
+                    int32_t val = (int32_t)((uint32_t)lo | ((uint32_t)hi << 16));
+                    if (rb) vm->r[rb] = val;
+                    vm_set_zn(vm, val);
+                } else if (rd == COPROC_VM_EXT_BR16) {
+                    if ((uint16_t)vm->r[15] >= cwords) { status = COPROC_VM_STATUS_FAULT; *out_fault = 1; goto done; }
+                    int16_t rel = (int16_t)rd_u16(cb + (size_t)(uint16_t)vm->r[15] * 2u);
+                    vm->r[15]++;
+                    if (vm_cond_true(vm, rb)) vm->r[15] += rel;
+                } else if (rd == COPROC_VM_EXT_CALL16) {
+                    if ((uint16_t)vm->r[15] >= cwords) { status = COPROC_VM_STATUS_FAULT; *out_fault = 1; goto done; }
+                    int16_t rel = (int16_t)rd_u16(cb + (size_t)(uint16_t)vm->r[15] * 2u);
+                    vm->r[15]++;
+                    uint32_t sp = (uint32_t)vm->r[13];
+                    if (sp < 2u || sp > dsz) { status = COPROC_VM_STATUS_FAULT; *out_fault = 5; goto done; }
+                    sp -= 2u;
+                    wr_u16(data + sp, (uint16_t)vm->r[15]);
+                    vm->r[13] = (int32_t)sp;
+                    vm->r[15] += rel;
                 }
                 break;
             }
@@ -2753,7 +2888,7 @@ btc_done:
             }
             if (step.reset_pc) {
                 memset(ctx->exec.vm.r, 0, sizeof(ctx->exec.vm.r));
-                ctx->exec.vm.alu_z = ctx->exec.vm.alu_n = 0;
+                ctx->exec.vm.alu_flags = 0;
                 ctx->exec.vm.r[13] = ctx->exec.vm.stack_top;
                 ctx->exec.vm.r[15] = ctx->exec.vm.entry_pc;
             }
