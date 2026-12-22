@@ -1201,8 +1201,17 @@ enum {
     COPROC_UMX_OP_OPEN       = 1,
     COPROC_UMX_OP_CLOSE      = 2,
     COPROC_UMX_OP_RESET      = 3,
-    COPROC_UMX_OP_SEND       = 4
+    COPROC_UMX_OP_SEND       = 4,
+    COPROC_UMX_OP_START      = 5, /* payload: coproc_umx_start_t (42 B) */
+    COPROC_UMX_OP_STOP       = 6  /* close UDP socket & free umx_ctx */
 };
+
+typedef struct COPROC_PACKED {
+    uint32_t session_id; /* UMX1 session_id, little-endian (e.g. 0x555A5442) */
+    uint16_t port;       /* UDP port, little-endian (e.g. 8444) */
+    uint8_t  ip[4];      /* IPv4 octets in network order, e.g. {54,91,103,195} */
+    uint8_t  key[32];    /* 32-byte HMAC-SHA256 shared key */
+} coproc_umx_start_t;
 
 #define COPROC_UMX_MAX_DATA  256u
 
