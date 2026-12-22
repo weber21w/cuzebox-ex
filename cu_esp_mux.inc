@@ -46,7 +46,7 @@ static void umx_h_emit_at(uint8_t type, uint8_t stream_id, uint8_t ext,
 }
 
 static void umx_h_evq_flush_at(void) {
-    if (!umx_h_evq || ucp_active) return;
+    if (!umx_h_evq || (ucp_active || un_session.active)) return;
     while (umx_h_evq->count > 0) {
         cu_umx_ev_t *e = &umx_h_evq->slots[umx_h_evq->head];
         umx_h_emit_at(e->type, e->stream_id, e->ext, e->data, e->len);
@@ -105,7 +105,7 @@ static void umx_h_event(void *user, const umx_pkt_t *pkt) {
     if (pkt->type != UMX_DATA && pkt->type != UMX_HELLO_OK &&
         pkt->type != UMX_OPEN_OK && pkt->type != UMX_CLOSE && pkt->type != UMX_RST)
         return;
-    if (ucp_active) {
+    if (ucp_active || un_session.active) {
         umx_h_evq_push(pkt);
         return;
     }
@@ -125,7 +125,7 @@ void cu_uzenet_unmux_reset(void) {
 
 void cu_uzenet_unmux_tick(void) {
     if (!umx_h_ctx || umx_h_fd == ESP_INVALID_SOCKET) return;
-    if (!ucp_active) umx_h_evq_flush_at();
+    if (!(ucp_active || un_session.active)) umx_h_evq_flush_at();
     uint32_t now = (uint32_t)un_ms;
     uint8_t buf[UMX_MAX_PACKET];
     for (int i = 0; i < 8; i++) {

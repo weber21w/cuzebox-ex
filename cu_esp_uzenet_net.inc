@@ -58,7 +58,7 @@ static void un_net_send(const uint8_t *packet,const uint8_t address[6]) {
 #ifdef ENABLE_OPENSSL
 int ur_mac(const uint8_t key[32],uint8_t domain,const uint8_t *body,size_t bytes,uint8_t tag[16])
 {
- uint8_t input[UR_PACKET_MAX-15],output[32];unsigned used=0;
+ uint8_t input[320],output[32];unsigned used=0;
  if(bytes+1>sizeof(input))return 0;
  input[0]=domain;memcpy(input+1,body,bytes);
  if(!HMAC(EVP_sha256(),key,32,input,bytes+1,output,&used) || used!=32)return 0;
@@ -117,8 +117,8 @@ static void un_sha256(const uint8_t *msg,size_t len,uint8_t out[32])
 }
 int ur_mac(const uint8_t key[32],uint8_t domain,const uint8_t *body,size_t bytes,uint8_t tag[16])
 {
- uint8_t inner[64+UR_PACKET_MAX],outer[96],ihash[32],ohash[32];
- if(bytes+1>UR_PACKET_MAX)return 0;
+ uint8_t inner[64+320],outer[96],ihash[32],ohash[32];
+ if(bytes+1>320)return 0;
  memset(inner,0x36,64);memset(outer,0x5c,64);
  for(unsigned i=0;i<32;i++){inner[i]^=key[i];outer[i]^=key[i];}
  inner[64]=domain;memcpy(inner+65,body,bytes);
