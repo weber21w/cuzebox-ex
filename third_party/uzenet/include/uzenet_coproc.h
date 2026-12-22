@@ -1585,7 +1585,8 @@ enum {
     COPROC_APU_SRC_ADPCM2_PREC  = 7, /* dconvert transform 6 (2-bit prec.) */
     COPROC_APU_SRC_ADPCM4_PREC  = 8, /* dconvert transform 7 (4-bit prec.) */
     COPROC_APU_SRC_ADPCM4_FAST16 = 9, /* DoomNew/Amoebax 16-state 4-bit LUT */
-    COPROC_APU_SRC_BRR4         = 10 /* SNES SPC700 9-byte 16-sample blocks */
+    COPROC_APU_SRC_BRR4         = 10, /* SNES SPC700 9-byte 16-sample blocks */
+    COPROC_APU_SRC_SINE         = 11  /* OPL2 waveforms 0..3 via duty_shape&3 */
 };
 
 enum {

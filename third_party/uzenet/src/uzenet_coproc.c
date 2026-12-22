@@ -3911,7 +3911,7 @@ static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *o
         int16_t samp = 0;
         uint32_t ph_eff = v->phase;
         if (mod_op == COPROC_APU_MOD_PHASE_MOD) {
-            ph_eff += (uint32_t)((int32_t)mod_val * (int32_t)v->mod_depth) << 8;
+            ph_eff += (uint32_t)((int32_t)mod_val * (int32_t)v->mod_depth) << 10;
         }
 
         switch (v->src_mode) {
@@ -3942,6 +3942,20 @@ static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *o
                     }
                     samp = (v->lfsr & 1u) ? 24576 : -24576;
                 }
+                break;
+            }
+            case COPROC_APU_SRC_SINE: {
+                uint16_t ang = (uint16_t)(ph_eff >> 16);
+                int32_t sv = (int32_t)sin_q14(ang) * 2;
+                uint8_t ws = (uint8_t)(v->duty_shape & 3u);
+                if (ws == 1u) { if (sv < 0) sv = 0; }
+                else if (ws == 2u) { if (sv < 0) sv = -sv; }
+                else if (ws == 3u) {
+                    if (ang & 0x4000u) sv = 0;
+                    else if (sv < 0) sv = -sv;
+                }
+                samp = apu_clamp_s16(sv);
+                v->phase += pinc;
                 break;
             }
             case COPROC_APU_SRC_WAVE: {
