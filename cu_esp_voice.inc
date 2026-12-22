@@ -28,6 +28,8 @@ static uint8_t                 uv_h_t12_len;
 static uint8_t                 uv_h_t12_pos;
 static uint8_t                 uv_h_t12_buf[64];
 static bool                    uv_h_dial_watch;
+static bool                    uv_h_room_logged_in;
+static bool                    uv_h_hello_pending;
 static uint16_t                uv_h_gw_udp_port;
 
 static bool uv_h_resolve_peer(const char *host, uint16_t port);
@@ -39,18 +41,36 @@ static const char *uv_h_room_host(void) {
     return "127.0.0.1";
 }
 
-static bool uv_h_send_tunnel12(const uint8_t *payload, uint8_t len) {
+static bool uv_h_ensure_room_login(void) {
     cu_state_esp_t *es = cu_esp_get_state();
+    if (es->link_state[0] != CU_ESP_LS_OPEN) {
+        uv_h_room_logged_in = false;
+        if (es->uzenet_link_enabled && es->translink_state == 1u) {
+            (void)cu_esp_unlink_start();
+        }
+        return false;
+    }
+    if (!uv_h_room_logged_in) {
+        /* 14-byte UzeNet Room certificate login probe for ROM ID "UZPHONE1" */
+        static const uint8_t probe[14] = {
+            0x20u, 'U','Z','P','H','O','N','E','1', 0x26u, 0x00u, 0x00u, 0x35u, 0x20u
+        };
+        if (cu_esp_net_send(0, (sint8 *)probe, (sint32)sizeof(probe), 0) != (sint32)sizeof(probe)) {
+            return false;
+        }
+        uv_h_room_logged_in = true;
+    }
+    return true;
+}
+
+static bool uv_h_send_tunnel12(const uint8_t *payload, uint8_t len) {
     uint8_t frame[2u + 32u];
     if (len == 0u || len > 32u) return false;
-    if (es->link_state[0] != CU_ESP_LS_OPEN && es->uzenet_link_enabled) {
-        (void)cu_esp_unlink_start();
-    }
-    if (es->link_state[0] != CU_ESP_LS_OPEN) return false;
+    uv_h_dial_watch = true;
+    if (!uv_h_ensure_room_login()) return false;
     frame[0] = (uint8_t)(0xF0u | UV_PHN_TUNNEL_ID);
     frame[1] = len;
     memcpy(frame + 2u, payload, len);
-    uv_h_dial_watch = true;
     return cu_esp_net_send(0, (sint8 *)frame, (sint32)(2u + len), 0) == (sint32)(2u + len);
 }
 
@@ -186,6 +206,7 @@ static void cu_uzenet_voice_reset(void) {
     uv_h_t12_len = 0u;
     uv_h_t12_pos = 0u;
     uv_h_dial_watch = false;
+    uv_h_hello_pending = false;
     memset(&uv_h_dial, 0, sizeof(uv_h_dial));
     memset(&uv_h_peer, 0, sizeof(uv_h_peer));
     if (uv_h_ctx) {
@@ -228,8 +249,20 @@ static void cu_uzenet_voice_pace(uint32_t now_cycle) {
 
 static void cu_uzenet_voice_tick(void) {
     uint8_t pkt[UN_VOICE_UDP_MAX_PKT];
-    if (uv_h_dial_watch && cu_esp_get_state()->link_state[0] == CU_ESP_LS_OPEN) {
-        (void)cu_esp_process_ipd();
+    if (uv_h_dial_watch) {
+        cu_state_esp_t *es = cu_esp_get_state();
+        if (es->link_state[0] == CU_ESP_LS_OPEN) {
+            if (uv_h_hello_pending) {
+                uint8_t msg[2] = { UV_PHN_CL_HELLO, 1u };
+                if (uv_h_send_tunnel12(msg, sizeof(msg))) {
+                    uv_h_hello_pending = false;
+                    uv_h_dial.err_code = 0u;
+                }
+            }
+            (void)cu_esp_process_ipd();
+        } else {
+            uv_h_room_logged_in = false;
+        }
     }
     if (!uv_h_ctx || !uv_h_ctx->active || uv_h_fd == ESP_INVALID_SOCKET) return;
     for (unsigned budget = 0u; budget < 16u; ++budget) {
@@ -493,7 +526,13 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
             cu_uzenet_voice_tick();
             if (cmd.op == COPROC_VOICE_DIAL_INFO) {
                 uint8_t msg[2] = { UV_PHN_CL_HELLO, 1u };
-                uv_h_dial.err_code = uv_h_send_tunnel12(msg, sizeof(msg)) ? 0u : 1u;
+                if (uv_h_send_tunnel12(msg, sizeof(msg))) {
+                    uv_h_dial.err_code = 0u;
+                    uv_h_hello_pending = false;
+                } else {
+                    uv_h_dial.err_code = 1u;
+                    uv_h_hello_pending = true;
+                }
             } else if (cmd.op == COPROC_VOICE_DIAL_CALL) {
                 uint8_t msg[3u + 20u];
                 msg[0] = UV_PHN_CL_DIAL;
