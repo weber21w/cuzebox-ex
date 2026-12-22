@@ -529,6 +529,122 @@ static void compact_status(UnEndpoint *e,UrClient *c){
     e->reply[1]=UE_OK;e->reply[2]=phase;e->reply[3]=source;
     e->reply[4]=reason;e->reply[5]=missing;e->reply_n=6;
 }
+/* Monochrome 8x8 1-bpp status icons (MSB left). Zero AVR flash cost. */
+static const uint8_t ue_icon_bitmaps[8][8]={
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* NONE */
+    {0x7e,0x42,0x24,0x18,0x18,0x24,0x42,0x7e}, /* WAIT hourglass */
+    {0x00,0x00,0x03,0x03,0x1b,0x1b,0xdb,0xdb}, /* CONNECT bars */
+    {0x00,0x3c,0x42,0x18,0x24,0x00,0x18,0x18}, /* ONLINE wifi */
+    {0x3c,0x46,0x02,0x00,0x00,0x40,0x62,0x3c}, /* SYNC arrows */
+    {0x18,0x24,0x42,0x4a,0x4e,0x42,0x24,0x18}, /* LAG clock */
+    {0x78,0x48,0x4e,0x49,0x4e,0x48,0x78,0x00}, /* LEFT exit */
+    {0x18,0x3c,0x3c,0x5a,0x5a,0x7e,0xff,0x00}  /* ERROR triangle */
+};
+static unsigned ue_first_name(const UrClient *c,uint8_t mask,uint8_t out[US_NAME_MAX]){
+    for(unsigned s=0;s<4;s++)if((mask&(1u<<s)) && (c->services.known&(1u<<s)) && c->services.length[s]){
+        unsigned n=c->services.length[s];if(n>US_NAME_MAX)n=US_NAME_MAX;
+        memcpy(out,c->services.names[s],n);return n;
+    }
+    return 0;
+}
+static unsigned ue_wrap_push(const UnEndpoint *e,char *out,unsigned max_out,unsigned *col,unsigned *line,unsigned cols,unsigned lines,const char *s,unsigned n){
+    unsigned used=0,i=0;
+    while(i<n && *line<lines){
+        if(s[i]=='\n'){
+            if(*line+1>=lines)break;
+            if(used<max_out)out[used++]='\n';
+            *col=0;(*line)++;i++;continue;
+        }
+        if(s[i]==' '){
+            if(*col==0){i++;continue;}
+            unsigned wend=i+1;
+            while(wend<n && s[wend]!=' ' && s[wend]!='\n')wend++;
+            unsigned wlen=wend-(i+1);
+            if(*col+1+wlen>cols){
+                if(*line+1>=lines)break;
+                if(used<max_out)out[used++]='\n';
+                *col=0;(*line)++;i++;continue;
+            }
+            if(used<max_out)out[used++]=(char)display_char(e,' ');
+            (*col)++;i++;continue;
+        }
+        if(*col>=cols){
+            if(*line+1>=lines)break;
+            if(used<max_out)out[used++]='\n';
+            *col=0;(*line)++;
+        }
+        if(used<max_out)out[used++]=(char)display_char(e,(uint8_t)s[i]);
+        (*col)++;i++;
+    }
+    return used;
+}
+static void ue_status_text(UnEndpoint *e,UrClient *c,uint8_t cols,uint8_t lines,uint8_t offset){
+    UrServices *s=&c->services;
+    char raw[96],wrapped[96];
+    unsigned rn=0,wn=0,col=0,line=0;
+    uint8_t icon=UE_ICON_NONE;
+    uint8_t name[US_NAME_MAX];unsigned nn=0;
+    const char *msg=NULL;
+    if(c->state==UC_FAILED){
+        static const char hex[]="0123456789ABCDEF";
+        icon=UE_ICON_ERROR;
+        memcpy(raw,"ROOM ERROR\nE4 ",14);
+        raw[14]=hex[(c->error>>4)&15];raw[15]=hex[c->error&15];rn=16;
+    }else if(s->desync){
+        icon=UE_ICON_ERROR;msg="OUT OF SYNC\nCHECK ROM";
+    }else if(s->failure){
+        icon=UE_ICON_ERROR;
+        if(s->failure==UE_NEGOTIATION)msg="SETTINGS\nMISMATCH";
+        else if(s->failure==UE_METADATA)msg="INVALID\nPEER DATA";
+        else{
+            static const char hex[]="0123456789ABCDEF";
+            memcpy(raw,"ROOM ERROR\nE4 ",14);
+            raw[14]=hex[(s->failure>>4)&15];raw[15]=hex[s->failure&15];rn=16;
+        }
+    }else if(s->end_code){
+        uint8_t code=s->end_result?s->end_result:s->end_code;
+        icon=(code==UE_ENDED || code==UE_SESSION_TIMEOUT)?UE_ICON_LEFT:UE_ICON_ERROR;
+        nn=ue_first_name(c,c->history.all&~c->history.local,name);
+        if(nn && (code==UE_ENDED || code==UE_SESSION_TIMEOUT)){
+            memcpy(raw,name,nn);memcpy(raw+nn,"\nLEFT",5);rn=nn+5;
+        }else if(code==UE_ENDED)msg="MATCH ENDED";
+        else if(code==UE_SESSION_TIMEOUT)msg="PEER LEFT";
+        else msg="SYNC ERROR";
+    }else if(c->state==UC_IDLE){
+        icon=UE_ICON_NONE;msg="OFFLINE";
+    }else if(c->state==UC_TICKET){
+        icon=UE_ICON_CONNECT;msg="CONNECTING...";
+    }else if(c->state==UC_BINDING){
+        icon=e->running?UE_ICON_LAG:UE_ICON_CONNECT;
+        msg=e->running?"RECONNECTING...":"JOINING ROOM...";
+    }else if(c->state==UC_WAITING){
+        icon=UE_ICON_WAIT;
+        msg=c->config[17]>2?"WAITING FOR\nPLAYERS":"WAITING FOR\nOPPONENT";
+    }else if(c->state==UC_READY){
+        if(c->protocol==UR_PROFILE_READYSTART && c->lobby.phase!=2){
+            icon=UE_ICON_WAIT;
+            msg=c->lobby.active?"WAITING FOR\nREADY":"WAITING FOR\nPLAYERS";
+        }else if(!e->running || s->barrier_wait || e->repair){
+            icon=UE_ICON_SYNC;msg="SYNCING...";
+        }else if(e->sampled && !e->granted){
+            UrFrame *f=ur_frame(&c->history,e->frame,0);
+            uint8_t missing=c->history.all&~(f?f->mask:0);
+            icon=missing?UE_ICON_LAG:UE_ICON_SYNC;
+            nn=missing?ue_first_name(c,missing,name):0;
+            if(nn){memcpy(raw,"WAITING FOR\n",12);memcpy(raw+12,name,nn);rn=12+nn;}
+            else msg=missing?"WAITING FOR\nINPUT":"SYNCING...";
+        }else{
+            icon=UE_ICON_ONLINE;msg="ONLINE";
+        }
+    }
+    if(msg){rn=(unsigned)strlen(msg);if(rn>sizeof raw)rn=sizeof raw;memcpy(raw,msg,rn);}
+    wn=ue_wrap_push(e,wrapped,sizeof wrapped,&col,&line,cols,lines,raw,rn);
+    if(offset>wn){error(e,UE_BAD_REQUEST);return;}
+    unsigned chunk=wn-offset;if(chunk>19u)chunk=19u;
+    e->reply[1]=UE_OK;e->reply[2]=icon;e->reply[3]=(uint8_t)wn;e->reply[4]=offset;
+    if(chunk)memcpy(e->reply+5,wrapped+offset,chunk);
+    e->reply_n=(uint8_t)(5u+chunk);
+}
 static void pads_at(UrClient *c,uint32_t f,uint8_t pads[UR_PAD_MAX]){
     UrFrame *v=ur_frame(&c->history,f,0);
     if(v)for(unsigned s=0;s<4;s++)if(v->mask&(1u<<s))memcpy(pads+UR_STRIDE(c->history.width)*s,v->pads+UR_STRIDE(c->history.width)*s,UR_STRIDE(c->history.width));
@@ -1059,6 +1175,11 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
         if(p[0])memset(&c->failure,0,sizeof c->failure);
         e->reply[1]=UE_OK;memcpy(e->reply+2,&c->failure,sizeof c->failure);e->reply_n=2+sizeof c->failure;
     }else if(op==UE_COMPACT_STATUS && !n){compact_status(e,c);
+    }else if(op==UE_STATUS_TEXT && n==3 && p[0]>=8 && p[0]<=32 && p[1]>=1 && p[1]<=6){
+        ue_status_text(e,c,p[0],p[1],p[2]);
+    }else if(op==UE_STATUS_ICON && n==1 && p[0]<=UE_ICON_ERROR){
+        e->reply[1]=UE_OK;e->reply[2]=p[0];
+        memcpy(e->reply+3,ue_icon_bitmaps[p[0]],8);e->reply_n=11;
     }else if(op==UE_NET_STATUS && !n){
         ue_tick(e,c,now);e->reply[1]=UE_OK;
         e->reply_n=2+us_status(c,e->frame,e->running?e->delay:c->services.delay,now,e->reply+2);

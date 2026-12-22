@@ -126,7 +126,7 @@ static inline int unsl_hold(int defer,const uint8_t *record){
  * allows 2 s for its whole entry handshake.
  * Returns UNSL_ENTER (enter now), UNSL_WAIT, or UNSL_REQUEST (ask for the
  * start, then wait). Asks once per entry. Wrap-safe millisecond clock. */
-#define UN_LINK_ENTRY_WAIT_MS 500u
+#define UN_LINK_ENTRY_WAIT_MS 50u
 enum{UNSL_WAIT=0,UNSL_ENTER=1,UNSL_REQUEST=2};
 typedef struct{uint32_t at;uint8_t asked;} UnLinkEntry;
 static inline int unsl_entry(UnLinkEntry *e,int state,int transparent,uint32_t now){

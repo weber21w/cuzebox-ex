@@ -46,6 +46,8 @@ uint8_t un_session_can_exit(void);
 /* Optional in-session baud switch (0 restores entry baud). Reply is sent at
  * the old baud before the platform drains TX and switches. */
 uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual_out);
+/* Optional cap on PA7 TX burst batch for the next UN_SET_BAUD switch. */
+uint8_t un_session_set_baud_cap(uint8_t max_batch);
 /* Optional in-session receive-filter / feature policy mask (AT+F equivalent). */
 uint8_t un_session_set_features(uint16_t mask,uint16_t *actual_out);
 /* Optional saved UzeNet link status/start (0=query, 1=start held link).
