@@ -1674,7 +1674,7 @@ enum {
     COPROC_APU_P_INTERP      = 3,
     COPROC_APU_P_VOL         = 4,
     COPROC_APU_P_PAN         = 5, /* int8_t -100..+100 */
-    COPROC_APU_P_LFSR_WIDTH  = 6, /* 7, 9, 15 or 17 */
+    COPROC_APU_P_LFSR_WIDTH  = 6, /* 7, 9, 15, 17 or 23 */
     COPROC_APU_P_LFSR_TAP_LO = 7,
     COPROC_APU_P_LFSR_TAP_HI = 8,
     COPROC_APU_P_NOISE_CLK   = 9, /* 1 => use shared noise_rate */
@@ -1684,7 +1684,9 @@ enum {
     COPROC_APU_P_PITCH_LO    = 13, /* phase_inc bits 0..7 */
     COPROC_APU_P_PITCH_B1    = 14, /* phase_inc bits 8..15 */
     COPROC_APU_P_PITCH_B2    = 15, /* phase_inc bits 16..23 */
-    COPROC_APU_P_PITCH_HI    = 16  /* phase_inc bits 24..31 */
+    COPROC_APU_P_PITCH_HI    = 16, /* phase_inc bits 24..31 */
+    COPROC_APU_P_FILT_EN     = 17, /* 0=dry (bypass filter), 1=wet */
+    COPROC_APU_P_FILT_MASK   = 18  /* bitmask of voices routed to filter */
 };
 
 typedef struct COPROC_PACKED {
@@ -1749,7 +1751,7 @@ typedef struct COPROC_PACKED {
     int8_t   pan;         /* -100..+100 */
     uint32_t phase_inc;   /* 32-bit phase increment per synth sample */
     uint8_t  gate_flags;  /* COPROC_APU_GATE_* */
-    uint8_t  lfsr_width;  /* 0 => 15; else 7/9/15/17 */
+    uint8_t  lfsr_width;  /* 0 => 15; else 7/9/15/17/23 */
     uint16_t len_cnt;     /* 0 => unlimited */
 } coproc_apu_op_trigger_t;
 
