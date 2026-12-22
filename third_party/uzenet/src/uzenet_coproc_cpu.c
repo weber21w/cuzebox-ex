@@ -171,10 +171,166 @@ static inline int pager_apply_bank_rules(coproc_pager_t *pg, uint32_t addr, uint
     return swallow;
 }
 
+static inline uint16_t beam_cur_line(const coproc_beam_state_t *bm) {
+    if (!bm || !bm->cyc_per_line) return 0u;
+    uint32_t flen = bm->lines_per_frame ? (uint32_t)bm->cyc_per_line * bm->lines_per_frame : 0u;
+    uint32_t fc = flen ? (bm->beam_cyc % flen) : bm->beam_cyc;
+    return (uint16_t)(fc / bm->cyc_per_line);
+}
+
+static inline uint16_t beam_cur_dot(const coproc_beam_state_t *bm) {
+    if (!bm || !bm->cyc_per_line) return 0u;
+    return (uint16_t)(bm->beam_cyc % bm->cyc_per_line);
+}
+
+static uint16_t beam_timer_eval(coproc_beam_timer_state_t *t, uint32_t now) {
+    uint32_t mask = (t->cfg.flags & COPROC_BTMR_FLAG_16BIT) ? 0xFFFFu : 0xFFu;
+    if (!t->active) return (uint16_t)(t->load_val & mask);
+    uint32_t presc = t->cur_prescale ? t->cur_prescale : 1u;
+    uint32_t elapsed = now - t->start_cyc;
+    if (t->cfg.flags & COPROC_BTMR_FLAG_COUNT_UP) {
+        uint32_t span = (mask + 1u - (uint32_t)(t->load_val & mask)) * presc;
+        if (elapsed < span) return (uint16_t)((t->load_val + (elapsed / presc)) & mask);
+        if (!t->expired) { t->stat |= t->cfg.stat_mask; t->expired = 1u; }
+        if (t->cfg.flags & COPROC_BTMR_FLAG_AUTO_RELOAD) {
+            uint32_t rem = (elapsed - span) % ((mask + 1u) * presc);
+            return (uint16_t)((rem / presc) & mask);
+        }
+        return (uint16_t)mask;
+    } else {
+        uint32_t span = ((uint32_t)(t->load_val & mask) + 1u) * presc;
+        if (elapsed < span) return (uint16_t)((t->load_val - (elapsed / presc)) & mask);
+        if (!t->expired) { t->stat |= t->cfg.stat_mask; t->expired = 1u; }
+        uint32_t over = elapsed - span;
+        if (t->cfg.flags & COPROC_BTMR_FLAG_RIOT_UNDER) {
+            return (uint16_t)((mask - (over & mask)) & mask);
+        }
+        if (t->cfg.flags & COPROC_BTMR_FLAG_AUTO_RELOAD) {
+            uint32_t rspan = ((uint32_t)(t->load_val & mask) + 1u) * presc;
+            uint32_t rem = over % (rspan ? rspan : 1u);
+            return (uint16_t)((t->load_val - (rem / presc)) & mask);
+        }
+        return 0u;
+    }
+}
+
+static void beam_timer_schedule(coproc_beam_timer_state_t *t, uint32_t now) {
+    uint32_t mask = (t->cfg.flags & COPROC_BTMR_FLAG_16BIT) ? 0xFFFFu : 0xFFu;
+    uint32_t presc = t->cur_prescale ? t->cur_prescale : 1u;
+    t->start_cyc = now;
+    t->expired = 0u;
+    if (t->cfg.flags & COPROC_BTMR_FLAG_FIRE_IRQ) {
+        uint32_t span = (t->cfg.flags & COPROC_BTMR_FLAG_COUNT_UP)
+                      ? (mask + 1u - (uint32_t)(t->load_val & mask)) * presc
+                      : ((uint32_t)(t->load_val & mask) + 1u) * presc;
+        t->next_irq_cyc = now + span;
+    } else {
+        t->next_irq_cyc = 0xFFFFFFFFu;
+    }
+}
+
+static int beam_mem_rd(coproc_beam_state_t *bm, uint32_t addr, uint8_t *out) {
+    if (!bm || !bm->enabled) return 0;
+    for (uint8_t i = 0; i < bm->timer_count && i < COPROC_BEAM_MAX_TIMERS; i++) {
+        coproc_beam_timer_state_t *t = &bm->timers[i];
+        if (!(t->cfg.flags & COPROC_BTMR_FLAG_ENABLE)) continue;
+        if (addr == t->cfg.val_addr) {
+            *out = (uint8_t)(beam_timer_eval(t, bm->beam_cyc) & 0xFFu);
+            return 1;
+        }
+        if ((t->cfg.flags & COPROC_BTMR_FLAG_16BIT) && addr == (uint32_t)(t->cfg.val_addr + 1u)) {
+            *out = (uint8_t)((beam_timer_eval(t, bm->beam_cyc) >> 8) & 0xFFu);
+            return 1;
+        }
+        if (addr == t->cfg.stat_addr && t->cfg.stat_addr != 0xFFFFu) {
+            (void)beam_timer_eval(t, bm->beam_cyc);
+            *out = t->stat;
+            if (t->cfg.flags & COPROC_BTMR_FLAG_CLR_ON_RD) t->stat &= (uint8_t)~t->cfg.stat_mask;
+            return 1;
+        }
+    }
+    if ((bm->flags & COPROC_BEAM_FLAG_BARRIER_EN) &&
+        addr >= bm->barrier_lo && addr <= bm->barrier_hi) {
+        if (!(bm->flags & COPROC_BEAM_FLAG_BARRIER_VBL) || beam_cur_line(bm) < bm->vblank_line) {
+            if (bm->barrier_skip_once) {
+                bm->barrier_skip_once = 0u;
+                return 0; /* Let this resumed read fetch fresh value */
+            }
+            bm->barrier_skip_once = 1u;
+            bm->sync_hit = 1u;
+            return 2;
+        }
+    }
+    return 0;
+}
+
+static int beam_mem_wr(coproc_beam_state_t *bm, uint32_t addr, uint8_t v) {
+    if (!bm || !bm->enabled) return 0;
+    for (uint8_t i = 0; i < bm->timer_count && i < COPROC_BEAM_MAX_TIMERS; i++) {
+        coproc_beam_timer_state_t *t = &bm->timers[i];
+        if (!(t->cfg.flags & COPROC_BTMR_FLAG_ENABLE)) continue;
+        if ((t->cfg.flags & COPROC_BTMR_FLAG_LOAD_RANGE) &&
+            addr >= t->cfg.load_lo && addr <= t->cfg.load_hi) {
+            uint8_t idx = (uint8_t)((addr - t->cfg.load_lo) & 3u);
+            t->cur_prescale = t->cfg.prescale_tab[idx] ? t->cfg.prescale_tab[idx] : 1u;
+            t->load_val = v;
+            t->stat &= (uint8_t)~t->cfg.stat_mask;
+            t->active = 1u;
+            beam_timer_schedule(t, bm->beam_cyc);
+            return 1;
+        }
+        if (addr == t->cfg.val_addr) {
+            t->load_val = (uint16_t)((t->load_val & 0xFF00u) | v);
+            t->stat &= (uint8_t)~t->cfg.stat_mask;
+            t->active = 1u;
+            beam_timer_schedule(t, bm->beam_cyc);
+            return 1;
+        }
+        if ((t->cfg.flags & COPROC_BTMR_FLAG_16BIT) && addr == (uint32_t)(t->cfg.val_addr + 1u)) {
+            t->load_val = (uint16_t)((t->load_val & 0x00FFu) | ((uint16_t)v << 8));
+            t->active = 1u;
+            beam_timer_schedule(t, bm->beam_cyc);
+            return 1;
+        }
+        if (t->cfg.ctrl_addr != 0xFFFFu && addr == t->cfg.ctrl_addr) {
+            t->cur_prescale = t->cfg.prescale_tab[v & 3u] ? t->cfg.prescale_tab[v & 3u] : 1u;
+            beam_timer_schedule(t, bm->beam_cyc);
+            return 1;
+        }
+    }
+    if ((bm->flags & COPROC_BEAM_FLAG_HALT_EOL) && addr == bm->halt_eol_addr && bm->cyc_per_line) {
+        uint32_t rem = bm->cyc_per_line - (bm->beam_cyc % bm->cyc_per_line);
+        bm->beam_cyc += rem;
+        bm->eol_snapped = 1u;
+    }
+    if ((bm->flags & COPROC_BEAM_FLAG_TAPE_ENABLE) && bm->tape_ptr &&
+        addr >= bm->tape_lo && addr <= bm->tape_hi) {
+        if (bm->tape_count >= bm->tape_cap) {
+            bm->tape_full = 1u;
+            return 1;
+        }
+        uint16_t line = beam_cur_line(bm);
+        uint16_t dot = beam_cur_dot(bm);
+        uint16_t ld = (bm->cyc_per_line <= 128u)
+                    ? (uint16_t)((line << 7) | (dot & 0x7Fu))
+                    : (uint16_t)((line << 8) | (dot & 0xFFu));
+        coproc_beam_event_t ev = { ld, (uint8_t)(addr - bm->tape_lo), v };
+        memcpy(bm->tape_ptr + (uint32_t)bm->tape_count * sizeof(ev), &ev, sizeof(ev));
+        bm->tape_count++;
+    }
+    return 0;
+}
+
 static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE)
         return mmio_rd(m, addr - m->base);
+    if (b->beam) {
+        uint8_t bv = 0u;
+        int br = beam_mem_rd(b->beam, addr, &bv);
+        if (br == 1) return bv;
+        if (br == 2) return 0u;
+    }
     uint8_t *p = bus_translate(b, addr, 0);
     uint8_t v = p ? *p : 0u;
     if (m && m->log_enabled && m->log_buf &&
@@ -203,6 +359,7 @@ static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
         mmio_log_push(m, (uint16_t)addr, v);
         if (!(m->log_flags & COPROC_MMIO_LOG_PASS_THROUGH)) return;
     }
+    if (b->beam && beam_mem_wr(b->beam, addr, v)) return;
     if (pager_apply_bank_rules(b->pager, addr, v, 1)) return;
     uint8_t *p = bus_translate(b, addr, 1);
     if (p) *p = v;
@@ -367,6 +524,30 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
 
     while (used < budget && !c->halted && !bus_missed(b)) {
         coproc_6502_t snap = *c;
+        uint16_t tape_snap = 0u;
+        uint32_t cyc_snap = 0u;
+        if (b->beam && b->beam->enabled) {
+            tape_snap = b->beam->tape_count;
+            cyc_snap = b->beam->beam_cyc;
+            b->beam->eol_snapped = 0u;
+            for (uint8_t ti = 0; ti < b->beam->timer_count && ti < COPROC_BEAM_MAX_TIMERS; ti++) {
+                coproc_beam_timer_state_t *t = &b->beam->timers[ti];
+                if (t->active && (t->cfg.flags & COPROC_BTMR_FLAG_FIRE_IRQ) &&
+                    b->beam->beam_cyc >= t->next_irq_cyc) {
+                    (void)beam_timer_eval(t, b->beam->beam_cyc);
+                    c->irq_pending = 1u;
+                    if (t->cfg.flags & COPROC_BTMR_FLAG_AUTO_RELOAD)
+                        beam_timer_schedule(t, b->beam->beam_cyc);
+                    else
+                        t->next_irq_cyc = 0xFFFFFFFFu;
+                }
+            }
+            if ((b->beam->flags & COPROC_BEAM_FLAG_STOP_LINE) &&
+                beam_cur_line(b->beam) >= b->beam->stop_at_line) {
+                b->beam->sync_hit = 1u;
+                break;
+            }
+        }
         if (c->nmi_pending) {
             c->nmi_pending = 0;
             p65_push16(c, b, c->pc);
@@ -562,7 +743,19 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             default: cyc = 2u; break;
         }
 finish_ins:
-        if (bus_missed(b)) { *c = snap; break; }
+        if (bus_missed(b) || (b->beam && (b->beam->sync_hit || b->beam->tape_full))) {
+            *c = snap;
+            if (b->beam) {
+                b->beam->tape_count = tape_snap;
+                b->beam->beam_cyc = cyc_snap;
+                b->beam->eol_snapped = 0u;
+            }
+            break;
+        }
+        if (b->beam && b->beam->enabled) {
+            if (b->beam->eol_snapped) b->beam->eol_snapped = 0u;
+            else b->beam->beam_cyc += cyc;
+        }
         used += cyc;
     }
     return used;

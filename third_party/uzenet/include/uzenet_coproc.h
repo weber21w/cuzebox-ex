@@ -146,6 +146,7 @@ enum {
     COPROC_CMD_CPU_MMIO      = 0x45,
     COPROC_CMD_CPU_BANK_MAP  = 0x46,
     COPROC_CMD_CPU_MMIO_LOG  = 0x47,
+    COPROC_CMD_CPU_BEAM      = 0x48, /* Virtual beam clock, stamped tape, lazy timers, read-barrier */
     COPROC_CMD_FLASH_INFO    = 0x50,
     COPROC_CMD_FLASH_WRITE   = 0x51,
     COPROC_CMD_FLASH_LOAD    = 0x52,
@@ -1166,11 +1167,103 @@ enum {
 };
 
 enum {
-    COPROC_CPU_STATUS_OK        = 0x00,
-    COPROC_CPU_STATUS_HALTED    = 0x01,
-    COPROC_CPU_STATUS_PAGE_MISS = 0x02,
-    COPROC_CPU_STATUS_FAULT     = 0xFF
+    COPROC_CPU_STATUS_OK         = 0x00,
+    COPROC_CPU_STATUS_HALTED     = 0x01,
+    COPROC_CPU_STATUS_PAGE_MISS  = 0x02,
+    COPROC_CPU_STATUS_SYNC_VIDEO = 0x03, /* Stopped on stop_at_line or barrier read */
+    COPROC_CPU_STATUS_TAPE_FULL  = 0x04, /* Event tape full; flush & resume */
+    COPROC_CPU_STATUS_FAULT      = 0xFF
 };
+
+#define COPROC_BEAM_MAX_TIMERS        2u
+#define COPROC_BEAM_FLAG_ENABLE       (1u << 0)
+#define COPROC_BEAM_FLAG_HALT_EOL     (1u << 1) /* Write to halt_eol_addr snaps beam to next line */
+#define COPROC_BEAM_FLAG_STOP_LINE    (1u << 2) /* Stop CPU_STEP when beam line >= stop_at_line */
+#define COPROC_BEAM_FLAG_TAPE_ENABLE  (1u << 3) /* Log writes in [tape_lo, tape_hi] to tape_slot */
+#define COPROC_BEAM_FLAG_BARRIER_EN   (1u << 4) /* SYNC_VIDEO on read in [barrier_lo, barrier_hi] */
+#define COPROC_BEAM_FLAG_RESET_BEAM   (1u << 5) /* Reset beam_cyc and tape_count */
+#define COPROC_BEAM_FLAG_TAPE_RESET   (1u << 6) /* Reset tape_count (keep beam_cyc) */
+#define COPROC_BEAM_FLAG_BARRIER_VBL  (1u << 7) /* Barrier fires only when line < vblank_line */
+
+#define COPROC_BTMR_FLAG_ENABLE       (1u << 0)
+#define COPROC_BTMR_FLAG_16BIT        (1u << 1) /* val_addr=lo, val_addr+1=hi */
+#define COPROC_BTMR_FLAG_COUNT_UP     (1u << 2) /* Count up (GB TIMA) vs down (RIOT/CIA) */
+#define COPROC_BTMR_FLAG_AUTO_RELOAD  (1u << 3) /* Reload on wrap */
+#define COPROC_BTMR_FLAG_RIOT_UNDER   (1u << 4) /* After underflow to 0, drop prescale to 1 */
+#define COPROC_BTMR_FLAG_CLR_ON_RD    (1u << 5) /* Reading stat_addr clears stat_mask */
+#define COPROC_BTMR_FLAG_FIRE_IRQ     (1u << 6) /* Assert CPU IRQ on wrap */
+#define COPROC_BTMR_FLAG_LOAD_RANGE   (1u << 7) /* Writes in [load_lo, load_hi] pick prescale_tab[addr-load_lo] */
+
+typedef struct COPROC_PACKED {
+    uint8_t  flags;           /* COPROC_BTMR_FLAG_* */
+    uint8_t  stat_mask;       /* Bit OR'd into stat_addr on wrap (e.g. 0x80 for TIMINT) */
+    uint16_t val_addr;        /* Counter read (lo if 16-bit) / load write */
+    uint16_t stat_addr;       /* Sticky wrap status read */
+    uint16_t ctrl_addr;       /* Prescaler index write (bits 0..1) */
+    uint16_t load_lo;         /* Optional prescaler-select write range low */
+    uint16_t load_hi;         /* Optional prescaler-select write range high */
+    uint16_t prescale_tab[4]; /* e.g. 2600: {1,8,64,1024}; GB: {256,4,16,64} */
+} coproc_beam_timer_cfg_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t line_dot;        /* (line<<7)|(dot&0x7F) if cyc_per_line<=128 else (line<<8)|dot */
+    uint8_t  reg;             /* (uint8_t)(addr - tape_lo) */
+    uint8_t  val;             /* Written value */
+} coproc_beam_event_t;
+
+/* tape_slot layout: [0..1] uint16_t event_count, [2..3] uint16_t cur_line, [4..] events[] */
+typedef struct COPROC_PACKED {
+    uint8_t  flags;           /* COPROC_BEAM_FLAG_* */
+    uint8_t  tape_slot;       /* Arena slot for stamped event tape */
+    uint16_t cyc_per_line;    /* e.g. 76 (2600), 114 (NES/GB), 63 (C64 PAL) */
+    uint16_t lines_per_frame; /* e.g. 262 (NTSC), 312 (PAL), 154 (GB) */
+    uint16_t stop_at_line;    /* Stop when frame line >= stop_at_line */
+    uint16_t vblank_line;     /* Active display ends here (for BARRIER_VBL) */
+    uint16_t halt_eol_addr;   /* Write snaps beam to dot 0 of next line */
+    uint16_t tape_lo;         /* Logged write addr low */
+    uint16_t tape_hi;         /* Logged write addr high */
+    uint16_t barrier_lo;      /* Read-barrier addr low */
+    uint16_t barrier_hi;      /* Read-barrier addr high */
+    uint8_t  timer_count;     /* 0..COPROC_BEAM_MAX_TIMERS trailing timer cfgs */
+    uint8_t  reserved;
+} coproc_cmd_cpu_beam_t;
+
+typedef struct {
+    coproc_beam_timer_cfg_t cfg;
+    uint32_t start_cyc;
+    uint32_t next_irq_cyc;
+    uint16_t load_val;
+    uint16_t cur_prescale;
+    uint8_t  stat;
+    uint8_t  active;
+    uint8_t  expired;
+    uint8_t  pad;
+} coproc_beam_timer_state_t;
+
+typedef struct coproc_beam_state_s {
+    uint8_t  enabled;
+    uint8_t  flags;
+    uint8_t  tape_slot;
+    uint8_t  timer_count;
+    uint8_t  sync_hit;
+    uint8_t  tape_full;
+    uint8_t  eol_snapped;
+    uint8_t  barrier_skip_once;
+    uint16_t cyc_per_line;
+    uint16_t lines_per_frame;
+    uint16_t stop_at_line;
+    uint16_t vblank_line;
+    uint16_t halt_eol_addr;
+    uint16_t tape_lo;
+    uint16_t tape_hi;
+    uint16_t barrier_lo;
+    uint16_t barrier_hi;
+    uint32_t beam_cyc;
+    uint8_t *tape_ptr;        /* Set per CPU_STEP from tape_slot + 4 */
+    uint16_t tape_cap;        /* Max coproc_beam_event_t entries */
+    uint16_t tape_count;
+    coproc_beam_timer_state_t timers[COPROC_BEAM_MAX_TIMERS];
+} coproc_beam_state_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  mode;         /* COPROC_PAGER_OFF / FLASH / HOST */
@@ -1539,6 +1632,7 @@ typedef struct {
     coproc_mmio_t  *mmio;
     int           (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
     void           *plat_user;
+    coproc_beam_state_t *beam;
 } coproc_cpu_bus_t;
 
 enum {
@@ -1613,6 +1707,9 @@ typedef struct {
 
     /* Lazily allocated generic APU / synth bank (0 B when inactive) */
     struct coproc_apu_state_s *apu;
+
+    /* Lazily allocated virtual beam clock / stamped event tape / timers (0 B when inactive) */
+    coproc_beam_state_t       *beam;
 } coproc_ctx_t;
 
 /* =========================================================================
