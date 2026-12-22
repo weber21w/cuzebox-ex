@@ -1586,7 +1586,8 @@ enum {
     COPROC_APU_SRC_ADPCM4_PREC  = 8, /* dconvert transform 7 (4-bit prec.) */
     COPROC_APU_SRC_ADPCM4_FAST16 = 9, /* DoomNew/Amoebax 16-state 4-bit LUT */
     COPROC_APU_SRC_BRR4         = 10, /* SNES SPC700 9-byte 16-sample blocks */
-    COPROC_APU_SRC_SINE         = 11  /* OPL2 waveforms 0..3 via duty_shape&3 */
+    COPROC_APU_SRC_SINE         = 11, /* OPL2 waveforms 0..3 via duty_shape&3 */
+    COPROC_APU_SRC_SID_COMBO    = 12  /* duty_shape: lo4=wave mask, hi4=PW */
 };
 
 enum {
@@ -1601,7 +1602,8 @@ enum {
     COPROC_APU_ENV_LIN_INC  = 2,
     COPROC_APU_ENV_BENT_INC = 3, /* SPC700 bent-line increase */
     COPROC_APU_ENV_EXP_DEC  = 4, /* SPC700 exponential decay */
-    COPROC_APU_ENV_ADSR     = 5
+    COPROC_APU_ENV_ADSR     = 5,
+    COPROC_APU_ENV_ADSR_EXP = 6  /* linear A, exponential D/R (SID/YM) */
 };
 
 enum {
@@ -1665,7 +1667,8 @@ enum {
     COPROC_APU_W_FILTER  = 0x08,
     COPROC_APU_W_MASTER  = 0x09,
     COPROC_APU_W_MOD     = 0x0A,
-    COPROC_APU_W_ECHO    = 0x0B
+    COPROC_APU_W_ECHO    = 0x0B,
+    COPROC_APU_W_LFO     = 0x0C
 };
 
 /* Parameter IDs for COPROC_APU_W_PARAM */
@@ -1696,7 +1699,8 @@ enum {
     COPROC_APU_P_ECHO_EN     = 19, /* 0=dry, 1=send voice to echo */
     COPROC_APU_P_ECHO_MASK   = 20, /* byte (voice&3) of 32-bit echo mask */
     COPROC_APU_P_MUTE_OUT    = 21, /* 1=silent FM mod (still drives last_out) */
-    COPROC_APU_P_MOD_SRC2    = 22  /* 2nd summed mod source (0xFF=none) */
+    COPROC_APU_P_MOD_SRC2    = 22, /* 2nd summed mod source (0xFF=none) */
+    COPROC_APU_P_LFO_FLAGS   = 23  /* bit0=vibrato, bit1=tremolo */
 };
 
 typedef struct COPROC_PACKED {
@@ -1849,6 +1853,18 @@ typedef struct COPROC_PACKED {
     uint8_t  damp;        /* 0..255 (1-pole LP alpha; higher = brighter) */
     uint8_t  echo_mask;   /* bit i = 1 => voice i feeds echo */
 } coproc_apu_op_echo_t;
+
+#define COPROC_APU_LFO_VIB         (1u << 0)
+#define COPROC_APU_LFO_TREM        (1u << 1)
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_LFO */
+    uint8_t  shape;       /* 0=sine, 1=tri, 2=square, 3=ramp */
+    uint8_t  rate;        /* phase step per tick_hz tick (0..255) */
+    uint8_t  vib_depth;   /* pitch mod depth (0..255) */
+    uint8_t  trem_depth;  /* volume mod depth (0..255) */
+    uint8_t  reserved;
+} coproc_apu_op_lfo_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  voice;
