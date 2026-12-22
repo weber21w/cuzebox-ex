@@ -1004,6 +1004,7 @@ typedef struct COPROC_PACKED {
 #define COPROC_TILE_FMT_2BPP          0u
 #define COPROC_TILE_FMT_4BPP_PLANAR   1u
 #define COPROC_TILE_FMT_1BPP          2u
+#define COPROC_TILE_FMT_2BPP_PACKED   3u /* Packed 2bpp (4 px/byte MSB-first) */
 #define COPROC_TILE_FLAG_SIGNED_IDX   (1u << 0) /* Signed int8 tile index (+128 bias) */
 #define COPROC_TILE_FLAG_SPRITE_8X16  (1u << 1) /* 8x16 sprites (tile & 0xFE) */
 #define COPROC_TILE_FLAG_CLEAR_FIRST  (1u << 2) /* Clear target lines to bg_pal[0] */
@@ -1030,6 +1031,7 @@ typedef struct COPROC_PACKED {
 #define COPROC_BM_FLAG_ARTIFACT       (1u << 3) /* Apple II HGR 2-bit pair color via pal[] */
 #define COPROC_BM_FLAG_SPEC_ATTR      (1u << 4) /* ZX Spectrum attr: B<<6|PAPER<<3|INK */
 #define COPROC_BM_FLAG_CLEAR_FIRST    (1u << 5) /* Clear target rectangle to pal[0] */
+#define COPROC_BM_FLAG_ATTR2          (1u << 6) /* 2bpp cell attr: 0=pal[0], 1=attr hi, 2=attr lo, 3=color lo */
 
 typedef struct COPROC_PACKED {
     uint8_t  mem_slot;     /* arena slot holding raw guest VRAM */
@@ -1043,7 +1045,7 @@ typedef struct COPROC_PACKED {
     uint16_t src_off;      /* byte offset of bitmap in mem_slot */
     uint16_t attr_off;     /* byte offset of 8x8 attr grid (if HAS_ATTR/SPEC_ATTR) */
     uint16_t src_stride;   /* bytes/row or bytes/cell-row (0 = auto) */
-    uint16_t reserved;
+    uint16_t color_off;    /* byte offset of 2nd cell color RAM (if ATTR2) */
     uint8_t  pal[16];      /* palette LUT (BBGGGRRR) */
 } coproc_cmd_fb_blit_bitmap_t;
 
