@@ -620,9 +620,36 @@ enum {
     COPROC_FB_OP_ROTOZOOM    = 0x0C,
     COPROC_FB_OP_CLIP        = 0x0D,
     COPROC_FB_OP_BLIT_COPY   = 0x0E,
-    COPROC_FB_OP_GLYPH_RUN   = 0x0F,
-    COPROC_FB_OP_POLY_FLAT   = 0x10
+    COPROC_FB_OP_GLYPH_RUN      = 0x0F,
+    COPROC_FB_OP_POLY_FLAT      = 0x10,
+    COPROC_FB_OP_PARTICLE_BATCH = 0x11
 };
+
+#define COPROC_PB_FLAG_INLINE         (1u << 0) /* Records follow header instead of src_slot */
+#define COPROC_PB_FLAG_ZTEST          (1u << 1) /* Depth-test against fb_zbuf when active */
+#define COPROC_PB_FLAG_ZWRITE         (1u << 2) /* Update fb_zbuf on pass (implies ZTEST) */
+#define COPROC_PB_FLAG_CIRCLE         (1u << 3) /* Round disc when size >= 3 (else square) */
+#define COPROC_PB_FLAG_COLOR_OVERRIDE (1u << 4) /* Use header color for all particles */
+
+typedef struct COPROC_PACKED {
+    int16_t  x;            /* Screen center X */
+    int16_t  y;            /* Screen center Y */
+    uint8_t  color;        /* Palette / BBGGGRRR color */
+    uint8_t  size;         /* 0 = skip/dead, 1..32 = width/diameter in px */
+    uint8_t  depth;        /* 0..255 Z value when ZTEST/ZWRITE set */
+    uint8_t  pad;          /* Reserved / caller user byte (ignored) */
+} coproc_particle_rec_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_PARTICLE_BATCH */
+    uint8_t  src_slot;     /* Arena slot (e.g. VM_DATA) if !INLINE */
+    uint16_t src_off;      /* Byte offset in src_slot */
+    uint16_t count;        /* Number of particles */
+    uint8_t  stride;       /* Bytes/record (0 => sizeof(coproc_particle_rec_t)=8) */
+    uint8_t  flags;        /* COPROC_PB_FLAG_* */
+    uint8_t  default_size; /* Used if rec.size==0xFF (0 => treat rec.size==0 as skip) */
+    uint8_t  color;        /* Used when COLOR_OVERRIDE set */
+} coproc_fb_op_particle_batch_t;
 
 #define COPROC_POLY_FLAG_OUTLINE  (1u << 0) /* Stroke closed polygon outline only */
 
@@ -1005,6 +1032,8 @@ typedef struct COPROC_PACKED {
 #define COPROC_BANK_FLAG_ENABLE     (1u << 0)
 #define COPROC_BANK_FLAG_ZERO_IS_1  (1u << 1) /* MBC1-style bank 0 -> 1 quirk */
 #define COPROC_BANK_FLAG_SWALLOW_WR (1u << 2) /* Trap write without storing */
+#define COPROC_BANK_FLAG_ON_READ    (1u << 3) /* Also trigger bank rule on mem_rd() */
+#define COPROC_BANK_FLAG_ADDR_IDX   (1u << 4) /* Bank = ((addr - wr_lo) >> shift) & mask */
 
 #define COPROC_MMIO_LOG_PASS_THROUGH (1u << 0) /* Mirror logged write to RAM */
 #define COPROC_MMIO_LOG_DRAIN        (1u << 1) /* Return & clear ring buffer */

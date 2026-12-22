@@ -152,6 +152,25 @@ static inline void mmio_log_push(coproc_mmio_t *m, uint16_t addr, uint8_t v) {
     }
 }
 
+static inline int pager_apply_bank_rules(coproc_pager_t *pg, uint32_t addr, uint8_t v, int is_write) {
+    int swallow = 0;
+    if (!pg || pg->mode == COPROC_PAGER_OFF || pg->bank_rule_count == 0u) return 0;
+    for (uint8_t i = 0; i < pg->bank_rule_count && i < COPROC_MAX_BANK_RULES; i++) {
+        coproc_bank_rule_t *r = &pg->bank_rules[i];
+        if (!(r->flags & COPROC_BANK_FLAG_ENABLE)) continue;
+        if (!is_write && !(r->flags & COPROC_BANK_FLAG_ON_READ)) continue;
+        if (addr >= r->wr_lo && addr <= r->wr_hi) {
+            uint16_t raw = (r->flags & COPROC_BANK_FLAG_ADDR_IDX)
+                         ? (uint16_t)(addr - r->wr_lo) : (uint16_t)v;
+            uint16_t bank = (uint16_t)((raw >> r->val_shift) & r->bank_mask);
+            if ((r->flags & COPROC_BANK_FLAG_ZERO_IS_1) && bank == 0u) bank = 1u;
+            r->cur_bank = bank;
+            if (is_write && (r->flags & COPROC_BANK_FLAG_SWALLOW_WR)) swallow = 1;
+        }
+    }
+    return swallow;
+}
+
 static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE)
@@ -164,6 +183,7 @@ static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
         addr >= m->log_lo && addr <= m->log_hi) {
         mmio_log_push(m, (uint16_t)addr, v);
     }
+    pager_apply_bank_rules(b->pager, addr, v, 0);
     return v;
 }
 static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
@@ -183,18 +203,7 @@ static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
         mmio_log_push(m, (uint16_t)addr, v);
         if (!(m->log_flags & COPROC_MMIO_LOG_PASS_THROUGH)) return;
     }
-    if (b->pager && b->pager->mode != COPROC_PAGER_OFF && b->pager->bank_rule_count > 0u) {
-        for (uint8_t i = 0; i < b->pager->bank_rule_count && i < COPROC_MAX_BANK_RULES; i++) {
-            coproc_bank_rule_t *r = &b->pager->bank_rules[i];
-            if (!(r->flags & COPROC_BANK_FLAG_ENABLE)) continue;
-            if (addr >= r->wr_lo && addr <= r->wr_hi) {
-                uint16_t bank = (uint16_t)(((uint16_t)v >> r->val_shift) & r->bank_mask);
-                if ((r->flags & COPROC_BANK_FLAG_ZERO_IS_1) && bank == 0u) bank = 1u;
-                r->cur_bank = bank;
-                if (r->flags & COPROC_BANK_FLAG_SWALLOW_WR) return;
-            }
-        }
-    }
+    if (pager_apply_bank_rules(b->pager, addr, v, 1)) return;
     uint8_t *p = bus_translate(b, addr, 1);
     if (p) *p = v;
 }

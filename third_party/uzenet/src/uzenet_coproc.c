@@ -2275,6 +2275,91 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                 }
             }
             pos = (uint16_t)(pos + sizeof(pf) + (uint16_t)vbytes);
+        } else if (op == COPROC_FB_OP_PARTICLE_BATCH && pos + sizeof(coproc_fb_op_particle_batch_t) <= length) {
+            coproc_fb_op_particle_batch_t pb; memcpy(&pb, payload + pos, sizeof(pb));
+            uint8_t stride = pb.stride ? pb.stride : (uint8_t)sizeof(coproc_particle_rec_t);
+            const uint8_t *base = NULL;
+            uint32_t avail = 0u;
+            uint16_t step_bytes = (uint16_t)sizeof(pb);
+            if (pb.flags & COPROC_PB_FLAG_INLINE) {
+                uint32_t rec_bytes = (uint32_t)pb.count * stride;
+                if (stride < 6u || pos + sizeof(pb) + rec_bytes > length) {
+                    if (out_err_pos) *out_err_pos = pos;
+                    if (out_err_op) *out_err_op = op;
+                    if (out_ops) *out_ops = ops;
+                    return COPROC_ERR_BAD_LENGTH;
+                }
+                base = payload + pos + sizeof(pb);
+                avail = rec_bytes;
+                step_bytes = (uint16_t)(sizeof(pb) + rec_bytes);
+            } else {
+                uint16_t ssz = 0u;
+                const uint8_t *sl = slot_ptr(ctx, pb.src_slot, &ssz);
+                if (sl && stride >= 6u && pb.src_off < ssz) {
+                    base = sl + pb.src_off;
+                    avail = (uint32_t)(ssz - pb.src_off);
+                }
+            }
+            if (base && ctx->fb_pixels) {
+                int zwrite = (pb.flags & COPROC_PB_FLAG_ZWRITE) != 0u;
+                int ztest = ((pb.flags & COPROC_PB_FLAG_ZTEST) != 0u || zwrite) &&
+                            (ctx->fb_zbuf != NULL) && !fb_is_2bpp(ctx);
+                int is_circle = (pb.flags & COPROC_PB_FLAG_CIRCLE) != 0u;
+                int c_ovr = (pb.flags & COPROC_PB_FLAG_COLOR_OVERRIDE) != 0u;
+                for (uint16_t i = 0; i < pb.count; i++) {
+                    uint32_t roff = (uint32_t)i * stride;
+                    if (roff + 6u > avail) break;
+                    int16_t px, py;
+                    memcpy(&px, base + roff, 2);
+                    memcpy(&py, base + roff + 2u, 2);
+                    uint8_t pcol = c_ovr ? pb.color : base[roff + 4u];
+                    uint8_t psz = base[roff + 5u];
+                    if (psz == 0xFFu) psz = pb.default_size;
+                    if (psz == 0u) continue;
+                    if (psz > 32u) psz = 32u;
+                    uint8_t pz = (ztest && stride >= 7u && roff + 7u <= avail) ? base[roff + 6u] : 0u;
+
+                    if (psz == 1u) {
+                        if (px < ctx->clip_x0 || px >= ctx->clip_x1 ||
+                            py < ctx->clip_y0 || py >= ctx->clip_y1) continue;
+                        if (ztest) {
+                            uint32_t zi = (uint32_t)py * ctx->fb_w + (uint32_t)px;
+                            if (pz >= ctx->fb_zbuf[zi]) continue;
+                            if (zwrite) ctx->fb_zbuf[zi] = pz;
+                        }
+                        fb_put(ctx, px, py, pcol);
+                    } else {
+                        int16_t half = (int16_t)(psz >> 1);
+                        int16_t x0 = (int16_t)(px - half);
+                        int16_t y0 = (int16_t)(py - half);
+                        int16_t x1 = (int16_t)(x0 + (int16_t)psz);
+                        int16_t y1 = (int16_t)(y0 + (int16_t)psz);
+                        if (x1 <= ctx->clip_x0 || x0 >= ctx->clip_x1 ||
+                            y1 <= ctx->clip_y0 || y0 >= ctx->clip_y1) continue;
+                        int16_t cx0 = (x0 < ctx->clip_x0) ? ctx->clip_x0 : x0;
+                        int16_t cy0 = (y0 < ctx->clip_y0) ? ctx->clip_y0 : y0;
+                        int16_t cx1 = (x1 > ctx->clip_x1) ? ctx->clip_x1 : x1;
+                        int16_t cy1 = (y1 > ctx->clip_y1) ? ctx->clip_y1 : y1;
+                        int32_t r2 = (int32_t)half * half;
+                        for (int16_t yy = cy0; yy < cy1; yy++) {
+                            int32_t dy = (int32_t)(yy - py);
+                            for (int16_t xx = cx0; xx < cx1; xx++) {
+                                if (is_circle && psz >= 3u) {
+                                    int32_t dx = (int32_t)(xx - px);
+                                    if (dx * dx + dy * dy > r2) continue;
+                                }
+                                if (ztest) {
+                                    uint32_t zi = (uint32_t)yy * ctx->fb_w + (uint32_t)xx;
+                                    if (pz >= ctx->fb_zbuf[zi]) continue;
+                                    if (zwrite) ctx->fb_zbuf[zi] = pz;
+                                }
+                                fb_put(ctx, xx, yy, pcol);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = (uint16_t)(pos + step_bytes);
         } else {
             if (out_err_pos) *out_err_pos = pos;
             if (out_err_op) *out_err_op = op;
