@@ -154,6 +154,12 @@ enum {
     COPROC_CMD_VOICE_STATUS  = 0x75,
     COPROC_CMD_VOICE_CLIP    = 0x76,
     COPROC_CMD_VOICE_DIAL    = 0x77,
+    COPROC_CMD_APU_CONFIG    = 0x78,
+    COPROC_CMD_APU_WRITE     = 0x79,
+    COPROC_CMD_APU_RENDER    = 0x7A,
+    COPROC_CMD_APU_SAMPLE_MAP = 0x7B,
+    COPROC_CMD_APU_SPATIAL   = 0x7C,
+    COPROC_CMD_APU_MMIO_BIND = 0x7D,
     COPROC_CMD_EXIT          = 0xFF
 };
 
@@ -185,6 +191,7 @@ enum {
     COPROC_RSP_VOICE_STATUS  = 0xE1,
     COPROC_RSP_VOICE_TICK    = 0xE2,
     COPROC_RSP_VOICE_DIAL    = 0xE3,
+    COPROC_RSP_APU_PCM       = 0xF0,
     COPROC_RSP_ERROR         = 0xFE
 };
 
@@ -272,7 +279,8 @@ enum {
     COPROC_BUF_VM_CODE      = 0x08,
     COPROC_BUF_VM_DATA      = 0x09,
     COPROC_BUF_CPU_MEM      = 0x0A,
-    COPROC_BUF_NAV_GRID     = 0x0B
+    COPROC_BUF_NAV_GRID     = 0x0B,
+    COPROC_BUF_APU_DATA     = 0x0C
 };
 
 typedef struct COPROC_PACKED {
@@ -908,7 +916,8 @@ enum {
 enum {
     COPROC_VM_SYS_HALT        = 0x00,
     COPROC_VM_SYS_YIELD       = 0x01,
-    COPROC_VM_SYS_FB_DRAW     = 0x02
+    COPROC_VM_SYS_FB_DRAW     = 0x02,
+    COPROC_VM_SYS_APU_WRITE   = 0x03
 };
 
 enum {
@@ -1463,6 +1472,13 @@ typedef struct {
     uint16_t                 log_count;
     uint16_t                 log_dropped;
     coproc_mmio_log_entry_t *log_buf;
+    /* Optional direct guest CPU -> APU register route (0 B when unbound) */
+    uint8_t                  apu_mmio_flags;
+    uint8_t                  apu_mmio_pad;
+    uint16_t                 apu_mmio_lo;
+    uint16_t                 apu_mmio_hi;
+    void                   (*apu_write)(void *ctx, uint16_t addr, uint8_t val);
+    void                    *apu_ctx;
 } coproc_mmio_t;
 
 /* Memory view handed to CPU cores (flat arena slot or 4 KiB paged cache). */
@@ -1544,7 +1560,308 @@ typedef struct {
         coproc_z80_t        cpuz80;
         coproc_68k_t        cpu68k;
     } exec;
+
+    /* Lazily allocated generic APU / synth bank (0 B when inactive) */
+    struct coproc_apu_state_s *apu;
 } coproc_ctx_t;
+
+/* =========================================================================
+ * Generic APU / Synth Engine (0x78..0x7D / 0xF0, VM SYS 0x03)
+ * ========================================================================= */
+#define COPROC_APU_MAX_VOICES     8u
+#define COPROC_APU_MAX_SAMPLES    64u
+#define COPROC_APU_MAX_MMIO_RULES 16u
+#define COPROC_APU_CACHE_BYTES    128u
+#define COPROC_APU_DEFAULT_RATE   15734u /* Uzebox native NTSC HSYNC rate */
+
+enum {
+    COPROC_APU_SRC_OFF          = 0,
+    COPROC_APU_SRC_PULSE        = 1, /* duty 0..255 (12.5/25/50/75% + PWM) */
+    COPROC_APU_SRC_TRI_SAW      = 2, /* shape 0..255 (0x80=tri, 0xFF=saw) */
+    COPROC_APU_SRC_LFSR         = 3, /* configurable width/tap_mask noise */
+    COPROC_APU_SRC_WAVE         = 4, /* 4/8-bit wavetable from sample_id */
+    COPROC_APU_SRC_PCM8         = 5, /* signed/unsigned 8-bit PCM */
+    COPROC_APU_SRC_ADPCM1_PREC  = 6, /* dconvert transform 5 (1-bit prec.) */
+    COPROC_APU_SRC_ADPCM2_PREC  = 7, /* dconvert transform 6 (2-bit prec.) */
+    COPROC_APU_SRC_ADPCM4_PREC  = 8, /* dconvert transform 7 (4-bit prec.) */
+    COPROC_APU_SRC_ADPCM4_FAST16 = 9, /* DoomNew/Amoebax 16-state 4-bit LUT */
+    COPROC_APU_SRC_BRR4         = 10 /* SNES SPC700 9-byte 16-sample blocks */
+};
+
+enum {
+    COPROC_APU_INTERP_NEAREST = 0,
+    COPROC_APU_INTERP_LINEAR  = 1,
+    COPROC_APU_INTERP_GAUSS4  = 2
+};
+
+enum {
+    COPROC_APU_ENV_CONST    = 0,
+    COPROC_APU_ENV_LIN_DEC  = 1,
+    COPROC_APU_ENV_LIN_INC  = 2,
+    COPROC_APU_ENV_BENT_INC = 3, /* SPC700 bent-line increase */
+    COPROC_APU_ENV_EXP_DEC  = 4, /* SPC700 exponential decay */
+    COPROC_APU_ENV_ADSR     = 5
+};
+
+enum {
+    COPROC_APU_MOD_NONE       = 0,
+    COPROC_APU_MOD_HARD_SYNC  = 1,
+    COPROC_APU_MOD_RING_MOD   = 2,
+    COPROC_APU_MOD_PHASE_MOD  = 3, /* 2-op FM / PCE LFO */
+    COPROC_APU_MOD_PITCH_MOD  = 4  /* SPC700 PMON */
+};
+
+enum {
+    COPROC_APU_OUT_MONO_U8            = 0, /* (L+R)>>1 + 128 */
+    COPROC_APU_OUT_MONO_S8            = 1,
+    COPROC_APU_OUT_MONO_ADPCM4_FAST16 = 2, /* 2:1 UART savings */
+    COPROC_APU_OUT_STEREO_U8          = 3, /* interleaved L,R */
+    COPROC_APU_OUT_STEREO_S8          = 4,
+    COPROC_APU_OUT_NONE               = 5  /* internal render only */
+};
+
+enum {
+    COPROC_APU_FILT_OFF     = 0,
+    COPROC_APU_FILT_LP1     = 1,
+    COPROC_APU_FILT_HP1     = 2,
+    COPROC_APU_FILT_LP1_HP1 = 3,
+    COPROC_APU_FILT_SVF_LP  = 4,
+    COPROC_APU_FILT_SVF_BP  = 5,
+    COPROC_APU_FILT_SVF_HP  = 6
+};
+
+#define COPROC_APU_FLAG_STEREO     (1u << 0)
+#define COPROC_APU_FLAG_SOFT_CLIP  (1u << 1)
+#define COPROC_APU_FLAG_USE_LUT    (1u << 2) /* 256 B curve LUT in lut_slot */
+#define COPROC_APU_FLAG_FREE       (1u << 3) /* free all APU DRAM */
+
+#define COPROC_APU_SAMP_LOOP       (1u << 0)
+#define COPROC_APU_SAMP_UNSIGNED   (1u << 1)
+#define COPROC_APU_SAMP_FLASH      (1u << 2) /* offset is in 4 MiB flash */
+#define COPROC_APU_SAMP_WAVE_4BIT  (1u << 3) /* nibble-packed WAVE table */
+
+#define COPROC_APU_GATE_ON         (1u << 0)
+#define COPROC_APU_GATE_OFF        (1u << 1)
+#define COPROC_APU_GATE_RST_PHASE  (1u << 2)
+#define COPROC_APU_GATE_RST_ENV    (1u << 3)
+
+#define COPROC_APU_SWEEP_ENABLE    (1u << 0)
+#define COPROC_APU_SWEEP_NEGATE    (1u << 1)
+
+#define COPROC_APU_MMIO_Z80_IO     (1u << 0)
+#define COPROC_APU_MMIO_SWALLOW    (1u << 1)
+#define COPROC_APU_MMIO_RULE_TRIG  (1u << 0) /* trigger key-on/reset */
+#define COPROC_APU_MMIO_RULE_OFF_V (1u << 1) /* voice += (addr - lo) */
+
+enum {
+    COPROC_APU_W_TRIGGER = 0x01,
+    COPROC_APU_W_GATE    = 0x02,
+    COPROC_APU_W_PITCH   = 0x03,
+    COPROC_APU_W_VOL_PAN = 0x04,
+    COPROC_APU_W_PARAM   = 0x05,
+    COPROC_APU_W_ENV     = 0x06,
+    COPROC_APU_W_SWEEP   = 0x07,
+    COPROC_APU_W_FILTER  = 0x08,
+    COPROC_APU_W_MASTER  = 0x09,
+    COPROC_APU_W_MOD     = 0x0A
+};
+
+/* Parameter IDs for COPROC_APU_W_PARAM */
+enum {
+    COPROC_APU_P_SRC_MODE    = 0,
+    COPROC_APU_P_DUTY_SHAPE  = 1,
+    COPROC_APU_P_SAMPLE_ID   = 2,
+    COPROC_APU_P_INTERP      = 3,
+    COPROC_APU_P_VOL         = 4,
+    COPROC_APU_P_PAN         = 5, /* int8_t -100..+100 */
+    COPROC_APU_P_LFSR_WIDTH  = 6, /* 7, 9, 15 or 17 */
+    COPROC_APU_P_LFSR_TAP_LO = 7,
+    COPROC_APU_P_LFSR_TAP_HI = 8,
+    COPROC_APU_P_NOISE_CLK   = 9, /* 1 => use shared noise_rate */
+    COPROC_APU_P_LEN_CNT     = 10,
+    COPROC_APU_P_ENV_MODE    = 11,
+    COPROC_APU_P_GAIN_RATE   = 12,
+    COPROC_APU_P_PITCH_LO    = 13, /* phase_inc bits 0..7 */
+    COPROC_APU_P_PITCH_B1    = 14, /* phase_inc bits 8..15 */
+    COPROC_APU_P_PITCH_B2    = 15, /* phase_inc bits 16..23 */
+    COPROC_APU_P_PITCH_HI    = 16  /* phase_inc bits 24..31 */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  num_voices;  /* 0 => free APU, else 1..8 */
+    uint8_t  flags;       /* COPROC_APU_FLAG_* */
+    uint8_t  out_fmt;     /* COPROC_APU_OUT_* */
+    uint8_t  oversample;  /* 0 or 1 => 1x; 2..4 => synth at out_rate*N */
+    uint32_t out_rate;    /* 0 => 15734 Hz (Uzebox native) */
+    uint32_t synth_rate;  /* 0 => out_rate * oversample */
+    uint16_t tick_hz;     /* 0 => 60 Hz; e.g. 60, 120, 240, 512 */
+    uint8_t  master_vol;  /* 0 => 255 */
+    uint8_t  lut_slot;    /* arena slot with 256 B curve LUT (USE_LUT) */
+    uint8_t  filt_mode;   /* COPROC_APU_FILT_* */
+    uint8_t  lp_alpha;    /* 0..255 (higher = brighter) */
+    uint8_t  hp_alpha;    /* 0..255 (DC blocker, e.g. 250) */
+    uint8_t  svf_f;       /* 0..255 */
+    uint8_t  svf_q;       /* 0..255 */
+    uint8_t  noise_shift; /* shared LFSR prescale divisor (0..31) */
+    uint16_t reserved;
+} coproc_cmd_apu_config_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  sample_id;   /* 0..COPROC_APU_MAX_SAMPLES-1 */
+    uint8_t  codec;       /* COPROC_APU_SRC_WAVE..BRR4 */
+    uint8_t  flags;       /* COPROC_APU_SAMP_* */
+    uint8_t  slot;        /* arena slot when !FLASH */
+    uint32_t offset;      /* byte offset in slot or 4 MiB flash */
+    uint32_t byte_len;    /* encoded byte length */
+    uint32_t loop_start;  /* sample index (0 for start) */
+    uint32_t loop_end;    /* sample count / loop end (0 => auto/end) */
+    uint16_t base_rate;   /* nominal sample rate in Hz (0 => out_rate) */
+    uint16_t reserved;
+} coproc_apu_sample_entry_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  count;
+    uint8_t  reserved;
+    /* Followed by coproc_apu_sample_entry_t entries[count] */
+} coproc_cmd_apu_sample_map_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t sample_count; /* 0 => out_rate / 60 (e.g. 262) */
+    uint8_t  out_fmt;      /* 0xFF => use configured out_fmt */
+    uint8_t  flags;        /* reserved */
+} coproc_cmd_apu_render_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t sample_count; /* output sample frames */
+    uint8_t  out_fmt;      /* COPROC_APU_OUT_* */
+    uint8_t  active_mask;  /* bit per active voice */
+    /* Followed by encoded sample bytes */
+} coproc_rsp_apu_pcm_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_TRIGGER */
+    uint8_t  voice;
+    uint8_t  src_mode;    /* COPROC_APU_SRC_* */
+    uint8_t  duty_shape;  /* PULSE duty or TRI_SAW shape */
+    uint8_t  sample_id;
+    uint8_t  interp;      /* COPROC_APU_INTERP_* */
+    uint8_t  vol;         /* 0..255 */
+    int8_t   pan;         /* -100..+100 */
+    uint32_t phase_inc;   /* 32-bit phase increment per synth sample */
+    uint8_t  gate_flags;  /* COPROC_APU_GATE_* */
+    uint8_t  lfsr_width;  /* 0 => 15; else 7/9/15/17 */
+    uint16_t len_cnt;     /* 0 => unlimited */
+} coproc_apu_op_trigger_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_GATE */
+    uint8_t  voice;
+    uint8_t  gate_flags;  /* COPROC_APU_GATE_* */
+    uint8_t  reserved;
+} coproc_apu_op_gate_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_PITCH */
+    uint8_t  voice;
+    uint16_t reserved;
+    uint32_t phase_inc;
+} coproc_apu_op_pitch_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_VOL_PAN */
+    uint8_t  voice;
+    uint8_t  vol;
+    int8_t   pan;         /* -100..+100 */
+} coproc_apu_op_vol_pan_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_PARAM */
+    uint8_t  voice;
+    uint8_t  reg;         /* COPROC_APU_P_* */
+    uint8_t  val;
+} coproc_apu_op_param_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_ENV */
+    uint8_t  voice;
+    uint8_t  env_mode;    /* COPROC_APU_ENV_* */
+    uint8_t  gain_rate;
+    uint8_t  a;
+    uint8_t  d;
+    uint8_t  s;
+    uint8_t  r;
+    uint16_t len_cnt;
+    uint16_t reserved;
+} coproc_apu_op_env_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_SWEEP */
+    uint8_t  voice;
+    uint8_t  flags;       /* COPROC_APU_SWEEP_* */
+    uint8_t  period;
+    uint8_t  shift;
+    uint8_t  reserved;
+} coproc_apu_op_sweep_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_FILTER */
+    uint8_t  filt_mode;
+    uint8_t  lp_alpha;
+    uint8_t  hp_alpha;
+    uint8_t  svf_f;
+    uint8_t  svf_q;
+} coproc_apu_op_filter_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_MASTER */
+    uint8_t  master_vol;
+    uint8_t  flags;       /* COPROC_APU_FLAG_STEREO|SOFT_CLIP|USE_LUT */
+    uint8_t  noise_shift;
+} coproc_apu_op_master_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_MOD */
+    uint8_t  voice;
+    uint8_t  mod_src;     /* source voice index */
+    uint8_t  mod_op;      /* COPROC_APU_MOD_* */
+    uint8_t  mod_depth;   /* 0..255 */
+    uint8_t  reserved;
+} coproc_apu_op_mod_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  voice;
+    uint8_t  flags;       /* reserved */
+    int16_t  x, y, z;
+    uint16_t max_dist;
+    uint8_t  base_vol;
+    uint8_t  reserved;
+} coproc_apu_spatial_item_t;
+
+typedef struct COPROC_PACKED {
+    int16_t  lx, ly, lz;
+    int16_t  yaw;         /* 0..65535 (same as COPROC_CMD_SPATIAL_SFX) */
+    uint8_t  count;
+    uint8_t  reserved;
+    /* Followed by coproc_apu_spatial_item_t items[count] */
+} coproc_cmd_apu_spatial_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t lo;
+    uint16_t hi;
+    uint8_t  voice;
+    uint8_t  reg;         /* COPROC_APU_P_* */
+    uint8_t  flags;       /* COPROC_APU_MMIO_RULE_* */
+    uint8_t  reserved;
+} coproc_apu_mmio_rule_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  enabled;
+    uint8_t  flags;       /* COPROC_APU_MMIO_Z80_IO | COPROC_APU_MMIO_SWALLOW */
+    uint8_t  rule_count;  /* 0..COPROC_APU_MAX_MMIO_RULES */
+    uint8_t  reserved;
+    /* Followed by coproc_apu_mmio_rule_t rules[rule_count] */
+} coproc_cmd_apu_mmio_bind_t;
+
 
 /* Streaming RX frame parser (zero dynamic allocation) */
 typedef struct {

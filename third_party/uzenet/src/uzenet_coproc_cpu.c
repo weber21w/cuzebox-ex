@@ -172,6 +172,11 @@ static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
         mmio_wr(m, addr - m->base, v);
         return;
     }
+    if (m && m->apu_write && !(m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO) &&
+        addr >= m->apu_mmio_lo && addr <= m->apu_mmio_hi) {
+        m->apu_write(m->apu_ctx, (uint16_t)addr, v);
+        if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
+    }
     if (m && m->log_enabled && m->log_buf &&
         !(m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
         addr >= m->log_lo && addr <= m->log_hi) {
@@ -772,6 +777,11 @@ static uint32_t z80_exec_idx(coproc_z80_t *c, coproc_cpu_bus_t *b, uint16_t *idx
 }
 static void z80_io_out(coproc_cpu_bus_t *b, uint8_t port, uint8_t v) {
     coproc_mmio_t *m = b->mmio;
+    if (m && m->apu_write && (m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO) &&
+        port >= m->apu_mmio_lo && port <= m->apu_mmio_hi) {
+        m->apu_write(m->apu_ctx, port, v);
+        if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
+    }
     if (m && m->log_enabled && m->log_buf &&
         (m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
         port >= m->log_lo && port <= m->log_hi) {

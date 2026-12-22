@@ -188,6 +188,16 @@ static void ctx_mmio_fb_action(void *vctx, uint8_t cmd, uint8_t x, uint8_t y,
     else if (cmd == 3u) memset(ctx->fb_pixels, col, (uint32_t)ctx->fb_w * ctx->fb_h);
 }
 
+typedef struct coproc_apu_state_s coproc_apu_state_t;
+static void coproc_apu_free(coproc_ctx_t *ctx);
+static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16_t len);
+static void cmd_apu_config(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_apu_write(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_apu_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_apu_sample_map(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_apu_spatial(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_apu_mmio_bind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+
 static void switch_engine(coproc_ctx_t *ctx, uint8_t next) {
     if (ctx->engine_kind == next) return;
     if (ctx->engine_kind == COPROC_ENGINE_FIBERS && ctx->exec.fibers) {
@@ -207,6 +217,7 @@ void coproc_ctx_free(coproc_ctx_t *ctx) {
     cp_free(ctx, ctx->tx_scratch);
     cp_free(ctx, ctx->pa7_stage);
     cp_free(ctx, ctx->mmio.log_buf);
+    if (ctx->apu) coproc_apu_free(ctx);
     ctx->arena = NULL; ctx->arena_cap = 0; ctx->arena_used = 0; ctx->owns_arena = 0;
     ctx->fb_pixels = NULL; ctx->fb_prev = NULL; ctx->fb_zbuf = NULL; ctx->fb_prev_cap = 0;
     ctx->tx_scratch = NULL; ctx->tx_scratch_cap = 0;
@@ -223,7 +234,6 @@ uint32_t coproc_ctx_capabilities(const coproc_ctx_t *ctx) {
     if (ctx->plat.flash_info_fn && ctx->plat.flash_read_fn) caps |= COPROC_CAP_FLASH_CACHE;
     if (ctx->plat.cpu_mhz >= 160u) caps |= COPROC_CAP_CPU_160MHZ;
     if (ctx->plat.umx_io_fn) caps |= COPROC_CAP_UMX_BRIDGE;
-    if (ctx->plat.voice_io_fn) caps |= COPROC_CAP_VOICE;
     return caps;
 }
 
@@ -1072,6 +1082,26 @@ static void cmd_math_batch(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     fn(ctx->plat.user, COPROC_RSP_MATH_RESULTS, hdr->seq, out, (uint16_t)(cmd.count * 4u));
 }
 
+static int coproc_spatial_eval(int16_t lx, int16_t ly, int16_t lz, int32_t cy, int32_t sy,
+                               int16_t ex, int16_t ey, int16_t ez, uint16_t max_dist,
+                               uint8_t base_vol, uint8_t *out_vol, int8_t *out_pan, uint32_t *out_dist) {
+    int32_t dx = (int32_t)ex - lx, dy = (int32_t)ey - ly, dz = (int32_t)ez - lz;
+    uint32_t d = isqrt32((uint32_t)(dx * dx + dy * dy + dz * dz));
+    if (out_dist) *out_dist = d;
+    if (max_dist == 0 || d >= max_dist) {
+        *out_vol = 0; *out_pan = 0;
+        return 0;
+    }
+    uint32_t vol = ((uint32_t)base_vol * (max_dist - d)) / max_dist;
+    int32_t right = (dx * cy - dz * sy) >> 14;
+    int32_t pan = d ? (right * 100) / (int32_t)d : 0;
+    if (pan < -100) pan = -100;
+    if (pan > 100)  pan = 100;
+    *out_vol = (uint8_t)vol;
+    *out_pan = (int8_t)pan;
+    return vol != 0;
+}
+
 static void cmd_spatial_sfx(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
                             const uint8_t *p, coproc_send_fn_t fn) {
     if (hdr->length < sizeof(coproc_cmd_spatial_sfx_t)) {
@@ -1089,16 +1119,11 @@ static void cmd_spatial_sfx(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     int32_t cy = cos_q14((uint16_t)cmd.yaw), sy = sin_q14((uint16_t)cmd.yaw);
     for (uint16_t i = 0; i < cmd.count && cnt < max_t; i++) {
         coproc_sfx_emitter_t e; memcpy(&e, p + sizeof(cmd) + (size_t)i * sizeof(e), sizeof(e));
-        int32_t dx = (int32_t)e.x - cmd.lx, dy = (int32_t)e.y - cmd.ly, dz = (int32_t)e.z - cmd.lz;
-        uint32_t d = isqrt32((uint32_t)(dx * dx + dy * dy + dz * dz));
-        if (e.max_dist == 0 || d >= e.max_dist) continue;
-        uint32_t vol = ((uint32_t)e.base_vol * (e.max_dist - d)) / e.max_dist;
-        if (vol == 0) continue;
-        int32_t right = (dx * cy - dz * sy) >> 14;
-        int32_t pan = d ? (right * 100) / (int32_t)d : 0;
-        if (pan < -100) pan = -100;
-        if (pan > 100)  pan = 100;
-        coproc_sfx_trigger_t t = { e.sfx_id, (uint8_t)vol, (int8_t)pan, (uint16_t)(d > 65535u ? 65535u : d) };
+        uint8_t vol = 0; int8_t pan = 0; uint32_t d = 0;
+        if (!coproc_spatial_eval(cmd.lx, cmd.ly, cmd.lz, cy, sy,
+                                 e.x, e.y, e.z, e.max_dist, e.base_vol,
+                                 &vol, &pan, &d)) continue;
+        coproc_sfx_trigger_t t = { e.sfx_id, vol, pan, (uint16_t)(d > 65535u ? 65535u : d) };
         memcpy(&trigs[cnt++], &t, sizeof(t));
     }
     /* Sort descending by volume */
@@ -2196,6 +2221,13 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                         vm->r[1] = err;
                         if (ops > (uint16_t)(fuel - steps)) steps = fuel;
                         else steps = (uint16_t)(steps + ops);
+                    } else if (imm8 == COPROC_VM_SYS_APU_WRITE) {
+                        uint32_t off = (uint32_t)vm->r[1];
+                        uint32_t len = (uint32_t)vm->r[2];
+                        if (len > 65535u || off > dsz || (uint32_t)(dsz - off) < len) {
+                            status = COPROC_VM_STATUS_FAULT; *out_fault = 3; goto done;
+                        }
+                        vm->r[1] = len ? coproc_exec_apu_write(ctx, data + off, (uint16_t)len) : 0u;
                     }
                 }
                 break;
@@ -3344,36 +3376,1075 @@ btc_done:
             break;
         }
 
-        case COPROC_CMD_VOICE_OPEN:
-        case COPROC_CMD_VOICE_CLOSE:
-        case COPROC_CMD_VOICE_CTRL:
-        case COPROC_CMD_VOICE_DTMF:
-        case COPROC_CMD_VOICE_TICK:
-        case COPROC_CMD_VOICE_STATUS:
-        case COPROC_CMD_VOICE_CLIP:
-        case COPROC_CMD_VOICE_DIAL: {
-            if (!ctx->plat.voice_io_fn) {
-                send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
-            }
-            uint16_t cap = (uint16_t)(sizeof(coproc_rsp_voice_tick_t) + COPROC_VOICE_MAX_DATA);
-            if (cap < sizeof(coproc_rsp_voice_status_t)) cap = (uint16_t)sizeof(coproc_rsp_voice_status_t);
-            uint8_t *buf = ensure_scratch(ctx, cap);
-            if (!buf) {
-                send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, 0); return;
-            }
-            uint8_t rsp_op = COPROC_RSP_VOICE_STATUS;
-            uint16_t out_len = 0;
-            if (ctx->plat.voice_io_fn(u, hdr->opcode, payload, hdr->length,
-                                      &rsp_op, buf, cap, &out_len) != 0) {
-                send_err_hdr(send_fn, u, hdr, COPROC_ERR_BAD_LENGTH, hdr->length); return;
-            }
-            if (out_len > cap) out_len = cap;
-            if (!(hdr->flags & COPROC_FLAG_NO_ACK) && rsp_op != 0u) send_fn(u, rsp_op, seq, buf, out_len);
-            break;
-        }
+        case COPROC_CMD_APU_CONFIG:     cmd_apu_config(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_APU_WRITE:      cmd_apu_write(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_APU_RENDER:     cmd_apu_render(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_APU_SAMPLE_MAP: cmd_apu_sample_map(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_APU_SPATIAL:    cmd_apu_spatial(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_APU_MMIO_BIND:  cmd_apu_mmio_bind(ctx, hdr, payload, send_fn); break;
 
         default:
             send_err_hdr(send_fn, u, hdr, COPROC_ERR_BAD_OPCODE, 0);
             break;
     }
+}
+
+/* =========================================================================
+ * Generic APU / Synth Engine (0x70..0x75 / 0xF0, VM SYS 0x03)
+ * ========================================================================= */
+static const uint8_t k_adpcm4_fast16_steps[16] = {
+    1, 2, 3, 4, 6, 9, 13, 18, 25, 35, 49, 68, 88, 106, 120, 127
+};
+static const int8_t k_adpcm4_fast16_adj[8] = { -1, -1, -1, 0, 1, 2, 3, 4 };
+
+static int8_t apu_adpcm4_fast16_step(uint8_t state, uint8_t code, uint8_t *next_state) {
+    uint8_t step = k_adpcm4_fast16_steps[state & 15u];
+    uint8_t mag = code & 7u;
+    int32_t delta = ((2 * (int32_t)mag + 1) * (int32_t)step + 4) / 8;
+    if (delta < 1) delta = 1;
+    else if (delta > 127) delta = 127;
+    if (code & 8u) delta = -delta;
+    int32_t ns = (int32_t)(state & 15u) + k_adpcm4_fast16_adj[mag];
+    if (ns < 0) ns = 0;
+    else if (ns > 15) ns = 15;
+    *next_state = (uint8_t)ns;
+    return (int8_t)delta;
+}
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  src_mode;
+    uint8_t  duty_shape;
+    uint8_t  sample_id;
+    uint8_t  interp;
+    uint8_t  vol;
+    int8_t   pan;           /* -100..+100 */
+    uint8_t  gate;          /* 1 = key held */
+
+    uint8_t  env_mode;
+    uint8_t  env_stage;     /* 0=off, 1=A, 2=D, 3=S, 4=R */
+    uint8_t  env_a, env_d, env_s, env_r;
+    uint8_t  gain_rate;
+    uint8_t  env_pad;
+    uint16_t env_level;     /* 0..255 << 8 = 0..65280 */
+    uint16_t len_cnt;
+
+    uint8_t  sweep_flags;
+    uint8_t  sweep_period;
+    uint8_t  sweep_shift;
+    uint8_t  sweep_cnt;
+
+    uint8_t  mod_src;
+    uint8_t  mod_op;
+    uint8_t  mod_depth;
+    uint8_t  noise_shared;  /* 1 => clocked by shared LFSR */
+
+    uint32_t phase;         /* osc: full-turn u32; sample: Q16.16 frac */
+    uint32_t phase_inc;
+    uint32_t lfsr;
+    uint16_t lfsr_tap;
+    uint8_t  lfsr_width;
+    uint8_t  sub_pos;       /* bit/nibble/BRR sample index */
+
+    uint32_t sample_pos;
+    uint32_t byte_pos;
+    int16_t  s1, s2;        /* BRR4 history */
+    uint8_t  accum;         /* ADPCM unsigned accumulator (init 0x80) */
+    uint8_t  slope;         /* Precedent Scaling slope */
+    uint8_t  up_cnt, dn_cnt, neut_cnt;
+    uint8_t  adpcm_state;   /* ADPCM4_FAST16 state (0..15) */
+    uint8_t  brr_hdr;
+    uint8_t  dec_pad;
+    int16_t  hist[4];       /* hist[3]=newest, hist[2], hist[1], hist[0]=oldest */
+    int16_t  last_out;
+} coproc_apu_voice_t;
+
+struct coproc_apu_state_s {
+    uint8_t  num_voices;
+    uint8_t  flags;
+    uint8_t  out_fmt;
+    uint8_t  master_vol;
+    uint8_t  lut_slot;
+    uint8_t  filt_mode;
+    uint8_t  lp_alpha;
+    uint8_t  hp_alpha;
+    uint8_t  svf_f;
+    uint8_t  svf_q;
+    uint8_t  noise_shift;
+    uint8_t  enc_state;     /* MONO_ADPCM4_FAST16 encoder state */
+    uint8_t  enc_accum;     /* MONO_ADPCM4_FAST16 encoder accum */
+    uint8_t  mmio_rule_count;
+    uint8_t  cache_valid;
+    uint8_t  pad0;
+
+    uint32_t out_rate;
+    uint32_t synth_rate;
+    uint16_t tick_hz;
+    uint16_t noise_cnt;
+    uint32_t tick_acc;
+    uint32_t resample_acc;
+    uint32_t shared_lfsr;
+    int16_t  shared_noise_out;
+    uint16_t pad1;
+
+    /* Filter state (L/R) */
+    int32_t  lp_l, lp_r;
+    int32_t  hp_x_l, hp_y_l, hp_x_r, hp_y_r;
+    int32_t  svf_lp_l, svf_bp_l, svf_lp_r, svf_bp_r;
+
+    /* Lazily allocated sub-tables (0 B until used) */
+    coproc_apu_sample_entry_t *samples;
+    uint32_t                   cache_flash_off;
+    uint8_t                   *flash_cache;
+    coproc_apu_mmio_rule_t    *mmio_rules;
+
+    coproc_apu_voice_t         voices[COPROC_APU_MAX_VOICES];
+};
+
+static void coproc_apu_free(coproc_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->mmio.apu_write = NULL;
+    ctx->mmio.apu_ctx = NULL;
+    ctx->mmio.apu_mmio_flags = 0;
+    ctx->mmio.apu_mmio_lo = 0;
+    ctx->mmio.apu_mmio_hi = 0;
+    if (!ctx->apu) return;
+    cp_free(ctx, ctx->apu->samples);
+    cp_free(ctx, ctx->apu->flash_cache);
+    cp_free(ctx, ctx->apu->mmio_rules);
+    cp_free(ctx, ctx->apu);
+    ctx->apu = NULL;
+}
+
+static int apu_read_byte(coproc_ctx_t *ctx, const coproc_apu_sample_entry_t *se,
+                         uint32_t rel_off, uint8_t *out) {
+    if (rel_off >= se->byte_len) return 0;
+    if (se->flags & COPROC_APU_SAMP_FLASH) {
+        if (!ctx->plat.flash_read_fn) return 0;
+        coproc_apu_state_t *a = ctx->apu;
+        if (!a->flash_cache) {
+            a->flash_cache = (uint8_t *)cp_alloc(ctx, COPROC_APU_CACHE_BYTES);
+            if (!a->flash_cache) return 0;
+            a->cache_valid = 0;
+        }
+        uint32_t abs_off = se->offset + rel_off;
+        if (!a->cache_valid || abs_off < a->cache_flash_off ||
+            abs_off >= a->cache_flash_off + COPROC_APU_CACHE_BYTES) {
+            uint32_t base = abs_off & ~(COPROC_APU_CACHE_BYTES - 1u);
+            if (ctx->plat.flash_read_fn(ctx->plat.user, base,
+                                        a->flash_cache, COPROC_APU_CACHE_BYTES) != 0) {
+                a->cache_valid = 0;
+                return 0;
+            }
+            a->cache_flash_off = base;
+            a->cache_valid = 1;
+        }
+        *out = a->flash_cache[abs_off - a->cache_flash_off];
+        return 1;
+    }
+    uint16_t sz = 0;
+    const uint8_t *slot = slot_ptr(ctx, se->slot, &sz);
+    if (!slot) return 0;
+    uint32_t abs_off = se->offset + rel_off;
+    if (abs_off >= sz) return 0;
+    *out = slot[abs_off];
+    return 1;
+}
+
+static void apu_voice_push_hist(coproc_apu_voice_t *v, int16_t s) {
+    v->hist[0] = v->hist[1];
+    v->hist[1] = v->hist[2];
+    v->hist[2] = v->hist[3];
+    v->hist[3] = s;
+}
+
+static void apu_voice_reset_decoder(coproc_apu_voice_t *v) {
+    v->sample_pos = 0;
+    v->byte_pos = 0;
+    v->sub_pos = 0;
+    v->accum = 0x80u;
+    v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+    v->adpcm_state = 0;
+    v->s1 = v->s2 = 0;
+    v->brr_hdr = 0;
+    if (v->src_mode == COPROC_APU_SRC_ADPCM4_PREC) v->slope = 7u;
+    else v->slope = 2u;
+    v->hist[0] = v->hist[1] = v->hist[2] = v->hist[3] = 0;
+}
+
+static int16_t apu_clamp_s16(int32_t x) {
+    if (x < -32768) return -32768;
+    if (x > 32767) return 32767;
+    return (int16_t)x;
+}
+
+static uint8_t apu_prec_step_bit(coproc_apu_voice_t *v, uint8_t up, uint8_t delta) {
+    if (up) {
+        v->accum = (uint8_t)(v->accum + delta);
+        v->up_cnt++;
+        v->dn_cnt = 0;
+    } else {
+        v->accum = (uint8_t)(v->accum - delta);
+        v->dn_cnt++;
+        v->up_cnt = 0;
+    }
+    return v->accum;
+}
+
+static int apu_decode_sample_step(coproc_ctx_t *ctx, coproc_apu_voice_t *v) {
+    coproc_apu_state_t *a = ctx->apu;
+    if (!a->samples || v->sample_id >= COPROC_APU_MAX_SAMPLES) {
+        v->active = 0; return 0;
+    }
+    const coproc_apu_sample_entry_t *se = &a->samples[v->sample_id];
+    if (se->byte_len == 0) { v->active = 0; return 0; }
+    if (se->loop_end && v->sample_pos >= se->loop_end) {
+        if (se->flags & COPROC_APU_SAMP_LOOP) {
+            apu_voice_reset_decoder(v);
+            if (se->loop_start && v->src_mode == COPROC_APU_SRC_PCM8) {
+                v->sample_pos = se->loop_start;
+                v->byte_pos = se->loop_start;
+            }
+        } else {
+            v->active = 0; return 0;
+        }
+    }
+
+    int16_t s = 0;
+    uint8_t b = 0;
+    switch (v->src_mode) {
+        case COPROC_APU_SRC_PCM8: {
+            if (!apu_read_byte(ctx, se, v->byte_pos, &b)) {
+                if (se->flags & COPROC_APU_SAMP_LOOP) {
+                    v->byte_pos = se->loop_start;
+                    v->sample_pos = se->loop_start;
+                    if (!apu_read_byte(ctx, se, v->byte_pos, &b)) { v->active = 0; return 0; }
+                } else { v->active = 0; return 0; }
+            }
+            v->byte_pos++;
+            v->sample_pos++;
+            int32_t sv = (se->flags & COPROC_APU_SAMP_UNSIGNED) ? ((int32_t)b - 128) : (int32_t)(int8_t)b;
+            s = (int16_t)(sv * 256);
+            break;
+        }
+        case COPROC_APU_SRC_ADPCM1_PREC: {
+            if (!apu_read_byte(ctx, se, v->byte_pos, &b)) {
+                if (se->flags & COPROC_APU_SAMP_LOOP) {
+                    apu_voice_reset_decoder(v);
+                    if (!apu_read_byte(ctx, se, 0, &b)) { v->active = 0; return 0; }
+                } else { v->active = 0; return 0; }
+            }
+            uint8_t bit = (uint8_t)((b >> v->sub_pos) & 1u);
+            (void)apu_prec_step_bit(v, bit, v->slope);
+            if (++v->neut_cnt == 6u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope) v->slope--;
+            }
+            if (v->up_cnt == 3u || v->dn_cnt == 3u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope < 16u) v->slope = (uint8_t)(v->slope + 2u);
+            }
+            if (++v->sub_pos >= 8u) { v->sub_pos = 0; v->byte_pos++; }
+            v->sample_pos++;
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+            break;
+        }
+        case COPROC_APU_SRC_ADPCM2_PREC: {
+            if (!apu_read_byte(ctx, se, v->byte_pos, &b)) {
+                if (se->flags & COPROC_APU_SAMP_LOOP) {
+                    apu_voice_reset_decoder(v);
+                    if (!apu_read_byte(ctx, se, 0, &b)) { v->active = 0; return 0; }
+                } else { v->active = 0; return 0; }
+            }
+            uint8_t code = (uint8_t)((b >> (v->sub_pos * 2u)) & 3u);
+            (void)apu_prec_step_bit(v, (code & 2u) != 0, v->slope);
+            (void)apu_prec_step_bit(v, (code & 1u) != 0, (uint8_t)(v->slope / 2u));
+            if (++v->neut_cnt == 4u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope > 2u) v->slope--;
+            }
+            if (v->up_cnt == 2u || v->dn_cnt == 2u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope < 16u) v->slope++;
+            }
+            if (++v->sub_pos >= 4u) { v->sub_pos = 0; v->byte_pos++; }
+            v->sample_pos++;
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+            break;
+        }
+        case COPROC_APU_SRC_ADPCM4_PREC: {
+            if (!apu_read_byte(ctx, se, v->byte_pos, &b)) {
+                if (se->flags & COPROC_APU_SAMP_LOOP) {
+                    apu_voice_reset_decoder(v);
+                    if (!apu_read_byte(ctx, se, 0, &b)) { v->active = 0; return 0; }
+                } else { v->active = 0; return 0; }
+            }
+            uint8_t code = (uint8_t)((b >> (v->sub_pos * 4u)) & 15u);
+            (void)apu_prec_step_bit(v, (code & 8u) != 0, v->slope);
+            (void)apu_prec_step_bit(v, (code & 4u) != 0, (uint8_t)(v->slope / 2u));
+            (void)apu_prec_step_bit(v, (code & 2u) != 0, (uint8_t)(v->slope / 4u));
+            (void)apu_prec_step_bit(v, (code & 1u) != 0, (uint8_t)(v->slope / 8u));
+            if (++v->neut_cnt > 2u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope > 4u) v->slope--;
+            }
+            if (v->up_cnt > 3u || v->dn_cnt > 3u) {
+                v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
+                if (v->slope < 24u) v->slope = (uint8_t)(v->slope + 2u);
+            }
+            if (++v->sub_pos >= 2u) { v->sub_pos = 0; v->byte_pos++; }
+            v->sample_pos++;
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+            break;
+        }
+        case COPROC_APU_SRC_ADPCM4_FAST16: {
+            if (!apu_read_byte(ctx, se, v->byte_pos, &b)) {
+                if (se->flags & COPROC_APU_SAMP_LOOP) {
+                    apu_voice_reset_decoder(v);
+                    if (!apu_read_byte(ctx, se, 0, &b)) { v->active = 0; return 0; }
+                } else { v->active = 0; return 0; }
+            }
+            uint8_t code = (uint8_t)((b >> (v->sub_pos * 4u)) & 15u);
+            uint8_t ns = 0;
+            int8_t d = apu_adpcm4_fast16_step(v->adpcm_state, code, &ns);
+            v->adpcm_state = ns;
+            v->accum = (uint8_t)(v->accum + d);
+            if (++v->sub_pos >= 2u) { v->sub_pos = 0; v->byte_pos++; }
+            v->sample_pos++;
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+            break;
+        }
+        case COPROC_APU_SRC_BRR4: {
+            if (v->sub_pos == 0) {
+                if (!apu_read_byte(ctx, se, v->byte_pos, &v->brr_hdr)) {
+                    if (se->flags & COPROC_APU_SAMP_LOOP) {
+                        v->byte_pos = se->loop_start;
+                        if (!apu_read_byte(ctx, se, v->byte_pos, &v->brr_hdr)) { v->active = 0; return 0; }
+                    } else { v->active = 0; return 0; }
+                }
+            }
+            uint32_t doff = v->byte_pos + 1u + (v->sub_pos >> 1);
+            if (!apu_read_byte(ctx, se, doff, &b)) { v->active = 0; return 0; }
+            int32_t nib = (v->sub_pos & 1u) ? (int32_t)(b & 0x0Fu) : (int32_t)(b >> 4);
+            if (nib >= 8) nib -= 16;
+            uint8_t shift = (uint8_t)(v->brr_hdr >> 4);
+            uint8_t filt = (uint8_t)((v->brr_hdr >> 2) & 3u);
+            int32_t samp = (shift <= 12u) ? ((nib * (1 << shift)) >> 1) : ((nib < 0) ? -2048 : 0);
+            int32_t s1 = v->s1, s2 = v->s2;
+            switch (filt) {
+                case 1: samp += s1 + ((-s1) / 16); break;
+                case 2: samp += (s1 * 2) + ((-s1 * 3) / 32) - s2 + (s2 / 16); break;
+                case 3: samp += (s1 * 2) + ((-s1 * 13) / 64) - s2 + ((s2 * 3) / 16); break;
+                default: break;
+            }
+            int16_t out16 = apu_clamp_s16(samp);
+            v->s2 = v->s1;
+            v->s1 = out16;
+            s = out16;
+            v->sample_pos++;
+            if (++v->sub_pos >= 16u) {
+                v->sub_pos = 0;
+                uint8_t hdr = v->brr_hdr;
+                v->byte_pos += 9u;
+                if (hdr & 1u) {
+                    if ((hdr & 2u) || (se->flags & COPROC_APU_SAMP_LOOP)) {
+                        v->byte_pos = se->loop_start;
+                    } else {
+                        v->active = 0;
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            v->active = 0;
+            return 0;
+    }
+    apu_voice_push_hist(v, s);
+    return 1;
+}
+
+static int16_t apu_interp_sample(const coproc_apu_voice_t *v) {
+    if (v->interp == COPROC_APU_INTERP_NEAREST) return v->hist[3];
+    int32_t frac = (int32_t)((v->phase >> 8) & 0xFFu); /* 0..255 */
+    if (v->interp == COPROC_APU_INTERP_LINEAR) {
+        return (int16_t)(v->hist[2] + (((int32_t)(v->hist[3] - v->hist[2]) * frac) >> 8));
+    }
+    /* GAUSS4: smooth 4-point integer bell kernel */
+    int32_t inv = 256 - frac;
+    int32_t w0 = (inv * inv) >> 9;             /* ~0..128 */
+    int32_t w3 = (frac * frac) >> 9;           /* ~0..128 */
+    int32_t w1 = 192 - w0 + (w3 >> 1);
+    int32_t w2 = 256 - w0 - w1 - w3;
+    int32_t sum = w0 * v->hist[0] + w1 * v->hist[1] + w2 * v->hist[2] + w3 * v->hist[3];
+    return apu_clamp_s16(sum >> 8);
+}
+
+static uint32_t apu_lfsr_step(uint32_t st, uint8_t width, uint16_t tap_mask) {
+    if (st == 0u) st = 1u;
+    if (width != 7u && width != 9u && width != 15u && width != 17u) width = 15u;
+    if (tap_mask == 0u) tap_mask = 0x0003u; /* bit0 ^ bit1 */
+    uint32_t m = st & tap_mask;
+    uint32_t fb = 0u;
+    while (m) { fb ^= (m & 1u); m >>= 1; }
+    st = (st >> 1) | (fb << (width - 1u));
+    return st;
+}
+
+static void apu_tick_voices(coproc_apu_state_t *a) {
+    for (uint8_t i = 0; i < a->num_voices; i++) {
+        coproc_apu_voice_t *v = &a->voices[i];
+        if (!v->active) continue;
+        if (v->len_cnt) {
+            if (--v->len_cnt == 0u) { v->active = 0; continue; }
+        }
+        if ((v->sweep_flags & COPROC_APU_SWEEP_ENABLE) && v->sweep_shift) {
+            if (v->sweep_cnt == 0u) {
+                uint32_t d = v->phase_inc >> v->sweep_shift;
+                if (v->sweep_flags & COPROC_APU_SWEEP_NEGATE) {
+                    v->phase_inc = (v->phase_inc > d) ? (v->phase_inc - d) : 0u;
+                } else {
+                    v->phase_inc = (d > 0xFFFFFFFFu - v->phase_inc) ? 0xFFFFFFFFu : (v->phase_inc + d);
+                }
+                v->sweep_cnt = v->sweep_period;
+            } else {
+                v->sweep_cnt--;
+            }
+        }
+        int32_t lvl = (int32_t)v->env_level;
+        int32_t rate = (int32_t)(v->gain_rate ? v->gain_rate : 1u) << 8;
+        switch (v->env_mode) {
+            case COPROC_APU_ENV_LIN_DEC:
+                lvl -= rate;
+                if (lvl < 0) lvl = 0;
+                break;
+            case COPROC_APU_ENV_LIN_INC:
+                lvl += rate;
+                if (lvl > 65280) lvl = 65280;
+                break;
+            case COPROC_APU_ENV_BENT_INC:
+                lvl += (lvl < 49152) ? rate : (rate >> 2);
+                if (lvl > 65280) lvl = 65280;
+                break;
+            case COPROC_APU_ENV_EXP_DEC:
+                lvl -= ((lvl >> 8) * (int32_t)(v->gain_rate ? v->gain_rate : 1u) + 1);
+                if (lvl < 0) lvl = 0;
+                break;
+            case COPROC_APU_ENV_ADSR:
+                if (v->env_stage == 1u) {
+                    lvl += (int32_t)(v->env_a ? v->env_a : 255u) << 8;
+                    if (lvl >= 65280) { lvl = 65280; v->env_stage = 2u; }
+                } else if (v->env_stage == 2u) {
+                    int32_t sus = (int32_t)v->env_s << 8;
+                    lvl -= (int32_t)(v->env_d ? v->env_d : 255u) << 8;
+                    if (lvl <= sus) { lvl = sus; v->env_stage = 3u; }
+                } else if (v->env_stage == 3u) {
+                    lvl = (int32_t)v->env_s << 8;
+                    if (!v->gate) v->env_stage = 4u;
+                } else if (v->env_stage == 4u) {
+                    lvl -= (int32_t)(v->env_r ? v->env_r : 255u) << 8;
+                    if (lvl <= 0) { lvl = 0; v->env_stage = 0u; v->active = 0; }
+                }
+                break;
+            default:
+                lvl = 65280;
+                break;
+        }
+        v->env_level = (uint16_t)lvl;
+    }
+}
+
+static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *out_r) {
+    coproc_apu_state_t *a = ctx->apu;
+    if (a->tick_hz) {
+        a->tick_acc += a->tick_hz;
+        while (a->tick_acc >= a->synth_rate) {
+            a->tick_acc -= a->synth_rate;
+            apu_tick_voices(a);
+        }
+    }
+    if (++a->noise_cnt >= (uint16_t)(1u + a->noise_shift)) {
+        a->noise_cnt = 0;
+        a->shared_lfsr = apu_lfsr_step(a->shared_lfsr, 15u, 0x0003u);
+        a->shared_noise_out = (a->shared_lfsr & 1u) ? 24576 : -24576;
+    }
+
+    int32_t ml = 0, mr = 0;
+    uint8_t stereo = (a->flags & COPROC_APU_FLAG_STEREO) != 0;
+    for (uint8_t i = 0; i < a->num_voices; i++) {
+        coproc_apu_voice_t *v = &a->voices[i];
+        if (!v->active) { v->last_out = 0; continue; }
+
+        int16_t mod_val = 0;
+        uint8_t mod_op = v->mod_op;
+        if (mod_op != COPROC_APU_MOD_NONE && v->mod_src < a->num_voices) {
+            coproc_apu_voice_t *src = &a->voices[v->mod_src];
+            mod_val = src->last_out;
+            if (mod_op == COPROC_APU_MOD_HARD_SYNC && src->phase < src->phase_inc) {
+                v->phase = 0;
+            }
+        }
+
+        uint32_t pinc = v->phase_inc;
+        if (mod_op == COPROC_APU_MOD_PITCH_MOD) {
+            int32_t delta = (int32_t)(((int64_t)pinc * mod_val * v->mod_depth) >> 23);
+            int64_t np = (int64_t)pinc + delta;
+            pinc = (np < 0) ? 0u : (np > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint32_t)np);
+        }
+
+        int16_t samp = 0;
+        uint32_t ph_eff = v->phase;
+        if (mod_op == COPROC_APU_MOD_PHASE_MOD) {
+            ph_eff += (uint32_t)((int32_t)mod_val * (int32_t)v->mod_depth) << 8;
+        }
+
+        switch (v->src_mode) {
+            case COPROC_APU_SRC_PULSE: {
+                uint32_t top = ph_eff >> 24;
+                samp = (top < v->duty_shape) ? 24576 : -24576;
+                v->phase += pinc;
+                break;
+            }
+            case COPROC_APU_SRC_TRI_SAW: {
+                uint32_t p8 = ph_eff >> 24;
+                uint32_t sh = v->duty_shape ? v->duty_shape : 128u;
+                int32_t y;
+                if (p8 < sh) y = -32768 + (int32_t)((p8 * 65535u) / sh);
+                else y = 32767 - (int32_t)(((p8 - sh) * 65535u) / (256u - sh));
+                samp = (int16_t)y;
+                v->phase += pinc;
+                break;
+            }
+            case COPROC_APU_SRC_LFSR: {
+                if (v->noise_shared) {
+                    samp = a->shared_noise_out;
+                } else {
+                    uint32_t prev = v->phase;
+                    v->phase += pinc;
+                    if (v->phase < prev) {
+                        v->lfsr = apu_lfsr_step(v->lfsr, v->lfsr_width, v->lfsr_tap);
+                    }
+                    samp = (v->lfsr & 1u) ? 24576 : -24576;
+                }
+                break;
+            }
+            case COPROC_APU_SRC_WAVE: {
+                if (a->samples && v->sample_id < COPROC_APU_MAX_SAMPLES) {
+                    const coproc_apu_sample_entry_t *se = &a->samples[v->sample_id];
+                    uint32_t n = (se->flags & COPROC_APU_SAMP_WAVE_4BIT)
+                                 ? (se->byte_len * 2u) : se->byte_len;
+                    if (n > 0) {
+                        uint32_t idx = (uint32_t)(((uint64_t)ph_eff * n) >> 32);
+                        uint8_t b = 0;
+                        if (se->flags & COPROC_APU_SAMP_WAVE_4BIT) {
+                            if (apu_read_byte(ctx, se, idx >> 1, &b)) {
+                                uint8_t nib = (idx & 1u) ? (b & 0x0Fu) : (b >> 4);
+                                samp = (int16_t)(((int32_t)nib - 8) * 4096);
+                            }
+                        } else {
+                            if (apu_read_byte(ctx, se, idx, &b)) {
+                                int32_t sv = (se->flags & COPROC_APU_SAMP_UNSIGNED)
+                                             ? ((int32_t)b - 128) : (int32_t)(int8_t)b;
+                                samp = (int16_t)(sv << 8);
+                            }
+                        }
+                    }
+                }
+                v->phase += pinc;
+                break;
+            }
+            case COPROC_APU_SRC_PCM8:
+            case COPROC_APU_SRC_ADPCM1_PREC:
+            case COPROC_APU_SRC_ADPCM2_PREC:
+            case COPROC_APU_SRC_ADPCM4_PREC:
+            case COPROC_APU_SRC_ADPCM4_FAST16:
+            case COPROC_APU_SRC_BRR4: {
+                uint32_t new_ph = v->phase + pinc;
+                uint32_t adv = new_ph >> 16;
+                v->phase = new_ph & 0xFFFFu;
+                while (adv-- && v->active) {
+                    if (!apu_decode_sample_step(ctx, v)) break;
+                }
+                samp = apu_interp_sample(v);
+                break;
+            }
+            default:
+                break;
+        }
+
+        if (mod_op == COPROC_APU_MOD_RING_MOD) {
+            samp = (int16_t)(((int32_t)samp * mod_val) >> 15);
+        }
+        v->last_out = samp;
+
+        uint32_t gain = ((uint32_t)v->vol * (v->env_level >> 8)) >> 8; /* 0..255 */
+        int32_t vs = ((int32_t)samp * (int32_t)gain) >> 8;
+        if (stereo) {
+            int32_t p = v->pan; /* -100..+100 */
+            int32_t gl = (p <= 0) ? 100 : (100 - p);
+            int32_t gr = (p >= 0) ? 100 : (100 + p);
+            ml += (vs * gl) / 100;
+            mr += (vs * gr) / 100;
+        } else {
+            ml += vs;
+            mr += vs;
+        }
+    }
+
+    ml = (ml * (int32_t)a->master_vol) >> 8;
+    mr = (mr * (int32_t)a->master_vol) >> 8;
+
+    /* Optional 256-byte curve LUT (e.g. NES nonlinear curve or soft shape) */
+    if (a->flags & COPROC_APU_FLAG_USE_LUT) {
+        uint16_t lsz = 0;
+        const uint8_t *lut = slot_ptr(ctx, a->lut_slot, &lsz);
+        if (lut && lsz >= 256u) {
+            int32_t il = (ml >> 8) + 128;
+            int32_t ir = (mr >> 8) + 128;
+            if (il < 0) il = 0;
+            else if (il > 255) il = 255;
+            if (ir < 0) ir = 0;
+            else if (ir > 255) ir = 255;
+            ml = ((int32_t)lut[il] - 128) << 8;
+            mr = ((int32_t)lut[ir] - 128) << 8;
+        }
+    }
+
+    /* Filter stage */
+    if (a->filt_mode == COPROC_APU_FILT_LP1 || a->filt_mode == COPROC_APU_FILT_LP1_HP1) {
+        int32_t al = (int32_t)(a->lp_alpha ? a->lp_alpha : 128u);
+        a->lp_l += ((ml - a->lp_l) * al) >> 8;
+        a->lp_r += ((mr - a->lp_r) * al) >> 8;
+        ml = a->lp_l; mr = a->lp_r;
+    }
+    if (a->filt_mode == COPROC_APU_FILT_HP1 || a->filt_mode == COPROC_APU_FILT_LP1_HP1) {
+        int32_t ah = (int32_t)(a->hp_alpha ? a->hp_alpha : 250u);
+        int32_t yl = ml - a->hp_x_l + ((a->hp_y_l * ah) >> 8);
+        int32_t yr = mr - a->hp_x_r + ((a->hp_y_r * ah) >> 8);
+        a->hp_x_l = ml; a->hp_y_l = yl;
+        a->hp_x_r = mr; a->hp_y_r = yr;
+        ml = yl; mr = yr;
+    }
+    if (a->filt_mode >= COPROC_APU_FILT_SVF_LP && a->filt_mode <= COPROC_APU_FILT_SVF_HP) {
+        int32_t f = (int32_t)(a->svf_f ? a->svf_f : 64u);
+        int32_t q = (int32_t)(a->svf_q ? a->svf_q : 200u);
+        int32_t hpl = ml - a->svf_lp_l - ((q * a->svf_bp_l) >> 8);
+        a->svf_bp_l += (f * hpl) >> 8;
+        a->svf_lp_l += (f * a->svf_bp_l) >> 8;
+        int32_t hpr = mr - a->svf_lp_r - ((q * a->svf_bp_r) >> 8);
+        a->svf_bp_r += (f * hpr) >> 8;
+        a->svf_lp_r += (f * a->svf_bp_r) >> 8;
+        if (a->filt_mode == COPROC_APU_FILT_SVF_LP) { ml = a->svf_lp_l; mr = a->svf_lp_r; }
+        else if (a->filt_mode == COPROC_APU_FILT_SVF_BP) { ml = a->svf_bp_l; mr = a->svf_bp_r; }
+        else { ml = hpl; mr = hpr; }
+    }
+
+    if (a->flags & COPROC_APU_FLAG_SOFT_CLIP) {
+        if (ml > 24576) ml = 24576 + ((ml - 24576) >> 2);
+        else if (ml < -24576) ml = -24576 + ((ml + 24576) >> 2);
+        if (mr > 24576) mr = 24576 + ((mr - 24576) >> 2);
+        else if (mr < -24576) mr = -24576 + ((mr + 24576) >> 2);
+    }
+
+    *out_l = apu_clamp_s16(ml);
+    *out_r = apu_clamp_s16(mr);
+}
+
+static uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) {
+    uint8_t best_c = 0, best_ns = 0, best_acc = 0;
+    int32_t best_err = 9999;
+    for (uint8_t c = 0; c < 16u; c++) {
+        uint8_t ns = 0;
+        int8_t d = apu_adpcm4_fast16_step(a->enc_state, c, &ns);
+        uint8_t cand = (uint8_t)(a->enc_accum + d);
+        int32_t err = (int32_t)cand - (int32_t)target;
+        if (err < 0) err = -err;
+        if (err < best_err) {
+            best_err = err;
+            best_c = c;
+            best_ns = ns;
+            best_acc = cand;
+        }
+    }
+    a->enc_state = best_ns;
+    a->enc_accum = best_acc;
+    return best_c;
+}
+
+static void apu_apply_param(coproc_apu_voice_t *v, uint8_t reg, uint8_t val) {
+    switch (reg) {
+        case COPROC_APU_P_SRC_MODE:    v->src_mode = val; break;
+        case COPROC_APU_P_DUTY_SHAPE:  v->duty_shape = val; break;
+        case COPROC_APU_P_SAMPLE_ID:   v->sample_id = val; break;
+        case COPROC_APU_P_INTERP:      v->interp = val; break;
+        case COPROC_APU_P_VOL:         v->vol = val; break;
+        case COPROC_APU_P_PAN:         v->pan = (int8_t)val; break;
+        case COPROC_APU_P_LFSR_WIDTH:  v->lfsr_width = val; break;
+        case COPROC_APU_P_LFSR_TAP_LO: v->lfsr_tap = (uint16_t)((v->lfsr_tap & 0xFF00u) | val); break;
+        case COPROC_APU_P_LFSR_TAP_HI: v->lfsr_tap = (uint16_t)((v->lfsr_tap & 0x00FFu) | ((uint16_t)val << 8)); break;
+        case COPROC_APU_P_NOISE_CLK:   v->noise_shared = val ? 1u : 0u; break;
+        case COPROC_APU_P_LEN_CNT:     v->len_cnt = val; break;
+        case COPROC_APU_P_ENV_MODE:    v->env_mode = val; break;
+        case COPROC_APU_P_GAIN_RATE:   v->gain_rate = val; break;
+        case COPROC_APU_P_PITCH_LO:    v->phase_inc = (v->phase_inc & 0xFFFFFF00u) | val; break;
+        case COPROC_APU_P_PITCH_B1:    v->phase_inc = (v->phase_inc & 0xFFFF00FFu) | ((uint32_t)val << 8); break;
+        case COPROC_APU_P_PITCH_B2:    v->phase_inc = (v->phase_inc & 0xFF00FFFFu) | ((uint32_t)val << 16); break;
+        case COPROC_APU_P_PITCH_HI:    v->phase_inc = (v->phase_inc & 0x00FFFFFFu) | ((uint32_t)val << 24); break;
+        default: break;
+    }
+}
+
+static void apu_gate_voice(coproc_apu_voice_t *v, uint8_t flags) {
+    if (flags & COPROC_APU_GATE_RST_PHASE) {
+        v->phase = 0;
+        apu_voice_reset_decoder(v);
+    }
+    if (flags & COPROC_APU_GATE_RST_ENV) {
+        v->env_stage = 1u;
+        v->env_level = (v->env_mode == COPROC_APU_ENV_ADSR ||
+                        v->env_mode == COPROC_APU_ENV_LIN_INC ||
+                        v->env_mode == COPROC_APU_ENV_BENT_INC) ? 0u : 65280u;
+    }
+    if (flags & COPROC_APU_GATE_ON) {
+        v->active = 1u;
+        v->gate = 1u;
+        if (v->env_mode == COPROC_APU_ENV_ADSR && v->env_stage == 0u) v->env_stage = 1u;
+    }
+    if (flags & COPROC_APU_GATE_OFF) {
+        v->gate = 0u;
+        if (v->env_mode == COPROC_APU_ENV_ADSR) v->env_stage = 4u;
+        else v->active = 0u;
+    }
+}
+
+static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16_t len) {
+    coproc_apu_state_t *a = ctx->apu;
+    if (!a) return COPROC_ERR_ARENA_OOM;
+    uint16_t pos = 0;
+    while (pos < len) {
+        uint8_t op = p[pos];
+        if (op == COPROC_APU_W_TRIGGER && pos + sizeof(coproc_apu_op_trigger_t) <= len) {
+            coproc_apu_op_trigger_t t; memcpy(&t, p + pos, sizeof(t));
+            if (t.voice < a->num_voices) {
+                coproc_apu_voice_t *v = &a->voices[t.voice];
+                v->src_mode = t.src_mode;
+                v->duty_shape = t.duty_shape;
+                v->sample_id = t.sample_id;
+                v->interp = t.interp;
+                v->vol = t.vol;
+                v->pan = t.pan;
+                v->phase_inc = t.phase_inc;
+                v->lfsr_width = t.lfsr_width ? t.lfsr_width : 15u;
+                if (v->lfsr == 0u) v->lfsr = 1u;
+                if (v->lfsr_tap == 0u) v->lfsr_tap = 0x0003u;
+                v->len_cnt = t.len_cnt;
+                apu_gate_voice(v, t.gate_flags);
+            }
+            pos = (uint16_t)(pos + sizeof(t));
+        } else if (op == COPROC_APU_W_GATE && pos + sizeof(coproc_apu_op_gate_t) <= len) {
+            coproc_apu_op_gate_t g; memcpy(&g, p + pos, sizeof(g));
+            if (g.voice < a->num_voices) apu_gate_voice(&a->voices[g.voice], g.gate_flags);
+            pos = (uint16_t)(pos + sizeof(g));
+        } else if (op == COPROC_APU_W_PITCH && pos + sizeof(coproc_apu_op_pitch_t) <= len) {
+            coproc_apu_op_pitch_t pt; memcpy(&pt, p + pos, sizeof(pt));
+            if (pt.voice < a->num_voices) a->voices[pt.voice].phase_inc = pt.phase_inc;
+            pos = (uint16_t)(pos + sizeof(pt));
+        } else if (op == COPROC_APU_W_VOL_PAN && pos + sizeof(coproc_apu_op_vol_pan_t) <= len) {
+            coproc_apu_op_vol_pan_t vp; memcpy(&vp, p + pos, sizeof(vp));
+            if (vp.voice < a->num_voices) {
+                a->voices[vp.voice].vol = vp.vol;
+                a->voices[vp.voice].pan = vp.pan;
+            }
+            pos = (uint16_t)(pos + sizeof(vp));
+        } else if (op == COPROC_APU_W_PARAM && pos + sizeof(coproc_apu_op_param_t) <= len) {
+            coproc_apu_op_param_t pr; memcpy(&pr, p + pos, sizeof(pr));
+            if (pr.voice < a->num_voices) apu_apply_param(&a->voices[pr.voice], pr.reg, pr.val);
+            pos = (uint16_t)(pos + sizeof(pr));
+        } else if (op == COPROC_APU_W_ENV && pos + sizeof(coproc_apu_op_env_t) <= len) {
+            coproc_apu_op_env_t e; memcpy(&e, p + pos, sizeof(e));
+            if (e.voice < a->num_voices) {
+                coproc_apu_voice_t *v = &a->voices[e.voice];
+                v->env_mode = e.env_mode;
+                v->gain_rate = e.gain_rate;
+                v->env_a = e.a; v->env_d = e.d; v->env_s = e.s; v->env_r = e.r;
+                v->len_cnt = e.len_cnt;
+            }
+            pos = (uint16_t)(pos + sizeof(e));
+        } else if (op == COPROC_APU_W_SWEEP && pos + sizeof(coproc_apu_op_sweep_t) <= len) {
+            coproc_apu_op_sweep_t sw; memcpy(&sw, p + pos, sizeof(sw));
+            if (sw.voice < a->num_voices) {
+                coproc_apu_voice_t *v = &a->voices[sw.voice];
+                v->sweep_flags = sw.flags;
+                v->sweep_period = sw.period;
+                v->sweep_shift = sw.shift;
+                v->sweep_cnt = sw.period;
+            }
+            pos = (uint16_t)(pos + sizeof(sw));
+        } else if (op == COPROC_APU_W_FILTER && pos + sizeof(coproc_apu_op_filter_t) <= len) {
+            coproc_apu_op_filter_t fl; memcpy(&fl, p + pos, sizeof(fl));
+            a->filt_mode = fl.filt_mode;
+            a->lp_alpha = fl.lp_alpha;
+            a->hp_alpha = fl.hp_alpha;
+            a->svf_f = fl.svf_f;
+            a->svf_q = fl.svf_q;
+            pos = (uint16_t)(pos + sizeof(fl));
+        } else if (op == COPROC_APU_W_MASTER && pos + sizeof(coproc_apu_op_master_t) <= len) {
+            coproc_apu_op_master_t ms; memcpy(&ms, p + pos, sizeof(ms));
+            a->master_vol = ms.master_vol;
+            a->flags = (uint8_t)(ms.flags & (COPROC_APU_FLAG_STEREO | COPROC_APU_FLAG_SOFT_CLIP | COPROC_APU_FLAG_USE_LUT));
+            a->noise_shift = ms.noise_shift;
+            pos = (uint16_t)(pos + sizeof(ms));
+        } else if (op == COPROC_APU_W_MOD && pos + sizeof(coproc_apu_op_mod_t) <= len) {
+            coproc_apu_op_mod_t md; memcpy(&md, p + pos, sizeof(md));
+            if (md.voice < a->num_voices) {
+                coproc_apu_voice_t *v = &a->voices[md.voice];
+                v->mod_src = md.mod_src;
+                v->mod_op = md.mod_op;
+                v->mod_depth = md.mod_depth;
+            }
+            pos = (uint16_t)(pos + sizeof(md));
+        } else {
+            return COPROC_ERR_BAD_OPCODE;
+        }
+    }
+    return 0u;
+}
+
+static void apu_mmio_write_cb(void *u, uint16_t addr, uint8_t val) {
+    coproc_ctx_t *ctx = (coproc_ctx_t *)u;
+    coproc_apu_state_t *a = ctx ? ctx->apu : NULL;
+    if (!a || !a->mmio_rules) return;
+    for (uint8_t i = 0; i < a->mmio_rule_count; i++) {
+        const coproc_apu_mmio_rule_t *r = &a->mmio_rules[i];
+        if (addr >= r->lo && addr <= r->hi) {
+            uint8_t vi = r->voice;
+            if (r->flags & COPROC_APU_MMIO_RULE_OFF_V) vi = (uint8_t)(vi + (addr - r->lo));
+            if (vi < a->num_voices) {
+                coproc_apu_voice_t *v = &a->voices[vi];
+                apu_apply_param(v, r->reg, val);
+                if (r->flags & COPROC_APU_MMIO_RULE_TRIG) {
+                    apu_gate_voice(v, COPROC_APU_GATE_ON | COPROC_APU_GATE_RST_PHASE | COPROC_APU_GATE_RST_ENV);
+                }
+            }
+        }
+    }
+}
+
+static void cmd_apu_config(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                           const uint8_t *p, coproc_send_fn_t fn) {
+    if (hdr->length < sizeof(coproc_cmd_apu_config_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_apu_config_t c; memcpy(&c, p, sizeof(c));
+    if (c.num_voices == 0u || (c.flags & COPROC_APU_FLAG_FREE)) {
+        coproc_apu_free(ctx);
+        if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+        return;
+    }
+    if (c.num_voices > COPROC_APU_MAX_VOICES) c.num_voices = COPROC_APU_MAX_VOICES;
+    if (!ctx->apu) {
+        ctx->apu = (coproc_apu_state_t *)cp_alloc(ctx, sizeof(coproc_apu_state_t));
+        if (!ctx->apu) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+        memset(ctx->apu, 0, sizeof(*ctx->apu));
+        ctx->apu->shared_lfsr = 1u;
+        ctx->apu->enc_accum = 0x80u;
+    }
+    coproc_apu_state_t *a = ctx->apu;
+    a->num_voices = c.num_voices;
+    a->flags = c.flags;
+    a->out_fmt = (c.out_fmt <= COPROC_APU_OUT_NONE) ? c.out_fmt : COPROC_APU_OUT_MONO_U8;
+    a->out_rate = c.out_rate ? c.out_rate : COPROC_APU_DEFAULT_RATE;
+    uint32_t os = c.oversample ? c.oversample : 1u;
+    if (os > 4u) os = 4u;
+    a->synth_rate = c.synth_rate ? c.synth_rate : (a->out_rate * os);
+    if (a->synth_rate < a->out_rate) a->synth_rate = a->out_rate;
+    a->tick_hz = c.tick_hz ? c.tick_hz : 60u;
+    a->master_vol = c.master_vol ? c.master_vol : 255u;
+    a->lut_slot = c.lut_slot;
+    a->filt_mode = c.filt_mode;
+    a->lp_alpha = c.lp_alpha;
+    a->hp_alpha = c.hp_alpha;
+    a->svf_f = c.svf_f;
+    a->svf_q = c.svf_q;
+    a->noise_shift = c.noise_shift;
+    for (uint8_t i = 0; i < COPROC_APU_MAX_VOICES; i++) {
+        if (a->voices[i].lfsr == 0u) a->voices[i].lfsr = 1u;
+        if (a->voices[i].lfsr_width == 0u) a->voices[i].lfsr_width = 15u;
+        if (a->voices[i].lfsr_tap == 0u) a->voices[i].lfsr_tap = 0x0003u;
+    }
+    if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+}
+
+static void cmd_apu_write(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                          const uint8_t *p, coproc_send_fn_t fn) {
+    uint8_t err = coproc_exec_apu_write(ctx, p, hdr->length);
+    if (err) { send_err_hdr(fn, ctx->plat.user, hdr, err, 0); return; }
+    if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+}
+
+static void cmd_apu_sample_map(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                               const uint8_t *p, coproc_send_fn_t fn) {
+    if (!ctx->apu) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+    if (hdr->length < sizeof(coproc_cmd_apu_sample_map_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_apu_sample_map_t m; memcpy(&m, p, sizeof(m));
+    uint32_t need = (uint32_t)sizeof(m) + (uint32_t)m.count * sizeof(coproc_apu_sample_entry_t);
+    if (need > hdr->length) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, m.count); return; }
+    if (!ctx->apu->samples) {
+        ctx->apu->samples = (coproc_apu_sample_entry_t *)cp_alloc(
+            ctx, COPROC_APU_MAX_SAMPLES * sizeof(coproc_apu_sample_entry_t));
+        if (!ctx->apu->samples) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+        memset(ctx->apu->samples, 0, COPROC_APU_MAX_SAMPLES * sizeof(coproc_apu_sample_entry_t));
+    }
+    for (uint8_t i = 0; i < m.count; i++) {
+        coproc_apu_sample_entry_t e;
+        memcpy(&e, p + sizeof(m) + (size_t)i * sizeof(e), sizeof(e));
+        if (e.sample_id < COPROC_APU_MAX_SAMPLES) {
+            ctx->apu->samples[e.sample_id] = e;
+            ctx->apu->cache_valid = 0;
+        }
+    }
+    if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+}
+
+static void cmd_apu_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                           const uint8_t *p, coproc_send_fn_t fn) {
+    if (!ctx->apu) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+    if (hdr->length < sizeof(coproc_cmd_apu_render_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_apu_render_t cmd; memcpy(&cmd, p, sizeof(cmd));
+    coproc_apu_state_t *a = ctx->apu;
+    uint8_t fmt = (cmd.out_fmt == 0xFFu) ? a->out_fmt : cmd.out_fmt;
+    uint16_t count = cmd.sample_count ? cmd.sample_count : (uint16_t)(a->out_rate / 60u);
+    if (count == 0u) count = 262u;
+
+    uint32_t data_bytes = 0;
+    if (fmt == COPROC_APU_OUT_MONO_U8 || fmt == COPROC_APU_OUT_MONO_S8) data_bytes = count;
+    else if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16) data_bytes = (uint32_t)(count + 1u) / 2u;
+    else if (fmt == COPROC_APU_OUT_STEREO_U8 || fmt == COPROC_APU_OUT_STEREO_S8) data_bytes = (uint32_t)count * 2u;
+    else if (fmt != COPROC_APU_OUT_NONE) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_OPCODE, fmt); return; }
+
+    if (sizeof(coproc_rsp_apu_pcm_t) + data_bytes > COPROC_MAX_PAYLOAD) {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, count); return;
+    }
+    uint8_t *out = ensure_scratch(ctx, (uint32_t)sizeof(coproc_rsp_apu_pcm_t) + data_bytes);
+    if (!out) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, count); return; }
+    uint8_t *dst = out + sizeof(coproc_rsp_apu_pcm_t);
+
+    uint8_t pending_nib = 0, last_u8 = 128u;
+    for (uint16_t i = 0; i < count; i++) {
+        int32_t acc_l = 0, acc_r = 0;
+        uint32_t n = 0;
+        a->resample_acc += a->synth_rate;
+        while (a->resample_acc >= a->out_rate) {
+            a->resample_acc -= a->out_rate;
+            int32_t sl = 0, sr = 0;
+            apu_render_synth_frame(ctx, &sl, &sr);
+            acc_l += sl; acc_r += sr; n++;
+        }
+        if (n > 1u) { acc_l /= (int32_t)n; acc_r /= (int32_t)n; }
+        int32_t mono = (acc_l + acc_r) >> 1;
+        int32_t s8m = mono >> 8;
+        int32_t s8l = acc_l >> 8;
+        int32_t s8r = acc_r >> 8;
+        if (s8m < -128) s8m = -128; else if (s8m > 127) s8m = 127;
+        if (s8l < -128) s8l = -128; else if (s8l > 127) s8l = 127;
+        if (s8r < -128) s8r = -128; else if (s8r > 127) s8r = 127;
+
+        if (fmt == COPROC_APU_OUT_MONO_U8) {
+            dst[i] = (uint8_t)(s8m + 128);
+        } else if (fmt == COPROC_APU_OUT_MONO_S8) {
+            dst[i] = (uint8_t)(int8_t)s8m;
+        } else if (fmt == COPROC_APU_OUT_STEREO_U8) {
+            dst[i * 2u] = (uint8_t)(s8l + 128);
+            dst[i * 2u + 1u] = (uint8_t)(s8r + 128);
+        } else if (fmt == COPROC_APU_OUT_STEREO_S8) {
+            dst[i * 2u] = (uint8_t)(int8_t)s8l;
+            dst[i * 2u + 1u] = (uint8_t)(int8_t)s8r;
+        } else if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16) {
+            last_u8 = (uint8_t)(s8m + 128);
+            uint8_t sym = apu_enc_adpcm4_fast16_sym(a, last_u8);
+            if ((i & 1u) == 0u) pending_nib = sym;
+            else dst[i >> 1] = (uint8_t)(pending_nib | (sym << 4));
+        }
+    }
+    if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16 && (count & 1u)) {
+        uint8_t sym = apu_enc_adpcm4_fast16_sym(a, last_u8);
+        dst[count >> 1] = (uint8_t)(pending_nib | (sym << 4));
+    }
+
+    uint8_t amask = 0;
+    for (uint8_t i = 0; i < a->num_voices; i++) {
+        if (a->voices[i].active) amask |= (uint8_t)(1u << i);
+    }
+    coproc_rsp_apu_pcm_t rsp = { count, fmt, amask };
+    memcpy(out, &rsp, sizeof(rsp));
+    fn(ctx->plat.user, COPROC_RSP_APU_PCM, hdr->seq, out,
+       (uint16_t)(sizeof(rsp) + data_bytes));
+}
+
+static void cmd_apu_spatial(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                            const uint8_t *p, coproc_send_fn_t fn) {
+    if (!ctx->apu) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+    if (hdr->length < sizeof(coproc_cmd_apu_spatial_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_apu_spatial_t cmd; memcpy(&cmd, p, sizeof(cmd));
+    uint32_t need = (uint32_t)sizeof(cmd) + (uint32_t)cmd.count * sizeof(coproc_apu_spatial_item_t);
+    if (need > hdr->length) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, cmd.count); return; }
+    int32_t cy = cos_q14((uint16_t)cmd.yaw), sy = sin_q14((uint16_t)cmd.yaw);
+    for (uint8_t i = 0; i < cmd.count; i++) {
+        coproc_apu_spatial_item_t it;
+        memcpy(&it, p + sizeof(cmd) + (size_t)i * sizeof(it), sizeof(it));
+        if (it.voice >= ctx->apu->num_voices) continue;
+        uint8_t vol = 0; int8_t pan = 0;
+        (void)coproc_spatial_eval(cmd.lx, cmd.ly, cmd.lz, cy, sy,
+                                  it.x, it.y, it.z, it.max_dist, it.base_vol,
+                                  &vol, &pan, NULL);
+        ctx->apu->voices[it.voice].vol = vol;
+        ctx->apu->voices[it.voice].pan = pan;
+    }
+    if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+}
+
+static void cmd_apu_mmio_bind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                              const uint8_t *p, coproc_send_fn_t fn) {
+    if (!ctx->apu) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+    if (hdr->length < sizeof(coproc_cmd_apu_mmio_bind_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_apu_mmio_bind_t mb; memcpy(&mb, p, sizeof(mb));
+    if (mb.rule_count > COPROC_APU_MAX_MMIO_RULES ||
+        hdr->length < sizeof(mb) + (size_t)mb.rule_count * sizeof(coproc_apu_mmio_rule_t)) {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, mb.rule_count); return;
+    }
+    if (!mb.enabled || mb.rule_count == 0u) {
+        ctx->mmio.apu_write = NULL;
+        ctx->mmio.apu_ctx = NULL;
+        ctx->apu->mmio_rule_count = 0;
+        if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+        return;
+    }
+    if (!ctx->apu->mmio_rules) {
+        ctx->apu->mmio_rules = (coproc_apu_mmio_rule_t *)cp_alloc(
+            ctx, COPROC_APU_MAX_MMIO_RULES * sizeof(coproc_apu_mmio_rule_t));
+        if (!ctx->apu->mmio_rules) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
+    }
+    uint16_t lo = 0xFFFFu, hi = 0u;
+    for (uint8_t i = 0; i < mb.rule_count; i++) {
+        coproc_apu_mmio_rule_t r;
+        memcpy(&r, p + sizeof(mb) + (size_t)i * sizeof(r), sizeof(r));
+        ctx->apu->mmio_rules[i] = r;
+        if (r.lo < lo) lo = r.lo;
+        if (r.hi > hi) hi = r.hi;
+    }
+    ctx->apu->mmio_rule_count = mb.rule_count;
+    ctx->mmio.apu_mmio_flags = mb.flags;
+    ctx->mmio.apu_mmio_lo = lo;
+    ctx->mmio.apu_mmio_hi = hi;
+    ctx->mmio.apu_ctx = ctx;
+    ctx->mmio.apu_write = apu_mmio_write_cb;
+    if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
 }
