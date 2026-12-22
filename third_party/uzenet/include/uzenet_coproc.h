@@ -263,6 +263,7 @@ enum {
 #define COPROC_FB_READ_EVEN      (1u << 0) /* interlace: even rows only */
 #define COPROC_FB_READ_ODD       (1u << 1) /* interlace: odd rows only */
 #define COPROC_FB_READ_DELTA     (1u << 2) /* BTC4: prepend block-dirty bitmask */
+#define COPROC_FB_READ_HALF_X    (1u << 3) /* 2x horizontal downsample (e.g. 320 -> 160) */
 
 #define COPROC_RLE_EOL           0x80u
 #define COPROC_HAM4_OP_LOAD      0x00u
@@ -623,8 +624,76 @@ enum {
     COPROC_FB_OP_BLIT_COPY   = 0x0E,
     COPROC_FB_OP_GLYPH_RUN      = 0x0F,
     COPROC_FB_OP_POLY_FLAT      = 0x10,
-    COPROC_FB_OP_PARTICLE_BATCH = 0x11
+    COPROC_FB_OP_PARTICLE_BATCH = 0x11,
+    COPROC_FB_OP_BILLBOARD_Z    = 0x12,
+    COPROC_FB_OP_PAL_REMAP      = 0x13,
+    COPROC_FB_OP_TRI_TEX        = 0x14,
+    COPROC_FB_OP_GRAD_RECT      = 0x15
 };
+
+#define COPROC_TRITEX_FLAG_KEY_TRANS (1u << 0) /* Skip texels equal to key_color */
+#define COPROC_TRITEX_FLAG_WRAP      (1u << 1) /* Wrap UVs modulo tex_w/tex_h (else clamp) */
+#define COPROC_TRITEX_FLAG_ZTEST     (1u << 2) /* Depth-test against fb_zbuf */
+#define COPROC_TRITEX_FLAG_ZWRITE    (1u << 3) /* Update fb_zbuf on pass (implies ZTEST) */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_TRI_TEX */
+    uint8_t  tex_slot;     /* Arena slot holding 8bpp texture */
+    uint16_t tex_off;      /* Byte offset in tex_slot */
+    uint16_t tex_w;        /* Texture width px */
+    uint16_t tex_h;        /* Texture height px */
+    uint16_t tex_stride;   /* Bytes per texture row (0 => tex_w) */
+    uint8_t  depth;        /* 0..255 Z value when ZTEST/ZWRITE set */
+    uint8_t  key_color;    /* Transparent texel when KEY_TRANS set */
+    uint8_t  flags;        /* COPROC_TRITEX_FLAG_* */
+    uint8_t  reserved;
+    int16_t  x0, y0, x1, y1, x2, y2;
+    uint8_t  u0, v0, u1, v1, u2, v2;
+} coproc_fb_op_tri_tex_t;
+
+#define COPROC_GRAD_FLAG_HORIZ  (1u << 0) /* Horizontal gradient (default vertical) */
+#define COPROC_GRAD_FLAG_DITHER (1u << 1) /* 4x4 Bayer dither between c0 and c1 */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_GRAD_RECT */
+    uint8_t  flags;        /* COPROC_GRAD_FLAG_* */
+    int16_t  x, y;
+    uint16_t w, h;
+    uint8_t  c0;           /* Start color (BBGGGRRR) */
+    uint8_t  c1;           /* End color (BBGGGRRR) */
+} coproc_fb_op_grad_rect_t;
+
+#define COPROC_BB_FLAG_KEY_TRANS (1u << 0) /* Skip pixels equal to key_color */
+#define COPROC_BB_FLAG_FLIP_X    (1u << 1)
+#define COPROC_BB_FLAG_FLIP_Y    (1u << 2)
+#define COPROC_BB_FLAG_ZTEST     (1u << 3) /* Depth-test against fb_zbuf */
+#define COPROC_BB_FLAG_ZWRITE    (1u << 4) /* Update fb_zbuf on pass (implies ZTEST) */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_BILLBOARD_Z */
+    uint8_t  sheet_slot;   /* Arena slot holding 8bpp source sprite */
+    uint16_t src_offset;   /* Byte offset into sheet_slot */
+    uint16_t src_w;        /* Source width px */
+    uint16_t src_h;        /* Source height px */
+    uint16_t sheet_stride; /* Source bytes per row */
+    int16_t  dst_x;        /* Destination top-left X */
+    int16_t  dst_y;        /* Destination top-left Y */
+    uint16_t dst_w;        /* Scaled output width px */
+    uint16_t dst_h;        /* Scaled output height px */
+    uint8_t  depth;        /* 0..255 Z value when ZTEST/ZWRITE set */
+    uint8_t  key_color;    /* Transparent pixel when KEY_TRANS set */
+    uint8_t  flags;        /* COPROC_BB_FLAG_* */
+    uint8_t  reserved;
+} coproc_fb_op_billboard_z_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_PAL_REMAP */
+    uint8_t  lut_slot;     /* Arena slot holding remap LUT */
+    uint16_t lut_off;      /* Byte offset in lut_slot */
+    uint16_t lut_size;     /* 0 => 256; else max index table length */
+    int16_t  x, y;         /* Target rectangle top-left */
+    uint16_t w, h;         /* Width/height (0 => full fb_w / fb_h) */
+} coproc_fb_op_pal_remap_t;
 
 #define COPROC_PB_FLAG_INLINE         (1u << 0) /* Records follow header instead of src_slot */
 #define COPROC_PB_FLAG_ZTEST          (1u << 1) /* Depth-test against fb_zbuf when active */
@@ -961,7 +1030,9 @@ enum {
     COPROC_VM_SYS_HALT        = 0x00,
     COPROC_VM_SYS_YIELD       = 0x01,
     COPROC_VM_SYS_FB_DRAW     = 0x02,
-    COPROC_VM_SYS_APU_WRITE   = 0x03
+    COPROC_VM_SYS_APU_WRITE   = 0x03,
+    COPROC_VM_SYS_RAND        = 0x04, /* r1 = hardware TRNG uint32 */
+    COPROC_VM_SYS_MATH        = 0x05  /* r1=op(0=sin,1=cos,2=isqrt,3=hypot,4=atan2), r2/r3=args -> r1 */
 };
 
 enum {
@@ -1067,6 +1138,7 @@ typedef struct COPROC_PACKED {
 #define COPROC_BM_LAYOUT_CELL8        1u /* 8-row character-cell order (C64 / BBC Micro) */
 #define COPROC_BM_LAYOUT_APPLE_HGR    2u /* 192-line interleaved 7px/byte (Apple II HGR) */
 #define COPROC_BM_LAYOUT_SPEC_192     3u /* 256x192 interleaved thirds (ZX Spectrum) */
+#define COPROC_BM_LAYOUT_BITPLANE     4u /* Stacked 1bpp planes (Amiga/Atari ST/PCE; color_off=plane_stride) */
 
 #define COPROC_BM_FLAG_LSB_FIRST      (1u << 0) /* Pixel 0 in LSB (default MSB-first) */
 #define COPROC_BM_FLAG_HAS_ATTR       (1u << 1) /* 8x8 cell attr byte: lo=fg, hi=bg */
@@ -1075,6 +1147,7 @@ typedef struct COPROC_PACKED {
 #define COPROC_BM_FLAG_SPEC_ATTR      (1u << 4) /* ZX Spectrum attr: B<<6|PAPER<<3|INK */
 #define COPROC_BM_FLAG_CLEAR_FIRST    (1u << 5) /* Clear target rectangle to pal[0] */
 #define COPROC_BM_FLAG_ATTR2          (1u << 6) /* 2bpp cell attr: 0=pal[0], 1=attr hi, 2=attr lo, 3=color lo */
+#define COPROC_BM_FLAG_INTERLEAVE     (1u << 7) /* Bit-interleaved 2/4bpp (BBC Micro ULA Modes 1/2/5) */
 
 typedef struct COPROC_PACKED {
     uint8_t  mem_slot;     /* arena slot holding raw guest VRAM */
