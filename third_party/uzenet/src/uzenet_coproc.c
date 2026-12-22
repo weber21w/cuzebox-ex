@@ -3499,6 +3499,20 @@ struct coproc_apu_state_s {
     uint8_t                   *flash_cache;
     coproc_apu_mmio_rule_t    *mmio_rules;
 
+    /* Lazily allocated mono 8-bit damped echo / delay line (0 B default) */
+    int8_t                    *echo_buf;
+    uint16_t                   echo_len;
+    uint16_t                   echo_pos;
+    int32_t                    echo_lp;
+    int32_t                    echo_last;
+    uint8_t                    echo_flags;
+    uint8_t                    echo_wet;
+    uint8_t                    echo_feedback;
+    uint8_t                    echo_damp;
+    uint8_t                    echo_mask;
+    uint8_t                    echo_div;
+    uint16_t                   echo_pad;
+
     coproc_apu_voice_t         voices[COPROC_APU_MAX_VOICES];
 };
 
@@ -3513,6 +3527,7 @@ static void coproc_apu_free(coproc_ctx_t *ctx) {
     cp_free(ctx, ctx->apu->samples);
     cp_free(ctx, ctx->apu->flash_cache);
     cp_free(ctx, ctx->apu->mmio_rules);
+    cp_free(ctx, ctx->apu->echo_buf);
     cp_free(ctx, ctx->apu);
     ctx->apu = NULL;
 }
@@ -3870,7 +3885,7 @@ static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *o
         a->shared_noise_out = (a->shared_lfsr & 1u) ? 24576 : -24576;
     }
 
-    int32_t ml = 0, mr = 0, dry_l = 0, dry_r = 0;
+    int32_t ml = 0, mr = 0, dry_l = 0, dry_r = 0, echo_in = 0;
     uint8_t stereo = (a->flags & COPROC_APU_FLAG_STEREO) != 0;
     for (uint8_t i = 0; i < a->num_voices; i++) {
         coproc_apu_voice_t *v = &a->voices[i];
@@ -3993,12 +4008,14 @@ static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *o
         }
         if (a->filt_mask & (uint8_t)(1u << i)) { ml += vl; mr += vr; }
         else { dry_l += vl; dry_r += vr; }
+        if (a->echo_mask & (uint8_t)(1u << i)) echo_in += vs;
     }
 
     ml = (ml * (int32_t)a->master_vol) >> 8;
     mr = (mr * (int32_t)a->master_vol) >> 8;
     dry_l = (dry_l * (int32_t)a->master_vol) >> 8;
     dry_r = (dry_r * (int32_t)a->master_vol) >> 8;
+    echo_in = (echo_in * (int32_t)a->master_vol) >> 8;
 
     /* Optional 256-byte curve LUT (e.g. NES nonlinear curve or soft shape) */
     if (a->flags & COPROC_APU_FLAG_USE_LUT) {
@@ -4047,6 +4064,29 @@ static void apu_render_synth_frame(coproc_ctx_t *ctx, int32_t *out_l, int32_t *o
 
     ml += dry_l;
     mr += dry_r;
+
+    if (a->echo_buf && a->echo_len && (a->echo_flags & COPROC_APU_ECHO_ENABLE)) {
+        uint8_t step = 1u;
+        if (a->echo_flags & COPROC_APU_ECHO_HALF_RATE) {
+            a->echo_div ^= 1u;
+            step = a->echo_div;
+        }
+        if (step) {
+            int32_t tap = (int32_t)a->echo_buf[a->echo_pos] * 256;
+            int32_t dm = (int32_t)(a->echo_damp ? a->echo_damp : 128u);
+            a->echo_lp += ((tap - a->echo_lp) * dm) >> 8;
+            int32_t fb = (a->echo_lp * (int32_t)a->echo_feedback) >> 8;
+            int32_t nxt = echo_in + fb;
+            int32_t n8 = nxt / 256;
+            if (n8 < -128) n8 = -128; else if (n8 > 127) n8 = 127;
+            a->echo_buf[a->echo_pos] = (int8_t)n8;
+            if (++a->echo_pos >= a->echo_len) a->echo_pos = 0;
+            a->echo_last = a->echo_lp;
+        }
+        int32_t wet = (a->echo_last * (int32_t)a->echo_wet) >> 8;
+        ml += wet;
+        mr += wet;
+    }
 
     if (a->flags & COPROC_APU_FLAG_SOFT_CLIP) {
         if (ml > 24576) ml = 24576 + ((ml - 24576) >> 2);
@@ -4169,10 +4209,15 @@ static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16
             coproc_apu_op_param_t pr; memcpy(&pr, p + pos, sizeof(pr));
             if (pr.reg == COPROC_APU_P_FILT_MASK) {
                 a->filt_mask = pr.val;
+            } else if (pr.reg == COPROC_APU_P_ECHO_MASK) {
+                a->echo_mask = pr.val;
             } else if (pr.voice < a->num_voices) {
                 if (pr.reg == COPROC_APU_P_FILT_EN) {
                     if (pr.val) a->filt_mask |= (uint8_t)(1u << pr.voice);
                     else a->filt_mask &= (uint8_t)~(1u << pr.voice);
+                } else if (pr.reg == COPROC_APU_P_ECHO_EN) {
+                    if (pr.val) a->echo_mask |= (uint8_t)(1u << pr.voice);
+                    else a->echo_mask &= (uint8_t)~(1u << pr.voice);
                 } else {
                     apu_apply_param(&a->voices[pr.voice], pr.reg, pr.val);
                 }
@@ -4221,6 +4266,37 @@ static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16
                 v->mod_depth = md.mod_depth;
             }
             pos = (uint16_t)(pos + sizeof(md));
+        } else if (op == COPROC_APU_W_ECHO && pos + sizeof(coproc_apu_op_echo_t) <= len) {
+            coproc_apu_op_echo_t ec; memcpy(&ec, p + pos, sizeof(ec));
+            if (ec.delay_bytes == 0u || !(ec.flags & COPROC_APU_ECHO_ENABLE)) {
+                cp_free(ctx, a->echo_buf);
+                a->echo_buf = NULL;
+                a->echo_len = a->echo_pos = 0;
+                a->echo_lp = a->echo_last = 0;
+                a->echo_flags = 0;
+                a->echo_div = 0;
+            } else {
+                uint16_t dlen = ec.delay_bytes;
+                if (dlen < 64u) dlen = 64u;
+                if (dlen > COPROC_APU_ECHO_MAX_BYTES) dlen = COPROC_APU_ECHO_MAX_BYTES;
+                if (dlen != a->echo_len || !a->echo_buf) {
+                    int8_t *nb = (int8_t *)cp_alloc(ctx, dlen);
+                    if (!nb) return COPROC_ERR_ARENA_OOM;
+                    cp_free(ctx, a->echo_buf);
+                    memset(nb, 0, dlen);
+                    a->echo_buf = nb;
+                    a->echo_len = dlen;
+                    a->echo_pos = 0;
+                    a->echo_lp = a->echo_last = 0;
+                    a->echo_div = 0;
+                }
+                a->echo_flags = ec.flags;
+                a->echo_wet = ec.wet;
+                a->echo_feedback = ec.feedback;
+                a->echo_damp = ec.damp;
+                a->echo_mask = ec.echo_mask;
+            }
+            pos = (uint16_t)(pos + sizeof(ec));
         } else {
             return COPROC_ERR_BAD_OPCODE;
         }
@@ -4267,6 +4343,7 @@ static void cmd_apu_config(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
         ctx->apu->shared_lfsr = 1u;
         ctx->apu->enc_accum = 0x80u;
         ctx->apu->filt_mask = 0xFFu;
+        ctx->apu->echo_mask = 0xFFu;
     }
     coproc_apu_state_t *a = ctx->apu;
     a->num_voices = c.num_voices;

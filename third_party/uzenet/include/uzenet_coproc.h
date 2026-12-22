@@ -1663,10 +1663,15 @@ enum {
     COPROC_APU_W_SWEEP   = 0x07,
     COPROC_APU_W_FILTER  = 0x08,
     COPROC_APU_W_MASTER  = 0x09,
-    COPROC_APU_W_MOD     = 0x0A
+    COPROC_APU_W_MOD     = 0x0A,
+    COPROC_APU_W_ECHO    = 0x0B
 };
 
 /* Parameter IDs for COPROC_APU_W_PARAM */
+#define COPROC_APU_ECHO_ENABLE     (1u << 0)
+#define COPROC_APU_ECHO_HALF_RATE  (1u << 1) /* 2x delay time, warmer tail */
+#define COPROC_APU_ECHO_MAX_BYTES  8192u
+
 enum {
     COPROC_APU_P_SRC_MODE    = 0,
     COPROC_APU_P_DUTY_SHAPE  = 1,
@@ -1686,7 +1691,9 @@ enum {
     COPROC_APU_P_PITCH_B2    = 15, /* phase_inc bits 16..23 */
     COPROC_APU_P_PITCH_HI    = 16, /* phase_inc bits 24..31 */
     COPROC_APU_P_FILT_EN     = 17, /* 0=dry (bypass filter), 1=wet */
-    COPROC_APU_P_FILT_MASK   = 18  /* bitmask of voices routed to filter */
+    COPROC_APU_P_FILT_MASK   = 18, /* bitmask of voices routed to filter */
+    COPROC_APU_P_ECHO_EN     = 19, /* 0=dry, 1=send voice to echo */
+    COPROC_APU_P_ECHO_MASK   = 20  /* bitmask of voices sent to echo */
 };
 
 typedef struct COPROC_PACKED {
@@ -1829,6 +1836,16 @@ typedef struct COPROC_PACKED {
     uint8_t  mod_depth;   /* 0..255 */
     uint8_t  reserved;
 } coproc_apu_op_mod_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_ECHO */
+    uint8_t  flags;       /* COPROC_APU_ECHO_* */
+    uint16_t delay_bytes; /* 0 => free buffer, else 64..8192 */
+    uint8_t  wet;         /* 0..255 */
+    uint8_t  feedback;    /* 0..255 */
+    uint8_t  damp;        /* 0..255 (1-pole LP alpha; higher = brighter) */
+    uint8_t  echo_mask;   /* bit i = 1 => voice i feeds echo */
+} coproc_apu_op_echo_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  voice;
