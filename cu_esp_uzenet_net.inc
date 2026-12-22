@@ -41,11 +41,11 @@ static bool un_power_begin(void){return true;}
 static bool un_power_end(void){return true;}
 static ESP_SOCKET un_socket=ESP_INVALID_SOCKET;
 static volatile bool un_transparent;
-static uint8_t un_inject[25],un_inject_pos,un_inject_count;
+static uint8_t un_inject[25],un_open_req[25],un_inject_pos,un_inject_count;
 static uint8_t un_control[68],un_control_used;
 static bool un_capture,un_ticket_pending;
-static uint8_t un_peer_query;
-static uint32_t un_peer_query_at,un_direct_at;
+static uint8_t un_peer_query,un_open_retries;
+static uint32_t un_peer_query_at,un_direct_at,un_open_sent_at;
 static uint8_t un_cancelling;
 static uint32_t un_cancel_at;
 
@@ -235,7 +235,9 @@ uint8_t ue_start(const uint8_t p[19],uint32_t now) {
     if(!un_random(&nonce))return UE_BACKEND;
     if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
     if(!un_power_begin()){uc_reset(&un_client);return UE_BACKEND;}
+    memcpy(un_open_req,un_inject,25);
     un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
+    un_open_sent_at=now;un_open_retries=0;
     un_capture=un_ticket_pending=true;un_peer_query_at=now;un_peer_query=0;return 0;
 }
 uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
@@ -306,6 +308,15 @@ static void un_net_poll(void) {
      * It continues buffering while PA7 is paused, never pushes UART text. */
     else if(un_socket!=ESP_INVALID_SOCKET && now-un_client.last_tx>=2 && now-un_direct_at>=2 &&
         uo_next(&un_client,now,packet,address))un_net_send(packet,address);
+    /* Mirror un_net.inc: retry UR_OPEN with the same nonce after 1 s (up to 4
+     * times) if it was dropped or unacknowledged while entering passthrough. */
+    if(un_session.active && un_transparent && un_client.state==UC_TICKET && un_ticket_pending &&
+       !un_inject_count && !un_control_used && un_open_retries<4u &&
+       (uint32_t)(now-un_open_sent_at)>=1000u){
+        memcpy(un_inject,un_open_req,25);
+        un_inject_pos=0;un_inject_count=25;
+        un_open_sent_at=now;un_open_retries++;
+    }
     if(un_session.active && un_transparent && un_client.protocol>=UR_PROFILE && un_client.state>=UC_WAITING && un_client.state<=UC_READY &&
        !un_inject_count && !un_ticket_pending && now-un_peer_query_at>=(now-un_client.born<5000?250u:2000u)){
         un_peer_query_at=now;un_peer_query=(un_peer_query+1)&3;

@@ -23,9 +23,12 @@
 #include <openssl/rand.h>
 #endif
 
+#define UN_ENTRY_RETRY_MS 1500u
 static UnSession un_session;
 static UnTrigger un_trigger;
 static UnLinkPulse un_link_pulse; /* deferred-link start pulse (150..400 ms low) */
+static UnLinkEntry un_link_entry;
+static uint8_t un_entry_link_ready;
 static uint8_t un_tx[UN_ENCODED_MAX], un_tx_used, un_tx_pos;
 static uint8_t un_rx_pending[UN_BODY_MAX], un_rx_pending_n;
 static uint8_t un_rx[1024];
@@ -124,11 +127,12 @@ void cu_uzenet_reset(void)
  un_net_disconnect();
  memset(&un_session,0,sizeof(un_session));
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
+ memset(&un_link_entry,0,sizeof(un_link_entry));un_entry_link_ready=0u;
  uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
  un_capture=un_ticket_pending=false;un_control_used=0;un_cancelling=0;un_cancel_at=0;
  memset(un_control,0,sizeof(un_control));
- un_inject_count=un_inject_pos=0;un_peer_query=0;
- un_peer_query_at=un_direct_at=0;
+ un_inject_count=un_inject_pos=0;un_peer_query=0;un_open_retries=0;
+ un_peer_query_at=un_direct_at=un_open_sent_at=0;
  un_tx_used=un_tx_pos=un_rx_pending_n=0;un_rx_head=un_rx_count=0;
  un_exiting=un_ack_low=un_io_failed=un_raw_output=false;
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_ms=un_remainder=0;
@@ -192,8 +196,9 @@ static void un_exit(void)
  un_saved_baud=0;un_saved_features_valid=0;un_exit_mode=0;
  while(un_deferred_pop(&un_session,&bytes[count]))count++;
  un_session.active=0;un_session_rx_reset(&un_session);
- un_exiting=un_ack_low=un_entry_pending=false;un_rx_pending_n=0;
+ un_exiting=un_ack_low=un_entry_pending=false;un_entry_link_ready=0u;un_rx_pending_n=0;
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
+ memset(&un_link_entry,0,sizeof(un_link_entry));
  if(count)un_raw_write(bytes,count);
 }
 void cu_uzenet_tick(auint cycle)
@@ -236,33 +241,42 @@ void cu_uzenet_tick(auint cycle)
   un_sample_at=un_ms;
   if(!un_session.active && un_trigger_sample(&un_trigger,un_line_high(),un_ms)){
    un_entry_pending=true;un_entry_at=un_ms;
-   /* A UN session runs over the saved link: a held one starts first. */
-   (void)cu_esp_unlink_start();
+   un_entry_link_ready=0u;memset(&un_link_entry,0,sizeof(un_link_entry));
   }
   if(!un_session.active && cu_esp_get_state()->translink_state==UNSL_HELD &&
      unlp_sample(&un_link_pulse,un_line_high(),un_ms) && cu_esp_unlink_start())
    cu_esp_txp("\r\n>");
-  if(un_entry_pending){
-   cu_state_esp_t *es=cu_esp_get_state();
-   /* The ESP waits up to 250 ms for existing stock UART output to drain.
-    * Retain a valid GPIO request across that drain instead of losing it
-    * whenever a Room beacon happens to occupy the output FIFO. */
-   if(un_ms-un_entry_at>250 || !un_line_high() || es->write_buf_pos_in ||
-      es->unvarnished_bytes || es->uart_tx_shift_valid || es->uart_tx_udr_valid)
-    un_entry_pending=false;
-   else if(un_output_empty() && es->baud_rate){
-    un_entry_pending=false;
-    un_session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
-    un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(es->baud_rate);
-    un_saved_baud=es->baud_rate;un_pending_baud=0;un_exit_mode=0;
-    un_saved_features=es->un_rx_mask;un_saved_features_valid=1u;
-    un_io_failed=un_exiting=false;un_tx_used=un_tx_pos=0;
-    un_session_enter(&un_session);un_ack_low=true;un_ack_at=un_ms;
-   }
-  }
  }
  if(un_ms-un_service_at>=UN_PA7_SERVICE_MS){
   un_service_at=un_ms;
+  if(!un_session.active && un_entry_pending){
+   cu_state_esp_t *es=cu_esp_get_state();
+   int transparent=es->user_input_mode==ESP_USER_MODE_UNVARNISHED && es->link_state[0]==CU_ESP_LS_OPEN;
+   if(!un_entry_link_ready){
+    int step=unsl_entry(&un_link_entry,es->translink_state,transparent,un_ms);
+    if(step==UNSL_REQUEST)(void)cu_esp_unlink_start();
+    else if(step==UNSL_ENTER){un_entry_link_ready=1u;un_entry_at=un_ms;}
+   }
+   if(un_entry_link_ready){
+    /* Mirror un_esp.inc: retry un_enter() every 1 ms for up to UN_ENTRY_RETRY_MS
+     * (1500 ms) while UART/TX drains instead of dropping the pulse on the first
+     * busy check. */
+    bool idle=un_line_high() && !es->write_buf_pos_in && !es->unvarnished_bytes &&
+              !es->uart_tx_shift_valid && !es->uart_tx_udr_valid &&
+              un_output_empty() && es->baud_rate;
+    if(idle){
+     un_entry_pending=false;un_entry_link_ready=0u;
+     un_session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
+     un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(es->baud_rate);
+     un_saved_baud=es->baud_rate;un_pending_baud=0;un_exit_mode=0;
+     un_saved_features=es->un_rx_mask;un_saved_features_valid=1u;
+     un_io_failed=un_exiting=false;un_tx_used=un_tx_pos=0;
+     un_session_enter(&un_session);un_ack_low=true;un_ack_at=un_ms;
+    }else if((uint32_t)(un_ms-un_entry_at)>=UN_ENTRY_RETRY_MS){
+     un_entry_pending=false;un_entry_link_ready=0u;
+    }
+   }
+  }
   if(un_session.active){
    if(un_ack_low && un_ms-un_ack_at>=UN_PA7_ACK_MS+1){un_ack_low=false;un_ack_at=un_ms;}
    un_flush_reply();
@@ -279,7 +293,8 @@ void cu_uzenet_tick(auint cycle)
     un_last_rx=un_ms;un_receive_byte(byte);
     un_flush_reply();
    }
-   if(un_pending_baud && !un_tx_used && !un_io_failed && un_output_empty()){
+   if(un_pending_baud && !un_tx_used && !un_io_failed && un_output_empty() &&
+      !cu_esp_get_state()->uart_tx_shift_valid && !cu_esp_get_state()->uart_tx_udr_valid){
     uint32_t target=un_pending_baud;un_pending_baud=0;
     if(!cu_esp_set_baud_rate(target))
      un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(target);
