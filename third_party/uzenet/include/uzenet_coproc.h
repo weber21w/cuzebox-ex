@@ -1568,7 +1568,7 @@ typedef struct {
 /* =========================================================================
  * Generic APU / Synth Engine (0x78..0x7D / 0xF0, VM SYS 0x03)
  * ========================================================================= */
-#define COPROC_APU_MAX_VOICES     8u
+#define COPROC_APU_MAX_VOICES     32u /* dynamically allocated 1..32 */
 #define COPROC_APU_MAX_SAMPLES    64u
 #define COPROC_APU_MAX_MMIO_RULES 16u
 #define COPROC_APU_CACHE_BYTES    128u
@@ -1692,13 +1692,15 @@ enum {
     COPROC_APU_P_PITCH_B2    = 15, /* phase_inc bits 16..23 */
     COPROC_APU_P_PITCH_HI    = 16, /* phase_inc bits 24..31 */
     COPROC_APU_P_FILT_EN     = 17, /* 0=dry (bypass filter), 1=wet */
-    COPROC_APU_P_FILT_MASK   = 18, /* bitmask of voices routed to filter */
+    COPROC_APU_P_FILT_MASK   = 18, /* byte (voice&3) of 32-bit filter mask */
     COPROC_APU_P_ECHO_EN     = 19, /* 0=dry, 1=send voice to echo */
-    COPROC_APU_P_ECHO_MASK   = 20  /* bitmask of voices sent to echo */
+    COPROC_APU_P_ECHO_MASK   = 20, /* byte (voice&3) of 32-bit echo mask */
+    COPROC_APU_P_MUTE_OUT    = 21, /* 1=silent FM mod (still drives last_out) */
+    COPROC_APU_P_MOD_SRC2    = 22  /* 2nd summed mod source (0xFF=none) */
 };
 
 typedef struct COPROC_PACKED {
-    uint8_t  num_voices;  /* 0 => free APU, else 1..8 */
+    uint8_t  num_voices;  /* 0 => free APU, else 1..32 (lazy pool) */
     uint8_t  flags;       /* COPROC_APU_FLAG_* */
     uint8_t  out_fmt;     /* COPROC_APU_OUT_* */
     uint8_t  oversample;  /* 0 or 1 => 1x; 2..4 => synth at out_rate*N */
@@ -1744,7 +1746,7 @@ typedef struct COPROC_PACKED {
 typedef struct COPROC_PACKED {
     uint16_t sample_count; /* output sample frames */
     uint8_t  out_fmt;      /* COPROC_APU_OUT_* */
-    uint8_t  active_mask;  /* bit per active voice */
+    uint8_t  active_mask;  /* bit per active voice (0..7) */
     /* Followed by encoded sample bytes */
 } coproc_rsp_apu_pcm_t;
 
