@@ -33,6 +33,24 @@ enum { UE_STATUS_IDLE=0, UE_STATUS_CONNECTING, UE_STATUS_BINDING,
        UE_STATUS_ENDING, UE_STATUS_FAILED };
 enum { UE_ICON_NONE=0, UE_ICON_WAIT, UE_ICON_CONNECT, UE_ICON_ONLINE,
        UE_ICON_SYNC, UE_ICON_LAG, UE_ICON_LEFT, UE_ICON_ERROR };
+enum { UE_ICON_1BPP=0, UE_ICON_2BPP=1, UE_ICON_4BPP=2 };
+/* UE_STATUS_TEXT request flags: bits 0..1 select 2-player waiting noun. */
+#define UE_TXT_WAIT_MASK     0x03u
+#define UE_TXT_WAIT_PLAYER   0x00u
+#define UE_TXT_WAIT_OPPONENT 0x01u
+#define UE_TXT_WAIT_TEAMMATE 0x02u
+#define UE_TXT_SHOW_CODE     0x04u /* append EX XX even when friendly text exists */
+#define UE_TXT_PREFER_NAME   0x08u /* use known peer name when waiting/left */
+/* UE_STATUS_TEXT meta byte: (severity & 0x0F) | ((action & 0x0F) << 4). */
+enum { UE_SEV_IDLE=0, UE_SEV_WAIT, UE_SEV_INFO, UE_SEV_RECOVERING,
+       UE_SEV_PEER_LEFT, UE_SEV_FATAL };
+enum { UE_ACT_NONE=0, UE_ACT_WAIT, UE_ACT_RETRY, UE_ACT_FIND_MATCH,
+       UE_ACT_OPEN_UNTOOL, UE_ACT_CHECK_ROM, UE_ACT_UPDATE_FW };
+#define UE_META(sev,act) ((uint8_t)(((sev)&0x0fu)|(((act)&0x0fu)<<4)))
+/* Shared Uzebox BBGGGRRR palette for UE_ICON_4BPP (index 0 = transparent). */
+#define UE_ICON_PALETTE_BBGGGRRR { \
+    0x00, 0x49, 0xb6, 0xff, 0x1c, 0x0b, 0x3f, 0x17, \
+    0x07, 0x03, 0xf0, 0xd0, 0xc0, 0x80, 0xef, 0x2f }
 /* Failure source: 0 none, 1 UrClient.error, 2 UrServices.failure,
  * 3 desync (UE_DESYNC), 4 session end code. */
 typedef struct {
