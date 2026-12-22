@@ -197,6 +197,9 @@ static void cmd_apu_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uin
 static void cmd_apu_sample_map(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
 static void cmd_apu_spatial(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
 static void cmd_apu_mmio_bind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_phys_batch(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_proc_gen(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
+static void cmd_lightmap(coproc_ctx_t *ctx, const coproc_hdr_t *hdr, const uint8_t *p, coproc_send_fn_t fn);
 
 static void switch_engine(coproc_ctx_t *ctx, uint8_t next) {
     if (ctx->engine_kind == next) return;
@@ -3382,6 +3385,9 @@ btc_done:
         case COPROC_CMD_APU_SAMPLE_MAP: cmd_apu_sample_map(ctx, hdr, payload, send_fn); break;
         case COPROC_CMD_APU_SPATIAL:    cmd_apu_spatial(ctx, hdr, payload, send_fn); break;
         case COPROC_CMD_APU_MMIO_BIND:  cmd_apu_mmio_bind(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_PHYS_BATCH:     cmd_phys_batch(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_PROC_GEN:       cmd_proc_gen(ctx, hdr, payload, send_fn); break;
+        case COPROC_CMD_LIGHTMAP:       cmd_lightmap(ctx, hdr, payload, send_fn); break;
 
         default:
             send_err_hdr(send_fn, u, hdr, COPROC_ERR_BAD_OPCODE, 0);
@@ -4674,4 +4680,387 @@ static void cmd_apu_mmio_bind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     ctx->mmio.apu_ctx = ctx;
     ctx->mmio.apu_write = apu_mmio_write_cb;
     if (!(hdr->flags & COPROC_FLAG_NO_ACK)) fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+}
+
+/* =========================================================================
+ * Generic Physics / Particle Batch, Procedural Gen & 2D Lightmap (0x18..0x1A)
+ * ========================================================================= */
+static uint32_t pg_xorshift32(uint32_t *st) {
+    uint32_t x = *st ? *st : 0x6D2B79F5u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *st = x;
+    return x;
+}
+
+static int16_t phys_clamp16(int32_t v) {
+    if (v < -32768) return -32768;
+    if (v > 32767) return 32767;
+    return (int16_t)v;
+}
+
+static int phys_grid_solid(const uint8_t *g, uint8_t gw, uint8_t gh,
+                           int32_t px, int32_t py, uint8_t sh) {
+    if (!g || gw == 0u || gh == 0u) return 0;
+    int32_t tx = px >> sh, ty = py >> sh;
+    if (tx < 0 || ty < 0 || tx >= (int32_t)gw || ty >= (int32_t)gh) return 1;
+    return g[ty * (int32_t)gw + tx] != 0u;
+}
+
+static void cmd_phys_batch(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                           const uint8_t *p, coproc_send_fn_t fn) {
+    if (hdr->length < sizeof(coproc_cmd_phys_batch_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_phys_batch_t cmd; memcpy(&cmd, p, sizeof(cmd));
+    uint32_t bbytes = (uint32_t)cmd.count * sizeof(coproc_phys_body_t);
+    coproc_phys_body_t *bodies = NULL;
+    uint8_t *scratch = NULL;
+    if (cmd.slot == 0xFFu) {
+        if (hdr->length < sizeof(cmd) + bbytes) {
+            send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, cmd.count); return;
+        }
+        uint32_t need = (uint32_t)sizeof(coproc_rsp_phys_result_t) +
+                        ((cmd.flags & COPROC_PHYS_FLAG_RETURN_BODIES) ? bbytes : 0u);
+        if (need > COPROC_MAX_PAYLOAD) {
+            send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, cmd.count); return;
+        }
+        scratch = ensure_scratch(ctx, (uint32_t)sizeof(coproc_rsp_phys_result_t) + bbytes);
+        if (!scratch) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, cmd.count); return; }
+        bodies = (coproc_phys_body_t *)(scratch + sizeof(coproc_rsp_phys_result_t));
+        if (bbytes) memcpy(bodies, p + sizeof(cmd), bbytes);
+    } else {
+        uint16_t ssz = 0;
+        uint8_t *sp = slot_ptr(ctx, cmd.slot, &ssz);
+        if (!sp || ssz < bbytes) {
+            send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_SLOT, cmd.slot); return;
+        }
+        bodies = (coproc_phys_body_t *)sp;
+        uint32_t need = (uint32_t)sizeof(coproc_rsp_phys_result_t) +
+                        ((cmd.flags & COPROC_PHYS_FLAG_RETURN_BODIES) ? bbytes : 0u);
+        if (need > COPROC_MAX_PAYLOAD) {
+            send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, cmd.count); return;
+        }
+        scratch = ensure_scratch(ctx, need);
+        if (!scratch) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, cmd.count); return; }
+    }
+
+    const uint8_t *grid = NULL;
+    uint16_t gsz = 0;
+    if (cmd.grid_slot != 0xFFu) {
+        grid = slot_ptr(ctx, cmd.grid_slot, &gsz);
+        if (!grid || gsz < (uint32_t)cmd.grid_w * cmd.grid_h) grid = NULL;
+    }
+    uint8_t sh = (cmd.tile_shift <= 12u) ? cmd.tile_shift : 8u;
+    uint8_t steps = cmd.substeps ? cmd.substeps : 1u;
+    int32_t max_px = (cmd.grid_w ? ((int32_t)cmd.grid_w << sh) : 0);
+    int32_t max_py = (cmd.grid_h ? ((int32_t)cmd.grid_h << sh) : 0);
+
+    uint16_t alive = 0, hits = 0;
+    for (uint16_t i = 0; i < cmd.count; i++) {
+        coproc_phys_body_t b;
+        memcpy(&b, &bodies[i], sizeof(b));
+        b.flags = (uint8_t)(b.flags & ~COPROC_PHYS_BODY_HIT);
+        if (!(b.flags & COPROC_PHYS_BODY_ACTIVE)) {
+            memcpy(&bodies[i], &b, sizeof(b));
+            continue;
+        }
+        int32_t x = b.x, y = b.y, vx = b.vx, vy = b.vy;
+        int hit = 0;
+        for (uint8_t st = 0; st < steps; st++) {
+            vx += cmd.gx;
+            vy += cmd.gy;
+            if (cmd.drag < 255u) {
+                vx = (vx * (int32_t)cmd.drag) / 256;
+                vy = (vy * (int32_t)cmd.drag) / 256;
+            }
+            int32_t nx = x + vx;
+            int32_t ny = y + vy;
+            if ((cmd.flags & COPROC_PHYS_FLAG_WRAP_BOUNDS) && max_px > 0 && max_py > 0) {
+                while (nx < 0) nx += max_px;
+                while (nx >= max_px) nx -= max_px;
+                while (ny < 0) ny += max_py;
+                while (ny >= max_py) ny -= max_py;
+                x = nx; y = ny;
+            } else if (grid) {
+                int32_t rx = (vx >= 0) ? (int32_t)b.radius : -(int32_t)b.radius;
+                int32_t ry = (vy >= 0) ? (int32_t)b.radius : -(int32_t)b.radius;
+                if (phys_grid_solid(grid, cmd.grid_w, cmd.grid_h, nx + rx, y, sh)) {
+                    vx = -((vx * (int32_t)cmd.bounce) / 256);
+                    hit = 1;
+                } else {
+                    x = nx;
+                }
+                if (phys_grid_solid(grid, cmd.grid_w, cmd.grid_h, x, ny + ry, sh)) {
+                    vy = -((vy * (int32_t)cmd.bounce) / 256);
+                    hit = 1;
+                } else {
+                    y = ny;
+                }
+            } else {
+                x = nx; y = ny;
+            }
+        }
+        b.x = phys_clamp16(x);
+        b.y = phys_clamp16(y);
+        b.vx = phys_clamp16(vx);
+        b.vy = phys_clamp16(vy);
+        if (hit) {
+            b.flags |= COPROC_PHYS_BODY_HIT;
+            hits++;
+            if (cmd.flags & COPROC_PHYS_FLAG_KILL_ON_HIT) b.flags &= (uint8_t)~COPROC_PHYS_BODY_ACTIVE;
+        }
+        if ((cmd.flags & COPROC_PHYS_FLAG_DEC_LIFE) && (b.flags & COPROC_PHYS_BODY_ACTIVE)) {
+            if (b.life <= 1u) { b.life = 0u; b.flags &= (uint8_t)~COPROC_PHYS_BODY_ACTIVE; }
+            else b.life--;
+        }
+        if (b.flags & COPROC_PHYS_BODY_ACTIVE) alive++;
+        memcpy(&bodies[i], &b, sizeof(b));
+    }
+
+    coproc_rsp_phys_result_t rsp = { alive, hits };
+    memcpy(scratch, &rsp, sizeof(rsp));
+    uint16_t rlen = (uint16_t)sizeof(rsp);
+    if (cmd.flags & COPROC_PHYS_FLAG_RETURN_BODIES) {
+        if (cmd.slot != 0xFFu && bbytes) memcpy(scratch + sizeof(rsp), bodies, bbytes);
+        rlen = (uint16_t)(rlen + bbytes);
+    }
+    fn(ctx->plat.user, COPROC_RSP_PHYS_RESULT, hdr->seq, scratch, rlen);
+}
+
+static void cmd_proc_gen(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                         const uint8_t *p, coproc_send_fn_t fn) {
+    if (hdr->length < sizeof(coproc_cmd_proc_gen_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_proc_gen_t c; memcpy(&c, p, sizeof(c));
+    uint32_t total = (uint32_t)c.width * (uint32_t)c.height;
+    if (c.width == 0u || c.height == 0u || total > 16384u) {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, (uint16_t)total); return;
+    }
+    uint8_t *dst = NULL;
+    if (c.dst_slot == 0xFFu) {
+        if (total > COPROC_MAX_PAYLOAD) {
+            send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, (uint16_t)total); return;
+        }
+        dst = ensure_scratch(ctx, total);
+    } else {
+        dst = slot_alloc(ctx, c.dst_slot, COPROC_BUF_RAW, (uint16_t)total);
+    }
+    if (!dst) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, (uint16_t)total); return; }
+
+    uint32_t rng = c.seed ? c.seed : 0x12345678u;
+    uint32_t w = c.width, h = c.height;
+
+    if (c.mode == COPROC_PROC_FBM_NOISE) {
+        uint8_t oct = c.param0 ? c.param0 : 3u;
+        if (oct > 4u) oct = 4u;
+        uint8_t sh = (c.param1 <= 6u) ? c.param1 : 3u;
+        int16_t ox = (int16_t)(pg_xorshift32(&rng) & 0x3FFu);
+        int16_t oy = (int16_t)(pg_xorshift32(&rng) & 0x3FFu);
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t acc = 0, wsum = 0, amp = 128u;
+                for (uint8_t o = 0; o < oct; o++) {
+                    int16_t nx = (int16_t)(ox + ((int32_t)x << (sh + o)));
+                    int16_t ny = (int16_t)(oy + ((int32_t)y << (sh + o)));
+                    acc += ((uint32_t)(noise2d_q8(nx, ny) >> 8)) * amp;
+                    wsum += amp;
+                    amp >>= 1;
+                }
+                dst[y * w + x] = (uint8_t)(wsum ? (acc / wsum) : 0u);
+            }
+        }
+    } else if (c.mode == COPROC_PROC_VORONOI) {
+        uint8_t ns = c.param0 ? c.param0 : 8u;
+        if (ns < 2u) ns = 2u;
+        if (ns > 32u) ns = 32u;
+        uint8_t sx[32], sy[32];
+        for (uint8_t k = 0; k < ns; k++) {
+            sx[k] = (uint8_t)(pg_xorshift32(&rng) % w);
+            sy[k] = (uint8_t)(pg_xorshift32(&rng) % h);
+        }
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t best = 0xFFFFFFFFu;
+                uint8_t best_id = 0;
+                for (uint8_t k = 0; k < ns; k++) {
+                    int32_t dx = (int32_t)x - sx[k], dy = (int32_t)y - sy[k];
+                    uint32_t d2 = (uint32_t)(dx * dx + dy * dy);
+                    if (d2 < best) { best = d2; best_id = k; }
+                }
+                if (c.param1) {
+                    uint32_t d = isqrt32(best) * 8u;
+                    dst[y * w + x] = (uint8_t)(d > 255u ? 255u : d);
+                } else {
+                    dst[y * w + x] = best_id;
+                }
+            }
+        }
+    } else if (c.mode == COPROC_PROC_CAVE_CA) {
+        uint8_t fill = c.param0 ? c.param0 : 45u;
+        if (fill > 99u) fill = 99u;
+        uint8_t iters = c.param1 ? c.param1 : 4u;
+        if (iters > 8u) iters = 8u;
+        uint8_t *tmp = (uint8_t *)cp_alloc(ctx, total);
+        if (!tmp) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, (uint16_t)total); return; }
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t wall = (x == 0u || y == 0u || x == w - 1u || y == h - 1u)
+                               ? 1u : ((pg_xorshift32(&rng) % 100u) < fill ? 1u : 0u);
+                dst[y * w + x] = wall;
+            }
+        }
+        for (uint8_t it = 0; it < iters; it++) {
+            for (uint32_t y = 0; y < h; y++) {
+                for (uint32_t x = 0; x < w; x++) {
+                    if (x == 0u || y == 0u || x == w - 1u || y == h - 1u) {
+                        tmp[y * w + x] = 1u;
+                        continue;
+                    }
+                    uint8_t cnt = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) continue;
+                            cnt += dst[(y + (uint32_t)dy) * w + (x + (uint32_t)dx)] ? 1u : 0u;
+                        }
+                    }
+                    tmp[y * w + x] = (dst[y * w + x] ? (cnt >= 4u) : (cnt >= 5u)) ? 1u : 0u;
+                }
+            }
+            memcpy(dst, tmp, total);
+        }
+        cp_free(ctx, tmp);
+    } else if (c.mode == COPROC_PROC_BSP_ROOMS) {
+        uint8_t target = c.param0 ? c.param0 : 6u;
+        if (target > 16u) target = 16u;
+        uint8_t min_sz = (c.param1 >= 3u) ? c.param1 : 4u;
+        memset(dst, 1u, total); /* 1 = wall, 0 = floor */
+        uint8_t rcx[16], rcy[16], rcnt = 0;
+        for (uint8_t attempt = 0; attempt < 64u && rcnt < target; attempt++) {
+            if (w <= (uint32_t)min_sz + 2u || h <= (uint32_t)min_sz + 2u) break;
+            uint32_t rw = min_sz + (pg_xorshift32(&rng) % (w / 3u + 1u));
+            uint32_t rh = min_sz + (pg_xorshift32(&rng) % (h / 3u + 1u));
+            if (rw >= w - 2u) rw = w - 2u;
+            if (rh >= h - 2u) rh = h - 2u;
+            uint32_t rx = 1u + (pg_xorshift32(&rng) % (w - rw - 1u));
+            uint32_t ry = 1u + (pg_xorshift32(&rng) % (h - rh - 1u));
+            for (uint32_t y = ry; y < ry + rh; y++)
+                for (uint32_t x = rx; x < rx + rw; x++)
+                    dst[y * w + x] = 0u;
+            rcx[rcnt] = (uint8_t)(rx + rw / 2u);
+            rcy[rcnt] = (uint8_t)(ry + rh / 2u);
+            if (rcnt > 0u) {
+                int32_t cx = rcx[rcnt - 1u], cy = rcy[rcnt - 1u];
+                int32_t tx = rcx[rcnt], ty = rcy[rcnt];
+                while (cx != tx) { dst[cy * (int32_t)w + cx] = 0u; cx += (cx < tx) ? 1 : -1; }
+                while (cy != ty) { dst[cy * (int32_t)w + cx] = 0u; cy += (cy < ty) ? 1 : -1; }
+            }
+            rcnt++;
+        }
+    } else {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_OPCODE, c.mode);
+        return;
+    }
+
+    if (c.dst_slot == 0xFFu) {
+        fn(ctx->plat.user, COPROC_RSP_DATA_BLOB, hdr->seq, dst, (uint16_t)total);
+    } else if (!(hdr->flags & COPROC_FLAG_NO_ACK)) {
+        fn(ctx->plat.user, COPROC_RSP_ACK, hdr->seq, NULL, 0);
+    }
+}
+
+static int light_los(const uint8_t *g, uint8_t gw, uint8_t gh,
+                     int32_t x0, int32_t y0, int32_t x1, int32_t y1, int lit_walls) {
+    if (!g) return 1;
+    int32_t dx = x1 - x0; if (dx < 0) dx = -dx;
+    int32_t dy = y1 - y0; if (dy < 0) dy = -dy;
+    int32_t sx = (x0 < x1) ? 1 : -1;
+    int32_t sy = (y0 < y1) ? 1 : -1;
+    int32_t err = dx - dy;
+    int32_t x = x0, y = y0;
+    for (;;) {
+        if (x == x1 && y == y1) return 1;
+        if (!(x == x0 && y == y0)) {
+            if (x < 0 || y < 0 || x >= (int32_t)gw || y >= (int32_t)gh) return 0;
+            if (g[y * (int32_t)gw + x]) return 0;
+        }
+        int32_t e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x += sx; }
+        if (e2 < dx) { err += dx; y += sy; }
+        if (!lit_walls && x == x1 && y == y1 && g[y * (int32_t)gw + x]) return 0;
+    }
+}
+
+static void cmd_lightmap(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                         const uint8_t *p, coproc_send_fn_t fn) {
+    if (hdr->length < sizeof(coproc_cmd_lightmap_t)) {
+        send_err_len(fn, ctx->plat.user, hdr); return;
+    }
+    coproc_cmd_lightmap_t c; memcpy(&c, p, sizeof(c));
+    if (c.grid_w == 0u || c.grid_h == 0u || c.light_count > 32u ||
+        hdr->length < sizeof(c) + (size_t)c.light_count * sizeof(coproc_light_src_t)) {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, c.light_count); return;
+    }
+    uint32_t cells = (uint32_t)c.grid_w * (uint32_t)c.grid_h;
+    uint32_t out_bytes = (c.flags & COPROC_LIGHT_PACK4) ? ((cells + 1u) / 2u) : cells;
+    if (sizeof(coproc_rsp_lightmap_t) + out_bytes > COPROC_MAX_PAYLOAD) {
+        send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_BAD_LENGTH, (uint16_t)out_bytes); return;
+    }
+    uint8_t *buf = ensure_scratch(ctx, (uint32_t)sizeof(coproc_rsp_lightmap_t) + cells);
+    if (!buf) { send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, (uint16_t)cells); return; }
+
+    const uint8_t *grid = NULL;
+    uint16_t gsz = 0;
+    if (c.grid_slot != 0xFFu) {
+        grid = slot_ptr(ctx, c.grid_slot, &gsz);
+        if (!grid || gsz < cells) grid = NULL;
+    }
+
+    uint8_t *map = buf + sizeof(coproc_rsp_lightmap_t);
+    memset(map, c.ambient, cells);
+    int lit_walls = (c.flags & COPROC_LIGHT_LIT_WALLS) != 0;
+    int max_blend = (c.flags & COPROC_LIGHT_MAX_BLEND) != 0;
+
+    for (uint8_t li = 0; li < c.light_count; li++) {
+        coproc_light_src_t ls;
+        memcpy(&ls, p + sizeof(c) + (size_t)li * sizeof(ls), sizeof(ls));
+        if (ls.radius == 0u || ls.intensity == 0u) continue;
+        int32_t x0 = (int32_t)ls.x - ls.radius, x1 = (int32_t)ls.x + ls.radius;
+        int32_t y0 = (int32_t)ls.y - ls.radius, y1 = (int32_t)ls.y + ls.radius;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= (int32_t)c.grid_w) x1 = (int32_t)c.grid_w - 1;
+        if (y1 >= (int32_t)c.grid_h) y1 = (int32_t)c.grid_h - 1;
+        for (int32_t y = y0; y <= y1; y++) {
+            for (int32_t x = x0; x <= x1; x++) {
+                int32_t dx = x - (int32_t)ls.x, dy = y - (int32_t)ls.y;
+                uint32_t d = isqrt32((uint32_t)(dx * dx + dy * dy));
+                if (d >= ls.radius) continue;
+                if (grid && !light_los(grid, c.grid_w, c.grid_h, ls.x, ls.y, x, y, lit_walls)) continue;
+                uint32_t lv = ((uint32_t)ls.intensity * (ls.radius - d)) / ls.radius;
+                uint32_t idx = (uint32_t)(y * (int32_t)c.grid_w + x);
+                if (max_blend) {
+                    if (lv > map[idx]) map[idx] = (uint8_t)lv;
+                } else {
+                    uint32_t sum = (uint32_t)map[idx] + lv;
+                    map[idx] = (uint8_t)(sum > 255u ? 255u : sum);
+                }
+            }
+        }
+    }
+
+    if (c.flags & COPROC_LIGHT_PACK4) {
+        for (uint32_t i = 0; i < out_bytes; i++) {
+            uint8_t hi = (uint8_t)(map[i * 2u] >> 4);
+            uint8_t lo = (i * 2u + 1u < cells) ? (uint8_t)(map[i * 2u + 1u] >> 4) : 0u;
+            map[i] = (uint8_t)((hi << 4) | lo);
+        }
+    }
+
+    coproc_rsp_lightmap_t rsp = { c.grid_w, c.grid_h, c.flags, 0u };
+    memcpy(buf, &rsp, sizeof(rsp));
+    fn(ctx->plat.user, COPROC_RSP_LIGHTMAP, hdr->seq, buf,
+       (uint16_t)(sizeof(rsp) + out_bytes));
 }

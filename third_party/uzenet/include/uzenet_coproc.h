@@ -124,6 +124,9 @@ enum {
     COPROC_CMD_PA7_MODE      = 0x15,
     COPROC_CMD_PA7_STAGE     = 0x16,
     COPROC_CMD_INFLATE       = 0x17,
+    COPROC_CMD_PHYS_BATCH    = 0x18,
+    COPROC_CMD_PROC_GEN      = 0x19,
+    COPROC_CMD_LIGHTMAP      = 0x1A,
     COPROC_CMD_FB_CONFIG     = 0x20,
     COPROC_CMD_FB_DRAW       = 0x21,
     COPROC_CMD_FB_READ_LINES = 0x22,
@@ -180,6 +183,8 @@ enum {
     COPROC_RSP_DATA_BLOB     = 0x8B,
     COPROC_RSP_SPAN_LIST     = 0x8C,
     COPROC_RSP_GRID_RESULT   = 0x8D,
+    COPROC_RSP_PHYS_RESULT   = 0x8E,
+    COPROC_RSP_LIGHTMAP      = 0x8F,
     COPROC_RSP_FB_LINES      = 0xA0,
     COPROC_RSP_FB_SAMPLES    = 0xA1,
     COPROC_RSP_VM_RESULT     = 0xB0,
@@ -1900,6 +1905,95 @@ typedef struct COPROC_PACKED {
     /* Followed by coproc_apu_mmio_rule_t rules[rule_count] */
 } coproc_cmd_apu_mmio_bind_t;
 
+
+/* =========================================================================
+ * Generic Physics / Particle Batch, Procedural Gen & 2D Lightmap (0x18..0x1A)
+ * ========================================================================= */
+#define COPROC_PHYS_FLAG_KILL_ON_HIT  (1u << 0)
+#define COPROC_PHYS_FLAG_DEC_LIFE     (1u << 1)
+#define COPROC_PHYS_FLAG_WRAP_BOUNDS  (1u << 2)
+#define COPROC_PHYS_FLAG_RETURN_BODIES (1u << 3)
+
+#define COPROC_PHYS_BODY_ACTIVE       (1u << 0)
+#define COPROC_PHYS_BODY_HIT          (1u << 1)
+
+typedef struct COPROC_PACKED {
+    int16_t  x, y;        /* Q8.8 or pixel coords (scaled by tile_shift) */
+    int16_t  vx, vy;
+    uint8_t  radius;
+    uint8_t  life;        /* frames left when DEC_LIFE set */
+    uint8_t  flags;       /* COPROC_PHYS_BODY_* */
+    uint8_t  tag;
+} coproc_phys_body_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  slot;        /* 0xFF => inline bodies after header, else arena slot */
+    uint8_t  grid_slot;   /* 0xFF => no tilemap collision */
+    uint8_t  grid_w;
+    uint8_t  grid_h;
+    uint8_t  tile_shift;  /* e.g. 3 (8px), 4 (16px), 8 (Q8.8 1 tile) */
+    uint8_t  bounce;      /* 0..255 restitution */
+    uint8_t  drag;        /* 0..255 (255 = no drag) */
+    uint8_t  flags;       /* COPROC_PHYS_FLAG_* */
+    int16_t  gx, gy;      /* gravity per substep */
+    uint16_t count;       /* number of bodies */
+    uint8_t  substeps;    /* 0 or 1 => 1 step */
+    uint8_t  reserved;
+    /* Followed by coproc_phys_body_t[count] when slot == 0xFF */
+} coproc_cmd_phys_batch_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t alive_count;
+    uint16_t hit_count;
+    /* Followed by updated coproc_phys_body_t[count] when RETURN_BODIES set */
+} coproc_rsp_phys_result_t;
+
+enum {
+    COPROC_PROC_FBM_NOISE = 0, /* p0=octaves (1..4), p1=freq shift (0..6) */
+    COPROC_PROC_VORONOI   = 1, /* p0=sites (2..32), p1=0(id)|1(dist) */
+    COPROC_PROC_CAVE_CA   = 2, /* p0=fill % (1..99), p1=iterations (1..8) */
+    COPROC_PROC_BSP_ROOMS = 3  /* p0=target rooms (1..16), p1=min size (>=4) */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  dst_slot;    /* 0xFF => return via COPROC_RSP_DATA_BLOB */
+    uint8_t  mode;        /* COPROC_PROC_* */
+    uint8_t  width;
+    uint8_t  height;
+    uint8_t  param0;
+    uint8_t  param1;
+    uint16_t reserved;
+    uint32_t seed;
+} coproc_cmd_proc_gen_t;
+
+#define COPROC_LIGHT_PACK4      (1u << 0) /* 4-bit nibbles (2 tiles/byte) */
+#define COPROC_LIGHT_LIT_WALLS  (1u << 1) /* illuminate struck wall tile */
+#define COPROC_LIGHT_MAX_BLEND  (1u << 2) /* max() instead of additive */
+
+typedef struct COPROC_PACKED {
+    uint8_t  x, y;        /* light tile coords */
+    uint8_t  radius;      /* in tiles */
+    uint8_t  intensity;   /* 0..255 */
+} coproc_light_src_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  grid_slot;   /* 0xFF => open space (no wall occlusion) */
+    uint8_t  grid_w;
+    uint8_t  grid_h;
+    uint8_t  ambient;     /* 0..255 base level */
+    uint8_t  light_count; /* 0..32 */
+    uint8_t  flags;       /* COPROC_LIGHT_* */
+    uint16_t reserved;
+    /* Followed by coproc_light_src_t[light_count] */
+} coproc_cmd_lightmap_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  width;
+    uint8_t  height;
+    uint8_t  flags;       /* COPROC_LIGHT_* */
+    uint8_t  reserved;
+    /* Followed by w*h bytes (or (w*h+1)/2 when COPROC_LIGHT_PACK4) */
+} coproc_rsp_lightmap_t;
 
 /* Streaming RX frame parser (zero dynamic allocation) */
 typedef struct {
