@@ -96,6 +96,7 @@ typedef struct{
 	auint mic_gain_pct;
 	boole mouse_enable;
 	auint mouse_scale;
+	boole mouse_hide_cursor;
 	boole mouse_trap_cursor;
 	auint snes_mouse_model; /* CU_MOUSE_MODEL_HYPERKIN (0) or CU_MOUSE_MODEL_NINTENDO (1) */
 	auint filter_pre_mode;

@@ -303,6 +303,8 @@ static char const* main_input_start_error = "";
 /* Current UzeRom metadata for host-side netplay ROM sync */
 static cu_ufile_header_t main_rom_head;
 static boole             main_rom_is_uze = FALSE;
+static boole             main_rom_mouse_auto = FALSE;
+static boole             main_rom_mouse_user_override = FALSE;
 static char              main_rom_name[64] = "";
 static uint32            main_frame_counter = 0U;
 
@@ -1173,8 +1175,11 @@ static void main_cfg_capture_runtime(void)
 	main_cfg.audio_monitor_width = audio_monitor_width_get();
 	main_cfg.audio_reverb = audio_reverb_get();
 	main_cfg.audio_master_volume = audio_master_volume_get();
-	if (!mainui_get_input_replaying()){ main_cfg.mouse_enable = (cu_mouse_get_enabled() != 0U); }
-	main_cfg.mouse_scale = cu_mouse_get_scale();
+	if (!mainui_get_input_replaying() && !main_rom_mouse_auto){
+		main_cfg.mouse_enable = (cu_mouse_get_enabled() != 0U);
+		main_cfg.mouse_scale = cu_mouse_get_scale();
+	}
+	main_cfg.mouse_hide_cursor = cu_mouse_get_hide_host_cursor();
 	main_cfg.mouse_trap_cursor = cu_mouse_get_trap_host_cursor();
 	main_cfg.snes_mouse_model = cu_mouse_get_model();
 	main_cfg.filter_pre_mode = guicore_get_filter_pre_mode();
@@ -1421,8 +1426,9 @@ static void main_cfg_apply_runtime(void)
 	audio_master_volume_set(main_cfg.audio_master_volume);
 	ginput_setkbuzem(main_cfg.input_kbuzem);
 	ginput_set2palloc(main_cfg.input_player2alloc);
-	cu_mouse_set_enabled(main_cfg.mouse_enable ? 1U : 0U);
-	cu_mouse_set_scale((uint8)main_cfg.mouse_scale);
+	cu_mouse_set_enabled((main_cfg.mouse_enable || (main_rom_mouse_auto && !main_rom_mouse_user_override)) ? 1U : 0U);
+	cu_mouse_set_scale((uint8)((cu_mouse_get_enabled() && main_cfg.mouse_scale == 0U) ? 1U : main_cfg.mouse_scale));
+	cu_mouse_set_hide_host_cursor(main_cfg.mouse_hide_cursor);
 	cu_mouse_set_trap_host_cursor(main_cfg.mouse_trap_cursor);
 	cu_mouse_set_model(main_cfg.snes_mouse_model);
 	main_sd_apply_access();
@@ -3086,12 +3092,17 @@ auint mainui_get_audio_output_samples(void)
 
 boole mainui_get_mouse_enable(void)
 {
-	return main_cfg.mouse_enable;
+	return (cu_mouse_get_enabled() != 0U) ? TRUE : FALSE;
 }
 
 auint mainui_get_mouse_scale(void)
 {
-	return main_cfg.mouse_scale;
+	return cu_mouse_get_scale();
+}
+
+boole mainui_get_mouse_hide_cursor(void)
+{
+	return cu_mouse_get_hide_host_cursor();
 }
 
 auint mainui_get_render_path(void)
@@ -4580,7 +4591,10 @@ void mainui_set_audio_master_volume(auint percent)
 
 void mainui_set_mouse_enable(boole enable)
 {
-	if ((main_cfg.mouse_enable == enable) && ((!enable) || (main_cfg.mouse_scale != 0U))){ return; }
+	enable = enable ? TRUE : FALSE;
+	main_rom_mouse_user_override = TRUE;
+	if (!enable){ main_rom_mouse_auto = FALSE; }
+	if ((main_cfg.mouse_enable == enable) && ((cu_mouse_get_enabled() != 0U) == enable) && ((!enable) || (main_cfg.mouse_scale != 0U))){ return; }
 	main_cfg.mouse_enable = enable;
 	if (enable && (main_cfg.mouse_scale == 0U)){
 		main_cfg.mouse_scale = 1U;
@@ -4594,13 +4608,22 @@ void mainui_set_mouse_scale(auint scale)
 {
 	boole need_enable;
 	if (scale > 5U){ scale = 5U; }
-	need_enable = ((!main_cfg.mouse_enable) && (scale != 0U));
+	need_enable = ((!main_cfg.mouse_enable) && (!main_rom_mouse_auto) && (scale != 0U));
 	if ((!need_enable) && (main_cfg.mouse_scale == scale)){ return; }
 	if (need_enable){
 		main_cfg.mouse_enable = TRUE;
 	}
 	main_cfg.mouse_scale = scale;
 	main_cfg_apply_runtime();
+	main_cfg_mark_dirty();
+}
+
+void mainui_set_mouse_hide_cursor(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if ((main_cfg.mouse_hide_cursor == enable) && (cu_mouse_get_hide_host_cursor() == enable)){ return; }
+	main_cfg.mouse_hide_cursor = enable;
+	cu_mouse_set_hide_host_cursor(enable);
 	main_cfg_mark_dirty();
 }
 
@@ -7888,19 +7911,35 @@ static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t con
     boole esp_default = FALSE;
     boole link_default = FALSE;
     boole ap_default = FALSE;
+    boole mouse_hint = FALSE;
+    boole mouse_default = FALSE;
     if(is_uze && ufhead != NULL){
         ap_default = (ufhead->pdefault & PERIPHERAL_ESP8266_AP) != 0U;
         esp_default = (ufhead->pdefault & PERIPHERAL_ESP8266) != 0U || ap_default;
         link_default = (ufhead->uart & UART_UZELINK_DEFAULT) != 0U;
+        mouse_default = (ufhead->pdefault & PERIPHERAL_MOUSE) != 0U;
+        mouse_hint = mouse_default || ((ufhead->psupport & PERIPHERAL_MOUSE) != 0U);
     }else if(!is_uze){
         ap_default = main_hex_esp8266_ap;
         esp_default = main_hex_esp8266 || ap_default;
         link_default = main_hex_uzelink;
-        if (!esp_default && !link_default &&
-            strcmp(main_rom_name, "Built-in Bootloader") == 0 &&
+        if (strcmp(main_rom_name, "Built-in Bootloader") == 0 &&
             main_active_bootloader_version() == CU_BOOTLOADER_VERSION_V6){
-            esp_default = TRUE;
+            if (!esp_default && !link_default){ esp_default = TRUE; }
+            mouse_hint = TRUE;
         }
+    }
+    cu_mouse_set_rom_hint(mouse_hint);
+    if (mouse_default){
+        main_rom_mouse_auto = TRUE;
+        if (!main_rom_mouse_user_override){
+            cu_mouse_set_enabled(1U);
+            if (cu_mouse_get_scale() == 0U){ cu_mouse_set_scale(1U); }
+        }
+    }else if (main_rom_mouse_auto){
+        main_rom_mouse_auto = FALSE;
+        cu_mouse_set_enabled(main_cfg.mouse_enable ? 1U : 0U);
+        cu_mouse_set_scale((uint8)main_cfg.mouse_scale);
     }
     /* Conflicting defaults resolve to disconnected, regardless of hint order. */
     if(esp_default && !link_default) route = CU_ESP_SERIAL_ESP_MODULE;
@@ -7938,6 +7977,7 @@ static void main_apply_loaded_uzerom(cu_ufile_header_t const* ufhead)
 
 	main_rom_head = *ufhead;
 	main_rom_is_uze = TRUE;
+	main_rom_mouse_user_override = FALSE;
 	main_sd_apply_policy();
 	main_interlace_apply_policy();
 	strncpy(main_rom_name, (char const*)(&(ufhead->name[0])), sizeof(main_rom_name) - 1U);

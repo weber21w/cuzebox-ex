@@ -202,6 +202,7 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->audio_master_volume = 100U;
 	cfg->mouse_enable = FALSE;
 	cfg->mouse_scale = 0U;
+	cfg->mouse_hide_cursor = TRUE;
 	cfg->mouse_trap_cursor = FALSE;
 	cfg->snes_mouse_model = 0U;
 	cfg->filter_pre_mode = FILTER_PRE_NONE;
@@ -419,6 +420,7 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	fprintf(f, "#                11=bumpmap, 12=lucid, 13=heatwave, 14=scan12\n");
 	fprintf(f, "MouseEnable=%u\n", cfg->mouse_enable ? 1U : 0U);
 	fprintf(f, "MouseScale=%u\n", (unsigned)cfg->mouse_scale);
+	fprintf(f, "MouseHideCursor=%u\n", cfg->mouse_hide_cursor ? 1U : 0U);
 	fprintf(f, "MouseTrapCursor=%u\n", cfg->mouse_trap_cursor ? 1U : 0U);
 	fprintf(f, "SnesMouseModel=%s\n", (cfg->snes_mouse_model == 1U) ? "nintendo" : "hyperkin");
 	fprintf(f, "FilterPreMode=%u\n", (unsigned)cfg->filter_pre_mode);
@@ -712,6 +714,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->mouse_enable = appcfg_parse_bool(val, cfg->mouse_enable);
 		}else if (strcmp(key, "MouseScale") == 0){
 			cfg->mouse_scale = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "MouseHideCursor") == 0){
+			cfg->mouse_hide_cursor = appcfg_parse_bool(val, cfg->mouse_hide_cursor);
 		}else if (strcmp(key, "MouseTrapCursor") == 0){
 			cfg->mouse_trap_cursor = appcfg_parse_bool(val, cfg->mouse_trap_cursor);
 		}else if (strcmp(key, "SnesMouseModel") == 0){
