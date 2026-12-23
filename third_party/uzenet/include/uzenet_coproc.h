@@ -831,7 +831,8 @@ enum {
     COPROC_FB_OP_TEX_COLUMNS    = 0x17, /* Batched vertical textured wall columns */
     COPROC_FB_OP_TEX_SPANS      = 0x18, /* Batched horizontal textured floor/ceiling spans */
     COPROC_FB_OP_LIGHT_TABLE    = 0x19, /* Select 256B light remap table bank */
-    COPROC_FB_OP_POLY_FLAT      = 0x1A
+    COPROC_FB_OP_POLY_FLAT      = 0x1A,
+    COPROC_FB_OP_STIC           = 0x1B  /* Native Intellivision AY-3-8900 STIC 16-color renderer */
 };
 
 typedef struct COPROC_PACKED {
@@ -1014,6 +1015,24 @@ typedef struct COPROC_PACKED {
     uint8_t  flags;        /* COPROC_POLY_FLAG_* */
     uint8_t  vcount;       /* 3..64 vertices immediately following: { int16_t x, y; } */
 } coproc_fb_op_poly_flat_t;
+
+#define COPROC_STIC_FLAG_ENABLE      (1u << 0) /* Display active (write $0020 during VBlank) */
+#define COPROC_STIC_FLAG_FGBG        (1u << 1) /* 0=Color Stack mode, 1=FG/BG mode */
+#define COPROC_STIC_FLAG_FORCE_DIRTY (1u << 2) /* Force all rows marked dirty */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_STIC (0x1B) */
+    uint8_t  sysram_slot;  /* slot containing BACKTAB (240 x u16 LE = 480 B) */
+    uint16_t backtab_off;  /* byte offset of BACKTAB ($0200) inside sysram_slot */
+    uint8_t  grom_slot;    /* slot containing 2048 B GROM ($3000-$37FF) */
+    uint8_t  gram_slot;    /* slot containing 512 B GRAM ($3800-$39FF) */
+    uint16_t grom_off;     /* byte offset of GROM inside grom_slot */
+    uint16_t gram_off;     /* byte offset of GRAM inside gram_slot */
+    uint8_t  stic_slot;    /* slot containing STIC register file (64 x u16 LE = 128 B) */
+    uint8_t  flags;        /* COPROC_STIC_FLAG_* */
+    uint16_t stic_off;     /* byte offset of STIC regs ($0000..$003F) inside stic_slot */
+    uint16_t status_off;   /* optional offset in stic_slot for [dmin, dmax, dcnt, pad] (0xFFFF=none) */
+} coproc_fb_op_stic_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_CLIP (w==0 or h==0 resets to full FB) */
@@ -1518,10 +1537,11 @@ enum {
 };
 
 enum {
-    COPROC_CPU_NONE  = 0,
-    COPROC_CPU_6502  = 1,
-    COPROC_CPU_Z80   = 2,
-    COPROC_CPU_68000 = 3
+    COPROC_CPU_NONE   = 0,
+    COPROC_CPU_6502   = 1,
+    COPROC_CPU_Z80    = 2,
+    COPROC_CPU_68000  = 3,
+    COPROC_CPU_CP1610 = 4  /* General Instrument CP1610 16-bit word-addressed core (Intellivision) */
 };
 
 enum {
@@ -1548,10 +1568,11 @@ enum {
 #define COPROC_MAX_CPU_BREAKPOINTS 4u
 
 enum {
-    COPROC_MAP_UNMAPPED = 0, /* reads return fill_byte; writes ignored */
-    COPROC_MAP_ARENA_RW = 1, /* arena slot[slot_id] + slot_off (clamped to limit_bytes) */
-    COPROC_MAP_ARENA_RO = 2, /* read-only arena region (ROM; writes ignored) */
-    COPROC_MAP_FLASH_RO = 3  /* read-only flash 4 KiB page at ((uint32_t)slot_off << 12) */
+    COPROC_MAP_UNMAPPED  = 0, /* reads return fill_byte; writes ignored */
+    COPROC_MAP_ARENA_RW  = 1, /* arena slot[slot_id] + slot_off (clamped to limit_bytes) */
+    COPROC_MAP_ARENA_RO  = 2, /* read-only arena region (ROM; writes ignored) */
+    COPROC_MAP_FLASH_RO  = 3, /* read-only flash 4 KiB page at ((uint32_t)slot_off << 12) */
+    COPROC_MAP_ARENA_RW8 = 4  /* CP1610: 8-bit byte-per-word region (reserved*256 low bytes RO) */
 };
 
 typedef struct COPROC_PACKED {
@@ -1632,9 +1653,10 @@ enum {
     COPROC_IO_HOOK_VM   = 2  /* invoke Bytecode VM on [io_lo, io_hi] & timer ticks */
 };
 
-#define COPROC_IO_HOOK_FLAG_VM_RESET  (1u << 0)
-#define COPROC_IO_HOOK_FLAG_INIT_TICK (1u << 1) /* invoke VM with op=3 (INIT) immediately */
-#define COPROC_IO_HOOK_FLAG_Z80_IO    (1u << 2) /* hook Z80 IN/OUT ports (0x00..0xFF) instead of memory */
+#define COPROC_IO_HOOK_FLAG_VM_RESET   (1u << 0)
+#define COPROC_IO_HOOK_FLAG_INIT_TICK  (1u << 1) /* invoke VM with op=3 (INIT) immediately */
+#define COPROC_IO_HOOK_FLAG_Z80_IO     (1u << 2) /* hook Z80 IN/OUT ports (0x00..0xFF) instead of memory */
+#define COPROC_IO_HOOK_FLAG_INTV_SPLIT (1u << 3) /* CP1610: hook $0000-$003F & $01F0-$01FF, skip $0100-$01EF RAM */
 
 typedef struct COPROC_PACKED {
     uint8_t  mode;         /* COPROC_IO_HOOK_* */
@@ -2102,6 +2124,16 @@ typedef struct {
 } coproc_68k_t;
 
 typedef struct {
+    uint16_t r[8];         /* R0..R5 general, R6=SP (grows up), R7=PC */
+    uint8_t  flags;        /* S=0x80, Z=0x40, O=0x20, C=0x10 */
+    uint8_t  ie;           /* Interrupt Enable (EIS/DIS) */
+    uint8_t  sdbd;         /* Shift Double Byte Data prefix active */
+    uint8_t  non_int;      /* Previous instruction was non-interruptible */
+    uint8_t  int_pending;  /* Maskable INTRM pending -> vector $1004 */
+    uint8_t  halted;
+} coproc_cp1610_t;
+
+typedef struct {
     uint8_t   mode;         /* COPROC_PAGER_OFF / FLASH / HOST */
     uint8_t   num_frames;   /* 1..COPROC_MAX_PAGE_CACHE */
     uint16_t  page_count;   /* virtual page limit (0 => unwrapped within slot) */
@@ -2219,7 +2251,8 @@ enum {
     COPROC_ENGINE_FIBERS = 2,
     COPROC_ENGINE_6502   = 3,
     COPROC_ENGINE_Z80    = 4,
-    COPROC_ENGINE_68000  = 5
+    COPROC_ENGINE_68000  = 5,
+    COPROC_ENGINE_CP1610 = 6
 };
 
 typedef struct {
@@ -2285,6 +2318,7 @@ typedef struct {
         coproc_6502_t       cpu6502;
         coproc_z80_t        cpuz80;
         coproc_68k_t        cpu68k;
+        coproc_cp1610_t     cp1610;
     } exec;
 
     /* Lazily allocated generic APU / synth bank (0 B when inactive) */
@@ -2842,6 +2876,8 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *bus, uint32_t budget
 void     coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
                           uint32_t init_pc, uint32_t init_sp);
 uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
+void     coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp);
+uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
 uint8_t  coproc_cpu_bus_read(coproc_cpu_bus_t *bus, uint32_t addr);
 void     coproc_cpu_bus_write(coproc_cpu_bus_t *bus, uint32_t addr, uint8_t val, int bypass_ro);
 uint8_t  coproc_cpu_io_vm_invoke(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op);

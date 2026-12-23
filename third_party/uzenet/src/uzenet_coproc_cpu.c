@@ -138,7 +138,7 @@ static uint8_t *bus_translate_ex(coproc_cpu_bus_t *bus, uint32_t addr, int is_wr
     return NULL;
 }
 
-static uint8_t io_hook_run_vm(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op) {
+static uint16_t io_hook_run_vm16(coproc_cpu_ext_t *ext, uint32_t addr, uint16_t val, uint32_t op) {
     if (!ext || !ext->vm_step_cb || !ext->slot_ptr_cb) return 0u;
     uint16_t dsz = 0;
     uint8_t *data = ext->slot_ptr_cb(ext->cb_ctx, ext->io_vm.data_slot, &dsz);
@@ -171,7 +171,11 @@ static uint8_t io_hook_run_vm(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val,
         ext->trap_addr = (uint16_t)addr;
         ext->trap_val = (uint8_t)(mb.ctl_flags >> 8);
     }
-    return (uint8_t)(mb.val & 0xFFu);
+    return (uint16_t)(mb.val & 0xFFFFu);
+}
+
+static uint8_t io_hook_run_vm(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op) {
+    return (uint8_t)(io_hook_run_vm16(ext, addr, val, op) & 0xFFu);
 }
 
 uint8_t coproc_cpu_io_vm_invoke(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op) {
@@ -2131,6 +2135,496 @@ uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
         }
         if (bus_missed(b)) { *c = snap; break; }
         used += cyc;
+    }
+    return used;
+}
+
+/* =========================================================================
+ * General Instrument CP1610 16-bit Word-Addressed Core (Mattel Intellivision)
+ * Flags: S(0x80), Z(0x40), O(0x20), C(0x10). R6=SP (grows upward), R7=PC.
+ * ========================================================================= */
+#define CP16_S 0x80u
+#define CP16_Z 0x40u
+#define CP16_O 0x20u
+#define CP16_C 0x10u
+
+static int cp16_is_io_hooked(const coproc_cpu_ext_t *ext, uint16_t waddr) {
+    if (!ext || ext->io_mode != COPROC_IO_HOOK_VM) return 0;
+    if (waddr < ext->io_lo || waddr > ext->io_hi) return 0;
+    if ((ext->io_flags & COPROC_IO_HOOK_FLAG_INTV_SPLIT) &&
+        waddr >= 0x0100u && waddr <= 0x01EFu) return 0;
+    return 1;
+}
+
+static uint16_t cp16_rd16(coproc_cpu_bus_t *b, uint16_t waddr) {
+    coproc_cpu_ext_t *ext = b->ext;
+    if (cp16_is_io_hooked(ext, waddr)) {
+        return io_hook_run_vm16(ext, waddr, 0u, 0u);
+    }
+    if (ext && ext->mem_map_enabled) {
+        uint8_t page = (uint8_t)(waddr >> 12);
+        uint16_t woff = (uint16_t)(waddr & 0x0FFFu);
+        const coproc_mem_region_t *r = &ext->mem_map[page];
+        if (r->kind == COPROC_MAP_ARENA_RW || r->kind == COPROC_MAP_ARENA_RO) {
+            uint16_t boff = (uint16_t)(woff * 2u);
+            uint32_t lim = r->limit_bytes ? (uint32_t)r->limit_bytes : 8192u;
+            if ((uint32_t)boff + 2u <= lim && ext->slot_ptr_cb) {
+                uint16_t ssz = 0;
+                uint8_t *sm = ext->slot_ptr_cb(ext->cb_ctx, r->slot_id, &ssz);
+                if (sm && (uint32_t)r->slot_off + boff + 2u <= ssz) {
+                    const uint8_t *p = sm + r->slot_off + boff;
+                    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+                }
+            }
+            return (uint16_t)((uint16_t)r->fill_byte | ((uint16_t)r->fill_byte << 8));
+        }
+        if (r->kind == COPROC_MAP_ARENA_RW8) {
+            uint32_t lim = r->limit_bytes ? (uint32_t)r->limit_bytes : 4096u;
+            if (woff < lim && ext->slot_ptr_cb) {
+                uint16_t ssz = 0;
+                uint8_t *sm = ext->slot_ptr_cb(ext->cb_ctx, r->slot_id, &ssz);
+                if (sm && (uint32_t)r->slot_off + woff < ssz) {
+                    return (uint16_t)sm[r->slot_off + woff];
+                }
+            }
+            return (uint16_t)r->fill_byte;
+        }
+        if (r->kind == COPROC_MAP_FLASH_RO) {
+            if (b->flash_read_fn && ext->flash_cache) {
+                uint32_t byte_off = ((uint32_t)r->slot_off << 12) + (uint32_t)woff * 2u;
+                uint16_t fpage = (uint16_t)(byte_off >> 12);
+                uint16_t foff  = (uint16_t)(byte_off & 0x0FFFu);
+                if (!ext->flash_cache_valid || ext->flash_cache_page != fpage) {
+                    if (b->flash_read_fn(b->plat_user, (uint32_t)fpage << 12,
+                                         ext->flash_cache, COPROC_PAGE_SIZE) != 0) {
+                        return 0xFFFFu;
+                    }
+                    ext->flash_cache_page = fpage;
+                    ext->flash_cache_valid = 1u;
+                }
+                return (uint16_t)((uint16_t)ext->flash_cache[foff] |
+                                  ((uint16_t)ext->flash_cache[foff + 1u] << 8));
+            }
+            return 0xFFFFu;
+        }
+        return (uint16_t)((uint16_t)r->fill_byte | ((uint16_t)r->fill_byte << 8));
+    }
+    uint32_t boff = (uint32_t)waddr * 2u;
+    if (b->mem && boff + 2u <= b->mem_sz) {
+        return (uint16_t)((uint16_t)b->mem[boff] | ((uint16_t)b->mem[boff + 1u] << 8));
+    }
+    return 0xFFFFu;
+}
+
+static void cp16_wr16(coproc_cpu_bus_t *b, uint16_t waddr, uint16_t val) {
+    coproc_cpu_ext_t *ext = b->ext;
+    if (cp16_is_io_hooked(ext, waddr)) {
+        (void)io_hook_run_vm16(ext, waddr, val, 1u);
+        return;
+    }
+    if (ext && ext->mem_map_enabled) {
+        uint8_t page = (uint8_t)(waddr >> 12);
+        uint16_t woff = (uint16_t)(waddr & 0x0FFFu);
+        const coproc_mem_region_t *r = &ext->mem_map[page];
+        if (r->kind == COPROC_MAP_ARENA_RW) {
+            uint16_t boff = (uint16_t)(woff * 2u);
+            uint32_t lim = r->limit_bytes ? (uint32_t)r->limit_bytes : 8192u;
+            if ((uint32_t)boff + 2u <= lim && ext->slot_ptr_cb) {
+                uint16_t ssz = 0;
+                uint8_t *sm = ext->slot_ptr_cb(ext->cb_ctx, r->slot_id, &ssz);
+                if (sm && (uint32_t)r->slot_off + boff + 2u <= ssz) {
+                    /* Intellivision scratchpad $0100-$01EF is 8-bit wide */
+                    if (waddr >= 0x0100u && waddr <= 0x01EFu) val &= 0x00FFu;
+                    sm[r->slot_off + boff] = (uint8_t)(val & 0xFFu);
+                    sm[r->slot_off + boff + 1u] = (uint8_t)(val >> 8);
+                }
+            }
+        } else if (r->kind == COPROC_MAP_ARENA_RW8) {
+            uint32_t lim = r->limit_bytes ? (uint32_t)r->limit_bytes : 4096u;
+            uint32_t ro_lim = (uint32_t)r->reserved * 256u;
+            if (woff >= ro_lim && woff < lim && ext->slot_ptr_cb) {
+                uint16_t ssz = 0;
+                uint8_t *sm = ext->slot_ptr_cb(ext->cb_ctx, r->slot_id, &ssz);
+                if (sm && (uint32_t)r->slot_off + woff < ssz) {
+                    sm[r->slot_off + woff] = (uint8_t)(val & 0xFFu);
+                }
+            }
+        }
+        return;
+    }
+    uint32_t boff = (uint32_t)waddr * 2u;
+    if (b->mem && boff + 2u <= b->mem_sz) {
+        b->mem[boff] = (uint8_t)(val & 0xFFu);
+        b->mem[boff + 1u] = (uint8_t)(val >> 8);
+    }
+}
+
+static inline void cp16_set_sz(coproc_cp1610_t *c, uint16_t v) {
+    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                         ((v & 0x8000u) ? CP16_S : 0u) |
+                         ((v == 0u) ? CP16_Z : 0u));
+}
+
+static inline uint16_t cp16_add(coproc_cp1610_t *c, uint16_t a, uint16_t b) {
+    uint32_t r = (uint32_t)a + (uint32_t)b;
+    uint16_t r16 = (uint16_t)r;
+    uint8_t f = 0u;
+    if (r16 & 0x8000u) f |= CP16_S;
+    if (r16 == 0u)     f |= CP16_Z;
+    if ((~(a ^ b) & (a ^ r16)) & 0x8000u) f |= CP16_O;
+    if (r >= 0x10000u) f |= CP16_C;
+    c->flags = f;
+    return r16;
+}
+
+static inline uint16_t cp16_sub(coproc_cp1610_t *c, uint16_t a, uint16_t b) {
+    uint32_t r = (uint32_t)a + (uint32_t)(uint16_t)(~b) + 1u;
+    uint16_t r16 = (uint16_t)r;
+    uint8_t f = 0u;
+    if (r16 & 0x8000u) f |= CP16_S;
+    if (r16 == 0u)     f |= CP16_Z;
+    if (((a ^ b) & (a ^ r16)) & 0x8000u) f |= CP16_O;
+    if (r >= 0x10000u) f |= CP16_C;
+    c->flags = f;
+    return r16;
+}
+
+void coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp) {
+    memset(c, 0, sizeof(*c));
+    c->r[6] = init_sp ? init_sp : 0x02F1u;
+    c->r[7] = init_pc ? init_pc : 0x1000u;
+}
+
+uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
+    uint32_t used = 0u;
+    coproc_cpu_ext_t *ext = b ? b->ext : NULL;
+    if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled))) return 0u;
+
+    while (used < budget) {
+        if (ext) {
+            if (ext->stop_reason) break;
+            if (ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&
+                (int32_t)(ext->total_cycles - ext->io_next_event) >= 0) {
+                (void)io_hook_run_vm16(ext, 0u, 0u, 2u);
+                if (ext->stop_reason) break;
+            }
+            if (ext->io_nmi_edge) {
+                ext->io_nmi_edge = 0u;
+                c->int_pending = 1u;
+            }
+        }
+        if (c->int_pending && c->ie && !c->sdbd && !c->non_int) {
+            c->int_pending = 0u;
+            c->ie = 0u;
+            c->halted = 0u;
+            cp16_wr16(b, c->r[6]++, c->r[7]);
+            c->r[7] = 0x1004u;
+            used += 12u;
+            if (ext) ext->total_cycles += 12u;
+            continue;
+        }
+        if (c->halted) {
+            if (ext && ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u) {
+                int32_t rem_ev = (int32_t)(ext->io_next_event - ext->total_cycles);
+                uint32_t rem_bud = budget - used;
+                uint32_t adv = (rem_ev > 0 && (uint32_t)rem_ev < rem_bud) ? (uint32_t)rem_ev : rem_bud;
+                if (adv < 4u) adv = 4u;
+                used += adv;
+                ext->total_cycles += adv;
+                continue;
+            }
+            break;
+        }
+
+        uint8_t was_sdbd = c->sdbd;
+        c->sdbd = 0u;
+        c->non_int = 0u;
+
+        uint16_t op = (uint16_t)(cp16_rd16(b, c->r[7]++) & 0x03FFu);
+        uint32_t cyc = 6u;
+
+        if (op < 0x0008u) {
+            switch (op) {
+                case 0x0000u: /* HLT */
+                    c->halted = 1u; cyc = 4u; break;
+                case 0x0001u: /* SDBD */
+                    c->sdbd = 1u; c->non_int = 1u; cyc = 4u; break;
+                case 0x0002u: /* EIS */
+                    c->ie = 1u; c->non_int = 1u; cyc = 4u; break;
+                case 0x0003u: /* DIS */
+                    c->ie = 0u; c->non_int = 1u; cyc = 4u; break;
+                case 0x0004u: { /* J / JE / JD / JSR / JSRE / JSRD */
+                    uint16_t w1 = cp16_rd16(b, c->r[7]++);
+                    uint16_t w2 = cp16_rd16(b, c->r[7]++);
+                    uint8_t bb = (uint8_t)((w1 >> 8) & 3u);
+                    uint8_t rr = (uint8_t)((w1 >> 6) & 3u);
+                    uint16_t target = (uint16_t)(((w1 & 0x003Fu) << 10) | (w2 & 0x03FFu));
+                    if (bb == 0u) c->r[4] = c->r[7];
+                    else if (bb == 1u) c->r[5] = c->r[7];
+                    else if (bb == 2u) c->r[6] = c->r[7];
+                    if (rr == 1u) c->ie = 1u;
+                    else if (rr == 2u) c->ie = 0u;
+                    c->r[7] = target;
+                    cyc = 12u;
+                    break;
+                }
+                case 0x0005u: /* TCI */
+                    cyc = 4u; break;
+                case 0x0006u: /* CLRC */
+                    c->flags &= (uint8_t)~CP16_C; cyc = 4u; break;
+                case 0x0007u: /* SETC */
+                    c->flags |= CP16_C; cyc = 4u; break;
+            }
+        } else if (op < 0x0040u) {
+            uint8_t d = (uint8_t)(op & 7u);
+            switch (op >> 3) {
+                case 1u: /* INCR */
+                    c->r[d]++; cp16_set_sz(c, c->r[d]); cyc = (d == 7u) ? 7u : 6u; break;
+                case 2u: /* DECR */
+                    c->r[d]--; cp16_set_sz(c, c->r[d]); cyc = (d == 7u) ? 7u : 6u; break;
+                case 3u: /* COMR */
+                    c->r[d] = (uint16_t)~c->r[d]; cp16_set_sz(c, c->r[d]); cyc = (d == 7u) ? 7u : 6u; break;
+                case 4u: /* NEGR */
+                    c->r[d] = cp16_sub(c, 0u, c->r[d]); cyc = (d == 7u) ? 7u : 6u; break;
+                case 5u: /* ADCR */
+                    c->r[d] = cp16_add(c, c->r[d], (c->flags & CP16_C) ? 1u : 0u); cyc = (d == 7u) ? 7u : 6u; break;
+                case 6u: /* GSWD (d=0..3) / NOP (4,5) / SIN (6,7) */
+                    if (d < 4u) {
+                        uint16_t f4 = (uint16_t)(c->flags & 0xF0u);
+                        c->r[d] = (uint16_t)((f4 << 8) | f4);
+                    }
+                    cyc = 6u;
+                    break;
+                case 7u: /* RSWD */
+                    c->flags = (uint8_t)(c->r[d] & 0xF0u); cyc = 6u; break;
+            }
+        } else if (op < 0x0080u) {
+            /* Shifts & Rotates on R0..R3 (non-interruptible) */
+            c->non_int = 1u;
+            uint8_t d = (uint8_t)(op & 3u);
+            uint8_t m2 = (uint8_t)((op >> 2) & 1u); /* 0 => 1-bit, 1 => 2-bit */
+            uint8_t sub = (uint8_t)((op >> 3) & 7u);
+            uint16_t v = c->r[d];
+            cyc = m2 ? 8u : 6u;
+            switch (sub) {
+                case 0u: /* SWAP */
+                    if (!m2) v = (uint16_t)(((v & 0x00FFu) << 8) | ((v >> 8) & 0x00FFu));
+                    else     v = (uint16_t)(((v & 0x00FFu) << 8) | (v & 0x00FFu));
+                    c->r[d] = v;
+                    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                                         ((v & 0x0080u) ? CP16_S : 0u) |
+                                         ((v == 0u) ? CP16_Z : 0u));
+                    break;
+                case 1u: /* SLL */
+                    v = (uint16_t)(v << (m2 ? 2u : 1u));
+                    c->r[d] = v; cp16_set_sz(c, v);
+                    break;
+                case 2u: /* RLC */ {
+                    uint8_t old_c = (c->flags & CP16_C) ? 1u : 0u;
+                    uint8_t old_o = (c->flags & CP16_O) ? 1u : 0u;
+                    if (!m2) {
+                        uint8_t nc = (uint8_t)((v >> 15) & 1u);
+                        v = (uint16_t)((v << 1) | old_c);
+                        c->flags = (uint8_t)((c->flags & ~CP16_C) | (nc ? CP16_C : 0u));
+                    } else {
+                        uint8_t nc = (uint8_t)((v >> 15) & 1u);
+                        uint8_t no = (uint8_t)((v >> 14) & 1u);
+                        v = (uint16_t)((v << 2) | (old_c << 1) | old_o);
+                        c->flags = (uint8_t)((c->flags & ~(CP16_C | CP16_O)) |
+                                             (nc ? CP16_C : 0u) | (no ? CP16_O : 0u));
+                    }
+                    c->r[d] = v; cp16_set_sz(c, v);
+                    break;
+                }
+                case 3u: /* SLLC */ {
+                    if (!m2) {
+                        uint8_t nc = (uint8_t)((v >> 15) & 1u);
+                        v = (uint16_t)(v << 1);
+                        c->flags = (uint8_t)((c->flags & ~CP16_C) | (nc ? CP16_C : 0u));
+                    } else {
+                        uint8_t nc = (uint8_t)((v >> 15) & 1u);
+                        uint8_t no = (uint8_t)((v >> 14) & 1u);
+                        v = (uint16_t)(v << 2);
+                        c->flags = (uint8_t)((c->flags & ~(CP16_C | CP16_O)) |
+                                             (nc ? CP16_C : 0u) | (no ? CP16_O : 0u));
+                    }
+                    c->r[d] = v; cp16_set_sz(c, v);
+                    break;
+                }
+                case 4u: /* SLR */
+                    v = (uint16_t)(v >> (m2 ? 2u : 1u));
+                    c->r[d] = v;
+                    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                                         ((v & 0x0080u) ? CP16_S : 0u) |
+                                         ((v == 0u) ? CP16_Z : 0u));
+                    break;
+                case 5u: /* SAR */ {
+                    int16_t sv = (int16_t)v;
+                    v = (uint16_t)(sv >> (m2 ? 2 : 1));
+                    c->r[d] = v;
+                    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                                         ((v & 0x0080u) ? CP16_S : 0u) |
+                                         ((v == 0u) ? CP16_Z : 0u));
+                    break;
+                }
+                case 6u: /* RRC */ {
+                    uint8_t old_c = (c->flags & CP16_C) ? 1u : 0u;
+                    uint8_t old_o = (c->flags & CP16_O) ? 1u : 0u;
+                    if (!m2) {
+                        uint8_t nc = (uint8_t)(v & 1u);
+                        v = (uint16_t)((v >> 1) | ((uint16_t)old_c << 15));
+                        c->flags = (uint8_t)((c->flags & ~CP16_C) | (nc ? CP16_C : 0u));
+                    } else {
+                        uint8_t nc = (uint8_t)(v & 1u);
+                        uint8_t no = (uint8_t)((v >> 1) & 1u);
+                        v = (uint16_t)((v >> 2) | ((uint16_t)old_o << 15) | ((uint16_t)old_c << 14));
+                        c->flags = (uint8_t)((c->flags & ~(CP16_C | CP16_O)) |
+                                             (nc ? CP16_C : 0u) | (no ? CP16_O : 0u));
+                    }
+                    c->r[d] = v;
+                    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                                         ((v & 0x0080u) ? CP16_S : 0u) |
+                                         ((v == 0u) ? CP16_Z : 0u));
+                    break;
+                }
+                case 7u: /* SARC */ {
+                    int16_t sv = (int16_t)v;
+                    if (!m2) {
+                        uint8_t nc = (uint8_t)(v & 1u);
+                        v = (uint16_t)(sv >> 1);
+                        c->flags = (uint8_t)((c->flags & ~CP16_C) | (nc ? CP16_C : 0u));
+                    } else {
+                        uint8_t nc = (uint8_t)(v & 1u);
+                        uint8_t no = (uint8_t)((v >> 1) & 1u);
+                        v = (uint16_t)(sv >> 2);
+                        c->flags = (uint8_t)((c->flags & ~(CP16_C | CP16_O)) |
+                                             (nc ? CP16_C : 0u) | (no ? CP16_O : 0u));
+                    }
+                    c->r[d] = v;
+                    c->flags = (uint8_t)((c->flags & ~(CP16_S | CP16_Z)) |
+                                         ((v & 0x0080u) ? CP16_S : 0u) |
+                                         ((v == 0u) ? CP16_Z : 0u));
+                    break;
+                }
+            }
+        } else if (op < 0x0200u) {
+            /* Register-to-Register: MOVR, ADDR, SUBR, CMPR, ANDR, XORR */
+            uint8_t grp = (uint8_t)((op >> 6) & 7u);
+            uint8_t s = (uint8_t)((op >> 3) & 7u);
+            uint8_t d = (uint8_t)(op & 7u);
+            uint16_t sv = c->r[s];
+            cyc = (d == 7u) ? 7u : 6u;
+            switch (grp) {
+                case 2u: /* MOVR */
+                    c->r[d] = sv; cp16_set_sz(c, sv); break;
+                case 3u: /* ADDR */
+                    c->r[d] = cp16_add(c, c->r[d], sv); break;
+                case 4u: /* SUBR */
+                    c->r[d] = cp16_sub(c, c->r[d], sv); break;
+                case 5u: /* CMPR */
+                    (void)cp16_sub(c, c->r[d], sv); break;
+                case 6u: /* ANDR */
+                    c->r[d] &= sv; cp16_set_sz(c, c->r[d]); break;
+                case 7u: /* XORR */
+                    c->r[d] ^= sv; cp16_set_sz(c, c->r[d]); break;
+            }
+        } else if (op < 0x0240u) {
+            /* Conditional Branches: 1000 00 d e cccc */
+            uint16_t disp = cp16_rd16(b, c->r[7]++);
+            uint8_t back = (uint8_t)((op >> 5) & 1u);
+            uint8_t ext_b = (uint8_t)((op >> 4) & 1u);
+            uint8_t cc = (uint8_t)(op & 0x0Fu);
+            int taken = 0;
+            if (!ext_b) {
+                uint8_t S = (c->flags & CP16_S) ? 1u : 0u;
+                uint8_t Z = (c->flags & CP16_Z) ? 1u : 0u;
+                uint8_t O = (c->flags & CP16_O) ? 1u : 0u;
+                uint8_t C = (c->flags & CP16_C) ? 1u : 0u;
+                switch (cc & 7u) {
+                    case 0u: taken = 1; break;
+                    case 1u: taken = C; break;
+                    case 2u: taken = O; break;
+                    case 3u: taken = !S; break;
+                    case 4u: taken = Z; break;
+                    case 5u: taken = (S != O); break;
+                    case 6u: taken = (Z || (S != O)); break;
+                    case 7u: taken = (S != C); break;
+                }
+                if (cc & 8u) taken = !taken;
+            }
+            if (taken) {
+                c->r[7] = back ? (uint16_t)(c->r[7] - 1u - disp) : (uint16_t)(c->r[7] + disp);
+                cyc = 9u;
+            } else {
+                cyc = 7u;
+            }
+        } else {
+            /* Direct / Indirect / Immediate memory ops: 1001..1111 mmm ddd */
+            uint8_t grp = (uint8_t)((op >> 6) & 7u);
+            uint8_t mmm = (uint8_t)((op >> 3) & 7u);
+            uint8_t d   = (uint8_t)(op & 7u);
+            if (grp == 1u) {
+                /* MVO / MVO@ / MVOI (no flags modified) */
+                c->non_int = 1u;
+                uint16_t addr;
+                if (mmm == 0u) { addr = cp16_rd16(b, c->r[7]++); cyc = 11u; }
+                else if (mmm <= 3u) { addr = c->r[mmm]; cyc = 9u; }
+                else if (mmm <= 6u) { addr = c->r[mmm]++; cyc = 9u; } /* R4/R5/R6 post-inc! */
+                else { addr = c->r[7]++; cyc = 9u; }
+                cp16_wr16(b, addr, c->r[d]);
+            } else {
+                /* MVI, ADD, SUB, CMP, AND, XOR */
+                uint16_t val;
+                if (mmm == 0u) {
+                    uint16_t addr = cp16_rd16(b, c->r[7]++);
+                    val = cp16_rd16(b, addr);
+                    cyc = 10u;
+                } else if (mmm == 6u) {
+                    uint16_t addr = --c->r[6];
+                    val = cp16_rd16(b, addr);
+                    cyc = 11u;
+                } else if (was_sdbd) {
+                    uint16_t lo, hi;
+                    if (mmm <= 3u) {
+                        uint16_t a = c->r[mmm];
+                        lo = cp16_rd16(b, a);
+                        hi = cp16_rd16(b, (uint16_t)(a + 1u));
+                    } else {
+                        lo = cp16_rd16(b, c->r[mmm]++);
+                        hi = cp16_rd16(b, c->r[mmm]++);
+                    }
+                    val = (uint16_t)((lo & 0x00FFu) | ((hi & 0x00FFu) << 8));
+                    cyc = 10u;
+                } else if (mmm <= 3u) {
+                    val = cp16_rd16(b, c->r[mmm]);
+                    cyc = 8u;
+                } else {
+                    val = cp16_rd16(b, c->r[mmm]++);
+                    cyc = 8u;
+                }
+                if (d == 7u) cyc += 1u;
+                switch (grp) {
+                    case 2u: /* MVI (does NOT affect flags!) */
+                        c->r[d] = val; break;
+                    case 3u: /* ADD */
+                        c->r[d] = cp16_add(c, c->r[d], val); break;
+                    case 4u: /* SUB */
+                        c->r[d] = cp16_sub(c, c->r[d], val); break;
+                    case 5u: /* CMP */
+                        (void)cp16_sub(c, c->r[d], val); break;
+                    case 6u: /* AND */
+                        c->r[d] &= val; cp16_set_sz(c, c->r[d]); break;
+                    case 7u: /* XOR */
+                        c->r[d] ^= val; cp16_set_sz(c, c->r[d]); break;
+                }
+            }
+        }
+
+        used += cyc;
+        if (ext) {
+            ext->total_cycles += cyc;
+            if (ext->stop_reason) break;
+        }
     }
     return used;
 }

@@ -2278,6 +2278,225 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
     }
 }
 
+/* Native Intellivision AY-3-8900 STIC 16-color full-frame renderer.
+ * Renders 160x192 (20x12 BACKTAB cards @ 8x16 Y-px) in Color Stack, Colored
+ * Squares, or FG/BG mode with fine X/Y scroll, border extension, and all 8
+ * hardware MOBs (2x X, 1x/2x/4x/8x Y, double-res, X/Y flip, behind-BG prio)
+ * plus hardware MOB-MOB, MOB-BG, and MOB-border collision writeback ($18-$1F). */
+static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
+    if (!ctx->fb_pixels || ctx->fb_w == 0u || ctx->fb_h == 0u) return;
+    uint16_t sys_sz = 0, grom_sz = 0, gram_sz = 0, stic_sz = 0;
+    const uint8_t *sys_mem  = slot_ptr(ctx, c->sysram_slot, &sys_sz);
+    const uint8_t *grom_mem = slot_ptr(ctx, c->grom_slot, &grom_sz);
+    const uint8_t *gram_mem = slot_ptr(ctx, c->gram_slot, &gram_sz);
+    uint8_t       *stic_mem = slot_ptr(ctx, c->stic_slot, &stic_sz);
+    if (!sys_mem || !grom_mem || !gram_mem || !stic_mem) return;
+    if ((uint32_t)c->backtab_off + 480u > sys_sz) return;
+    if ((uint32_t)c->grom_off + 2048u > grom_sz) return;
+    if ((uint32_t)c->gram_off + 512u > gram_sz) return;
+    if ((uint32_t)c->stic_off + 128u > stic_sz) return;
+
+    const uint8_t *btab = sys_mem + c->backtab_off;
+    const uint8_t *grom = grom_mem + c->grom_off;
+    const uint8_t *gram = gram_mem + c->gram_off;
+    uint8_t       *sreg = stic_mem + c->stic_off;
+
+    uint16_t stic[64];
+    for (uint8_t i = 0; i < 64u; i++) stic[i] = rd_u16(sreg + (uint32_t)i * 2u);
+
+    uint8_t enabled     = (c->flags & COPROC_STIC_FLAG_ENABLE) != 0u;
+    uint8_t fgbg_mode   = (c->flags & COPROC_STIC_FLAG_FGBG) != 0u;
+    uint8_t force_dirty = (c->flags & COPROC_STIC_FLAG_FORCE_DIRTY) != 0u;
+    uint8_t border      = (uint8_t)(stic[0x2Cu] & 0x0Fu);
+    int dx              = (int)(stic[0x30u] & 7u);
+    int dy              = (int)(stic[0x31u] & 7u) * 2;
+    uint8_t bext        = (uint8_t)(stic[0x32u] & 3u);
+    int left_clip       = (bext & 1u) ? 8 : 0;
+    int top_clip        = (bext & 2u) ? 16 : 0;
+
+    uint16_t bt[240];
+    uint8_t  cs_bg[240];
+    uint8_t  cs_idx = 0u;
+    for (uint16_t i = 0; i < 240u; i++) {
+        uint16_t w = rd_u16(btab + (uint32_t)i * 2u);
+        bt[i] = w;
+        if (!fgbg_mode && ((w & 0x1800u) != 0x1000u) && (w & 0x2000u)) {
+            cs_idx = (uint8_t)((cs_idx + 1u) & 3u);
+        }
+        cs_bg[i] = (uint8_t)(stic[0x28u + cs_idx] & 0x0Fu);
+    }
+
+    uint16_t out_w = ctx->fb_w > 160u ? 160u : ctx->fb_w;
+    uint16_t out_h = ctx->fb_h > 192u ? 192u : ctx->fb_h;
+    int packed4 = fb_is_4bpp(ctx);
+    uint16_t rstride = ctx->fb_row_stride;
+
+    uint16_t coll[8] = {0,0,0,0,0,0,0,0};
+    uint8_t line160[160];
+    uint8_t bg_fg[160];
+    uint8_t mob_drawn[160];
+    uint8_t mob_bits[160];
+    uint8_t out_row[160];
+    uint8_t dmin = 0xFFu, dmax = 0u, dcnt = 0u;
+
+    for (uint16_t y = 0; y < out_h; y++) {
+        memset(line160, border, 160);
+        memset(bg_fg, 0, 160);
+        if (enabled && (int)y >= top_clip) {
+            int sy = (int)y - dy;
+            if (sy >= 0 && sy < 192) {
+                uint16_t crow = (uint16_t)(sy >> 4);
+                uint8_t  grow = (uint8_t)((sy >> 1) & 7);
+                for (uint16_t col = 0; col < 20u; col++) {
+                    uint16_t ci = (uint16_t)(crow * 20u + col);
+                    uint16_t w  = bt[ci];
+                    int bx = (int)(col * 8u) + dx;
+                    if (!fgbg_mode && (w & 0x1800u) == 0x1000u) {
+                        uint8_t c_l = (grow < 4u) ? (uint8_t)(w & 7u) : (uint8_t)((w >> 6) & 7u);
+                        uint8_t c_r = (grow < 4u) ? (uint8_t)((w >> 3) & 7u)
+                                                  : (uint8_t)(((w >> 9) & 3u) | ((w >> 11) & 4u));
+                        uint8_t sbg = cs_bg[ci];
+                        for (int px = 0; px < 8; px++) {
+                            int sx = bx + px;
+                            if (sx < left_clip || sx >= 160) continue;
+                            uint8_t q = (px < 4) ? c_l : c_r;
+                            if (q == 7u) {
+                                line160[sx] = sbg;
+                            } else {
+                                line160[sx] = q;
+                                bg_fg[sx] = 1u;
+                            }
+                        }
+                    } else {
+                        uint8_t fg, bg;
+                        uint16_t card;
+                        uint8_t is_gram = (uint8_t)((w >> 11) & 1u);
+                        if (fgbg_mode) {
+                            fg = (uint8_t)(w & 7u);
+                            bg = (uint8_t)(((w >> 9) & 3u) | ((w >> 10) & 0x0Cu));
+                            card = (uint16_t)((w >> 3) & 0x3Fu);
+                        } else {
+                            fg = (uint8_t)((w & 7u) | ((w >> 9) & 8u));
+                            bg = cs_bg[ci];
+                            card = is_gram ? (uint16_t)((w >> 3) & 0x3Fu) : (uint16_t)((w >> 3) & 0xFFu);
+                        }
+                        uint8_t bits = is_gram ? gram[card * 8u + grow] : grom[card * 8u + grow];
+                        for (int px = 0; px < 8; px++) {
+                            int sx = bx + px;
+                            if (sx < left_clip || sx >= 160) continue;
+                            if ((bits >> (7 - px)) & 1u) {
+                                line160[sx] = fg;
+                                bg_fg[sx] = 1u;
+                            } else {
+                                line160[sx] = bg;
+                            }
+                        }
+                    }
+                }
+            }
+
+            memset(mob_drawn, 0, 160);
+            memset(mob_bits, 0, 160);
+            for (uint8_t m = 0; m < 8u; m++) {
+                uint16_t xr = stic[0x00u + m];
+                uint8_t xraw = (uint8_t)(xr & 0xFFu);
+                if (xraw == 0u) continue;
+                uint8_t vis  = (uint8_t)((xr >> 9) & 1u);
+                uint8_t intr = (uint8_t)((xr >> 8) & 1u);
+                if (!vis && !intr) continue;
+                uint8_t xsize = (uint8_t)((xr >> 10) & 1u);
+                int mw = xsize ? 16 : 8;
+                int mx = (int)xraw - 8 + dx;
+
+                uint16_t yr = stic[0x08u + m];
+                int my = ((int)(yr & 0x7Fu) - 8) * 2 + dy;
+                uint8_t yres = (uint8_t)((yr >> 7) & 1u);
+                uint8_t ys2  = (uint8_t)((yr >> 8) & 1u);
+                uint8_t ys4  = (uint8_t)((yr >> 9) & 1u);
+                int yscale   = (ys2 ? 2 : 1) * (ys4 ? 4 : 1);
+                int nrows    = yres ? 16 : 8;
+                int mh       = nrows * yscale;
+                int ry       = (int)y - my;
+                if (ry < 0 || ry >= mh) continue;
+
+                int gr = ry / yscale;
+                if (yr & 0x0800u) gr = (nrows - 1) - gr;
+                uint16_t ar = stic[0x10u + m];
+                uint8_t fg = (uint8_t)((ar & 7u) | ((ar >> 9) & 8u));
+                uint8_t is_gram = (uint8_t)((ar >> 11) & 1u);
+                uint8_t behind  = (uint8_t)((ar >> 13) & 1u);
+                uint16_t card = is_gram ? (uint16_t)((ar >> 3) & 0x3Fu) : (uint16_t)((ar >> 3) & 0xFFu);
+                if (yres) {
+                    card = (uint16_t)((card & ~1u) | ((gr >= 8) ? 1u : 0u));
+                    gr &= 7;
+                }
+                uint8_t bits = is_gram ? gram[(card & 0x3Fu) * 8u + (uint16_t)gr]
+                                       : grom[(card & 0xFFu) * 8u + (uint16_t)gr];
+                if (!bits) continue;
+
+                uint8_t xflip = (uint8_t)((yr >> 10) & 1u);
+                for (int px = 0; px < mw; px++) {
+                    int bi = xsize ? (px >> 1) : px;
+                    if (xflip) bi = 7 - bi;
+                    if (!((bits >> (7 - bi)) & 1u)) continue;
+                    int sx = mx + px;
+                    if (sx < left_clip || sx >= 160) {
+                        if (intr) coll[m] |= (1u << 9);
+                        continue;
+                    }
+                    if (intr) {
+                        if (bg_fg[sx]) coll[m] |= (1u << 8);
+                        uint8_t prev = mob_bits[sx];
+                        if (prev) {
+                            coll[m] |= prev;
+                            for (uint8_t k = 0; k < m; k++) {
+                                if (prev & (uint8_t)(1u << k)) coll[k] |= (uint16_t)(1u << m);
+                            }
+                        }
+                        mob_bits[sx] |= (uint8_t)(1u << m);
+                    }
+                    if (vis && !mob_drawn[sx]) {
+                        mob_drawn[sx] = 1u;
+                        if (!behind || !bg_fg[sx]) line160[sx] = fg;
+                    }
+                }
+            }
+        }
+
+        if (packed4) {
+            uint16_t bi = 0u;
+            for (uint16_t x = 0; x < out_w; x += 2u) {
+                uint8_t p0 = (uint8_t)(line160[x] & 0x0Fu);
+                uint8_t p1 = (x + 1u < out_w) ? (uint8_t)(line160[x + 1u] & 0x0Fu) : 0u;
+                out_row[bi++] = (uint8_t)((p0 << 4) | p1);
+            }
+        } else {
+            memcpy(out_row, line160, out_w);
+        }
+
+        uint8_t *dst_row = ctx->fb_pixels + (uint32_t)y * rstride;
+        if (force_dirty || memcmp(dst_row, out_row, rstride) != 0) {
+            memcpy(dst_row, out_row, rstride);
+            fb_mark_dirty(ctx, (int16_t)y);
+            if (dmin == 0xFFu) dmin = (uint8_t)y;
+            dmax = (uint8_t)y;
+            dcnt++;
+        }
+    }
+
+    for (uint8_t m = 0; m < 8u; m++) {
+        uint16_t cur = (uint16_t)((stic[0x18u + m] | coll[m]) & 0x03FFu);
+        cur &= (uint16_t)~(1u << m);
+        wr_u16(sreg + (uint32_t)(0x18u + m) * 2u, cur);
+    }
+    if (c->status_off != 0xFFFFu && (uint32_t)c->status_off + 4u <= stic_sz) {
+        stic_mem[c->status_off + 0u] = (dcnt > 0u) ? dmin : 0u;
+        stic_mem[c->status_off + 1u] = (dcnt > 0u) ? dmax : 0u;
+        stic_mem[c->status_off + 2u] = dcnt;
+        stic_mem[c->status_off + 3u] = 0u;
+    }
+}
+
 static uint16_t rgb_err(uint8_t c1, uint8_t c2) {
     int dr = (int)((c1 & 0x07u) * 36u) - (int)((c2 & 0x07u) * 36u);
     int dg = (int)(((c1 >> 3) & 0x07u) * 36u) - (int)(((c2 >> 3) & 0x07u) * 36u);
@@ -2721,6 +2940,10 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
             uint8_t *vmem = slot_ptr(ctx, tm.vram_slot, &vsz);
             if (vmem) fb_tms9918_render(ctx, vmem, vsz, &tm);
             pos = (uint16_t)(pos + sizeof(tm));
+        } else if (op == COPROC_FB_OP_STIC && pos + sizeof(coproc_fb_op_stic_t) <= length) {
+            coproc_fb_op_stic_t stc; memcpy(&stc, payload + pos, sizeof(stc));
+            fb_stic_render(ctx, &stc);
+            pos = (uint16_t)(pos + sizeof(stc));
         } else if (op == COPROC_FB_OP_POLY_FLAT && pos + sizeof(coproc_fb_op_poly_flat_t) <= length) {
             coproc_fb_op_poly_flat_t pf; memcpy(&pf, payload + pos, sizeof(pf));
             uint32_t vbytes = (uint32_t)pf.vcount * 4u;
@@ -4157,6 +4380,7 @@ btc_done:
             if (cfg.cpu_kind == COPROC_CPU_6502) next_eng = COPROC_ENGINE_6502;
             else if (cfg.cpu_kind == COPROC_CPU_Z80) next_eng = COPROC_ENGINE_Z80;
             else if (cfg.cpu_kind == COPROC_CPU_68000) next_eng = COPROC_ENGINE_68000;
+            else if (cfg.cpu_kind == COPROC_CPU_CP1610) next_eng = COPROC_ENGINE_CP1610;
             else { send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, cfg.cpu_kind); return; }
             switch_engine(ctx, next_eng);
             ctx->cpu_mem_slot = cfg.mem_slot;
@@ -4174,6 +4398,7 @@ btc_done:
                 ctx->pager.page_miss = 0;
                 if (next_eng == COPROC_ENGINE_6502) coproc_6502_reset(&ctx->exec.cpu6502, &bus, cfg.init_pc, cfg.init_sp);
                 else if (next_eng == COPROC_ENGINE_Z80) coproc_z80_reset(&ctx->exec.cpuz80, cfg.init_pc, cfg.init_sp);
+                else if (next_eng == COPROC_ENGINE_CP1610) coproc_cp1610_reset(&ctx->exec.cp1610, cfg.init_pc, cfg.init_sp);
                 else coproc_68k_reset(&ctx->exec.cpu68k, &bus, cfg.init_pc, cfg.init_sp);
             }
             if (next_eng == COPROC_ENGINE_Z80) {
@@ -4393,7 +4618,8 @@ btc_done:
             int has_map = (ctx->cpu_ext && ctx->cpu_ext->mem_map_enabled) ? 1 : 0;
             if ((!mem && !has_map) || (ctx->engine_kind != COPROC_ENGINE_6502 &&
                                        ctx->engine_kind != COPROC_ENGINE_Z80 &&
-                                       ctx->engine_kind != COPROC_ENGINE_68000)) {
+                                       ctx->engine_kind != COPROC_ENGINE_68000 &&
+                                       ctx->engine_kind != COPROC_ENGINE_CP1610)) {
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_CPU_FAULT, ctx->engine_kind); return;
             }
             coproc_beam_state_t *bm = (ctx->beam && ctx->beam->enabled) ? ctx->beam : NULL;
@@ -4433,6 +4659,16 @@ btc_done:
                            : (ctx->exec.cpuz80.halted ? COPROC_CPU_STATUS_HALTED : COPROC_CPU_STATUS_OK);
                 res.pc = ctx->exec.cpuz80.pc; res.sp = ctx->exec.cpuz80.sp;
                 res.a = ctx->exec.cpuz80.a; res.flags = ctx->exec.cpuz80.f;
+            } else if (ctx->engine_kind == COPROC_ENGINE_CP1610) {
+                res.cpu_kind = COPROC_CPU_CP1610;
+                cyc = coproc_cp1610_step(&ctx->exec.cp1610, &bus, st.cycle_budget);
+                res.status = ctx->pager.page_miss ? COPROC_CPU_STATUS_PAGE_MISS
+                           : (ctx->cpu_ext && ctx->cpu_ext->stop_reason) ? ctx->cpu_ext->stop_reason
+                           : (ctx->exec.cp1610.halted ? COPROC_CPU_STATUS_HALTED : COPROC_CPU_STATUS_OK);
+                res.pc = ctx->exec.cp1610.r[7];
+                res.sp = ctx->exec.cp1610.r[6];
+                res.a  = (uint8_t)(ctx->exec.cp1610.r[0] & 0xFFu);
+                res.flags = ctx->exec.cp1610.flags;
             } else {
                 res.cpu_kind = COPROC_CPU_68000;
                 cyc = coproc_68k_step(&ctx->exec.cpu68k, &bus, st.cycle_budget);
@@ -4487,6 +4723,8 @@ btc_done:
             } else if (ctx->engine_kind == COPROC_ENGINE_68000) {
                 if (irq.irq_type == COPROC_CPU_IRQ_NMI) ctx->exec.cpu68k.nmi_pending = 1;
                 else { ctx->exec.cpu68k.irq_pending = 1; ctx->exec.cpu68k.irq_level = irq.vector ? (uint8_t)(irq.vector & 7u) : 1u; }
+            } else if (ctx->engine_kind == COPROC_ENGINE_CP1610) {
+                ctx->exec.cp1610.int_pending = 1u;
             } else {
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_CPU_FAULT, ctx->engine_kind); return;
             }
