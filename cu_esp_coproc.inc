@@ -58,12 +58,28 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
                               : (cr.cpu_kind == COPROC_CPU_6502)  ? 16u : 14u;
                 if (ucp_ctx && ucp_ctx->pager.bank_rule_count > 0u) mult += 2u;
                 if (ucp_ctx && ucp_ctx->mmio.log_enabled) mult += 1u;
+                if (ucp_ctx && ucp_ctx->cpu_ext) {
+                    if (ucp_ctx->cpu_ext->mem_map_enabled) mult += 1u;
+                    if (ucp_ctx->cpu_ext->io_mode == COPROC_IO_HOOK_VM) mult += 2u;
+                }
                 cyc += cr.cycles_run * mult;
                 if (cr.status == COPROC_CPU_STATUS_PAGE_MISS) cyc += 4000u;
             }
             break;
         case COPROC_CMD_CPU_BANK_MAP:
             cyc += 200u + (uint32_t)req->length * 8u;
+            break;
+        case COPROC_CMD_CPU_MEM_MAP:
+            cyc += 220u + (uint32_t)req->length * 6u;
+            break;
+        case COPROC_CMD_CPU_MEM_IO:
+            cyc += 200u + (uint32_t)(req->length + rsp_len) * 10u;
+            break;
+        case COPROC_CMD_CPU_CTL:
+            cyc += 180u + (uint32_t)(req->length + rsp_len) * 8u;
+            break;
+        case COPROC_CMD_CPU_IO_HOOK:
+            cyc += 260u + (uint32_t)req->length * 8u;
             break;
         case COPROC_CMD_CPU_MMIO:
             cyc += 180u + (uint32_t)rsp_len * 12u;

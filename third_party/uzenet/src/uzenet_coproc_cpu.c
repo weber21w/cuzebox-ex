@@ -50,7 +50,39 @@ int coproc_pager_map_for_load(coproc_pager_t *pg, uint8_t *mem, uint32_t mem_sz,
     return f;
 }
 
-static uint8_t *bus_translate(coproc_cpu_bus_t *bus, uint32_t addr, int is_write) {
+static uint8_t *bus_translate_ex(coproc_cpu_bus_t *bus, uint32_t addr, int is_write,
+                                 int bypass_ro, uint8_t *out_fill) {
+    if (out_fill) *out_fill = 0u;
+    coproc_cpu_ext_t *ext = bus->ext;
+    if (ext && ext->mem_map_enabled) {
+        uint8_t vpage = (uint8_t)((addr >> COPROC_PAGE_SHIFT) & 0x0Fu);
+        uint16_t off = (uint16_t)(addr & (COPROC_PAGE_SIZE - 1u));
+        const coproc_mem_region_t *r = &ext->mem_map[vpage];
+        uint16_t limit = r->limit_bytes ? r->limit_bytes : COPROC_PAGE_SIZE;
+        if (out_fill) *out_fill = r->fill_byte;
+        if (r->kind == COPROC_MAP_UNMAPPED || off >= limit) return NULL;
+        if (r->kind == COPROC_MAP_ARENA_RW || r->kind == COPROC_MAP_ARENA_RO) {
+            if (is_write && !bypass_ro && r->kind == COPROC_MAP_ARENA_RO) return NULL;
+            if (!ext->slot_ptr_cb) return NULL;
+            uint16_t ssz = 0;
+            uint8_t *smem = ext->slot_ptr_cb(ext->cb_ctx, r->slot_id, &ssz);
+            if (!smem || (uint32_t)r->slot_off + off >= ssz) return NULL;
+            return &smem[r->slot_off + off];
+        }
+        if (r->kind == COPROC_MAP_FLASH_RO) {
+            if (is_write) return NULL;
+            if (!ext->flash_cache || !bus->flash_read_fn) return NULL;
+            if (!ext->flash_cache_valid || ext->flash_cache_page != r->slot_off) {
+                uint32_t foff = (uint32_t)r->slot_off << COPROC_PAGE_SHIFT;
+                if (bus->flash_read_fn(bus->plat_user, foff, ext->flash_cache, COPROC_PAGE_SIZE) != 0)
+                    return NULL;
+                ext->flash_cache_page = r->slot_off;
+                ext->flash_cache_valid = 1u;
+            }
+            return &ext->flash_cache[off];
+        }
+        return NULL;
+    }
     if (!bus->mem || bus->mem_sz == 0) return NULL;
     coproc_pager_t *pg = bus->pager;
     if (!pg || pg->mode == COPROC_PAGER_OFF) {
@@ -104,6 +136,62 @@ static uint8_t *bus_translate(coproc_cpu_bus_t *bus, uint32_t addr, int is_write
     pg->page_miss = 1;
     pg->fault_page = vpage;
     return NULL;
+}
+
+static uint8_t io_hook_run_vm(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op) {
+    if (!ext || !ext->vm_step_cb || !ext->slot_ptr_cb) return 0u;
+    uint16_t dsz = 0;
+    uint8_t *data = ext->slot_ptr_cb(ext->cb_ctx, ext->io_vm.data_slot, &dsz);
+    if (!data || (uint32_t)ext->io_mbox_off + sizeof(coproc_io_vm_mbox_t) > dsz) return 0u;
+    coproc_io_vm_mbox_t mb;
+    mb.addr = addr;
+    mb.val = val;
+    mb.op = op;
+    mb.total_cycles = ext->total_cycles;
+    mb.ctl_flags = ext->io_irq_level ? 1u : 0u;
+    mb.next_event_cyc = ext->io_next_event;
+    memcpy(data + ext->io_mbox_off, &mb, sizeof(mb));
+    if (!ext->io_vm_started) {
+        memset(ext->io_vm.r, 0, sizeof(ext->io_vm.r));
+        ext->io_vm.alu_flags = 0u;
+        ext->io_vm.r[13] = ext->io_vm.stack_top;
+        ext->io_vm.r[15] = ext->io_vm.entry_pc;
+        ext->io_vm_started = 1u;
+    }
+    uint16_t steps = 0;
+    uint8_t fault = 0;
+    uint8_t st = ext->vm_step_cb(ext->cb_ctx, &ext->io_vm, ext->io_fuel ? ext->io_fuel : 512u, &steps, &fault);
+    if (st != COPROC_VM_STATUS_YIELDED) ext->io_vm_started = 0u;
+    memcpy(&mb, data + ext->io_mbox_off, sizeof(mb));
+    ext->io_irq_level = (mb.ctl_flags & 1u) ? 1u : 0u;
+    if (mb.ctl_flags & 2u) ext->io_nmi_edge = 1u;
+    ext->io_next_event = mb.next_event_cyc;
+    if (mb.ctl_flags & 4u) {
+        ext->stop_reason = COPROC_CPU_STATUS_IO_TRAP;
+        ext->trap_addr = (uint16_t)addr;
+        ext->trap_val = (uint8_t)(mb.ctl_flags >> 8);
+    }
+    return (uint8_t)(mb.val & 0xFFu);
+}
+
+uint8_t coproc_cpu_io_vm_invoke(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op) {
+    return io_hook_run_vm(ext, addr, val, op);
+}
+
+uint8_t coproc_cpu_bus_read(coproc_cpu_bus_t *bus, uint32_t addr) {
+    uint8_t fill = 0u;
+    uint8_t *p = bus_translate_ex(bus, addr, 0, 0, &fill);
+    return p ? *p : fill;
+}
+
+void coproc_cpu_bus_write(coproc_cpu_bus_t *bus, uint32_t addr, uint8_t val, int bypass_ro) {
+    uint8_t *p = bus_translate_ex(bus, addr, 1, bypass_ro, NULL);
+    if (p) *p = val;
+    coproc_cpu_ext_t *ext = bus->ext;
+    if (ext && ext->watch_enabled && addr >= ext->watch_lo && addr < ext->watch_hi) {
+        uint32_t bit = (addr - ext->watch_lo) >> ext->watch_shift;
+        if (bit < 32u) ext->watch_dirty_mask |= (1u << bit);
+    }
 }
 
 static uint8_t mmio_rd(const coproc_mmio_t *m, uint32_t off) {
@@ -331,8 +419,26 @@ static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
         if (br == 1) return bv;
         if (br == 2) return 0u;
     }
-    uint8_t *p = bus_translate(b, addr, 0);
-    uint8_t v = p ? *p : 0u;
+    coproc_cpu_ext_t *ext = b->ext;
+    if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
+        !(ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
+        addr >= ext->io_lo && addr <= ext->io_hi) {
+        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+            if (ext->trap_reply_ready && ext->trap_reply_addr == (uint16_t)addr) {
+                ext->trap_reply_ready = 0u;
+                return ext->trap_reply_val;
+            }
+            ext->stop_reason = COPROC_CPU_STATUS_IO_READ;
+            ext->trap_addr = (uint16_t)addr;
+            return 0u;
+        }
+        if (ext->io_mode == COPROC_IO_HOOK_VM) {
+            return io_hook_run_vm(ext, addr, 0u, 0u);
+        }
+    }
+    uint8_t fill = 0u;
+    uint8_t *p = bus_translate_ex(b, addr, 0, 0, &fill);
+    uint8_t v = p ? *p : fill;
     if (m && m->log_enabled && m->log_buf &&
         (m->log_flags & COPROC_MMIO_LOG_TRAP_READS) &&
         !(m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
@@ -353,6 +459,26 @@ static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
         m->apu_write(m->apu_ctx, (uint16_t)addr, v);
         if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
     }
+    coproc_cpu_ext_t *ext = b->ext;
+    if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
+        !(ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
+        addr >= ext->io_lo && addr <= ext->io_hi) {
+        if (m && m->log_enabled && m->log_buf &&
+            !(m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
+            addr >= m->log_lo && addr <= m->log_hi) {
+            mmio_log_push(m, (uint16_t)addr, v);
+        }
+        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+            ext->stop_reason = COPROC_CPU_STATUS_IO_WRITE;
+            ext->trap_addr = (uint16_t)addr;
+            ext->trap_val = v;
+            return;
+        }
+        if (ext->io_mode == COPROC_IO_HOOK_VM) {
+            (void)io_hook_run_vm(ext, addr, v, 1u);
+            return;
+        }
+    }
     if (m && m->log_enabled && m->log_buf &&
         !(m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
         addr >= m->log_lo && addr <= m->log_hi) {
@@ -361,8 +487,14 @@ static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
     }
     if (b->beam && beam_mem_wr(b->beam, addr, v)) return;
     if (pager_apply_bank_rules(b->pager, addr, v, 1)) return;
-    uint8_t *p = bus_translate(b, addr, 1);
-    if (p) *p = v;
+    uint8_t *p = bus_translate_ex(b, addr, 1, 0, NULL);
+    if (p) {
+        *p = v;
+        if (ext && ext->watch_enabled && addr >= ext->watch_lo && addr < ext->watch_hi) {
+            uint32_t bit = (addr - ext->watch_lo) >> ext->watch_shift;
+            if (bit < 32u) ext->watch_dirty_mask |= (1u << bit);
+        }
+    }
 }
 static inline uint16_t mem_rd16(coproc_cpu_bus_t *b, uint32_t addr) {
     uint8_t lo = mem_rd(b, addr);
@@ -392,7 +524,13 @@ static inline void mem_wr32_be(coproc_cpu_bus_t *b, uint32_t addr, uint32_t v) {
     mem_wr16_be(b, addr + 2u, (uint16_t)(v & 0xFFFFu));
 }
 static inline int bus_missed(const coproc_cpu_bus_t *b) {
-    return b->pager && b->pager->page_miss;
+    return (b->pager && b->pager->page_miss) ||
+           (b->ext && b->ext->stop_reason == COPROC_CPU_STATUS_IO_READ);
+}
+static inline int bus_has_vectors(const coproc_cpu_bus_t *b) {
+    return b && ((b->mem && b->mem_sz >= 0xFFFEu) ||
+                 (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+                 (b->ext && b->ext->mem_map_enabled));
 }
 
 /* =========================================================================
@@ -492,7 +630,7 @@ void coproc_6502_reset(coproc_6502_t *c, coproc_cpu_bus_t *bus,
     memset(c, 0, sizeof(*c));
     c->sp = init_sp ? (uint8_t)(init_sp & 0xFFu) : 0xFDu;
     c->p = P65_U | P65_I;
-    c->pc = (init_pc == 0xFFFFu && bus && bus->mem && bus->mem_sz >= 0xFFFEu)
+    c->pc = (init_pc == 0xFFFFu && bus_has_vectors(bus))
           ? mem_rd16(bus, 0xFFFCu)
           : init_pc;
 }
@@ -520,9 +658,22 @@ static void p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m) {
 
 uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0;
-    if (!b || !b->mem || !b->mem_sz || c->halted) return 0;
+    coproc_cpu_ext_t *ext = b ? b->ext : NULL;
+    if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled)) || c->halted) return 0;
 
     while (used < budget && !c->halted && !bus_missed(b)) {
+        if (ext) {
+            if (ext->stop_reason) break;
+            if (ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&
+                (int32_t)(ext->total_cycles - ext->io_next_event) >= 0) {
+                (void)io_hook_run_vm(ext, 0u, 0u, 2u);
+                if (ext->stop_reason) break;
+            }
+            if (ext->io_nmi_edge) {
+                ext->io_nmi_edge = 0u;
+                c->nmi_pending = 1u;
+            }
+        }
         coproc_6502_t snap = *c;
         uint16_t tape_snap = 0u;
         uint32_t cyc_snap = 0u;
@@ -556,9 +707,10 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             c->pc = mem_rd16(b, 0xFFFAu);
             if (bus_missed(b)) { *c = snap; break; }
             used += 7u;
+            if (ext) ext->total_cycles += 7u;
             continue;
         }
-        if (c->irq_pending && !(c->p & P65_I)) {
+        if ((c->irq_pending || c->irq_level || (ext && ext->io_irq_level)) && !(c->p & P65_I)) {
             c->irq_pending = 0;
             p65_push16(c, b, c->pc);
             p65_push(c, b, (uint8_t)((c->p & ~P65_B) | P65_U));
@@ -566,7 +718,24 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             c->pc = mem_rd16(b, 0xFFFEu);
             if (bus_missed(b)) { *c = snap; break; }
             used += 7u;
+            if (ext) ext->total_cycles += 7u;
             continue;
+        }
+        if (ext && ext->bp_count > 0u) {
+            if (ext->bp_skip_once) {
+                ext->bp_skip_once = 0u;
+            } else {
+                uint8_t hit = 0u;
+                for (uint8_t bi = 0; bi < ext->bp_count; bi++) {
+                    if (ext->bp_pc[bi] == c->pc) { hit = 1u; break; }
+                }
+                if (hit) {
+                    ext->stop_reason = COPROC_CPU_STATUS_BREAKPOINT;
+                    ext->trap_addr = c->pc;
+                    ext->bp_skip_once = 1u;
+                    break;
+                }
+            }
         }
 
         uint8_t op = p65_fetch(c, b);
@@ -757,6 +926,10 @@ finish_ins:
             else b->beam->beam_cyc += cyc;
         }
         used += cyc;
+        if (ext) {
+            ext->total_cycles += cyc;
+            if (ext->stop_reason) break;
+        }
     }
     return used;
 }
@@ -984,6 +1157,21 @@ static void z80_io_out(coproc_cpu_bus_t *b, uint8_t port, uint8_t v) {
         m->apu_write(m->apu_ctx, port, v);
         if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
     }
+    coproc_cpu_ext_t *ext = b->ext;
+    if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
+        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
+        port >= ext->io_lo && port <= ext->io_hi) {
+        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+            ext->stop_reason = COPROC_CPU_STATUS_IO_WRITE;
+            ext->trap_addr = port;
+            ext->trap_val = v;
+            return;
+        }
+        if (ext->io_mode == COPROC_IO_HOOK_VM) {
+            (void)io_hook_run_vm(ext, port, v, 1u);
+            return;
+        }
+    }
     if (m && m->log_enabled && m->log_buf &&
         (m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
         port >= m->log_lo && port <= m->log_hi) {
@@ -991,6 +1179,23 @@ static void z80_io_out(coproc_cpu_bus_t *b, uint8_t port, uint8_t v) {
     }
 }
 static uint8_t z80_io_in(coproc_cpu_bus_t *b, uint8_t port) {
+    coproc_cpu_ext_t *ext = b->ext;
+    if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
+        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
+        port >= ext->io_lo && port <= ext->io_hi) {
+        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+            if (ext->trap_reply_ready && ext->trap_reply_addr == (uint16_t)port) {
+                ext->trap_reply_ready = 0u;
+                return ext->trap_reply_val;
+            }
+            ext->stop_reason = COPROC_CPU_STATUS_IO_READ;
+            ext->trap_addr = port;
+            return 0u;
+        }
+        if (ext->io_mode == COPROC_IO_HOOK_VM) {
+            return io_hook_run_vm(ext, port, 0u, 0u);
+        }
+    }
     coproc_mmio_t *m = b->mmio;
     if (m && m->log_enabled && m->log_buf &&
         (m->log_flags & (COPROC_MMIO_LOG_Z80_IO | COPROC_MMIO_LOG_TRAP_READS)) ==
@@ -1132,15 +1337,33 @@ void coproc_z80_reset(coproc_z80_t *c, uint16_t init_pc, uint16_t init_sp) {
 
 uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0;
-    if (!b || !b->mem || !b->mem_sz) return 0;
+    coproc_cpu_ext_t *ext = b ? b->ext : NULL;
+    if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled))) return 0;
 
     while (used < budget && !bus_missed(b)) {
+        if (ext) {
+            if (ext->stop_reason) break;
+            if (ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&
+                (int32_t)(ext->total_cycles - ext->io_next_event) >= 0) {
+                (void)io_hook_run_vm(ext, 0u, 0u, 2u);
+                if (ext->stop_reason) break;
+            }
+            if (ext->io_nmi_edge) {
+                ext->io_nmi_edge = 0u;
+                c->nmi_pending = 1u;
+            }
+            if (ext->io_irq_level) {
+                c->irq_pending = 1u;
+            }
+        }
         coproc_z80_t snap = *c;
         if (c->nmi_pending) {
             c->nmi_pending = 0; c->halted = 0; c->iff2 = c->iff1; c->iff1 = 0;
             z80_push16(c, b, c->pc); c->pc = 0x0066u;
             if (bus_missed(b)) { *c = snap; break; }
-            used += 11u; continue;
+            used += 11u;
+            if (ext) ext->total_cycles += 11u;
+            continue;
         }
         if (c->irq_pending && c->iff1) {
             c->irq_pending = 0; c->halted = 0; c->iff1 = c->iff2 = 0;
@@ -1149,9 +1372,22 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             else c->pc = (c->im == 2u) ? mem_rd16(b, (uint32_t)(((uint16_t)c->i << 8) | c->irq_vec))
                        : (c->im == 1u ? 0x0038u : (uint16_t)(c->irq_vec & 0x38u));
             if (bus_missed(b)) { *c = snap; break; }
-            used += 13u; continue;
+            used += 13u;
+            if (ext) ext->total_cycles += 13u;
+            continue;
         }
-        if (c->halted) break;
+        if (c->halted) {
+            if (ext && ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u) {
+                int32_t rem_ev = (int32_t)(ext->io_next_event - ext->total_cycles);
+                uint32_t rem_bud = budget - used;
+                uint32_t adv = (rem_ev > 0 && (uint32_t)rem_ev < rem_bud) ? (uint32_t)rem_ev : rem_bud;
+                if (adv < 4u) adv = 4u;
+                used += adv;
+                ext->total_cycles += adv;
+                continue;
+            }
+            break;
+        }
 
         uint8_t op = z80_fetch(c, b);
         if (bus_missed(b)) { *c = snap; break; }
@@ -1364,6 +1600,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
 z80_done:
         if (bus_missed(b)) { *c = snap; break; }
         used += cyc;
+        if (ext) ext->total_cycles += cyc;
     }
     return used;
 }
