@@ -3421,6 +3421,73 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
             coproc_fb_op_sphere_z_t sp; memcpy(&sp, payload + pos, sizeof(sp));
             fb_sphere_z(ctx, &sp);
             pos = (uint16_t)(pos + sizeof(sp));
+        } else if (op == COPROC_FB_OP_LINE_BATCH && pos + sizeof(coproc_fb_op_line_batch_t) <= length) {
+            coproc_fb_op_line_batch_t lb; memcpy(&lb, payload + pos, sizeof(lb));
+            uint16_t ssz = 0u;
+            const uint8_t *src = slot_ptr(ctx, lb.slot_id, &ssz);
+            if (src && ctx->fb_pixels && lb.count && lb.byte_offset < ssz) {
+                uint8_t is_u8 = (lb.flags & COPROC_LB_FLAG_U8_COORDS) ? 1u : 0u;
+                uint16_t rsz = is_u8 ? (uint16_t)sizeof(coproc_line_rec6_t) : (uint16_t)sizeof(coproc_line_rec10_t);
+                uint16_t max_n = (uint16_t)((ssz - lb.byte_offset) / rsz);
+                uint16_t cnt = (lb.count < max_n) ? lb.count : max_n;
+                uint8_t max_c = lb.color_max ? lb.color_max : (fb_is_4bpp(ctx) ? 15u : 255u);
+                uint8_t mode = (lb.flags & COPROC_LB_FLAG_ADD_CLAMP) ? 2u
+                             : ((lb.flags & COPROC_LB_FLAG_MAX_BLEND) ? 1u : 0u);
+                for (uint16_t i = 0u; i < cnt; i++) {
+                    const uint8_t *rp = src + lb.byte_offset + (uint32_t)i * rsz;
+                    int32_t x0, y0, x1, y1;
+                    uint8_t col, rfl;
+                    if (is_u8) {
+                        x0 = rp[0]; y0 = rp[1]; x1 = rp[2]; y1 = rp[3];
+                        col = rp[4]; rfl = rp[5];
+                    } else {
+                        coproc_line_rec10_t rec; memcpy(&rec, rp, sizeof(rec));
+                        x0 = rec.x0; y0 = rec.y0; x1 = rec.x1; y1 = rec.y1;
+                        col = rec.color; rfl = rec.flags;
+                    }
+                    if (rfl & 1u) continue;
+                    /* Quick bbox reject against clip rect */
+                    int32_t mnx = (x0 < x1) ? x0 : x1, mxx = (x0 > x1) ? x0 : x1;
+                    int32_t mny = (y0 < y1) ? y0 : y1, mxy = (y0 > y1) ? y0 : y1;
+                    if (mxx < ctx->clip_x0 || mnx >= ctx->clip_x1 ||
+                        mxy < ctx->clip_y0 || mny >= ctx->clip_y1) continue;
+                    int32_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+                    int32_t sx = (x0 < x1) ? 1 : -1;
+                    int32_t dy = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
+                    int32_t sy = (y0 < y1) ? 1 : -1;
+                    int32_t err = dx + dy;
+                    int32_t steps = dx - dy + 1;
+                    if (steps > 1024) steps = 1024;
+                    while (steps-- > 0) {
+                        if (x0 >= ctx->clip_x0 && x0 < ctx->clip_x1 &&
+                            y0 >= ctx->clip_y0 && y0 < ctx->clip_y1) {
+                            uint8_t out_c = col;
+                            if (mode == 1u) {
+                                uint8_t cur = fb_get(ctx, (int16_t)x0, (int16_t)y0);
+                                if (cur >= out_c) out_c = cur;
+                            } else if (mode == 2u) {
+                                uint16_t sum = (uint16_t)fb_get(ctx, (int16_t)x0, (int16_t)y0) + out_c;
+                                out_c = (sum > max_c) ? max_c : (uint8_t)sum;
+                            }
+                            fb_put(ctx, (int16_t)x0, (int16_t)y0, out_c);
+                        }
+                        if (x0 == x1 && y0 == y1) break;
+                        int32_t e2 = err * 2;
+                        if (e2 >= dy) { err += dy; x0 += sx; }
+                        if (e2 <= dx) { err += dx; y0 += sy; }
+                    }
+                    if ((rfl & 2u) && x1 >= ctx->clip_x0 && x1 < ctx->clip_x1 &&
+                        y1 >= ctx->clip_y0 && y1 < ctx->clip_y1) {
+                        uint8_t dot_c = (col < max_c) ? (uint8_t)(col + 1u) : max_c;
+                        if (mode == 1u) {
+                            uint8_t cur = fb_get(ctx, (int16_t)x1, (int16_t)y1);
+                            if (cur > dot_c) dot_c = cur;
+                        }
+                        fb_put(ctx, (int16_t)x1, (int16_t)y1, dot_c);
+                    }
+                }
+            }
+            pos = (uint16_t)(pos + sizeof(lb));
         } else if (op == COPROC_FB_OP_POLY_FLAT && pos + sizeof(coproc_fb_op_poly_flat_t) <= length) {
             coproc_fb_op_poly_flat_t pf; memcpy(&pf, payload + pos, sizeof(pf));
             uint32_t vbytes = (uint32_t)pf.vcount * 4u;
@@ -3608,12 +3675,44 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                 if (y0 < ctx->clip_y0) y0 = ctx->clip_y0;
                 if (x1 > ctx->clip_x1) x1 = ctx->clip_x1;
                 if (y1 > ctx->clip_y1) y1 = ctx->clip_y1;
-                for (int32_t yy = y0; yy < y1; yy++) {
-                    fb_mark_dirty(ctx, (int16_t)yy);
-                    uint8_t *row = ctx->fb_pixels + (uint32_t)yy * ctx->fb_w;
-                    for (int32_t xx = x0; xx < x1; xx++) {
-                        uint8_t pv = row[xx];
-                        if (pv < lmax) row[xx] = lp[pv];
+                if (fb_is_4bpp(ctx)) {
+                    for (int32_t yy = y0; yy < y1; yy++) {
+                        uint8_t *row = ctx->fb_pixels + (uint32_t)yy * ctx->fb_row_stride;
+                        uint8_t changed = 0u;
+                        int32_t bx0 = x0 >> 1;
+                        int32_t bx1 = (x1 + 1) >> 1;
+                        if (x0 == 0 && x1 == (int32_t)ctx->fb_w) {
+                            uint8_t zero_stays_zero = (lmax > 0u && (lp[0] & 0x0Fu) == 0u) ? 1u : 0u;
+                            for (int32_t bx = 0; bx < (int32_t)ctx->fb_row_stride; bx++) {
+                                uint8_t b = row[bx];
+                                if (!b && zero_stays_zero) continue;
+                                uint8_t hi = (uint8_t)(b >> 4);
+                                uint8_t lo = (uint8_t)(b & 0x0Fu);
+                                if (hi < lmax) hi = (uint8_t)(lp[hi] & 0x0Fu);
+                                if (lo < lmax) lo = (uint8_t)(lp[lo] & 0x0Fu);
+                                uint8_t nb = (uint8_t)((hi << 4) | lo);
+                                if (nb != b) { row[bx] = nb; changed = 1u; }
+                            }
+                        } else {
+                            (void)bx0; (void)bx1;
+                            for (int32_t xx = x0; xx < x1; xx++) {
+                                uint8_t pv = fb_get(ctx, (int16_t)xx, (int16_t)yy);
+                                if (pv < lmax && (lp[pv] & 0x0Fu) != pv) {
+                                    fb_put(ctx, (int16_t)xx, (int16_t)yy, (uint8_t)(lp[pv] & 0x0Fu));
+                                    changed = 1u;
+                                }
+                            }
+                        }
+                        if (changed) fb_mark_dirty(ctx, (int16_t)yy);
+                    }
+                } else {
+                    for (int32_t yy = y0; yy < y1; yy++) {
+                        fb_mark_dirty(ctx, (int16_t)yy);
+                        uint8_t *row = ctx->fb_pixels + (uint32_t)yy * ctx->fb_w;
+                        for (int32_t xx = x0; xx < x1; xx++) {
+                            uint8_t pv = row[xx];
+                            if (pv < lmax) row[xx] = lp[pv];
+                        }
                     }
                 }
             }
@@ -4862,6 +4961,7 @@ btc_done:
             else if (cfg.cpu_kind == COPROC_CPU_Z80) next_eng = COPROC_ENGINE_Z80;
             else if (cfg.cpu_kind == COPROC_CPU_68000) next_eng = COPROC_ENGINE_68000;
             else if (cfg.cpu_kind == COPROC_CPU_CP1610) next_eng = COPROC_ENGINE_CP1610;
+            else if (cfg.cpu_kind == COPROC_CPU_6809) next_eng = COPROC_ENGINE_6809;
             else { send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, cfg.cpu_kind); return; }
             switch_engine(ctx, next_eng);
             ctx->cpu_mem_slot = cfg.mem_slot;
@@ -4882,6 +4982,7 @@ btc_done:
                 if (next_eng == COPROC_ENGINE_6502) coproc_6502_reset(&ctx->exec.cpu6502, &bus, cfg.init_pc, cfg.init_sp);
                 else if (next_eng == COPROC_ENGINE_Z80) coproc_z80_reset(&ctx->exec.cpuz80, cfg.init_pc, cfg.init_sp);
                 else if (next_eng == COPROC_ENGINE_CP1610) coproc_cp1610_reset(&ctx->exec.cp1610, cfg.init_pc, cfg.init_sp);
+                else if (next_eng == COPROC_ENGINE_6809) coproc_6809_reset(&ctx->exec.cpu6809, &bus, cfg.init_pc, cfg.init_sp);
                 else coproc_68k_reset(&ctx->exec.cpu68k, &bus, cfg.init_pc, cfg.init_sp);
             }
             if (next_eng == COPROC_ENGINE_Z80) {
@@ -5103,7 +5204,8 @@ btc_done:
             if ((!mem && !has_map) || (ctx->engine_kind != COPROC_ENGINE_6502 &&
                                        ctx->engine_kind != COPROC_ENGINE_Z80 &&
                                        ctx->engine_kind != COPROC_ENGINE_68000 &&
-                                       ctx->engine_kind != COPROC_ENGINE_CP1610)) {
+                                       ctx->engine_kind != COPROC_ENGINE_CP1610 &&
+                                       ctx->engine_kind != COPROC_ENGINE_6809)) {
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_CPU_FAULT, ctx->engine_kind); return;
             }
             coproc_beam_state_t *bm = (ctx->beam && ctx->beam->enabled) ? ctx->beam : NULL;
@@ -5159,6 +5261,16 @@ btc_done:
                 res.sp = ctx->exec.cp1610.r[6];
                 res.a  = (uint8_t)(ctx->exec.cp1610.r[0] & 0xFFu);
                 res.flags = ctx->exec.cp1610.flags;
+            } else if (ctx->engine_kind == COPROC_ENGINE_6809) {
+                res.cpu_kind = COPROC_CPU_6809;
+                cyc = coproc_6809_step(&ctx->exec.cpu6809, &bus, st.cycle_budget);
+                res.status = ctx->pager.page_miss ? COPROC_CPU_STATUS_PAGE_MISS
+                           : (ctx->cpu_ext && ctx->cpu_ext->stop_reason) ? ctx->cpu_ext->stop_reason
+                           : (ctx->exec.cpu6809.halted ? COPROC_CPU_STATUS_HALTED : COPROC_CPU_STATUS_OK);
+                res.pc = ctx->exec.cpu6809.pc;
+                res.sp = ctx->exec.cpu6809.s;
+                res.a  = ctx->exec.cpu6809.a;
+                res.flags = ctx->exec.cpu6809.cc;
             } else {
                 res.cpu_kind = COPROC_CPU_68000;
                 cyc = coproc_68k_step(&ctx->exec.cpu68k, &bus, st.cycle_budget);
@@ -5215,6 +5327,17 @@ btc_done:
                 else { ctx->exec.cpu68k.irq_pending = 1; ctx->exec.cpu68k.irq_level = irq.vector ? (uint8_t)(irq.vector & 7u) : 1u; }
             } else if (ctx->engine_kind == COPROC_ENGINE_CP1610) {
                 ctx->exec.cp1610.int_pending = 1u;
+            } else if (ctx->engine_kind == COPROC_ENGINE_6809) {
+                if (irq.irq_type == COPROC_CPU_IRQ_NMI) {
+                    if (ctx->exec.cpu6809.nmi_armed) ctx->exec.cpu6809.nmi_pending = 1u;
+                } else if (irq.vector == 1u) {
+                    /* FIRQ line control */
+                    ctx->exec.cpu6809.firq_line = (irq.irq_type == COPROC_CPU_IRQ_LEVEL_OFF) ? 0u : 1u;
+                } else if (irq.irq_type == COPROC_CPU_IRQ_LEVEL_OFF) {
+                    ctx->exec.cpu6809.irq_line = 0u;
+                } else {
+                    ctx->exec.cpu6809.irq_line = 1u;
+                }
             } else {
                 send_err_hdr(send_fn, u, hdr, COPROC_ERR_CPU_FAULT, ctx->engine_kind); return;
             }

@@ -197,6 +197,9 @@ static uint16_t io_hook_run_vm16(coproc_cpu_ext_t *ext, uint32_t addr, uint16_t 
     ext->io_irq_level = (mb.ctl_flags & 1u) ? 1u : 0u;
     if (mb.ctl_flags & 2u) ext->io_nmi_edge = 1u;
     ext->io_next_event = mb.next_event_cyc;
+    if (mb.ctl_flags & 8u) {
+        ext->io_fast_fwd_until = mb.next_event_cyc;
+    }
     if (mb.ctl_flags & 4u) {
         ext->stop_reason = COPROC_CPU_STATUS_IO_TRAP;
         ext->trap_addr = (uint16_t)addr;
@@ -2730,6 +2733,742 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
         used += cyc;
         if (ext) {
             ext->total_cycles += cyc;
+            if (ext->io_fast_fwd_until) {
+                uint32_t target = ext->io_fast_fwd_until;
+                ext->io_fast_fwd_until = 0u;
+                if (target > ext->total_cycles && used < budget) {
+                    uint32_t skip = target - ext->total_cycles;
+                    if (skip > budget - used) skip = budget - used;
+                    used += skip;
+                    ext->total_cycles += skip;
+                }
+            }
+            if (ext->stop_reason) break;
+        }
+    }
+    return used;
+}
+
+/* =========================================================================
+ * Generic Motorola 6809 8/16-bit CPU Core (COPROC_CPU_6809)
+ * ========================================================================= */
+#define M6809_CC_C  0x01u
+#define M6809_CC_V  0x02u
+#define M6809_CC_Z  0x04u
+#define M6809_CC_N  0x08u
+#define M6809_CC_I  0x10u
+#define M6809_CC_H  0x20u
+#define M6809_CC_F  0x40u
+#define M6809_CC_E  0x80u
+
+static inline uint16_t m09_get_d(const coproc_6809_t *c) {
+    return (uint16_t)(((uint16_t)c->a << 8) | c->b);
+}
+static inline void m09_set_d(coproc_6809_t *c, uint16_t v) {
+    c->a = (uint8_t)(v >> 8);
+    c->b = (uint8_t)(v & 0xFFu);
+}
+static inline uint8_t m09_rd8(coproc_cpu_bus_t *b, uint16_t a) {
+    return mem_rd(b, a);
+}
+static inline void m09_wr8(coproc_cpu_bus_t *b, uint16_t a, uint8_t v) {
+    mem_wr(b, a, v);
+}
+static inline uint16_t m09_rd16(coproc_cpu_bus_t *b, uint16_t a) {
+    uint16_t hi = m09_rd8(b, a);
+    uint16_t lo = m09_rd8(b, (uint16_t)(a + 1u));
+    return (uint16_t)((hi << 8) | lo);
+}
+static inline void m09_wr16(coproc_cpu_bus_t *b, uint16_t a, uint16_t v) {
+    m09_wr8(b, a, (uint8_t)(v >> 8));
+    m09_wr8(b, (uint16_t)(a + 1u), (uint8_t)(v & 0xFFu));
+}
+static inline uint8_t m09_f8(coproc_6809_t *c, coproc_cpu_bus_t *b) {
+    return m09_rd8(b, c->pc++);
+}
+static inline uint16_t m09_f16(coproc_6809_t *c, coproc_cpu_bus_t *b) {
+    uint16_t hi = m09_rd8(b, c->pc++);
+    uint16_t lo = m09_rd8(b, c->pc++);
+    return (uint16_t)((hi << 8) | lo);
+}
+static inline void m09_push8(coproc_cpu_bus_t *b, uint16_t *sp, uint8_t v) {
+    (*sp)--;
+    m09_wr8(b, *sp, v);
+}
+static inline void m09_push16(coproc_cpu_bus_t *b, uint16_t *sp, uint16_t v) {
+    m09_push8(b, sp, (uint8_t)(v & 0xFFu));
+    m09_push8(b, sp, (uint8_t)(v >> 8));
+}
+static inline uint8_t m09_pull8(coproc_cpu_bus_t *b, uint16_t *sp) {
+    uint8_t v = m09_rd8(b, *sp);
+    (*sp)++;
+    return v;
+}
+static inline uint16_t m09_pull16(coproc_cpu_bus_t *b, uint16_t *sp) {
+    uint16_t hi = m09_pull8(b, sp);
+    uint16_t lo = m09_pull8(b, sp);
+    return (uint16_t)((hi << 8) | lo);
+}
+static inline void m09_nzv0_8(coproc_6809_t *c, uint8_t v) {
+    c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V))
+            | ((v & 0x80u) ? M6809_CC_N : 0u)
+            | (v == 0u ? M6809_CC_Z : 0u));
+}
+static inline void m09_nzv0_16(coproc_6809_t *c, uint16_t v) {
+    c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V))
+            | ((v & 0x8000u) ? M6809_CC_N : 0u)
+            | (v == 0u ? M6809_CC_Z : 0u));
+}
+static inline uint8_t m09_add8(coproc_6809_t *c, uint8_t a, uint8_t b, uint8_t cin) {
+    uint16_t r = (uint16_t)a + b + cin;
+    uint8_t res = (uint8_t)r;
+    uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_H | M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+    if (((a & 0x0Fu) + (b & 0x0Fu) + cin) & 0x10u) cc |= M6809_CC_H;
+    if (res & 0x80u) cc |= M6809_CC_N;
+    if (res == 0u) cc |= M6809_CC_Z;
+    if (((a ^ res) & (b ^ res)) & 0x80u) cc |= M6809_CC_V;
+    if (r & 0x100u) cc |= M6809_CC_C;
+    c->cc = cc;
+    return res;
+}
+static inline uint8_t m09_sub8(coproc_6809_t *c, uint8_t a, uint8_t b, uint8_t cin) {
+    uint16_t r = (uint16_t)a - b - cin;
+    uint8_t res = (uint8_t)r;
+    uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+    if (res & 0x80u) cc |= M6809_CC_N;
+    if (res == 0u) cc |= M6809_CC_Z;
+    if (((a ^ b) & (a ^ res)) & 0x80u) cc |= M6809_CC_V;
+    if (r & 0x100u) cc |= M6809_CC_C;
+    c->cc = cc;
+    return res;
+}
+static inline uint16_t m09_add16(coproc_6809_t *c, uint16_t a, uint16_t b) {
+    uint32_t r = (uint32_t)a + b;
+    uint16_t res = (uint16_t)r;
+    uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+    if (res & 0x8000u) cc |= M6809_CC_N;
+    if (res == 0u) cc |= M6809_CC_Z;
+    if (((a ^ res) & (b ^ res)) & 0x8000u) cc |= M6809_CC_V;
+    if (r & 0x10000u) cc |= M6809_CC_C;
+    c->cc = cc;
+    return res;
+}
+static inline uint16_t m09_sub16(coproc_6809_t *c, uint16_t a, uint16_t b) {
+    uint32_t r = (uint32_t)a - b;
+    uint16_t res = (uint16_t)r;
+    uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+    if (res & 0x8000u) cc |= M6809_CC_N;
+    if (res == 0u) cc |= M6809_CC_Z;
+    if (((a ^ b) & (a ^ res)) & 0x8000u) cc |= M6809_CC_V;
+    if (r & 0x10000u) cc |= M6809_CC_C;
+    c->cc = cc;
+    return res;
+}
+static inline int m09_cond(uint8_t cc, uint8_t code) {
+    int n = (cc & M6809_CC_N) != 0u;
+    int z = (cc & M6809_CC_Z) != 0u;
+    int v = (cc & M6809_CC_V) != 0u;
+    int c = (cc & M6809_CC_C) != 0u;
+    switch (code & 0x0Fu) {
+        case 0x0: return 1;
+        case 0x1: return 0;
+        case 0x2: return !c && !z;
+        case 0x3: return c || z;
+        case 0x4: return !c;
+        case 0x5: return c;
+        case 0x6: return !z;
+        case 0x7: return z;
+        case 0x8: return !v;
+        case 0x9: return v;
+        case 0xA: return !n;
+        case 0xB: return n;
+        case 0xC: return n == v;
+        case 0xD: return n != v;
+        case 0xE: return !z && (n == v);
+        default:  return z || (n != v);
+    }
+}
+static uint16_t *m09_idx_reg(coproc_6809_t *c, uint8_t pb) {
+    switch ((pb >> 5) & 3u) {
+        case 0: return &c->x;
+        case 1: return &c->y;
+        case 2: return &c->u;
+        default: return &c->s;
+    }
+}
+static uint16_t m09_ea_idx(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t *extra_cyc) {
+    uint8_t pb = m09_f8(c, b);
+    uint16_t *rp = m09_idx_reg(c, pb);
+    if ((pb & 0x80u) == 0u) {
+        int16_t off = (pb & 0x10u) ? (int16_t)(pb | 0xFFE0u) : (int16_t)(pb & 0x1Fu);
+        *extra_cyc = 1u;
+        return (uint16_t)(*rp + (uint16_t)off);
+    }
+    uint8_t ind = (pb & 0x10u) != 0u;
+    uint16_t ea = 0u;
+    uint32_t ec = 0u;
+    switch (pb & 0x0Fu) {
+        case 0x0: ea = *rp; (*rp)++; ec = 2u; break;
+        case 0x1: ea = *rp; *rp = (uint16_t)(*rp + 2u); ec = 3u; break;
+        case 0x2: (*rp)--; ea = *rp; ec = 2u; break;
+        case 0x3: *rp = (uint16_t)(*rp - 2u); ea = *rp; ec = 3u; break;
+        case 0x4: ea = *rp; ec = 0u; break;
+        case 0x5: ea = (uint16_t)(*rp + (uint16_t)(int16_t)(int8_t)c->b); ec = 1u; break;
+        case 0x6: ea = (uint16_t)(*rp + (uint16_t)(int16_t)(int8_t)c->a); ec = 1u; break;
+        case 0x8: { int8_t o = (int8_t)m09_f8(c, b); ea = (uint16_t)(*rp + (uint16_t)(int16_t)o); ec = 1u; break; }
+        case 0x9: { uint16_t o = m09_f16(c, b); ea = (uint16_t)(*rp + o); ec = 4u; break; }
+        case 0xB: ea = (uint16_t)(*rp + m09_get_d(c)); ec = 4u; break;
+        case 0xC: { int8_t o = (int8_t)m09_f8(c, b); ea = (uint16_t)(c->pc + (uint16_t)(int16_t)o); ec = 1u; break; }
+        case 0xD: { uint16_t o = m09_f16(c, b); ea = (uint16_t)(c->pc + o); ec = 5u; break; }
+        case 0xF: ea = m09_f16(c, b); ec = 2u; break;
+        default:  ea = *rp; ec = 0u; break;
+    }
+    if (ind) {
+        ea = m09_rd16(b, ea);
+        ec += 3u;
+    }
+    *extra_cyc = ec;
+    return ea;
+}
+static uint16_t m09_tfr_get(const coproc_6809_t *c, uint8_t code) {
+    switch (code & 0x0Fu) {
+        case 0x0: return m09_get_d(c);
+        case 0x1: return c->x;
+        case 0x2: return c->y;
+        case 0x3: return c->u;
+        case 0x4: return c->s;
+        case 0x5: return c->pc;
+        case 0x8: return (uint16_t)(0xFF00u | c->a);
+        case 0x9: return (uint16_t)(0xFF00u | c->b);
+        case 0xA: return (uint16_t)(0xFF00u | c->cc);
+        case 0xB: return (uint16_t)(0xFF00u | c->dp);
+        default:  return 0xFFFFu;
+    }
+}
+static void m09_tfr_set(coproc_6809_t *c, uint8_t code, uint16_t v) {
+    switch (code & 0x0Fu) {
+        case 0x0: m09_set_d(c, v); break;
+        case 0x1: c->x = v; break;
+        case 0x2: c->y = v; break;
+        case 0x3: c->u = v; break;
+        case 0x4: c->s = v; c->nmi_armed = 1u; break;
+        case 0x5: c->pc = v; break;
+        case 0x8: c->a = (uint8_t)v; break;
+        case 0x9: c->b = (uint8_t)v; break;
+        case 0xA: c->cc = (uint8_t)v; break;
+        case 0xB: c->dp = (uint8_t)v; break;
+        default:  break;
+    }
+}
+static uint32_t m09_push_mask(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t *sp, uint8_t mask, int is_u) {
+    uint32_t cyc = 5u;
+    if (mask & 0x80u) { m09_push16(b, sp, c->pc); cyc += 2u; }
+    if (mask & 0x40u) { m09_push16(b, sp, is_u ? c->s : c->u); cyc += 2u; }
+    if (mask & 0x20u) { m09_push16(b, sp, c->y); cyc += 2u; }
+    if (mask & 0x10u) { m09_push16(b, sp, c->x); cyc += 2u; }
+    if (mask & 0x08u) { m09_push8(b, sp, c->dp); cyc += 1u; }
+    if (mask & 0x04u) { m09_push8(b, sp, c->b); cyc += 1u; }
+    if (mask & 0x02u) { m09_push8(b, sp, c->a); cyc += 1u; }
+    if (mask & 0x01u) { m09_push8(b, sp, c->cc); cyc += 1u; }
+    return cyc;
+}
+static uint32_t m09_pull_mask(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t *sp, uint8_t mask, int is_u) {
+    uint32_t cyc = 5u;
+    if (mask & 0x01u) { c->cc = m09_pull8(b, sp); cyc += 1u; }
+    if (mask & 0x02u) { c->a = m09_pull8(b, sp); cyc += 1u; }
+    if (mask & 0x04u) { c->b = m09_pull8(b, sp); cyc += 1u; }
+    if (mask & 0x08u) { c->dp = m09_pull8(b, sp); cyc += 1u; }
+    if (mask & 0x10u) { c->x = m09_pull16(b, sp); cyc += 2u; }
+    if (mask & 0x20u) { c->y = m09_pull16(b, sp); cyc += 2u; }
+    if (mask & 0x40u) {
+        uint16_t v = m09_pull16(b, sp);
+        if (is_u) { c->s = v; c->nmi_armed = 1u; } else { c->u = v; }
+        cyc += 2u;
+    }
+    if (mask & 0x80u) { c->pc = m09_pull16(b, sp); cyc += 2u; }
+    return cyc;
+}
+static uint8_t m09_unary(coproc_6809_t *c, uint8_t low, uint8_t v, int *write_back) {
+    *write_back = 1;
+    switch (low) {
+        case 0x0: { /* NEG */
+            uint8_t r = (uint8_t)(0u - v);
+            uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+            if (r & 0x80u) cc |= M6809_CC_N;
+            if (r == 0u) cc |= M6809_CC_Z;
+            if (v == 0x80u) cc |= M6809_CC_V;
+            if (v != 0u) cc |= M6809_CC_C;
+            c->cc = cc;
+            return r;
+        }
+        case 0x3: { /* COM */
+            uint8_t r = (uint8_t)~v;
+            m09_nzv0_8(c, r);
+            c->cc |= M6809_CC_C;
+            return r;
+        }
+        case 0x4: { /* LSR */
+            uint8_t r = (uint8_t)(v >> 1);
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_C))
+                    | (r == 0u ? M6809_CC_Z : 0u) | ((v & 1u) ? M6809_CC_C : 0u));
+            return r;
+        }
+        case 0x6: { /* ROR */
+            uint8_t ci = (c->cc & M6809_CC_C) ? 0x80u : 0u;
+            uint8_t r = (uint8_t)((v >> 1) | ci);
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_C))
+                    | ((r & 0x80u) ? M6809_CC_N : 0u) | (r == 0u ? M6809_CC_Z : 0u)
+                    | ((v & 1u) ? M6809_CC_C : 0u));
+            return r;
+        }
+        case 0x7: { /* ASR */
+            uint8_t r = (uint8_t)((v >> 1) | (v & 0x80u));
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_C))
+                    | ((r & 0x80u) ? M6809_CC_N : 0u) | (r == 0u ? M6809_CC_Z : 0u)
+                    | ((v & 1u) ? M6809_CC_C : 0u));
+            return r;
+        }
+        case 0x8: { /* ASL / LSL */
+            uint8_t r = (uint8_t)(v << 1);
+            uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+            if (r & 0x80u) cc |= M6809_CC_N;
+            if (r == 0u) cc |= M6809_CC_Z;
+            if (((v ^ (uint8_t)(v << 1)) & 0x80u) != 0u) cc |= M6809_CC_V;
+            if (v & 0x80u) cc |= M6809_CC_C;
+            c->cc = cc;
+            return r;
+        }
+        case 0x9: { /* ROL */
+            uint8_t ci = (c->cc & M6809_CC_C) ? 1u : 0u;
+            uint8_t r = (uint8_t)((v << 1) | ci);
+            uint8_t cc = (uint8_t)(c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V | M6809_CC_C));
+            if (r & 0x80u) cc |= M6809_CC_N;
+            if (r == 0u) cc |= M6809_CC_Z;
+            if (((v ^ r) & 0x80u) != 0u) cc |= M6809_CC_V;
+            if (v & 0x80u) cc |= M6809_CC_C;
+            c->cc = cc;
+            return r;
+        }
+        case 0xA: { /* DEC */
+            uint8_t r = (uint8_t)(v - 1u);
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V))
+                    | ((r & 0x80u) ? M6809_CC_N : 0u) | (r == 0u ? M6809_CC_Z : 0u)
+                    | (v == 0x80u ? M6809_CC_V : 0u));
+            return r;
+        }
+        case 0xC: { /* INC */
+            uint8_t r = (uint8_t)(v + 1u);
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z | M6809_CC_V))
+                    | ((r & 0x80u) ? M6809_CC_N : 0u) | (r == 0u ? M6809_CC_Z : 0u)
+                    | (v == 0x7Fu ? M6809_CC_V : 0u));
+            return r;
+        }
+        case 0xD: { /* TST */
+            *write_back = 0;
+            m09_nzv0_8(c, v);
+            return v;
+        }
+        case 0xF: { /* CLR */
+            c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_V | M6809_CC_C)) | M6809_CC_Z);
+            return 0u;
+        }
+        default:
+            *write_back = 0;
+            return v;
+    }
+}
+static void m09_enter_int(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t vec, int fast, uint8_t mask_set) {
+    if (c->halted != 1u) {
+        if (fast) {
+            c->cc &= (uint8_t)~M6809_CC_E;
+            m09_push16(b, &c->s, c->pc);
+            m09_push8(b, &c->s, c->cc);
+        } else {
+            c->cc |= M6809_CC_E;
+            (void)m09_push_mask(c, b, &c->s, 0xFFu, 0);
+        }
+    }
+    c->halted = 0u;
+    c->cc |= mask_set;
+    c->pc = m09_rd16(b, vec);
+}
+
+void coproc_6809_reset(coproc_6809_t *c, coproc_cpu_bus_t *bus,
+                       uint16_t init_pc, uint16_t init_sp) {
+    memset(c, 0, sizeof(*c));
+    c->cc = (uint8_t)(M6809_CC_I | M6809_CC_F);
+    c->s = init_sp;
+    if (init_sp != 0u) c->nmi_armed = 1u;
+    if (init_pc == 0xFFFFu && bus) {
+        c->pc = m09_rd16(bus, 0xFFFEu);
+    } else {
+        c->pc = init_pc;
+    }
+}
+
+uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
+    uint32_t used = 0u;
+    coproc_cpu_ext_t *ext = b->ext;
+    while (used < budget) {
+        if (ext && ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&
+            ext->total_cycles >= ext->io_next_event) {
+            ext->io_next_event = 0u;
+            (void)io_hook_run_vm(ext, 0u, 0u, 2u);
+            if (ext->stop_reason) break;
+        }
+        if (ext && ext->io_nmi_edge) {
+            ext->io_nmi_edge = 0u;
+            if (c->nmi_armed) c->nmi_pending = 1u;
+        }
+        uint8_t irq_active = (c->irq_line || (ext && ext->io_irq_level)) ? 1u : 0u;
+        if (c->nmi_pending) {
+            c->nmi_pending = 0u;
+            m09_enter_int(c, b, 0xFFFCu, 0, (uint8_t)(M6809_CC_I | M6809_CC_F));
+            used += 19u;
+            if (ext) ext->total_cycles += 19u;
+            continue;
+        }
+        if (c->firq_line) {
+            if (c->halted == 2u) c->halted = 0u;
+            if (!(c->cc & M6809_CC_F)) {
+                m09_enter_int(c, b, 0xFFF6u, 1, (uint8_t)(M6809_CC_I | M6809_CC_F));
+                used += 10u;
+                if (ext) ext->total_cycles += 10u;
+                continue;
+            }
+        }
+        if (irq_active) {
+            if (c->halted == 2u) c->halted = 0u;
+            if (!(c->cc & M6809_CC_I)) {
+                m09_enter_int(c, b, 0xFFF8u, 0, M6809_CC_I);
+                used += 19u;
+                if (ext) ext->total_cycles += 19u;
+                continue;
+            }
+        }
+        if (c->halted) {
+            uint32_t adv = budget - used;
+            if (ext && ext->io_next_event != 0u && ext->io_next_event > ext->total_cycles) {
+                uint32_t to_ev = ext->io_next_event - ext->total_cycles;
+                if (to_ev < adv) adv = to_ev;
+            }
+            if (adv == 0u) adv = 1u;
+            used += adv;
+            if (ext) ext->total_cycles += adv;
+            continue;
+        }
+        if (ext && ext->bp_count) {
+            if (ext->bp_skip_once) {
+                ext->bp_skip_once = 0u;
+            } else {
+                int hit = 0;
+                for (uint8_t bi = 0; bi < ext->bp_count; bi++) {
+                    if (ext->bp_pc[bi] == c->pc) { hit = 1; break; }
+                }
+                if (hit) {
+                    ext->stop_reason = COPROC_CPU_STATUS_BREAKPOINT;
+                    ext->trap_addr = c->pc;
+                    ext->bp_skip_once = 1u;
+                    break;
+                }
+            }
+        }
+
+        coproc_6809_t snap = *c;
+        uint8_t op = m09_f8(c, b);
+        uint32_t cyc = 2u;
+
+        if (op == 0x10u) {
+            /* Page 2 (0x10 xx) */
+            uint8_t op2 = m09_f8(c, b);
+            if (op2 >= 0x21u && op2 <= 0x2Fu) {
+                int16_t off = (int16_t)m09_f16(c, b);
+                if (m09_cond(c->cc, (uint8_t)(op2 & 0x0Fu))) {
+                    c->pc = (uint16_t)(c->pc + (uint16_t)off);
+                    cyc = 6u;
+                } else {
+                    cyc = 5u;
+                }
+            } else if (op2 == 0x3Fu) {
+                /* SWI2 */
+                m09_enter_int(c, b, 0xFFF4u, 0, 0u);
+                cyc = 20u;
+            } else {
+                uint8_t mode = (uint8_t)((op2 >> 4) & 3u); /* 0=imm,1=dir,2=idx,3=ext */
+                uint8_t lo = (uint8_t)(op2 & 0x0Fu);
+                uint16_t ea = 0u;
+                uint32_t ec = 0u;
+                if (mode == 1u) { ea = (uint16_t)(((uint16_t)c->dp << 8) | m09_f8(c, b)); cyc = 6u; }
+                else if (mode == 2u) { ea = m09_ea_idx(c, b, &ec); cyc = 6u + ec; }
+                else if (mode == 3u) { ea = m09_f16(c, b); cyc = 7u; }
+                else { cyc = 5u; }
+
+                if (op2 >= 0x80u && op2 <= 0xBFu) {
+                    if (lo == 0x3u) { /* CMPD */
+                        uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                        (void)m09_sub16(c, m09_get_d(c), v);
+                        cyc += 1u;
+                    } else if (lo == 0xCu) { /* CMPY */
+                        uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                        (void)m09_sub16(c, c->y, v);
+                        cyc += 1u;
+                    } else if (lo == 0xEu) { /* LDY */
+                        c->y = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                        m09_nzv0_16(c, c->y);
+                    } else if (lo == 0xFu && mode != 0u) { /* STY */
+                        m09_wr16(b, ea, c->y);
+                        m09_nzv0_16(c, c->y);
+                    }
+                } else if (op2 >= 0xC0u) {
+                    if (lo == 0xEu) { /* LDS */
+                        c->s = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                        c->nmi_armed = 1u;
+                        m09_nzv0_16(c, c->s);
+                    } else if (lo == 0xFu && mode != 0u) { /* STS */
+                        m09_wr16(b, ea, c->s);
+                        m09_nzv0_16(c, c->s);
+                    }
+                }
+            }
+        } else if (op == 0x11u) {
+            /* Page 3 (0x11 xx) */
+            uint8_t op2 = m09_f8(c, b);
+            if (op2 == 0x3Fu) {
+                /* SWI3 */
+                m09_enter_int(c, b, 0xFFF2u, 0, 0u);
+                cyc = 20u;
+            } else {
+                uint8_t mode = (uint8_t)((op2 >> 4) & 3u);
+                uint8_t lo = (uint8_t)(op2 & 0x0Fu);
+                uint16_t ea = 0u;
+                uint32_t ec = 0u;
+                if (mode == 1u) { ea = (uint16_t)(((uint16_t)c->dp << 8) | m09_f8(c, b)); cyc = 7u; }
+                else if (mode == 2u) { ea = m09_ea_idx(c, b, &ec); cyc = 7u + ec; }
+                else if (mode == 3u) { ea = m09_f16(c, b); cyc = 8u; }
+                else { cyc = 5u; }
+                if (lo == 0x3u) { /* CMPU */
+                    uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                    (void)m09_sub16(c, c->u, v);
+                } else if (lo == 0xCu) { /* CMPS */
+                    uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                    (void)m09_sub16(c, c->s, v);
+                }
+            }
+        } else if (op < 0x10u || (op >= 0x60u && op < 0x80u)) {
+            /* Unary memory ops: Direct (0x00..0x0F), Indexed (0x60..0x6F), Extended (0x70..0x7F) */
+            uint8_t lo = (uint8_t)(op & 0x0Fu);
+            uint16_t ea;
+            uint32_t ec = 0u;
+            if (op < 0x10u) {
+                ea = (uint16_t)(((uint16_t)c->dp << 8) | m09_f8(c, b));
+                cyc = (lo == 0xEu) ? 3u : 6u;
+            } else if (op < 0x70u) {
+                ea = m09_ea_idx(c, b, &ec);
+                cyc = ((lo == 0xEu) ? 3u : 6u) + ec;
+            } else {
+                ea = m09_f16(c, b);
+                cyc = (lo == 0xEu) ? 4u : 7u;
+            }
+            if (lo == 0xEu) { /* JMP */
+                c->pc = ea;
+            } else {
+                uint8_t v = (lo == 0xFu) ? 0u : m09_rd8(b, ea);
+                int wb = 0;
+                uint8_t r = m09_unary(c, lo, v, &wb);
+                if (wb) m09_wr8(b, ea, r);
+            }
+        } else if (op >= 0x40u && op < 0x60u) {
+            /* Unary accumulator ops: A (0x40..0x4F), B (0x50..0x5F) */
+            int wb = 0;
+            uint8_t *rp = (op < 0x50u) ? &c->a : &c->b;
+            uint8_t r = m09_unary(c, (uint8_t)(op & 0x0Fu), *rp, &wb);
+            if (wb) *rp = r;
+            cyc = 2u;
+        } else if (op >= 0x20u && op < 0x30u) {
+            /* Short relative branches */
+            int8_t off = (int8_t)m09_f8(c, b);
+            if (m09_cond(c->cc, (uint8_t)(op & 0x0Fu))) {
+                c->pc = (uint16_t)(c->pc + (uint16_t)(int16_t)off);
+            }
+            cyc = 3u;
+        } else if (op >= 0x12u && op < 0x40u) {
+            /* Inherent / Stack / LEA / Misc */
+            switch (op) {
+                case 0x12u: cyc = 2u; break; /* NOP */
+                case 0x13u: c->halted = 2u; cyc = 4u; break; /* SYNC */
+                case 0x16u: { int16_t off = (int16_t)m09_f16(c, b); c->pc = (uint16_t)(c->pc + (uint16_t)off); cyc = 5u; break; } /* LBRA */
+                case 0x17u: { int16_t off = (int16_t)m09_f16(c, b); m09_push16(b, &c->s, c->pc); c->pc = (uint16_t)(c->pc + (uint16_t)off); cyc = 9u; break; } /* LBSR */
+                case 0x19u: { /* DAA */
+                    uint16_t t = c->a;
+                    uint8_t msn = (uint8_t)(c->a & 0xF0u), lsn = (uint8_t)(c->a & 0x0Fu);
+                    if ((c->cc & M6809_CC_H) || lsn > 9u) t += 0x06u;
+                    if ((c->cc & M6809_CC_C) || msn > 0x90u || (msn > 0x80u && lsn > 9u)) t += 0x60u;
+                    c->a = (uint8_t)t;
+                    c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z))
+                            | ((c->a & 0x80u) ? M6809_CC_N : 0u)
+                            | (c->a == 0u ? M6809_CC_Z : 0u)
+                            | ((t & 0x100u) ? M6809_CC_C : 0u));
+                    cyc = 2u;
+                    break;
+                }
+                case 0x1Au: c->cc |= m09_f8(c, b); cyc = 3u; break; /* ORCC */
+                case 0x1Cu: c->cc &= m09_f8(c, b); cyc = 3u; break; /* ANDCC */
+                case 0x1Du: /* SEX */
+                    c->a = (c->b & 0x80u) ? 0xFFu : 0x00u;
+                    c->cc = (uint8_t)((c->cc & ~(M6809_CC_N | M6809_CC_Z))
+                            | ((c->a & 0x80u) ? M6809_CC_N : 0u)
+                            | ((c->a == 0u && c->b == 0u) ? M6809_CC_Z : 0u));
+                    cyc = 2u;
+                    break;
+                case 0x1Eu: { /* EXG */
+                    uint8_t pb = m09_f8(c, b);
+                    uint16_t v1 = m09_tfr_get(c, (uint8_t)(pb >> 4));
+                    uint16_t v2 = m09_tfr_get(c, (uint8_t)(pb & 0x0Fu));
+                    m09_tfr_set(c, (uint8_t)(pb >> 4), v2);
+                    m09_tfr_set(c, (uint8_t)(pb & 0x0Fu), v1);
+                    cyc = 8u;
+                    break;
+                }
+                case 0x1Fu: { /* TFR */
+                    uint8_t pb = m09_f8(c, b);
+                    uint16_t v = m09_tfr_get(c, (uint8_t)(pb >> 4));
+                    m09_tfr_set(c, (uint8_t)(pb & 0x0Fu), v);
+                    cyc = 6u;
+                    break;
+                }
+                case 0x30u: { uint32_t ec = 0u; c->x = m09_ea_idx(c, b, &ec); c->cc = (uint8_t)((c->cc & ~M6809_CC_Z) | (c->x == 0u ? M6809_CC_Z : 0u)); cyc = 4u + ec; break; } /* LEAX */
+                case 0x31u: { uint32_t ec = 0u; c->y = m09_ea_idx(c, b, &ec); c->cc = (uint8_t)((c->cc & ~M6809_CC_Z) | (c->y == 0u ? M6809_CC_Z : 0u)); cyc = 4u + ec; break; } /* LEAY */
+                case 0x32u: { uint32_t ec = 0u; c->s = m09_ea_idx(c, b, &ec); c->nmi_armed = 1u; cyc = 4u + ec; break; } /* LEAS */
+                case 0x33u: { uint32_t ec = 0u; c->u = m09_ea_idx(c, b, &ec); cyc = 4u + ec; break; } /* LEAU */
+                case 0x34u: cyc = m09_push_mask(c, b, &c->s, m09_f8(c, b), 0); break; /* PSHS */
+                case 0x35u: cyc = m09_pull_mask(c, b, &c->s, m09_f8(c, b), 0); break; /* PULS */
+                case 0x36u: cyc = m09_push_mask(c, b, &c->u, m09_f8(c, b), 1); break; /* PSHU */
+                case 0x37u: cyc = m09_pull_mask(c, b, &c->u, m09_f8(c, b), 1); break; /* PULU */
+                case 0x39u: c->pc = m09_pull16(b, &c->s); cyc = 5u; break; /* RTS */
+                case 0x3Au: c->x = (uint16_t)(c->x + c->b); cyc = 3u; break; /* ABX */
+                case 0x3Bu: { /* RTI */
+                    c->cc = m09_pull8(b, &c->s);
+                    if (c->cc & M6809_CC_E) {
+                        (void)m09_pull_mask(c, b, &c->s, 0xFEu, 0);
+                        cyc = 15u;
+                    } else {
+                        c->pc = m09_pull16(b, &c->s);
+                        cyc = 6u;
+                    }
+                    break;
+                }
+                case 0x3Cu: { /* CWAI */
+                    c->cc &= m09_f8(c, b);
+                    c->cc |= M6809_CC_E;
+                    (void)m09_push_mask(c, b, &c->s, 0xFFu, 0);
+                    c->halted = 1u;
+                    cyc = 20u;
+                    break;
+                }
+                case 0x3Du: { /* MUL */
+                    uint16_t r = (uint16_t)c->a * (uint16_t)c->b;
+                    m09_set_d(c, r);
+                    c->cc = (uint8_t)((c->cc & ~(M6809_CC_Z | M6809_CC_C))
+                            | (r == 0u ? M6809_CC_Z : 0u)
+                            | ((c->b & 0x80u) ? M6809_CC_C : 0u));
+                    cyc = 11u;
+                    break;
+                }
+                case 0x3Fu: /* SWI */
+                    m09_enter_int(c, b, 0xFFFAu, 0, (uint8_t)(M6809_CC_I | M6809_CC_F));
+                    cyc = 19u;
+                    break;
+                default: cyc = 2u; break;
+            }
+        } else {
+            /* 0x80..0xFF: ALU A/D/X/JSR (0x80..0xBF) and ALU B/D/U (0xC0..0xFF) */
+            int is_b = (op >= 0xC0u);
+            uint8_t mode = (uint8_t)((op >> 4) & 3u); /* 0=imm,1=dir,2=idx,3=ext */
+            uint8_t lo = (uint8_t)(op & 0x0Fu);
+            uint16_t ea = 0u;
+            uint32_t ec = 0u;
+            if (op == 0x8Du) { /* BSR */
+                int8_t off = (int8_t)m09_f8(c, b);
+                m09_push16(b, &c->s, c->pc);
+                c->pc = (uint16_t)(c->pc + (uint16_t)(int16_t)off);
+                cyc = 7u;
+            } else {
+                if (mode == 1u) { ea = (uint16_t)(((uint16_t)c->dp << 8) | m09_f8(c, b)); cyc = 4u; }
+                else if (mode == 2u) { ea = m09_ea_idx(c, b, &ec); cyc = 4u + ec; }
+                else if (mode == 3u) { ea = m09_f16(c, b); cyc = 5u; }
+                else { cyc = 2u; }
+
+                if (lo == 0x3u) { /* SUBD (A-group) / ADDD (B-group) */
+                    uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                    m09_set_d(c, is_b ? m09_add16(c, m09_get_d(c), v) : m09_sub16(c, m09_get_d(c), v));
+                    cyc += 2u;
+                } else if (lo == 0xCu) { /* CMPX (A-group) / LDD (B-group) */
+                    uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                    if (is_b) { m09_set_d(c, v); m09_nzv0_16(c, v); cyc += 1u; }
+                    else { (void)m09_sub16(c, c->x, v); cyc += 2u; }
+                } else if (lo == 0xDu) { /* JSR (A-group) / STD (B-group) */
+                    if (!is_b) {
+                        m09_push16(b, &c->s, c->pc);
+                        c->pc = ea;
+                        cyc += 3u;
+                    } else if (mode != 0u) {
+                        uint16_t dv = m09_get_d(c);
+                        m09_wr16(b, ea, dv);
+                        m09_nzv0_16(c, dv);
+                        cyc += 1u;
+                    }
+                } else if (lo == 0xEu) { /* LDX (A-group) / LDU (B-group) */
+                    uint16_t v = (mode == 0u) ? m09_f16(c, b) : m09_rd16(b, ea);
+                    if (is_b) c->u = v; else c->x = v;
+                    m09_nzv0_16(c, v);
+                    cyc += 1u;
+                } else if (lo == 0xFu && mode != 0u) { /* STX (A-group) / STU (B-group) */
+                    uint16_t v = is_b ? c->u : c->x;
+                    m09_wr16(b, ea, v);
+                    m09_nzv0_16(c, v);
+                    cyc += 1u;
+                } else {
+                    uint8_t *reg = is_b ? &c->b : &c->a;
+                    if (lo == 0x7u && mode != 0u) { /* STA / STB */
+                        m09_wr8(b, ea, *reg);
+                        m09_nzv0_8(c, *reg);
+                    } else {
+                        uint8_t v = (mode == 0u) ? m09_f8(c, b) : m09_rd8(b, ea);
+                        switch (lo) {
+                            case 0x0u: *reg = m09_sub8(c, *reg, v, 0u); break;
+                            case 0x1u: (void)m09_sub8(c, *reg, v, 0u); break;
+                            case 0x2u: *reg = m09_sub8(c, *reg, v, (c->cc & M6809_CC_C) ? 1u : 0u); break;
+                            case 0x4u: *reg &= v; m09_nzv0_8(c, *reg); break;
+                            case 0x5u: m09_nzv0_8(c, (uint8_t)(*reg & v)); break;
+                            case 0x6u: *reg = v; m09_nzv0_8(c, *reg); break;
+                            case 0x8u: *reg ^= v; m09_nzv0_8(c, *reg); break;
+                            case 0x9u: *reg = m09_add8(c, *reg, v, (c->cc & M6809_CC_C) ? 1u : 0u); break;
+                            case 0xAu: *reg |= v; m09_nzv0_8(c, *reg); break;
+                            case 0xBu: *reg = m09_add8(c, *reg, v, 0u); break;
+                            default: break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bus_missed(b)) {
+            *c = snap;
+            break;
+        }
+        used += cyc;
+        if (ext) {
+            ext->total_cycles += cyc;
+            if (ext->io_fast_fwd_until) {
+                uint32_t target = ext->io_fast_fwd_until;
+                ext->io_fast_fwd_until = 0u;
+                if (target > ext->total_cycles && used < budget) {
+                    uint32_t skip = target - ext->total_cycles;
+                    if (skip > budget - used) skip = budget - used;
+                    used += skip;
+                    ext->total_cycles += skip;
+                }
+            }
             if (ext->stop_reason) break;
         }
     }
