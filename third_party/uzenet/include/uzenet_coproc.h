@@ -1404,6 +1404,7 @@ typedef struct COPROC_PACKED {
 
 #define COPROC_CPU_CFG_RESET   (1u << 0)
 #define COPROC_CPU_CFG_SM83    (1u << 1) /* SM83 opcodes & flags on Z80 core */
+#define COPROC_CPU_CFG_FLASH   (1u << 2) /* A2600: cartridge ROM backed by SPI Flash */
 
 #define COPROC_BANK_FLAG_ENABLE     (1u << 0)
 #define COPROC_BANK_FLAG_ZERO_IS_1  (1u << 1) /* MBC1-style bank 0 -> 1 quirk */
@@ -1541,7 +1542,8 @@ enum {
     COPROC_CPU_6502   = 1,
     COPROC_CPU_Z80    = 2,
     COPROC_CPU_68000  = 3,
-    COPROC_CPU_CP1610 = 4  /* General Instrument CP1610 16-bit word-addressed core (Intellivision) */
+    COPROC_CPU_CP1610 = 4, /* General Instrument CP1610 16-bit word-addressed core (Intellivision) */
+    COPROC_CPU_A2600  = 5  /* Native Atari 2600 (6507 + TIA + RIOT 6532 + 2K/4K/F8/F6/F4) */
 };
 
 enum {
@@ -2234,15 +2236,17 @@ typedef struct coproc_cpu_ext_s {
 } coproc_cpu_ext_t;
 
 /* Memory view handed to CPU cores (flat arena slot or 4 KiB paged cache). */
+struct coproc_a2600_state_s;
 typedef struct {
-    uint8_t             *mem;
-    uint32_t             mem_sz;
-    coproc_pager_t      *pager;
-    coproc_mmio_t       *mmio;
-    int                (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
-    void                *plat_user;
-    coproc_beam_state_t *beam;
-    coproc_cpu_ext_t    *ext;
+    uint8_t                     *mem;
+    uint32_t                     mem_sz;
+    coproc_pager_t              *pager;
+    coproc_mmio_t               *mmio;
+    int                        (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
+    void                        *plat_user;
+    coproc_beam_state_t         *beam;
+    coproc_cpu_ext_t            *ext;
+    struct coproc_a2600_state_s *a2600;
 } coproc_cpu_bus_t;
 
 enum {
@@ -2252,7 +2256,8 @@ enum {
     COPROC_ENGINE_6502   = 3,
     COPROC_ENGINE_Z80    = 4,
     COPROC_ENGINE_68000  = 5,
-    COPROC_ENGINE_CP1610 = 6
+    COPROC_ENGINE_CP1610 = 6,
+    COPROC_ENGINE_A2600  = 7
 };
 
 typedef struct {
@@ -2329,6 +2334,10 @@ typedef struct {
 
     /* Lazily allocated CPU emulation-offload extensions (0 B when inactive) */
     coproc_cpu_ext_t          *cpu_ext;
+
+    /* Lazily allocated native Atari 2600 TIA+RIOT state (0 B when inactive) */
+    struct coproc_a2600_state_s *a2600;
+    uint8_t                     *a2600_flash_buf;
 } coproc_ctx_t;
 
 /* =========================================================================
@@ -2878,6 +2887,21 @@ void     coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
 uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
 void     coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp);
 uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
+size_t   coproc_a2600_state_size(void);
+void     coproc_a2600_init(struct coproc_a2600_state_s *st,
+                           const uint8_t *rom, uint32_t rom_sz,
+                           int use_flash, uint32_t flash_base,
+                           int (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len),
+                           void *plat_user, uint8_t *flash_buf);
+void     coproc_a2600_bind_io(struct coproc_a2600_state_s *st,
+                              uint8_t *fb_pixels, uint16_t fb_w, uint16_t fb_h,
+                              uint16_t fb_stride, uint8_t fb_4bpp, uint8_t *fb_dirty_rows,
+                              void (*audio_push_fn)(void *ctx, int16_t sample), void *audio_ctx);
+void     coproc_a2600_set_inputs(struct coproc_a2600_state_s *st, uint16_t pad0, uint16_t pad1);
+void     coproc_a2600_finish_step(struct coproc_a2600_state_s *st, coproc_mmio_t *mmio);
+uint8_t  coproc_a2600_bus_rd(struct coproc_a2600_state_s *st, uint16_t addr);
+void     coproc_a2600_bus_wr(struct coproc_a2600_state_s *st, uint16_t addr, uint8_t val);
+uint32_t coproc_a2600_tick(struct coproc_a2600_state_s *st, uint32_t cpu_cyc);
 uint8_t  coproc_cpu_bus_read(coproc_cpu_bus_t *bus, uint32_t addr);
 void     coproc_cpu_bus_write(coproc_cpu_bus_t *bus, uint32_t addr, uint8_t val, int bypass_ro);
 uint8_t  coproc_cpu_io_vm_invoke(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op);

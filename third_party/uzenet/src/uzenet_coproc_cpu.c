@@ -414,6 +414,7 @@ static int beam_mem_wr(coproc_beam_state_t *bm, uint32_t addr, uint8_t v) {
 }
 
 static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
+    if (b->a2600) return coproc_a2600_bus_rd(b->a2600, (uint16_t)addr);
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE)
         return mmio_rd(m, addr - m->base);
@@ -453,6 +454,10 @@ static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
     return v;
 }
 static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
+    if (b->a2600) {
+        coproc_a2600_bus_wr(b->a2600, (uint16_t)addr, v);
+        return;
+    }
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE) {
         mmio_wr(m, addr - m->base, v);
@@ -532,7 +537,8 @@ static inline int bus_missed(const coproc_cpu_bus_t *b) {
            (b->ext && b->ext->stop_reason == COPROC_CPU_STATUS_IO_READ);
 }
 static inline int bus_has_vectors(const coproc_cpu_bus_t *b) {
-    return b && ((b->mem && b->mem_sz >= 0xFFFEu) ||
+    return b && (b->a2600 != NULL ||
+                 (b->mem && b->mem_sz >= 0xFFFEu) ||
                  (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
                  (b->ext && b->ext->mem_map_enabled));
 }
@@ -663,7 +669,7 @@ static void p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m) {
 uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0;
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
-    if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled)) || c->halted) return 0;
+    if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled) && !b->a2600) || c->halted) return 0;
 
     while (used < budget && !c->halted && !bus_missed(b)) {
         if (ext) {
@@ -913,6 +919,37 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
                 p65_set_zn(c, v);
                 break;
             }
+            /* Common unofficial NMOS 6502/6507 opcodes used by Atari 2600 carts */
+            case 0x04: case 0x44: case 0x64: (void)p65_fetch(c, b); cyc = 3u; break; /* NOP zp */
+            case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4:
+                (void)p65_fetch(c, b); cyc = 4u; break; /* NOP zp,X */
+            case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
+                (void)p65_fetch(c, b); cyc = 2u; break; /* NOP #imm */
+            case 0x0C: (void)p65_fetch16(c, b); cyc = 4u; break; /* NOP abs */
+            case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: {
+                uint16_t base = p65_fetch16(c, b);
+                uint16_t a = (uint16_t)(base + c->x);
+                cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u;
+                break; /* NOP abs,X */
+            }
+            case 0xA7: { uint8_t v = mem_rd(b, p65_fetch(c, b)); c->a = c->x = v; p65_set_zn(c, v); cyc = 3u; break; } /* LAX zp */
+            case 0xB7: { uint8_t v = mem_rd(b, (uint8_t)(p65_fetch(c, b) + c->y)); c->a = c->x = v; p65_set_zn(c, v); cyc = 4u; break; }
+            case 0xAF: { uint8_t v = mem_rd(b, p65_fetch16(c, b)); c->a = c->x = v; p65_set_zn(c, v); cyc = 4u; break; }
+            case 0xBF: { uint16_t base = p65_fetch16(c, b); uint16_t a = (uint16_t)(base + c->y); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u; break; }
+            case 0xA3: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = 6u; break; }
+            case 0xB3: { uint8_t zp = p65_fetch(c, b); uint16_t base = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); uint16_t a = (uint16_t)(base + c->y); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 6u : 5u; break; }
+            case 0x87: mem_wr(b, p65_fetch(c, b), (uint8_t)(c->a & c->x)); cyc = 3u; break; /* SAX zp */
+            case 0x97: mem_wr(b, (uint8_t)(p65_fetch(c, b) + c->y), (uint8_t)(c->a & c->x)); cyc = 4u; break;
+            case 0x8F: mem_wr(b, p65_fetch16(c, b), (uint8_t)(c->a & c->x)); cyc = 4u; break;
+            case 0x83: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); mem_wr(b, a, (uint8_t)(c->a & c->x)); cyc = 6u; break; }
+            case 0xC7: { uint16_t a = p65_fetch(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 5u; break; } /* DCP zp */
+            case 0xD7: { uint16_t a = (uint8_t)(p65_fetch(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 6u; break; }
+            case 0xCF: { uint16_t a = p65_fetch16(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 6u; break; }
+            case 0xDF: { uint16_t a = (uint16_t)(p65_fetch16(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 7u; break; }
+            case 0xCB: { uint8_t imm = p65_fetch(c, b); uint8_t ax = (uint8_t)(c->a & c->x); c->p = (uint8_t)((c->p & ~P65_C) | (ax >= imm ? P65_C : 0u)); c->x = (uint8_t)(ax - imm); p65_set_zn(c, c->x); cyc = 2u; break; } /* SBX #imm */
+            case 0x4B: { c->a &= p65_fetch(c, b); c->p = (uint8_t)((c->p & ~P65_C) | (c->a & 1u)); c->a >>= 1; p65_set_zn(c, c->a); cyc = 2u; break; } /* ALR #imm */
+            case 0x0B: case 0x2B: { c->a &= p65_fetch(c, b); p65_set_zn(c, c->a); c->p = (uint8_t)((c->p & ~P65_C) | ((c->a & 0x80u) ? P65_C : 0u)); cyc = 2u; break; } /* ANC #imm */
+            case 0xEB: { p65_sbc(c, p65_fetch(c, b)); cyc = 2u; break; } /* USBC #imm */
             default: cyc = 2u; break;
         }
 finish_ins:
@@ -928,6 +965,10 @@ finish_ins:
         if (b->beam && b->beam->enabled) {
             if (b->beam->eol_snapped) b->beam->eol_snapped = 0u;
             else b->beam->beam_cyc += cyc;
+        }
+        if (b->a2600) {
+            uint32_t stall = coproc_a2600_tick(b->a2600, cyc);
+            cyc += stall;
         }
         used += cyc;
         if (ext) {
@@ -2627,4 +2668,742 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
         }
     }
     return used;
+}
+
+/* =========================================================================
+ * Native Atari 2600 (6507 + TIA + RIOT 6532 + 2K/4K/F8/F6/F4 Bankswitching)
+ * ========================================================================= */
+#define A2600_DOTS_PER_LINE   228u
+#define A2600_HBLANK_DOTS     68u
+#define A2600_VISIBLE_W       160u
+#define A2600_VSTART_LINE     40u
+#define A2600_VISIBLE_H       192u
+#define A2600_LINES_PER_FRAME 262u
+
+/* 128-color Atari 2600 NTSC (hue 0..15 x lum 0..7) -> 16-color U2600 palette */
+static const uint8_t k_a2600_ntsc128_to_16[128] = {
+    /* 0x0 Gray   */ 0,  1,  1,  1,  2,  2,  3,  3,
+    /* 0x1 Gold   */ 4,  4,  4, 15,  5,  5,  5,  5,
+    /* 0x2 Orange */ 4,  4,  4,  6,  6,  6,  5,  5,
+    /* 0x3 RedOrg */ 4,  4,  7,  7,  6,  6,  6,  6,
+    /* 0x4 Red    */ 7,  7,  7,  7,  7,  8,  8,  8,
+    /* 0x5 Magent */ 9,  9,  9,  8,  8,  8,  8,  8,
+    /* 0x6 Purple */ 10, 10,  9,  9,  9,  9,  8,  8,
+    /* 0x7 Violet */ 10, 10, 10,  9,  9, 11, 11, 11,
+    /* 0x8 Blue   */ 10, 10, 10, 10, 11, 11, 11, 11,
+    /* 0x9 SkyBlu */ 10, 10, 10, 11, 11, 11, 12, 12,
+    /* 0xA Cyan   */ 13, 13, 10, 12, 12, 12, 12, 12,
+    /* 0xB BluGrn */ 13, 13, 13, 14, 14, 12, 12, 12,
+    /* 0xC Green  */ 13, 13, 13, 13, 14, 14, 14, 14,
+    /* 0xD YelGrn */ 13, 13, 13, 14, 14, 15, 15, 15,
+    /* 0xE Olive  */ 4,  4,  4, 15, 15, 15,  5,  5,
+    /* 0xF TanOrg */ 4,  4,  4,  6,  6, 15,  5,  5
+};
+
+typedef struct {
+    uint8_t  audc;
+    uint8_t  audf;
+    uint8_t  audv;
+    uint8_t  div_cnt;
+    uint8_t  poly4;
+    uint8_t  poly5;
+    uint16_t poly9;
+    uint8_t  div3;
+    uint8_t  out_bit;
+} a2600_aud_ch_t;
+
+struct coproc_a2600_state_s {
+    /* Cartridge backing */
+    const uint8_t *rom;
+    uint32_t       rom_sz;
+    uint32_t       flash_base;
+    int          (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
+    void          *plat_user;
+    uint8_t       *flash_buf;
+    uint8_t        use_flash;
+    uint8_t        mapper;      /* 0=2K, 1=4K, 2=F8(8K), 3=F6(16K), 4=F4(32K) */
+    uint8_t        cur_bank;
+    uint8_t        cached_bank;
+
+    /* Bound framebuffer & audio sink */
+    uint8_t       *fb_pixels;
+    uint16_t       fb_w;
+    uint16_t       fb_h;
+    uint16_t       fb_stride;
+    uint8_t        fb_4bpp;
+    uint8_t        pad_fb;
+    uint8_t       *fb_dirty_rows;
+    void         (*audio_push_fn)(void *ctx, int16_t sample);
+    void          *audio_ctx;
+
+    /* RIOT 6532 (128 B RAM + ports + countdown timer) */
+    uint8_t        ram[128];
+    uint8_t        swcha_out;
+    uint8_t        swacnt;
+    uint8_t        swchb_out;
+    uint8_t        swbcnt;
+    uint8_t        timer_val;
+    uint8_t        timint;
+    uint8_t        timer_underflow;
+    uint8_t        pad_riot;
+    uint16_t       timer_interval;
+    uint16_t       timer_sub;
+
+    /* Host controller inputs (COPROC_CMD_CPU_MMIO pad0/pad1) */
+    uint16_t       pad0;
+    uint16_t       pad1;
+
+    /* TIA beam & video state */
+    uint16_t       dot;         /* 0..227 color clocks in current scanline */
+    uint16_t       render_dot;  /* dots already rendered on current scanline */
+    uint16_t       scanline;    /* 0..261 */
+    uint8_t        wsync_halt;
+    uint8_t        hmove_blank;
+    uint8_t        vsync;
+    uint8_t        vblank;
+    uint8_t        inpt4_latch;
+    uint8_t        inpt5_latch;
+
+    /* TIA graphics registers */
+    uint8_t        colup0, colup1, colupf, colubk;
+    uint8_t        ctrlpf;
+    uint8_t        pf0, pf1, pf2;
+    uint8_t        grp0, grp1, grp0_old, grp1_old;
+    uint8_t        refp0, refp1;
+    uint8_t        nusiz0, nusiz1;
+    uint8_t        vdelp0, vdelp1, vdelbl;
+    uint8_t        enam0, enam1, enabl, enabl_old;
+    uint8_t        resmp0, resmp1;
+    int8_t         hmp0, hmp1, hmm0, hmm1, hmbl;
+    uint8_t        pos_p0, pos_p1, pos_m0, pos_m1, pos_bl;
+
+    /* 8 TIA collision registers ($00..$07) */
+    uint8_t        cx[8];
+
+    /* 2-channel TIA polynomial audio */
+    a2600_aud_ch_t aud[2];
+    int16_t        aud_half_s;
+    uint8_t        aud_half_done;
+    uint8_t        frame_count;
+
+    /* Scratch current scanline pixel buffer (160 px -> 80 B packed 4bpp) */
+    uint8_t        line_px[A2600_VISIBLE_W];
+};
+
+size_t coproc_a2600_state_size(void) {
+    return sizeof(struct coproc_a2600_state_s);
+}
+
+static inline uint8_t a2600_color_map(uint8_t tia_col) {
+    return k_a2600_ntsc128_to_16[(tia_col >> 1) & 0x7Fu];
+}
+
+static inline uint8_t a2600_wrap160(int32_t v) {
+    v %= 160;
+    if (v < 0) v += 160;
+    return (uint8_t)v;
+}
+
+static uint8_t a2600_rom_rd(struct coproc_a2600_state_s *st, uint16_t off) {
+    /* Bankswitch hotspots (F8 / F6 / F4) */
+    if (st->mapper == 2u) {
+        if (off == 0x0FF8u) st->cur_bank = 0u;
+        else if (off == 0x0FF9u) st->cur_bank = 1u;
+    } else if (st->mapper == 3u) {
+        if (off >= 0x0FF6u && off <= 0x0FF9u) st->cur_bank = (uint8_t)(off - 0x0FF6u);
+    } else if (st->mapper == 4u) {
+        if (off >= 0x0FF4u && off <= 0x0FFBu) st->cur_bank = (uint8_t)(off - 0x0FF4u);
+    }
+
+    uint32_t bank_off = (st->mapper == 0u) ? (uint32_t)(off & 0x07FFu)
+                                           : (uint32_t)(off & 0x0FFFu);
+    if (st->use_flash) {
+        if (!st->flash_buf || !st->flash_read_fn) return 0xFFu;
+        if (st->cached_bank != st->cur_bank) {
+            uint32_t foff = st->flash_base + (uint32_t)st->cur_bank * 4096u;
+            uint16_t rd_len = (st->rom_sz < 4096u) ? (uint16_t)st->rom_sz : 4096u;
+            if (st->flash_read_fn(st->plat_user, foff, st->flash_buf, rd_len) != 0)
+                return 0xFFu;
+            st->cached_bank = st->cur_bank;
+        }
+        return st->flash_buf[bank_off];
+    }
+    if (!st->rom || st->rom_sz == 0u) return 0xFFu;
+    uint32_t idx = (uint32_t)st->cur_bank * 4096u + bank_off;
+    if (idx >= st->rom_sz) idx %= st->rom_sz;
+    return st->rom[idx];
+}
+
+static inline int a2600_pf_pixel(const struct coproc_a2600_state_s *st, uint8_t x) {
+    uint8_t c = (uint8_t)(x >> 2); /* 0..39 */
+    if (c >= 20u) {
+        c = (st->ctrlpf & 1u) ? (uint8_t)(39u - c) : (uint8_t)(c - 20u);
+    }
+    if (c < 4u)  return (st->pf0 >> (c + 4u)) & 1u;
+    if (c < 12u) return (st->pf1 >> (11u - c)) & 1u;
+    return (st->pf2 >> (c - 12u)) & 1u;
+}
+
+static inline int a2600_player_pixel(uint8_t x, uint8_t pos, uint8_t grp,
+                                     uint8_t nusiz, uint8_t refp) {
+    if (!grp) return 0;
+    int32_t d = (int32_t)x - (int32_t)pos;
+    if (d < 0) d += 160;
+    uint8_t mode = nusiz & 7u;
+    uint8_t bit_idx;
+    if (mode == 5u) {
+        if (d >= 16) return 0;
+        bit_idx = (uint8_t)(d >> 1);
+    } else if (mode == 7u) {
+        if (d >= 32) return 0;
+        bit_idx = (uint8_t)(d >> 2);
+    } else {
+        uint8_t hit = 0u;
+        if (d < 8) { bit_idx = (uint8_t)d; hit = 1u; }
+        else if ((mode == 1u || mode == 3u) && d >= 16 && d < 24) { bit_idx = (uint8_t)(d - 16); hit = 1u; }
+        else if ((mode == 2u || mode == 3u || mode == 6u) && d >= 32 && d < 40) { bit_idx = (uint8_t)(d - 32); hit = 1u; }
+        else if ((mode == 4u || mode == 6u) && d >= 64 && d < 72) { bit_idx = (uint8_t)(d - 64); hit = 1u; }
+        else bit_idx = 0u;
+        if (!hit) return 0;
+    }
+    uint8_t sh = (refp & 8u) ? bit_idx : (uint8_t)(7u - bit_idx);
+    return (grp >> sh) & 1u;
+}
+
+static inline int a2600_missile_pixel(uint8_t x, uint8_t pos, uint8_t enam,
+                                      uint8_t resmp, uint8_t nusiz) {
+    if (!(enam & 2u) || (resmp & 2u)) return 0;
+    uint8_t w = (uint8_t)(1u << ((nusiz >> 4) & 3u));
+    int32_t d = (int32_t)x - (int32_t)pos;
+    if (d < 0) d += 160;
+    uint8_t mode = nusiz & 7u;
+    if (d < w) return 1;
+    if ((mode == 1u || mode == 3u) && d >= 16 && d < (int32_t)(16u + w)) return 1;
+    if ((mode == 2u || mode == 3u || mode == 6u) && d >= 32 && d < (int32_t)(32u + w)) return 1;
+    if ((mode == 4u || mode == 6u) && d >= 64 && d < (int32_t)(64u + w)) return 1;
+    return 0;
+}
+
+static inline int a2600_ball_pixel(const struct coproc_a2600_state_s *st, uint8_t x) {
+    uint8_t en = (st->vdelbl & 1u) ? st->enabl_old : st->enabl;
+    if (!(en & 2u)) return 0;
+    uint8_t w = (uint8_t)(1u << ((st->ctrlpf >> 4) & 3u));
+    int32_t d = (int32_t)x - (int32_t)st->pos_bl;
+    if (d < 0) d += 160;
+    return (d < w) ? 1 : 0;
+}
+
+static void a2600_render_span(struct coproc_a2600_state_s *st, uint16_t to_dot) {
+    if (to_dot > A2600_DOTS_PER_LINE) to_dot = A2600_DOTS_PER_LINE;
+    uint16_t from = st->render_dot;
+    if (to_dot <= from) return;
+    st->render_dot = to_dot;
+
+    if (st->scanline < A2600_VSTART_LINE ||
+        st->scanline >= (uint16_t)(A2600_VSTART_LINE + A2600_VISIBLE_H)) {
+        return;
+    }
+    if (to_dot <= A2600_HBLANK_DOTS) return;
+    uint16_t d0 = (from < A2600_HBLANK_DOTS) ? A2600_HBLANK_DOTS : from;
+    uint8_t x0 = (uint8_t)(d0 - A2600_HBLANK_DOTS);
+    uint8_t x1 = (uint8_t)(to_dot - A2600_HBLANK_DOTS);
+
+    if (st->vblank & 2u) {
+        memset(&st->line_px[x0], 0, (size_t)(x1 - x0));
+        return;
+    }
+
+    uint8_t grp0 = (st->vdelp0 & 1u) ? st->grp0_old : st->grp0;
+    uint8_t grp1 = (st->vdelp1 & 1u) ? st->grp1_old : st->grp1;
+    uint8_t c_bk = a2600_color_map(st->colubk);
+    uint8_t c_pf = a2600_color_map(st->colupf);
+    uint8_t c_p0 = a2600_color_map(st->colup0);
+    uint8_t c_p1 = a2600_color_map(st->colup1);
+    uint8_t pf_pri = (st->ctrlpf & 4u) ? 1u : 0u;
+    uint8_t score_mode = ((st->ctrlpf & 2u) && !pf_pri) ? 1u : 0u;
+
+    for (uint8_t x = x0; x < x1; x++) {
+        if (st->hmove_blank && x < 8u) {
+            st->line_px[x] = 0u;
+            continue;
+        }
+        int pf = a2600_pf_pixel(st, x);
+        int bl = a2600_ball_pixel(st, x);
+        int p0 = a2600_player_pixel(x, st->pos_p0, grp0, st->nusiz0, st->refp0);
+        int p1 = a2600_player_pixel(x, st->pos_p1, grp1, st->nusiz1, st->refp1);
+        int m0 = a2600_missile_pixel(x, st->pos_m0, st->enam0, st->resmp0, st->nusiz0);
+        int m1 = a2600_missile_pixel(x, st->pos_m1, st->enam1, st->resmp1, st->nusiz1);
+
+        /* Hardware collision latches */
+        if (m0 && p1) st->cx[0] |= 0x80u;
+        if (m0 && p0) st->cx[0] |= 0x40u;
+        if (m1 && p0) st->cx[1] |= 0x80u;
+        if (m1 && p1) st->cx[1] |= 0x40u;
+        if (p0 && pf) st->cx[2] |= 0x80u;
+        if (p0 && bl) st->cx[2] |= 0x40u;
+        if (p1 && pf) st->cx[3] |= 0x80u;
+        if (p1 && bl) st->cx[3] |= 0x40u;
+        if (m0 && pf) st->cx[4] |= 0x80u;
+        if (m0 && bl) st->cx[4] |= 0x40u;
+        if (m1 && pf) st->cx[5] |= 0x80u;
+        if (m1 && bl) st->cx[5] |= 0x40u;
+        if (bl && pf) st->cx[6] |= 0x80u;
+        if (p0 && p1) st->cx[7] |= 0x80u;
+        if (m0 && m1) st->cx[7] |= 0x40u;
+
+        uint8_t col;
+        if (pf_pri) {
+            if (pf || bl)      col = c_pf;
+            else if (p0 || m0) col = c_p0;
+            else if (p1 || m1) col = c_p1;
+            else               col = c_bk;
+        } else {
+            if (p0 || m0)      col = c_p0;
+            else if (p1 || m1) col = c_p1;
+            else if (pf || bl) col = score_mode ? ((x < 80u) ? c_p0 : c_p1) : c_pf;
+            else               col = c_bk;
+        }
+        st->line_px[x] = col;
+    }
+}
+
+static void a2600_commit_scanline(struct coproc_a2600_state_s *st) {
+    if (!st->fb_pixels) return;
+    if (st->scanline < A2600_VSTART_LINE) return;
+    uint16_t y = (uint16_t)(st->scanline - A2600_VSTART_LINE);
+    if (y >= A2600_VISIBLE_H || y >= st->fb_h) return;
+
+    if (st->fb_4bpp && st->fb_w >= A2600_VISIBLE_W) {
+        uint8_t packed[A2600_VISIBLE_W / 2u];
+        for (uint8_t i = 0; i < (A2600_VISIBLE_W / 2u); i++) {
+            packed[i] = (uint8_t)((st->line_px[i * 2u] << 4) | (st->line_px[i * 2u + 1u] & 0x0Fu));
+        }
+        uint8_t *dst = st->fb_pixels + (uint32_t)y * st->fb_stride;
+        if (memcmp(dst, packed, sizeof(packed)) != 0) {
+            memcpy(dst, packed, sizeof(packed));
+            if (st->fb_dirty_rows && y < 256u) {
+                st->fb_dirty_rows[y >> 3] |= (uint8_t)(1u << (y & 7u));
+            }
+        }
+    } else if (!st->fb_4bpp && st->fb_w >= A2600_VISIBLE_W) {
+        uint8_t *dst = st->fb_pixels + (uint32_t)y * st->fb_w;
+        if (memcmp(dst, st->line_px, A2600_VISIBLE_W) != 0) {
+            memcpy(dst, st->line_px, A2600_VISIBLE_W);
+            if (st->fb_dirty_rows && y < 256u) {
+                st->fb_dirty_rows[y >> 3] |= (uint8_t)(1u << (y & 7u));
+            }
+        }
+    }
+}
+
+/* Authentic Ron Fries / Stella 2-channel TIA polynomial audio tick (31.4 kHz) */
+static int16_t a2600_tia_audio_step(struct coproc_a2600_state_s *st) {
+    int32_t mix = 0;
+    for (int i = 0; i < 2; i++) {
+        a2600_aud_ch_t *ch = &st->aud[i];
+        if (ch->div_cnt > 0u) {
+            ch->div_cnt--;
+        } else {
+            ch->div_cnt = ch->audf;
+            uint8_t c = ch->audc & 0x0Fu;
+            /* Step 5-bit poly */
+            uint8_t p5_out = ch->poly5 & 1u;
+            uint8_t p5_fb = (uint8_t)((ch->poly5 ^ (ch->poly5 >> 2)) & 1u);
+            ch->poly5 = (uint8_t)((ch->poly5 >> 1) | (p5_fb << 4));
+            if (!ch->poly5) ch->poly5 = 0x1Fu;
+
+            uint8_t clk = 1u;
+            if (c == 2u || c == 6u || c == 10u || c == 14u) {
+                clk = (ch->poly5 == 0x10u || ch->poly5 == 0x01u) ? 1u : 0u;
+            } else if (c == 3u) {
+                clk = p5_out;
+            }
+            if (c == 12u || c == 13u || c == 14u || c == 15u) {
+                if (clk) {
+                    if (++ch->div3 >= 3u) ch->div3 = 0u;
+                    else clk = 0u;
+                }
+            }
+
+            if (c == 0u || c == 11u) {
+                ch->out_bit = 1u;
+            } else if (clk) {
+                if (c == 1u || c == 2u || c == 3u) {
+                    uint8_t p4_fb = (uint8_t)((ch->poly4 ^ (ch->poly4 >> 1)) & 1u);
+                    ch->out_bit = ch->poly4 & 1u;
+                    ch->poly4 = (uint8_t)((ch->poly4 >> 1) | (p4_fb << 3));
+                    if (!ch->poly4) ch->poly4 = 0x0Fu;
+                } else if (c == 4u || c == 5u || c == 6u || c == 10u ||
+                           c == 12u || c == 13u || c == 14u) {
+                    ch->out_bit ^= 1u;
+                } else if (c == 7u || c == 9u || c == 15u) {
+                    ch->out_bit = p5_out;
+                } else { /* c == 8: 9-bit LFSR white noise */
+                    uint16_t p9_fb = (uint16_t)((ch->poly9 ^ (ch->poly9 >> 4)) & 1u);
+                    ch->out_bit = (uint8_t)(ch->poly9 & 1u);
+                    ch->poly9 = (uint16_t)((ch->poly9 >> 1) | (p9_fb << 8));
+                    if (!ch->poly9) ch->poly9 = 0x1FFu;
+                }
+            }
+        }
+        uint8_t vol = ch->audv & 0x0Fu;
+        if (vol) {
+            mix += ch->out_bit ? (int32_t)vol : -(int32_t)vol;
+        }
+    }
+    return (int16_t)(mix * 700);
+}
+
+static void a2600_riot_tick(struct coproc_a2600_state_s *st, uint32_t cpu_cyc) {
+    uint32_t rem = cpu_cyc;
+    while (rem > 0u) {
+        if (st->timer_underflow) {
+            if (rem >= (uint32_t)st->timer_val + 1u) {
+                rem -= (uint32_t)st->timer_val + 1u;
+                st->timer_val = 0xFFu;
+            } else {
+                st->timer_val = (uint8_t)(st->timer_val - rem);
+                rem = 0u;
+            }
+        } else {
+            uint16_t need = (uint16_t)(st->timer_sub + 1u);
+            if (rem < need) {
+                st->timer_sub = (uint16_t)(st->timer_sub - rem);
+                rem = 0u;
+            } else {
+                rem -= need;
+                st->timer_sub = (uint16_t)(st->timer_interval - 1u);
+                if (st->timer_val == 0u) {
+                    st->timer_val = 0xFFu;
+                    st->timer_underflow = 1u;
+                    st->timint |= 0x80u;
+                } else {
+                    st->timer_val--;
+                }
+            }
+        }
+    }
+}
+
+static void a2600_advance_dots(struct coproc_a2600_state_s *st, uint32_t dots) {
+    while (dots > 0u) {
+        uint16_t to_eol = (uint16_t)(A2600_DOTS_PER_LINE - st->dot);
+        uint16_t step = (dots < to_eol) ? (uint16_t)dots : to_eol;
+        st->dot = (uint16_t)(st->dot + step);
+        dots -= step;
+
+        if (!st->aud_half_done && st->dot >= (A2600_DOTS_PER_LINE / 2u)) {
+            st->aud_half_s = a2600_tia_audio_step(st);
+            st->aud_half_done = 1u;
+        }
+        if (st->dot >= A2600_DOTS_PER_LINE) {
+            a2600_render_span(st, A2600_DOTS_PER_LINE);
+            a2600_commit_scanline(st);
+            int16_t s1 = a2600_tia_audio_step(st);
+            if (st->audio_push_fn) {
+                int16_t avg = (int16_t)(((int32_t)st->aud_half_s + (int32_t)s1) >> 1);
+                st->audio_push_fn(st->audio_ctx, avg);
+            }
+            st->dot = 0u;
+            st->render_dot = 0u;
+            st->hmove_blank = 0u;
+            st->aud_half_done = 0u;
+            st->scanline++;
+            if (st->scanline >= A2600_LINES_PER_FRAME) {
+                st->scanline = 0u;
+                st->frame_count++;
+            }
+        }
+    }
+}
+
+uint32_t coproc_a2600_tick(struct coproc_a2600_state_s *st, uint32_t cpu_cyc) {
+    a2600_riot_tick(st, cpu_cyc);
+    a2600_advance_dots(st, cpu_cyc * 3u);
+    uint32_t stall_cyc = 0u;
+    if (st->wsync_halt) {
+        st->wsync_halt = 0u;
+        if (st->dot > 0u) {
+            uint16_t rem_dots = (uint16_t)(A2600_DOTS_PER_LINE - st->dot);
+            stall_cyc = (uint32_t)((rem_dots + 2u) / 3u);
+            a2600_riot_tick(st, stall_cyc);
+            a2600_advance_dots(st, rem_dots);
+        }
+    }
+    return stall_cyc;
+}
+
+void coproc_a2600_init(struct coproc_a2600_state_s *st,
+                       const uint8_t *rom, uint32_t rom_sz,
+                       int use_flash, uint32_t flash_base,
+                       int (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len),
+                       void *plat_user, uint8_t *flash_buf) {
+    memset(st, 0, sizeof(*st));
+    st->rom = rom;
+    st->rom_sz = rom_sz;
+    st->use_flash = use_flash ? 1u : 0u;
+    st->flash_base = flash_base;
+    st->flash_read_fn = flash_read_fn;
+    st->plat_user = plat_user;
+    st->flash_buf = flash_buf;
+    st->cached_bank = 0xFFu;
+
+    if (rom_sz <= 2048u)       st->mapper = 0u; /* 2K */
+    else if (rom_sz <= 4096u)  st->mapper = 1u; /* 4K */
+    else if (rom_sz <= 8192u)  st->mapper = 2u; /* F8 (8K) */
+    else if (rom_sz <= 16384u) st->mapper = 3u; /* F6 (16K) */
+    else                       st->mapper = 4u; /* F4 (32K) */
+
+    st->timer_interval = 1024u;
+    st->timer_sub = 1023u;
+    st->inpt4_latch = 0x80u;
+    st->inpt5_latch = 0x80u;
+    for (int i = 0; i < 2; i++) {
+        st->aud[i].poly4 = 0x0Fu;
+        st->aud[i].poly5 = 0x1Fu;
+        st->aud[i].poly9 = 0x1FFu;
+    }
+}
+
+void coproc_a2600_bind_io(struct coproc_a2600_state_s *st,
+                          uint8_t *fb_pixels, uint16_t fb_w, uint16_t fb_h,
+                          uint16_t fb_stride, uint8_t fb_4bpp, uint8_t *fb_dirty_rows,
+                          void (*audio_push_fn)(void *ctx, int16_t sample), void *audio_ctx) {
+    st->fb_pixels = fb_pixels;
+    st->fb_w = fb_w;
+    st->fb_h = fb_h;
+    st->fb_stride = fb_stride;
+    st->fb_4bpp = fb_4bpp;
+    st->fb_dirty_rows = fb_dirty_rows;
+    st->audio_push_fn = audio_push_fn;
+    st->audio_ctx = audio_ctx;
+}
+
+void coproc_a2600_set_inputs(struct coproc_a2600_state_s *st, uint16_t pad0, uint16_t pad1) {
+    st->pad0 = pad0;
+    st->pad1 = pad1;
+    if (st->vblank & 0x40u) {
+        if (pad0 & 0x10u) st->inpt4_latch = 0x00u;
+        if (pad1 & 0x10u) st->inpt5_latch = 0x00u;
+    }
+}
+
+void coproc_a2600_finish_step(struct coproc_a2600_state_s *st, coproc_mmio_t *mmio) {
+    if (!mmio) return;
+    uint8_t dmin = 0xFFu, dmax = 0u, dcnt = 0u;
+    if (st->fb_dirty_rows) {
+        uint16_t max_h = (st->fb_h < A2600_VISIBLE_H) ? st->fb_h : A2600_VISIBLE_H;
+        for (uint16_t y = 0; y < max_h; y++) {
+            if (st->fb_dirty_rows[y >> 3] & (uint8_t)(1u << (y & 7u))) {
+                if (dmin == 0xFFu) dmin = (uint8_t)y;
+                dmax = (uint8_t)y;
+                dcnt++;
+            }
+        }
+    }
+    mmio->sfx_fifo[0] = dmin;
+    mmio->sfx_fifo[1] = dmax;
+    mmio->sfx_fifo[2] = dcnt;
+    mmio->sfx_fifo[3] = st->frame_count;
+    mmio->sfx_count = 4u;
+}
+
+uint8_t coproc_a2600_bus_rd(struct coproc_a2600_state_s *st, uint16_t addr) {
+    uint16_t a = addr & 0x1FFFu;
+    if (a & 0x1000u) {
+        return a2600_rom_rd(st, (uint16_t)(a & 0x0FFFu));
+    }
+    if (!(a & 0x0080u)) {
+        /* TIA read ($00..$0F mirrored) */
+        uint8_t reg = (uint8_t)(a & 0x0Fu);
+        if (reg < 8u) {
+            a2600_render_span(st, (uint16_t)(st->dot + 9u));
+            return st->cx[reg];
+        }
+        if (reg == 0x0Cu) {
+            uint8_t live = (st->pad0 & 0x10u) ? 0x00u : 0x80u;
+            if (st->vblank & 0x40u) {
+                if (!live) st->inpt4_latch = 0x00u;
+                return st->inpt4_latch;
+            }
+            return live;
+        }
+        if (reg == 0x0Du) {
+            uint8_t live = (st->pad1 & 0x10u) ? 0x00u : 0x80u;
+            if (st->vblank & 0x40u) {
+                if (!live) st->inpt5_latch = 0x00u;
+                return st->inpt5_latch;
+            }
+            return live;
+        }
+        return 0x00u;
+    }
+    if (!(a & 0x0200u)) {
+        return st->ram[a & 0x7Fu];
+    }
+    uint8_t reg = (uint8_t)(a & 0x07u);
+    if (reg == 0u) {
+        uint8_t in = 0xFFu;
+        if (st->pad0 & 0x01u) in &= (uint8_t)~0x10u; /* P0 Up */
+        if (st->pad0 & 0x02u) in &= (uint8_t)~0x20u; /* P0 Down */
+        if (st->pad0 & 0x04u) in &= (uint8_t)~0x40u; /* P0 Left */
+        if (st->pad0 & 0x08u) in &= (uint8_t)~0x80u; /* P0 Right */
+        if (st->pad1 & 0x01u) in &= (uint8_t)~0x01u; /* P1 Up */
+        if (st->pad1 & 0x02u) in &= (uint8_t)~0x02u; /* P1 Down */
+        if (st->pad1 & 0x04u) in &= (uint8_t)~0x04u; /* P1 Left */
+        if (st->pad1 & 0x08u) in &= (uint8_t)~0x08u; /* P1 Right */
+        return (uint8_t)((in & (uint8_t)~st->swacnt) | (st->swcha_out & st->swacnt));
+    }
+    if (reg == 1u) return st->swacnt;
+    if (reg == 2u) {
+        uint8_t in = 0x3Fu;
+        if (st->pad0 & 0x0100u) in &= (uint8_t)~0x01u; /* Reset */
+        if (st->pad0 & 0x0200u) in &= (uint8_t)~0x02u; /* Select */
+        if (st->pad0 & 0x0400u) in &= (uint8_t)~0x08u; /* B&W */
+        if (st->pad0 & 0x0800u) in |= 0x40u;           /* P0 Diff A */
+        if (st->pad0 & 0x1000u) in |= 0x80u;           /* P1 Diff A */
+        return (uint8_t)((in & (uint8_t)~st->swbcnt) | (st->swchb_out & st->swbcnt));
+    }
+    if (reg == 3u) return st->swbcnt;
+    if (reg == 4u || reg == 6u) {
+        st->timint &= (uint8_t)~0x80u;
+        return st->timer_val;
+    }
+    uint8_t rv = st->timint;
+    st->timint &= (uint8_t)~0x40u;
+    return rv;
+}
+
+void coproc_a2600_bus_wr(struct coproc_a2600_state_s *st, uint16_t addr, uint8_t val) {
+    uint16_t a = addr & 0x1FFFu;
+    if (a & 0x1000u) {
+        (void)a2600_rom_rd(st, (uint16_t)(a & 0x0FFFu));
+        return;
+    }
+    if (!(a & 0x0080u)) {
+        uint8_t reg = (uint8_t)(a & 0x3Fu);
+        uint16_t eff_dot = (uint16_t)(st->dot + 9u);
+        if (reg != 0x02u && reg != 0x2Cu) {
+            a2600_render_span(st, eff_dot);
+        }
+        switch (reg) {
+            case 0x00u: /* VSYNC */
+                if ((st->vsync & 2u) && !(val & 2u)) {
+                    st->scanline = 3u;
+                    st->frame_count++;
+                }
+                st->vsync = val;
+                break;
+            case 0x01u: /* VBLANK */
+                if (!(st->vblank & 0x40u) && (val & 0x40u)) {
+                    st->inpt4_latch = (st->pad0 & 0x10u) ? 0x00u : 0x80u;
+                    st->inpt5_latch = (st->pad1 & 0x10u) ? 0x00u : 0x80u;
+                }
+                st->vblank = val;
+                break;
+            case 0x02u: st->wsync_halt = 1u; break;
+            case 0x04u: st->nusiz0 = val; break;
+            case 0x05u: st->nusiz1 = val; break;
+            case 0x06u: st->colup0 = val; break;
+            case 0x07u: st->colup1 = val; break;
+            case 0x08u: st->colupf = val; break;
+            case 0x09u: st->colubk = val; break;
+            case 0x0Au: st->ctrlpf = val; break;
+            case 0x0Bu: st->refp0  = val; break;
+            case 0x0Cu: st->refp1  = val; break;
+            case 0x0Du: st->pf0    = val; break;
+            case 0x0Eu: st->pf1    = val; break;
+            case 0x0Fu: st->pf2    = val; break;
+            case 0x10u:
+                st->pos_p0 = (eff_dot < A2600_HBLANK_DOTS)
+                           ? 3u : a2600_wrap160((int32_t)(eff_dot - A2600_HBLANK_DOTS) + 5);
+                break;
+            case 0x11u:
+                st->pos_p1 = (eff_dot < A2600_HBLANK_DOTS)
+                           ? 3u : a2600_wrap160((int32_t)(eff_dot - A2600_HBLANK_DOTS) + 5);
+                break;
+            case 0x12u:
+                st->pos_m0 = (eff_dot < A2600_HBLANK_DOTS)
+                           ? 2u : a2600_wrap160((int32_t)(eff_dot - A2600_HBLANK_DOTS) + 4);
+                break;
+            case 0x13u:
+                st->pos_m1 = (eff_dot < A2600_HBLANK_DOTS)
+                           ? 2u : a2600_wrap160((int32_t)(eff_dot - A2600_HBLANK_DOTS) + 4);
+                break;
+            case 0x14u:
+                st->pos_bl = (eff_dot < A2600_HBLANK_DOTS)
+                           ? 2u : a2600_wrap160((int32_t)(eff_dot - A2600_HBLANK_DOTS) + 4);
+                break;
+            case 0x15u: st->aud[0].audc = val & 0x0Fu; break;
+            case 0x16u: st->aud[1].audc = val & 0x0Fu; break;
+            case 0x17u: st->aud[0].audf = val & 0x1Fu; break;
+            case 0x18u: st->aud[1].audf = val & 0x1Fu; break;
+            case 0x19u: st->aud[0].audv = val & 0x0Fu; break;
+            case 0x1Au: st->aud[1].audv = val & 0x0Fu; break;
+            case 0x1Bu: st->grp0 = val; st->grp1_old = st->grp1; break;
+            case 0x1Cu: st->grp1 = val; st->grp0_old = st->grp0; st->enabl_old = st->enabl; break;
+            case 0x1Du: st->enam0 = val; break;
+            case 0x1Eu: st->enam1 = val; break;
+            case 0x1Fu: st->enabl = val; break;
+            case 0x20u: st->hmp0 = (int8_t)(val & 0xF0u) >> 4; break;
+            case 0x21u: st->hmp1 = (int8_t)(val & 0xF0u) >> 4; break;
+            case 0x22u: st->hmm0 = (int8_t)(val & 0xF0u) >> 4; break;
+            case 0x23u: st->hmm1 = (int8_t)(val & 0xF0u) >> 4; break;
+            case 0x24u: st->hmbl = (int8_t)(val & 0xF0u) >> 4; break;
+            case 0x25u: st->vdelp0 = val; break;
+            case 0x26u: st->vdelp1 = val; break;
+            case 0x27u: st->vdelbl = val; break;
+            case 0x28u:
+                st->resmp0 = val;
+                if (val & 2u) {
+                    uint8_t m = st->nusiz0 & 7u;
+                    uint8_t off = (m == 5u) ? 6u : (m == 7u ? 10u : 3u);
+                    st->pos_m0 = a2600_wrap160((int32_t)st->pos_p0 + off);
+                }
+                break;
+            case 0x29u:
+                st->resmp1 = val;
+                if (val & 2u) {
+                    uint8_t m = st->nusiz1 & 7u;
+                    uint8_t off = (m == 5u) ? 6u : (m == 7u ? 10u : 3u);
+                    st->pos_m1 = a2600_wrap160((int32_t)st->pos_p1 + off);
+                }
+                break;
+            case 0x2Au: /* HMOVE */
+                st->pos_p0 = a2600_wrap160((int32_t)st->pos_p0 - st->hmp0);
+                st->pos_p1 = a2600_wrap160((int32_t)st->pos_p1 - st->hmp1);
+                if (!(st->resmp0 & 2u)) st->pos_m0 = a2600_wrap160((int32_t)st->pos_m0 - st->hmm0);
+                if (!(st->resmp1 & 2u)) st->pos_m1 = a2600_wrap160((int32_t)st->pos_m1 - st->hmm1);
+                st->pos_bl = a2600_wrap160((int32_t)st->pos_bl - st->hmbl);
+                if (st->dot < A2600_HBLANK_DOTS) st->hmove_blank = 1u;
+                break;
+            case 0x2Bu:
+                st->hmp0 = st->hmp1 = st->hmm0 = st->hmm1 = st->hmbl = 0;
+                break;
+            case 0x2Cu:
+                memset(st->cx, 0, sizeof(st->cx));
+                break;
+            default:
+                break;
+        }
+        return;
+    }
+    if (!(a & 0x0200u)) {
+        st->ram[a & 0x7Fu] = val;
+        return;
+    }
+    if (a & 0x10u) {
+        static const uint16_t k_riot_intv[4] = { 1u, 8u, 64u, 1024u };
+        st->timer_interval = k_riot_intv[a & 3u];
+        st->timer_val = val;
+        st->timer_sub = 0u;
+        st->timer_underflow = 0u;
+        st->timint &= (uint8_t)~0x80u;
+    } else {
+        uint8_t reg = (uint8_t)(a & 0x03u);
+        if (reg == 0u)      st->swcha_out = val;
+        else if (reg == 1u) st->swacnt = val;
+        else if (reg == 2u) st->swchb_out = val;
+        else                st->swbcnt = val;
+    }
 }
