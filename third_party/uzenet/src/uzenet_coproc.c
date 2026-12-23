@@ -168,6 +168,7 @@ void coproc_ctx_reset_arena(coproc_ctx_t *ctx) {
     memset(ctx->slots, 0, sizeof(ctx->slots));
     coproc_pager_reset(&ctx->pager, COPROC_PAGER_OFF, 0, 0, 0, 0);
     if (ctx->beam) ctx->beam->enabled = 0u;
+    if (ctx->rl) memset(ctx->rl, 0, sizeof(coproc_raster_layer_t) * 6u + 4u);
     if (ctx->cpu_ext) {
         ctx->cpu_ext->mem_map_enabled = 0u;
         ctx->cpu_ext->flash_cache_valid = 0u;
@@ -244,6 +245,7 @@ void coproc_ctx_free(coproc_ctx_t *ctx) {
     cp_free(ctx, ctx->pa7_stage);
     cp_free(ctx, ctx->mmio.log_buf);
     cp_free(ctx, ctx->beam);
+    cp_free(ctx, ctx->rl);
     cpu_ext_free(ctx);
     if (ctx->apu) coproc_apu_free(ctx);
     ctx->arena = NULL; ctx->arena_cap = 0; ctx->arena_used = 0; ctx->owns_arena = 0;
@@ -256,6 +258,7 @@ void coproc_ctx_free(coproc_ctx_t *ctx) {
     ctx->mmio.log_buf = NULL; ctx->mmio.log_enabled = 0;
     ctx->mmio.log_count = 0; ctx->mmio.log_dropped = 0;
     ctx->beam = NULL;
+    ctx->rl = NULL;
     coproc_ctx_reset_arena(ctx);
 }
 
@@ -1671,6 +1674,161 @@ static void fb_circle(coproc_ctx_t *ctx, int16_t cx, int16_t cy, uint8_t r, uint
     }
 }
 
+static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
+    if (!ctx->fb_pixels || sp->radius == 0u || fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) return;
+    static const uint8_t s_bayer4[16] = {
+         0,  8,  2, 10,
+        12,  4, 14,  6,
+         3, 11,  1,  9,
+        15,  7, 13,  5
+    };
+    int16_t r = (sp->radius > 63u) ? 63 : (int16_t)sp->radius;
+    int zwrite = (sp->flags & COPROC_SPHERE_FLAG_ZWRITE) != 0u;
+    int ztest = ((sp->flags & COPROC_SPHERE_FLAG_ZTEST) != 0u || zwrite) && (ctx->fb_zbuf != NULL);
+
+    /* Optional soft ALPHA50 contact shadow ellipse underneath sphere */
+    if (sp->flags & COPROC_SPHERE_FLAG_SHADOW) {
+        int16_t sdx = (sp->sh_dx || sp->sh_dy) ? (int16_t)sp->sh_dx : (int16_t)((r + 2) / 3);
+        int16_t sdy = (sp->sh_dx || sp->sh_dy) ? (int16_t)sp->sh_dy : (int16_t)((r + 1) / 2);
+        int16_t scx = (int16_t)(sp->cx + sdx);
+        int16_t scy = (int16_t)(sp->cy + sdy);
+        int32_t rx = (int32_t)r;
+        int32_t ry = (int32_t)((r * 3) / 4);
+        if (ry < 1) ry = 1;
+        int32_t rx2 = rx * rx, ry2 = ry * ry;
+        int32_t lim = rx2 * ry2;
+        for (int16_t dy = (int16_t)-ry; dy <= (int16_t)ry; dy++) {
+            int16_t yy = (int16_t)(scy + dy);
+            if (yy < ctx->clip_y0 || yy >= ctx->clip_y1) continue;
+            int32_t dy_term = (int32_t)dy * dy * rx2;
+            uint32_t row_off = (uint32_t)yy * ctx->fb_w;
+            for (int16_t dx = (int16_t)-rx; dx <= (int16_t)rx; dx++) {
+                if ((int32_t)dx * dx * ry2 + dy_term > lim) continue;
+                int16_t xx = (int16_t)(scx + dx);
+                if (xx < ctx->clip_x0 || xx >= ctx->clip_x1) continue;
+                uint32_t idx = row_off + (uint32_t)xx;
+                if (ztest && sp->depth >= ctx->fb_zbuf[idx]) continue;
+                ctx->fb_pixels[idx] = rgb332_blend50(ctx->fb_pixels[idx], 0x00u);
+                fb_mark_dirty(ctx, yy);
+            }
+        }
+    }
+
+    /* Normalize light vector L and Blinn-Phong half-vector H = norm(L + V) */
+    int32_t lx = sp->lx, ly = sp->ly, lz = sp->lz;
+    if ((lx | ly | lz) == 0) { lx = -38; ly = -56; lz = 108; }
+    else {
+        uint32_t lmag = isqrt32((uint32_t)(lx * lx + ly * ly + lz * lz));
+        if (lmag > 0u) { lx = (lx * 127) / (int32_t)lmag; ly = (ly * 127) / (int32_t)lmag; lz = (lz * 127) / (int32_t)lmag; }
+    }
+    int32_t hx = lx, hy = ly, hz = lz + 127;
+    {
+        uint32_t hmag = isqrt32((uint32_t)(hx * hx + hy * hy + hz * hz));
+        if (hmag > 0u) { hx = (hx * 127) / (int32_t)hmag; hy = (hy * 127) / (int32_t)hmag; hz = (hz * 127) / (int32_t)hmag; }
+    }
+
+    /* Orientation axis A (and orthogonal B, C for 6-axis cue-ball spin dots) */
+    int32_t ax = sp->ax, ay = sp->ay, az = sp->az;
+    if ((ax | ay | az) == 0) { ax = 0; ay = 0; az = 127; }
+    else {
+        uint32_t amag = isqrt32((uint32_t)(ax * ax + ay * ay + az * az));
+        if (amag > 0u) { ax = (ax * 127) / (int32_t)amag; ay = (ay * 127) / (int32_t)amag; az = (az * 127) / (int32_t)amag; }
+    }
+    int32_t bx = 0, by = 0, bz = 0, cx_a = 0, cy_a = 0, cz_a = 0;
+    if (sp->flags & COPROC_SPHERE_FLAG_CUE_DOTS) {
+        /* Pick reference axis least parallel to A */
+        if (ax < 90 && ax > -90) { bx = 0; by = az; bz = -ay; }
+        else { bx = -az; by = 0; bz = ax; }
+        uint32_t bmag = isqrt32((uint32_t)(bx * bx + by * by + bz * bz));
+        if (bmag > 0u) { bx = (bx * 127) / (int32_t)bmag; by = (by * 127) / (int32_t)bmag; bz = (bz * 127) / (int32_t)bmag; }
+        cx_a = (ay * bz - az * by) >> 7;
+        cy_a = (az * bx - ax * bz) >> 7;
+        cz_a = (ax * by - ay * bx) >> 7;
+    }
+
+    int32_t r2 = (int32_t)r * r + (int32_t)(r >> 1);
+    int use_stripe = (sp->flags & COPROC_SPHERE_FLAG_STRIPE) != 0u;
+    int use_spot   = (sp->flags & COPROC_SPHERE_FLAG_SPOT) != 0u;
+    int use_dots   = (sp->flags & COPROC_SPHERE_FLAG_CUE_DOTS) != 0u;
+    int use_spec   = (sp->flags & COPROC_SPHERE_FLAG_SPECULAR) != 0u;
+    int use_dither = (sp->flags & COPROC_SPHERE_FLAG_DITHER) != 0u;
+
+    for (int16_t dy = (int16_t)-r; dy <= r; dy++) {
+        int16_t yy = (int16_t)(sp->cy + dy);
+        if (yy < ctx->clip_y0 || yy >= ctx->clip_y1) continue;
+        int32_t dy2 = (int32_t)dy * dy;
+        int32_t ny = ((int32_t)dy * 127) / r;
+        if (ny < -127) ny = -127; else if (ny > 127) ny = 127;
+        uint32_t row_off = (uint32_t)yy * ctx->fb_w;
+        for (int16_t dx = (int16_t)-r; dx <= r; dx++) {
+            if ((int32_t)dx * dx + dy2 > r2) continue;
+            int16_t xx = (int16_t)(sp->cx + dx);
+            if (xx < ctx->clip_x0 || xx >= ctx->clip_x1) continue;
+            if (ztest) {
+                uint32_t zi = row_off + (uint32_t)xx;
+                if (sp->depth >= ctx->fb_zbuf[zi]) continue;
+                if (zwrite) ctx->fb_zbuf[zi] = sp->depth;
+            }
+            int32_t nx = ((int32_t)dx * 127) / r;
+            if (nx < -127) nx = -127; else if (nx > 127) nx = 127;
+            int32_t rem = 16129 - nx * nx - ny * ny;
+            int32_t nz = (rem > 0) ? (int32_t)isqrt32((uint32_t)rem) : 0;
+
+            uint8_t col = sp->base_color;
+            int32_t da = (nx * ax + ny * ay + nz * az) >> 7;
+            int32_t ada = (da < 0) ? -da : da;
+            if (use_stripe) {
+                if (ada > 70) col = sp->alt_color;
+            } else if (use_spot) {
+                if (ada >= 106) {
+                    col = (ada >= 121 && r >= 5) ? 0x00u : sp->alt_color;
+                }
+            } else if (use_dots) {
+                int32_t db = (nx * bx + ny * by + nz * bz) >> 7;
+                int32_t dc = (nx * cx_a + ny * cy_a + nz * cz_a) >> 7;
+                if (ada >= 120 || db >= 120 || db <= -120 || dc >= 120 || dc <= -120)
+                    col = sp->alt_color;
+            }
+
+            /* Lambert diffuse + soft ambient + Blinn-Phong specular */
+            int32_t ndotl = (nx * lx + ny * ly + nz * lz) >> 7;
+            int32_t lit = 56 + ((ndotl > 0) ? ((ndotl * 200) >> 7) : 0);
+            int32_t spec = 0;
+            if (use_spec) {
+                int32_t ndoth = (nx * hx + ny * hy + nz * hz) >> 7;
+                if (ndoth > 105) {
+                    int32_t s = ndoth - 105;
+                    spec = (s * s * 3) >> 2;
+                    if (spec > 255) spec = 255;
+                }
+            }
+
+            /* Unpack RGB332 (give pure-black 8-ball subtle charcoal curvature on lit side) */
+            int32_t rv, gv, bv;
+            if (col == 0x00u) {
+                rv = ((26 * lit) >> 8) + spec;
+                gv = ((26 * lit) >> 8) + spec;
+                bv = ((34 * lit) >> 8) + spec;
+            } else {
+                rv = ((((int32_t)(col & 7u) * 36) * lit) >> 8) + spec;
+                gv = ((((int32_t)((col >> 3) & 7u) * 36) * lit) >> 8) + spec;
+                bv = ((((int32_t)((col >> 6) & 3u) * 85) * lit) >> 8) + spec;
+            }
+            if (use_dither) {
+                int32_t d = (int32_t)s_bayer4[((yy & 3) << 2) | (xx & 3)] - 8;
+                rv += d * 2;
+                gv += d * 2;
+                bv += d * 5;
+            }
+            if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
+            if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
+            if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
+            uint8_t out_c = (uint8_t)(((bv >> 6) << 6) | ((gv >> 5) << 3) | (rv >> 5));
+            fb_put(ctx, xx, yy, out_c);
+        }
+    }
+}
+
 static void fb_flood_fill(coproc_ctx_t *ctx, int16_t sx, int16_t sy,
                           uint8_t fill_c, uint8_t border_c, uint8_t mode) {
     if (!ctx->fb_pixels || sx < 0 || sy < 0 || (uint16_t)sx >= ctx->fb_w || (uint16_t)sy >= ctx->fb_h) return;
@@ -2790,6 +2948,17 @@ static void raster_tex_spans(coproc_ctx_t *ctx, const coproc_fb_op_tex_spans_t *
     }
 }
 
+typedef struct coproc_rl_state_s {
+    coproc_raster_layer_t layers[6];
+    uint8_t               bg_color;
+    uint8_t               split_x;
+    uint8_t               split_col_l0;
+    uint8_t               pad;
+    uint8_t               row_col[256];
+    uint8_t               row_prio[256];
+    uint8_t               row_hit[256];
+} coproc_rl_state_t;
+
 static inline uint16_t rl_pair6_mask(uint8_t m) {
     uint16_t o = 0u;
     if (m & 0x01u) o |= (uint16_t)((m >> 1) & 0x1Fu);
@@ -2800,11 +2969,118 @@ static inline uint16_t rl_pair6_mask(uint8_t m) {
     return o;
 }
 
+static void rl_composite_span(coproc_ctx_t *ctx, coproc_rl_state_t *st,
+                              const coproc_raster_layer_t *lays, uint8_t lc,
+                              uint16_t y, uint16_t x0, uint16_t x1,
+                              uint8_t bg_color, uint8_t split_x, uint8_t split_col_l0,
+                              int diff_dirty, uint16_t *overlap) {
+    uint16_t fb_w = ctx->fb_w;
+    if (y >= ctx->fb_h) return;
+    if (x1 > fb_w) x1 = fb_w;
+    if (x0 >= x1) return;
+    uint16_t w = (uint16_t)(x1 - x0);
+    if (w > 256u) w = 256u;
+
+    uint8_t *row_col  = st->row_col;
+    uint8_t *row_prio = st->row_prio;
+    uint8_t *row_hit  = st->row_hit;
+    memset(row_col, bg_color, w);
+    memset(row_prio, 0, w);
+    memset(row_hit, 0, w);
+
+    for (uint8_t li = 0u; li < lc; li++) {
+        const coproc_raster_layer_t *lay = &lays[li];
+        if (lay->bits_lo == 0u && lay->bits_hi == 0u) continue;
+        uint8_t blen = lay->bit_len;
+        if (blen == 0u) continue;
+        if (blen > 40u) blen = 40u;
+        uint8_t scale = (uint8_t)(lay->scale_copies & 0x0Fu);
+        if (scale == 0u) scale = 1u;
+        uint8_t copies = (uint8_t)(1u + ((lay->scale_copies >> 4) & 3u));
+        uint8_t prio1 = (uint8_t)(((lay->prio_id >> 4) & 7u) + 1u);
+        uint8_t cid = (uint8_t)(lay->prio_id & 7u);
+        uint8_t id_bit = ((lay->flags & COPROC_RL_LAYER_COLLIDE) && cid < 6u)
+                       ? (uint8_t)(1u << cid) : 0u;
+        int reflect = (lay->flags & COPROC_RL_LAYER_REFLECT) != 0u;
+        int wrap_x = (lay->flags & COPROC_RL_LAYER_WRAP_X) != 0u;
+        int use_split = (li == 0u && split_x != 0u);
+
+        for (uint8_t cp = 0u; cp < copies; cp++) {
+            uint32_t cx = (uint32_t)lay->x + (uint32_t)cp * lay->copy_stride;
+            for (uint8_t bi = 0u; bi < blen; bi++) {
+                uint8_t bit_idx = reflect ? bi : (uint8_t)(blen - 1u - bi);
+                uint8_t on = (bit_idx < 32u)
+                           ? (uint8_t)((lay->bits_lo >> bit_idx) & 1u)
+                           : (uint8_t)((lay->bits_hi >> (bit_idx - 32u)) & 1u);
+                if (!on) continue;
+                uint32_t base_px = cx + (uint32_t)bi * scale;
+                for (uint8_t s = 0u; s < scale; s++) {
+                    uint32_t px = base_px + s;
+                    if (wrap_x) {
+                        while (px >= fb_w) px -= fb_w;
+                    } else if (px >= x1) {
+                        break;
+                    }
+                    if (px >= x0 && px < x1) {
+                        uint16_t idx = (uint16_t)(px - x0);
+                        row_hit[idx] |= id_bit;
+                        if (prio1 > row_prio[idx]) {
+                            row_prio[idx] = prio1;
+                            row_col[idx] = (use_split && px >= split_x) ? split_col_l0 : lay->color;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int changed = 0;
+    uint16_t ov = *overlap;
+    if (fb_is_4bpp(ctx)) {
+        uint8_t *dst = ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride;
+        for (uint16_t idx = 0u; idx < w; idx++) {
+            uint8_t h = row_hit[idx];
+            if (h & (uint8_t)(h - 1u)) ov |= rl_pair6_mask(h);
+            uint16_t px = (uint16_t)(x0 + idx);
+            uint8_t c = (uint8_t)(row_col[idx] & 0x0Fu);
+            uint8_t *bp = &dst[px >> 1];
+            uint8_t old = *bp;
+            uint8_t nv = (px & 1u) ? (uint8_t)((old & 0xF0u) | c)
+                                   : (uint8_t)((old & 0x0Fu) | (uint8_t)(c << 4));
+            if (nv != old) { *bp = nv; changed = 1; }
+        }
+    } else if (!fb_is_2bpp(ctx)) {
+        uint8_t *dst = ctx->fb_pixels + (uint32_t)y * fb_w;
+        for (uint16_t idx = 0u; idx < w; idx++) {
+            uint8_t h = row_hit[idx];
+            if (h & (uint8_t)(h - 1u)) ov |= rl_pair6_mask(h);
+            uint16_t px = (uint16_t)(x0 + idx);
+            if (dst[px] != row_col[idx]) { dst[px] = row_col[idx]; changed = 1; }
+        }
+    } else {
+        for (uint16_t idx = 0u; idx < w; idx++) {
+            uint8_t h = row_hit[idx];
+            if (h & (uint8_t)(h - 1u)) ov |= rl_pair6_mask(h);
+            fb_put(ctx, (int16_t)(x0 + idx), (int16_t)y, row_col[idx]);
+            changed = 1;
+        }
+    }
+    *overlap = ov;
+    if (changed || !diff_dirty) fb_mark_dirty(ctx, (int16_t)y);
+}
+
 static void raster_layers_exec(coproc_ctx_t *ctx, const coproc_fb_op_raster_layers_t *rl) {
     if (!ctx || !ctx->fb_pixels || !ctx->fb_w || !ctx->fb_h) return;
     uint16_t bsz = 0u;
     const uint8_t *batch = slot_ptr(ctx, rl->batch_slot, &bsz);
     if (!batch || rl->batch_off > bsz) return;
+
+    if (!ctx->rl) {
+        ctx->rl = (coproc_rl_state_t *)cp_alloc(ctx, sizeof(coproc_rl_state_t));
+        if (!ctx->rl) return;
+        memset(ctx->rl, 0, sizeof(*ctx->rl));
+    }
+    coproc_rl_state_t *st = ctx->rl;
 
     uint16_t overlap = 0u;
     uint8_t *ov_ptr = NULL;
@@ -2819,17 +3095,143 @@ static void raster_layers_exec(coproc_ctx_t *ctx, const coproc_fb_op_raster_laye
         }
     }
 
-    uint32_t off = rl->batch_off;
-    uint16_t fb_w = ctx->fb_w;
-    uint16_t fb_h = ctx->fb_h;
-    int is_4bpp = fb_is_4bpp(ctx);
-    int is_2bpp = fb_is_2bpp(ctx);
     int diff_dirty = (rl->flags & COPROC_RL_OP_DIFF_DIRTY) != 0u;
 
-    uint8_t row_col[256];
-    uint8_t row_prio[256];
-    uint8_t row_hit[256];
+    if (rl->flags & COPROC_RL_OP_COPPERLIST) {
+        if (rl->flags & COPROC_RL_OP_RESET_STATE) {
+            memset(st->layers, 0, sizeof(st->layers));
+            for (uint8_t i = 0u; i < 6u; i++) st->layers[i].prio_id = i;
+            st->bg_color = 0u; st->split_x = 0u; st->split_col_l0 = 0u;
+        }
+        uint32_t off = rl->batch_off;
+        uint32_t end = (uint32_t)rl->batch_off + rl->span_count;
+        if (end > bsz) end = bsz;
+        uint16_t stride = fb_is_4bpp(ctx) ? ctx->fb_row_stride : ctx->fb_w;
+        while (off + 4u <= end) {
+            uint8_t cop = batch[off];
+            uint8_t a1  = batch[off + 1u];
+            uint8_t a2  = batch[off + 2u];
+            uint8_t a3  = batch[off + 3u];
+            off += 4u;
+            switch (cop) {
+                case COPROC_RLC_SET_BG:
+                    st->bg_color = a1;
+                    st->split_x = a2;
+                    st->split_col_l0 = a3;
+                    break;
+                case COPROC_RLC_SET_LAYER:
+                    if (a1 < 6u) {
+                        st->layers[a1].color = a2;
+                        st->layers[a1].prio_id = (uint8_t)((a3 & 0x70u) | a1);
+                        st->layers[a1].flags = (uint8_t)(a3 & 0x07u);
+                    }
+                    break;
+                case COPROC_RLC_SET_GEOM:
+                    if (a1 < 6u) {
+                        st->layers[a1].x = a2;
+                        st->layers[a1].bit_len = a3;
+                    }
+                    break;
+                case COPROC_RLC_SET_SCALE:
+                    if (a1 < 6u) {
+                        st->layers[a1].scale_copies = a2;
+                        st->layers[a1].copy_stride = a3;
+                    }
+                    break;
+                case COPROC_RLC_SET_BITS8:
+                    if (a1 < 6u) {
+                        st->layers[a1].bits_lo = a2;
+                        st->layers[a1].bits_hi = 0u;
+                    }
+                    break;
+                case COPROC_RLC_SET_BITS40:
+                    if (off + 4u > end) { off = end; break; }
+                    if (a1 < 6u) {
+                        uint32_t blo = 0u;
+                        memcpy(&blo, batch + off, 4u);
+                        st->layers[a1].bits_lo = blo;
+                        st->layers[a1].bits_hi = a2;
+                    }
+                    off += 4u;
+                    break;
+                case COPROC_RLC_SET_COLOR:
+                    if (a1 < 6u) st->layers[a1].color = a2;
+                    break;
+                case COPROC_RLC_SET_X:
+                    if (a1 < 6u) st->layers[a1].x = a2;
+                    break;
+                case COPROC_RLC_SET_PRIO:
+                    if (a1 < 6u) {
+                        st->layers[a1].prio_id = (uint8_t)(((a2 & 7u) << 4) | a1);
+                        st->layers[a1].flags = a3;
+                    }
+                    break;
+                case COPROC_RLC_DRAW_SPAN:
+                    rl_composite_span(ctx, st, st->layers, 6u, a1, a2, a3,
+                                      st->bg_color, st->split_x, st->split_col_l0,
+                                      diff_dirty, &overlap);
+                    break;
+                case COPROC_RLC_DRAW_ROWS: {
+                    uint16_t y0 = a1;
+                    uint16_t cnt = a2;
+                    if (y0 >= ctx->fb_h || cnt == 0u) break;
+                    if (y0 + cnt > ctx->fb_h) cnt = (uint16_t)(ctx->fb_h - y0);
+                    if (a3 & 1u) {
+                        /* Fast blank black rows */
+                        for (uint16_t r = 0u; r < cnt; r++) {
+                            uint16_t yy = (uint16_t)(y0 + r);
+                            uint8_t *dst = ctx->fb_pixels + (uint32_t)yy * stride;
+                            int changed = 0;
+                            if (diff_dirty) {
+                                for (uint16_t i = 0u; i < stride; i++) {
+                                    if (dst[i] != 0u) { changed = 1; break; }
+                                }
+                            } else {
+                                changed = 1;
+                            }
+                            if (changed) {
+                                memset(dst, 0, stride);
+                                fb_mark_dirty(ctx, (int16_t)yy);
+                            }
+                        }
+                    } else {
+                        /* Composite row y0 once, then fast-copy to y0+1..y0+cnt-1 */
+                        rl_composite_span(ctx, st, st->layers, 6u, y0, 0u, ctx->fb_w,
+                                          st->bg_color, st->split_x, st->split_col_l0,
+                                          diff_dirty, &overlap);
+                        if (cnt > 1u && !fb_is_2bpp(ctx)) {
+                            const uint8_t *src = ctx->fb_pixels + (uint32_t)y0 * stride;
+                            for (uint16_t r = 1u; r < cnt; r++) {
+                                uint16_t yy = (uint16_t)(y0 + r);
+                                uint8_t *dst = ctx->fb_pixels + (uint32_t)yy * stride;
+                                if (!diff_dirty || memcmp(dst, src, stride) != 0) {
+                                    memcpy(dst, src, stride);
+                                    fb_mark_dirty(ctx, (int16_t)yy);
+                                }
+                            }
+                        } else if (cnt > 1u) {
+                            for (uint16_t r = 1u; r < cnt; r++) {
+                                rl_composite_span(ctx, st, st->layers, 6u, (uint16_t)(y0 + r),
+                                                  0u, ctx->fb_w, st->bg_color, st->split_x,
+                                                  st->split_col_l0, diff_dirty, &overlap);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case COPROC_RLC_CLEAR_OV:
+                    overlap = 0u;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (ov_ptr) memcpy(ov_ptr, &overlap, 2u);
+        return;
+    }
 
+    uint32_t off = rl->batch_off;
+    coproc_raster_layer_t tmp_lays[6];
     for (uint16_t si = 0u; si < rl->span_count; si++) {
         if (off + sizeof(coproc_raster_span_hdr_t) > bsz) break;
         coproc_raster_span_hdr_t sh;
@@ -2839,97 +3241,12 @@ static void raster_layers_exec(coproc_ctx_t *ctx, const coproc_fb_op_raster_laye
         if (off + lbytes > bsz) break;
         const uint8_t *lptr = batch + off;
         off += lbytes;
-
-        if (sh.y >= fb_h) continue;
-        uint16_t x0 = sh.x0;
-        uint16_t x1 = sh.x1;
-        if (x1 > fb_w) x1 = fb_w;
-        if (x0 >= x1) continue;
-        uint16_t w = (uint16_t)(x1 - x0);
-        if (w > 256u) w = 256u;
-
-        memset(row_col, sh.bg_color, w);
-        memset(row_prio, 0, w);
-        memset(row_hit, 0, w);
-
         uint8_t lc = (sh.layer_count > 6u) ? 6u : sh.layer_count;
         for (uint8_t li = 0u; li < lc; li++) {
-            coproc_raster_layer_t lay;
-            memcpy(&lay, lptr + (uint32_t)li * sizeof(lay), sizeof(lay));
-            if (lay.bits_lo == 0u && lay.bits_hi == 0u) continue;
-            uint8_t blen = lay.bit_len;
-            if (blen == 0u) continue;
-            if (blen > 40u) blen = 40u;
-            uint8_t scale = (uint8_t)(lay.scale_copies & 0x0Fu);
-            if (scale == 0u) scale = 1u;
-            uint8_t copies = (uint8_t)(1u + ((lay.scale_copies >> 4) & 3u));
-            uint8_t prio1 = (uint8_t)(((lay.prio_id >> 4) & 7u) + 1u);
-            uint8_t cid = (uint8_t)(lay.prio_id & 7u);
-            uint8_t id_bit = ((lay.flags & COPROC_RL_LAYER_COLLIDE) && cid < 6u)
-                           ? (uint8_t)(1u << cid) : 0u;
-            int reflect = (lay.flags & COPROC_RL_LAYER_REFLECT) != 0u;
-            int wrap_x = (lay.flags & COPROC_RL_LAYER_WRAP_X) != 0u;
-
-            for (uint8_t cp = 0u; cp < copies; cp++) {
-                uint32_t cx = (uint32_t)lay.x + (uint32_t)cp * lay.copy_stride;
-                for (uint8_t bi = 0u; bi < blen; bi++) {
-                    uint8_t bit_idx = reflect ? bi : (uint8_t)(blen - 1u - bi);
-                    uint8_t on = (bit_idx < 32u)
-                               ? (uint8_t)((lay.bits_lo >> bit_idx) & 1u)
-                               : (uint8_t)((lay.bits_hi >> (bit_idx - 32u)) & 1u);
-                    if (!on) continue;
-                    uint32_t base_px = cx + (uint32_t)bi * scale;
-                    for (uint8_t s = 0u; s < scale; s++) {
-                        uint32_t px = base_px + s;
-                        if (wrap_x) {
-                            while (px >= fb_w) px -= fb_w;
-                        } else if (px >= x1) {
-                            break;
-                        }
-                        if (px >= x0 && px < x1) {
-                            uint16_t idx = (uint16_t)(px - x0);
-                            row_hit[idx] |= id_bit;
-                            if (prio1 > row_prio[idx]) {
-                                row_prio[idx] = prio1;
-                                row_col[idx] = lay.color;
-                            }
-                        }
-                    }
-                }
-            }
+            memcpy(&tmp_lays[li], lptr + (uint32_t)li * sizeof(coproc_raster_layer_t), sizeof(coproc_raster_layer_t));
         }
-
-        int changed = 0;
-        if (is_4bpp) {
-            uint8_t *dst = ctx->fb_pixels + (uint32_t)sh.y * ctx->fb_row_stride;
-            for (uint16_t idx = 0u; idx < w; idx++) {
-                uint8_t h = row_hit[idx];
-                if (h & (uint8_t)(h - 1u)) overlap |= rl_pair6_mask(h);
-                uint16_t px = (uint16_t)(x0 + idx);
-                uint8_t c = (uint8_t)(row_col[idx] & 0x0Fu);
-                uint8_t *bp = &dst[px >> 1];
-                uint8_t old = *bp;
-                uint8_t nv = (px & 1u) ? (uint8_t)((old & 0xF0u) | c)
-                                       : (uint8_t)((old & 0x0Fu) | (uint8_t)(c << 4));
-                if (nv != old) { *bp = nv; changed = 1; }
-            }
-        } else if (!is_2bpp) {
-            uint8_t *dst = ctx->fb_pixels + (uint32_t)sh.y * fb_w;
-            for (uint16_t idx = 0u; idx < w; idx++) {
-                uint8_t h = row_hit[idx];
-                if (h & (uint8_t)(h - 1u)) overlap |= rl_pair6_mask(h);
-                uint16_t px = (uint16_t)(x0 + idx);
-                if (dst[px] != row_col[idx]) { dst[px] = row_col[idx]; changed = 1; }
-            }
-        } else {
-            for (uint16_t idx = 0u; idx < w; idx++) {
-                uint8_t h = row_hit[idx];
-                if (h & (uint8_t)(h - 1u)) overlap |= rl_pair6_mask(h);
-                fb_put(ctx, (int16_t)(x0 + idx), (int16_t)sh.y, row_col[idx]);
-                changed = 1;
-            }
-        }
-        if (changed || !diff_dirty) fb_mark_dirty(ctx, (int16_t)sh.y);
+        rl_composite_span(ctx, st, tmp_lays, lc, sh.y, sh.x0, sh.x1,
+                          sh.bg_color, 0u, 0u, diff_dirty, &overlap);
     }
 
     if (ov_ptr) memcpy(ov_ptr, &overlap, 2u);
@@ -3100,6 +3417,10 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
             coproc_fb_op_stic_t stc; memcpy(&stc, payload + pos, sizeof(stc));
             fb_stic_render(ctx, &stc);
             pos = (uint16_t)(pos + sizeof(stc));
+        } else if (op == COPROC_FB_OP_SPHERE_Z && pos + sizeof(coproc_fb_op_sphere_z_t) <= length) {
+            coproc_fb_op_sphere_z_t sp; memcpy(&sp, payload + pos, sizeof(sp));
+            fb_sphere_z(ctx, &sp);
+            pos = (uint16_t)(pos + sizeof(sp));
         } else if (op == COPROC_FB_OP_POLY_FLAT && pos + sizeof(coproc_fb_op_poly_flat_t) <= length) {
             coproc_fb_op_poly_flat_t pf; memcpy(&pf, payload + pos, sizeof(pf));
             uint32_t vbytes = (uint32_t)pf.vcount * 4u;
@@ -4796,8 +5117,9 @@ btc_done:
                     if (tbase && tsz >= 8u) {
                         bm->tape_ptr = tbase + 4u;
                         bm->tape_cap = (uint16_t)((tsz - 4u) / sizeof(coproc_beam_event_t));
-                        if ((bm->ext_flags & COPROC_BEAM_EXT_VM_FLUSH) && bm->tape_cap > 64u) {
-                            bm->tape_cap = 64u;
+                        if (bm->ext_flags & COPROC_BEAM_EXT_VM_FLUSH) {
+                            uint16_t max_cap = (bm->ext_flags & COPROC_BEAM_EXT_TAPE_256) ? 256u : 64u;
+                            if (bm->tape_cap > max_cap) bm->tape_cap = max_cap;
                         }
                     }
                 }

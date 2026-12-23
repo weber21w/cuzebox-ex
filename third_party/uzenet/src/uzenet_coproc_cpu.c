@@ -429,6 +429,9 @@ static int beam_mem_wr(coproc_beam_state_t *bm, uint32_t addr, uint8_t v) {
         uint32_t rem = bm->cyc_per_line - (bm->beam_cyc % bm->cyc_per_line);
         bm->beam_cyc += rem;
         bm->eol_snapped = 1u;
+        if (bm->ext_flags & COPROC_BEAM_EXT_SKIP_HALT) {
+            return (bm->ext_flags & COPROC_BEAM_EXT_TAPE_SWALLOW) ? 1 : 0;
+        }
     }
     if ((bm->flags & COPROC_BEAM_FLAG_TAPE_ENABLE) && bm->tape_ptr &&
         addr >= bm->tape_lo && addr <= bm->tape_hi) {

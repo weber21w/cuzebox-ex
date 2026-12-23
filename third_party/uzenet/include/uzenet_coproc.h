@@ -834,7 +834,8 @@ enum {
     COPROC_FB_OP_LIGHT_TABLE    = 0x19, /* Select 256B light remap table bank */
     COPROC_FB_OP_POLY_FLAT      = 0x1A,
     COPROC_FB_OP_STIC           = 0x1B, /* Native Intellivision AY-3-8900 STIC 16-color renderer */
-    COPROC_FB_OP_RASTER_LAYERS  = 0x1C  /* Generic 1bpp scanline bit-layer compositor + overlap mask */
+    COPROC_FB_OP_RASTER_LAYERS  = 0x1C, /* Generic 1bpp scanline bit-layer compositor + overlap mask */
+    COPROC_FB_OP_SPHERE_Z       = 0x1D  /* 3D lit/rolling/striped/specular sphere with contact shadow */
 };
 
 typedef struct COPROC_PACKED {
@@ -1039,10 +1040,28 @@ typedef struct COPROC_PACKED {
 /* Generic 1bpp scanline bit-layer compositor with 15-bit pairwise overlap mask */
 #define COPROC_RL_OP_CLEAR_OVERLAP  (1u << 0) /* Zero uint16 overlap_mask before compositing */
 #define COPROC_RL_OP_DIFF_DIRTY     (1u << 1) /* Only mark fb_dirty_rows when pixels change */
+#define COPROC_RL_OP_COPPERLIST     (1u << 2) /* batch_slot holds stateful copperlist op stream; span_count=byte_len */
+#define COPROC_RL_OP_RESET_STATE    (1u << 3) /* Copperlist: reset persistent 6-layer state before executing */
 
 #define COPROC_RL_LAYER_REFLECT     (1u << 0) /* Bit 0 leftmost (LSB-first); else MSB-first */
 #define COPROC_RL_LAYER_WRAP_X      (1u << 1) /* Wrap X modulo fb_w */
 #define COPROC_RL_LAYER_COLLIDE     (1u << 2) /* Include in 15-bit pairwise overlap mask */
+
+/* Generic Copperlist Opcodes for COPROC_RL_OP_COPPERLIST (4 B each except BITS40 = 8 B) */
+enum {
+    COPROC_RLC_SET_BG       = 0x01, /* [op, bg_color, split_x, split_col_l0] (split_x=0 disables L0 right tint) */
+    COPROC_RLC_SET_LAYER    = 0x02, /* [op, id(0..5), color, prio_flags] (bits4..6=prio, bits0..2=RL_LAYER_*) */
+    COPROC_RLC_SET_GEOM     = 0x03, /* [op, id, x, bit_len] */
+    COPROC_RLC_SET_SCALE    = 0x04, /* [op, id, scale_copies, copy_stride] */
+    COPROC_RLC_SET_BITS8    = 0x05, /* [op, id, bits8, 0] (sets bits_lo=bits8, bits_hi=0) */
+    COPROC_RLC_SET_BITS40   = 0x06, /* [op, id, bits_hi, 0] + uint32_t bits_lo (8 B total) */
+    COPROC_RLC_SET_COLOR    = 0x07, /* [op, id, color, 0] */
+    COPROC_RLC_SET_X        = 0x08, /* [op, id, x, 0] */
+    COPROC_RLC_SET_PRIO     = 0x09, /* [op, id, prio(0..7), flags(RL_LAYER_*)] */
+    COPROC_RLC_DRAW_SPAN    = 0x0A, /* [op, y, x0, x1] (composites 1 scanline span [x0, x1) on row y) */
+    COPROC_RLC_DRAW_ROWS    = 0x0B, /* [op, y0, count, flags] (flags bit0=blank_black; draws full rows) */
+    COPROC_RLC_CLEAR_OV     = 0x0C  /* [op, 0, 0, 0] (zeros overlap accumulator mid-stream) */
+};
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_RASTER_LAYERS (0x1C) */
@@ -1076,6 +1095,29 @@ typedef struct COPROC_PACKED {
     uint8_t  bits_hi;      /* Pattern bits 32..39 */
     uint32_t bits_lo;      /* Pattern bits 0..31 */
 } coproc_raster_layer_t;
+
+#define COPROC_SPHERE_FLAG_STRIPE   (1u << 0) /* Equatorial colored band, alt_color poles */
+#define COPROC_SPHERE_FLAG_SPOT     (1u << 1) /* Dual circular alt_color spot around +/-axis */
+#define COPROC_SPHERE_FLAG_SPECULAR (1u << 2) /* Glossy white Blinn-Phong specular highlight */
+#define COPROC_SPHERE_FLAG_DITHER   (1u << 3) /* 4x4 Bayer ordered dither on RGB332 shading */
+#define COPROC_SPHERE_FLAG_ZTEST    (1u << 4) /* Depth-test against fb_zbuf */
+#define COPROC_SPHERE_FLAG_ZWRITE   (1u << 5) /* Update fb_zbuf on pass (implies ZTEST) */
+#define COPROC_SPHERE_FLAG_SHADOW   (1u << 6) /* Soft ALPHA50 contact shadow ellipse under ball */
+#define COPROC_SPHERE_FLAG_CUE_DOTS (1u << 7) /* 6-axis pro-cup alt_color spin dots */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_SPHERE_Z (0x1D) */
+    uint8_t  base_color;   /* RGB332 main sphere color */
+    uint8_t  alt_color;    /* RGB332 pole/spot/cue-dot color */
+    uint8_t  flags;        /* COPROC_SPHERE_FLAG_* */
+    int16_t  cx;           /* Screen center X */
+    int16_t  cy;           /* Screen center Y */
+    uint8_t  radius;       /* Pixel radius 1..63 (0 = skip) */
+    uint8_t  depth;        /* 0..255 Z value when ZTEST/ZWRITE set */
+    int8_t   ax, ay, az;   /* Q0.7 (-127..127) orientation axis in screen space */
+    int8_t   lx, ly, lz;   /* Q0.7 (-127..127) light dir (0,0,0 => default (-38,-56,108)) */
+    int8_t   sh_dx, sh_dy; /* Shadow offset px (0,0 => auto (+r/3,+r/2) when SHADOW) */
+} coproc_fb_op_sphere_z_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_CLIP (w==0 or h==0 resets to full FB) */
@@ -1745,6 +1787,8 @@ typedef struct COPROC_PACKED {
 
 #define COPROC_BEAM_EXT_TAPE_SWALLOW  (1u << 0) /* Swallow logged writes in [tape_lo, tape_hi] (preserve RAM) */
 #define COPROC_BEAM_EXT_VM_FLUSH      (1u << 1) /* Auto-invoke IO_HOOK_VM (op=4) on barrier/tape_full/end */
+#define COPROC_BEAM_EXT_TAPE_256      (1u << 2) /* Raise VM_FLUSH tape cap from 64 to 256 events (1024 B) */
+#define COPROC_BEAM_EXT_SKIP_HALT     (1u << 3) /* Do not log halt_eol_addr writes into beam tape */
 
 #define COPROC_BTMR_FLAG_ENABLE       (1u << 0)
 #define COPROC_BTMR_FLAG_16BIT        (1u << 1) /* val_addr=lo, val_addr+1=hi */
@@ -2395,6 +2439,9 @@ typedef struct {
 
     /* Lazily allocated CPU emulation-offload extensions (0 B when inactive) */
     coproc_cpu_ext_t          *cpu_ext;
+
+    /* Lazily allocated stateful raster-layer compositor scratch + copperlist state (0 B when inactive) */
+    struct coproc_rl_state_s  *rl;
 } coproc_ctx_t;
 
 /* =========================================================================
