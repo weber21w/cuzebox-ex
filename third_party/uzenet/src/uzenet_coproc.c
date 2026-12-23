@@ -7334,6 +7334,14 @@ typedef struct {
 } portal_seg_t;
 
 typedef struct {
+    uint8_t  idx;
+    int32_t  vz, vx;
+    int16_t  sx0, sx1, sy0, sy1;
+    int16_t  x_lo, x_hi;
+    uint16_t clip_off;
+} portal_vis_spr_t;
+
+typedef struct {
     coproc_ctx_t             *ctx;
     coproc_cmd_portal_render_t cmd;
     const uint8_t            *verts;
@@ -7364,6 +7372,10 @@ typedef struct {
     int16_t                  *clip_bot;
     uint16_t                 *col_z;
     uint16_t                 *inv_row;
+    portal_vis_spr_t          vis_spr[32];
+    uint8_t                   vis_spr_count;
+    uint8_t                  *spr_clip_top;
+    uint8_t                  *spr_clip_bot;
     uint16_t                  open_cols;
     uint8_t                  *out_buf;
     uint16_t                  out_count;
@@ -7882,6 +7894,20 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
     int has_prev = 0;
     int32_t p_fc = 0, p_ff = 0, p_bc = 0, p_bf = 0;
 
+    /* Collect sprites overlapping this seg in X and farther than seg's closest endpoint */
+    uint8_t ov_spr[32];
+    uint8_t n_ov = 0u;
+    if (st->spr_clip_top && st->vis_spr_count > 0u &&
+        st->cmd.out_mode != COPROC_PORTAL_OUT_WALL_SPANS) {
+        int32_t min_seg_z = ((vz0 < vz1) ? vz0 : vz1) >> 4;
+        for (uint8_t si = 0; si < st->vis_spr_count; si++) {
+            const portal_vis_spr_t *vs = &st->vis_spr[si];
+            if (vs->x_hi >= x_lo && vs->x_lo <= x_hi && vs->vz > min_seg_z) {
+                ov_spr[n_ov++] = si;
+            }
+        }
+    }
+
     for (int32_t x = x_lo; x <= x_hi; x++) {
         int16_t ct = st->clip_top[x], cb = st->clip_bot[x];
         if (ct >= cb) { has_prev = 0; continue; }
@@ -7959,6 +7985,17 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
             st->clip_top[x] = (int16_t)st->vp_h;
             st->clip_bot[x] = 0;
             if (st->open_cols > 0u) st->open_cols--;
+            if (n_ov > 0u) {
+                uint8_t vh8 = (uint8_t)(st->vp_h > 255u ? 255u : st->vp_h);
+                for (uint8_t oi = 0; oi < n_ov; oi++) {
+                    const portal_vis_spr_t *vs = &st->vis_spr[ov_spr[oi]];
+                    if (x >= vs->x_lo && x <= vs->x_hi && vs->vz > z_world) {
+                        uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - vs->x_lo));
+                        st->spr_clip_top[co] = vh8;
+                        st->spr_clip_bot[co] = 0u;
+                    }
+                }
+            }
             p_fc = fc; p_ff = ff; has_prev = 1;
         } else {
             int32_t bc = bc0 + ((bc1 - bc0) * t) / dx;
@@ -8005,6 +8042,18 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
             }
             st->clip_top[x] = new_ct;
             st->clip_bot[x] = new_cb;
+            if (n_ov > 0u) {
+                uint8_t ct8 = (uint8_t)(new_ct < 0 ? 0 : (new_ct > 255 ? 255 : new_ct));
+                uint8_t cb8 = (uint8_t)(new_cb < 0 ? 0 : (new_cb > 255 ? 255 : new_cb));
+                for (uint8_t oi = 0; oi < n_ov; oi++) {
+                    const portal_vis_spr_t *vs = &st->vis_spr[ov_spr[oi]];
+                    if (x >= vs->x_lo && x <= vs->x_hi && vs->vz > z_world) {
+                        uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - vs->x_lo));
+                        if (ct8 > st->spr_clip_top[co]) st->spr_clip_top[co] = ct8;
+                        if (cb8 < st->spr_clip_bot[co]) st->spr_clip_bot[co] = cb8;
+                    }
+                }
+            }
             if (new_ct >= new_cb) {
                 if ((uint16_t)z_world < st->col_z[x]) st->col_z[x] = (uint16_t)z_world;
                 if (st->open_cols > 0u) st->open_cols--;
@@ -8049,12 +8098,12 @@ static int portal_aabb_visible(const portal_state_t *st, uint16_t node_idx) {
     return 0;
 }
 
-static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
+static uint16_t portal_prepare_sprites(portal_state_t *st, const uint8_t *spr_data) {
     uint8_t n = st->cmd.sprite_count;
-    if (n == 0u || st->cmd.out_mode == COPROC_PORTAL_OUT_WALL_SPANS) return;
+    st->vis_spr_count = 0u;
+    if (n == 0u || st->cmd.out_mode == COPROC_PORTAL_OUT_WALL_SPANS) return 0u;
     if (n > 32u) n = 32u;
-    int32_t vz_arr[32], vx_arr[32];
-    uint8_t order[32];
+    uint8_t sh = st->compact ? (st->cmd.z_shift & 7u) : 0u;
     uint8_t vis = 0u;
     for (uint8_t i = 0; i < n; i++) {
         coproc_portal_sprite_t sp;
@@ -8064,27 +8113,6 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
         int32_t vz = (dx * st->cy + dy * st->sy) >> 14;
         if (vz < st->near_z) continue;
         int32_t vx = (dx * st->sy - dy * st->cy) >> 14;
-        vz_arr[vis] = vz; vx_arr[vis] = vx; order[vis] = i;
-        /* Insertion sort descending by depth (back-to-front) */
-        for (uint8_t j = vis; j > 0u && vz_arr[j] > vz_arr[j - 1u]; j--) {
-            int32_t tz = vz_arr[j]; vz_arr[j] = vz_arr[j - 1u]; vz_arr[j - 1u] = tz;
-            int32_t tx = vx_arr[j]; vx_arr[j] = vx_arr[j - 1u]; vx_arr[j - 1u] = tx;
-            uint8_t to = order[j];  order[j]  = order[j - 1u];  order[j - 1u]  = to;
-        }
-        vis++;
-    }
-    uint8_t sh = st->compact ? (st->cmd.z_shift & 7u) : 0u;
-    uint8_t fmt = st->cmd.tex_wh_fmt;
-    uint16_t tw = (uint16_t)(8u << (fmt & 3u));
-    uint16_t th = (uint16_t)(8u << ((fmt >> 2) & 3u));
-    uint8_t bpp = (uint8_t)((fmt >> 4) & 3u);
-    int is_flash = (fmt & 0x80u) != 0u;
-    uint32_t stride = portal_tex_stride(tw, th, bpp);
-
-    for (uint8_t k = 0; k < vis; k++) {
-        coproc_portal_sprite_t sp;
-        memcpy(&sp, spr_data + (size_t)order[k] * sizeof(sp), sizeof(sp));
-        int32_t vz = vz_arr[k], vx = vx_arr[k];
         int32_t hw = (int32_t)sp.half_w << sh;
         int32_t hh = (int32_t)sp.height << sh;
         if (hw < 1) hw = 1;
@@ -8095,8 +8123,58 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
         int32_t sy1 = (int32_t)st->horizon - (int32_t)(((int64_t)(sp.z - st->cmd.cam_z) * st->focal) / vz);
         if (sx0 >= sx1 || sy0 >= sy1) continue;
         if (sx1 <= 0 || sx0 >= (int32_t)st->vp_w || sy1 <= 0 || sy0 >= (int32_t)st->vp_h) continue;
-        int32_t x_lo = sx0 < 0 ? 0 : sx0;
-        int32_t x_hi = sx1 > (int32_t)st->vp_w ? (int32_t)st->vp_w - 1 : sx1 - 1;
+        portal_vis_spr_t vs;
+        vs.idx      = i;
+        vs.vz       = vz;
+        vs.vx       = vx;
+        vs.sx0      = (int16_t)(sx0 < -16384 ? -16384 : (sx0 > 16384 ? 16384 : sx0));
+        vs.sx1      = (int16_t)(sx1 < -16384 ? -16384 : (sx1 > 16384 ? 16384 : sx1));
+        vs.sy0      = (int16_t)(sy0 < -16384 ? -16384 : (sy0 > 16384 ? 16384 : sy0));
+        vs.sy1      = (int16_t)(sy1 < -16384 ? -16384 : (sy1 > 16384 ? 16384 : sy1));
+        vs.x_lo     = (int16_t)(sx0 < 0 ? 0 : sx0);
+        vs.x_hi     = (int16_t)(sx1 > (int32_t)st->vp_w ? (int32_t)st->vp_w - 1 : sx1 - 1);
+        vs.clip_off = 0u;
+        st->vis_spr[vis] = vs;
+        /* Insertion sort descending by depth (back-to-front) */
+        for (uint8_t j = vis; j > 0u && st->vis_spr[j].vz > st->vis_spr[j - 1u].vz; j--) {
+            portal_vis_spr_t tmp = st->vis_spr[j];
+            st->vis_spr[j] = st->vis_spr[j - 1u];
+            st->vis_spr[j - 1u] = tmp;
+        }
+        vis++;
+    }
+    st->vis_spr_count = vis;
+    uint32_t total_cols = 0u;
+    for (uint8_t k = 0; k < vis; k++) {
+        uint16_t span = (uint16_t)(st->vis_spr[k].x_hi - st->vis_spr[k].x_lo + 1);
+        if (total_cols + span > 4096u) {
+            st->vis_spr_count = k;
+            break;
+        }
+        st->vis_spr[k].clip_off = (uint16_t)total_cols;
+        total_cols += span;
+    }
+    return (uint16_t)total_cols;
+}
+
+static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
+    uint8_t vis = st->vis_spr_count;
+    if (vis == 0u || st->cmd.out_mode == COPROC_PORTAL_OUT_WALL_SPANS) return;
+    uint8_t fmt = st->cmd.tex_wh_fmt;
+    uint16_t tw = (uint16_t)(8u << (fmt & 3u));
+    uint16_t th = (uint16_t)(8u << ((fmt >> 2) & 3u));
+    uint8_t bpp = (uint8_t)((fmt >> 4) & 3u);
+    int is_flash = (fmt & 0x80u) != 0u;
+    uint32_t stride = portal_tex_stride(tw, th, bpp);
+
+    for (uint8_t k = 0; k < vis; k++) {
+        const portal_vis_spr_t *vs = &st->vis_spr[k];
+        coproc_portal_sprite_t sp;
+        memcpy(&sp, spr_data + (size_t)vs->idx * sizeof(sp), sizeof(sp));
+        int32_t vz = vs->vz;
+        int32_t sx0 = vs->sx0, sx1 = vs->sx1;
+        int32_t sy0 = vs->sy0, sy1 = vs->sy1;
+        int32_t x_lo = vs->x_lo, x_hi = vs->x_hi;
         int32_t y_lo = sy0 < 0 ? 0 : sy0;
         int32_t y_hi = sy1 > (int32_t)st->vp_h ? (int32_t)st->vp_h - 1 : sy1 - 1;
 
@@ -8130,11 +8208,23 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
         int key_trans = (sp.flags & COPROC_PSPR_KEY_TRANS) != 0u;
         uint8_t eff = portal_eff_light(255u, vz, 0);
         int32_t sw = sx1 - sx0, sh_px = sy1 - sy0;
+        if (sw < 1) sw = 1;
+        if (sh_px < 1) sh_px = 1;
         for (int32_t x = x_lo; x <= x_hi; x++) {
-            if ((uint16_t)vz >= st->col_z[x]) continue;
+            int32_t col_y0 = y_lo, col_y1 = y_hi;
+            if (st->spr_clip_top) {
+                uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - x_lo));
+                int32_t sct = (int32_t)st->spr_clip_top[co];
+                int32_t scb = (int32_t)st->spr_clip_bot[co] - 1;
+                if (sct > col_y0) col_y0 = sct;
+                if (scb < col_y1) col_y1 = scb;
+                if (col_y0 > col_y1) continue;
+            } else {
+                if ((uint16_t)vz >= st->col_z[x]) continue;
+            }
             uint16_t tu = (uint16_t)(((x - sx0) * (int32_t)tw) / sw);
             if (tu >= tw) tu = (uint16_t)(tw - 1u);
-            for (int32_t y = y_lo; y <= y_hi; y++) {
+            for (int32_t y = col_y0; y <= col_y1; y++) {
                 if (!use_tex) {
                     fb_put(st->ctx, (int16_t)x, (int16_t)y,
                            portal_shade_px(st, sp.material, eff, 3u, (int16_t)x, (int16_t)y));
@@ -8240,8 +8330,18 @@ static void cmd_portal_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     st.sy = sin_q14(cmd.yaw);
     st.open_cols = w;
 
+    /* Pre-project sprites so BSP seg traversal can record per-column vertical portal clips */
+    uint16_t spr_clip_cols = 0u;
+    if (cmd.sprite_count > 0u) {
+        spr_clip_cols = portal_prepare_sprites(&st, p + sizeof(cmd));
+    }
+    int use_spr_clip = (spr_clip_cols > 0u) &&
+                       (cmd.out_mode == COPROC_PORTAL_OUT_FB_SOLID ||
+                        cmd.out_mode == COPROC_PORTAL_OUT_FB_TEXTURED);
+
     /* Allocate transient per-column / per-row workspace (0 B static BSS, low stack) */
-    size_t work_bytes = (size_t)w * 6u + (size_t)h * 2u;
+    size_t base_work = (size_t)w * 6u + (size_t)h * 2u;
+    size_t work_bytes = base_work + (use_spr_clip ? ((size_t)spr_clip_cols * 2u) : 0u);
     uint8_t *work = (uint8_t *)cp_alloc(ctx, work_bytes);
     if (!work) {
         send_err_hdr(fn, ctx->plat.user, hdr, COPROC_ERR_ARENA_OOM, (uint16_t)work_bytes); return;
@@ -8250,6 +8350,12 @@ static void cmd_portal_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     st.clip_bot = (int16_t *)(work + (size_t)w * 2u);
     st.col_z    = (uint16_t *)(work + (size_t)w * 4u);
     st.inv_row  = (uint16_t *)(work + (size_t)w * 6u);
+    if (use_spr_clip) {
+        st.spr_clip_top = work + base_work;
+        st.spr_clip_bot = work + base_work + spr_clip_cols;
+        memset(st.spr_clip_top, 0, spr_clip_cols);
+        memset(st.spr_clip_bot, (int)(h > 255u ? 255u : h), spr_clip_cols);
+    }
     for (uint16_t x = 0; x < w; x++) {
         st.clip_top[x] = 0;
         st.clip_bot[x] = (int16_t)h;
