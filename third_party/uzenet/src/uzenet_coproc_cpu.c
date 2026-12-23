@@ -1264,60 +1264,72 @@ static uint32_t z80_exec_idx(coproc_z80_t *c, coproc_cpu_bus_t *b, uint16_t *idx
         default: return 8u;
     }
 }
-static void z80_io_out(coproc_cpu_bus_t *b, uint8_t port, uint8_t v) {
+static void z80_io_out(coproc_cpu_bus_t *b, uint16_t port, uint8_t v) {
+    uint8_t port8 = (uint8_t)(port & 0xFFu);
     coproc_mmio_t *m = b->mmio;
-    if (m && m->apu_write && (m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO) &&
-        port >= m->apu_mmio_lo && port <= m->apu_mmio_hi) {
-        m->apu_write(m->apu_ctx, port, v);
-        if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
+    if (m && m->apu_write && (m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO)) {
+        uint16_t ap = (m->apu_mmio_hi <= 0xFFu) ? (uint16_t)port8 : port;
+        if (ap >= m->apu_mmio_lo && ap <= m->apu_mmio_hi) {
+            m->apu_write(m->apu_ctx, port, v);
+            if (m->apu_mmio_flags & COPROC_APU_MMIO_SWALLOW) return;
+        }
     }
     coproc_cpu_ext_t *ext = b->ext;
     if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
-        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
-        port >= ext->io_lo && port <= ext->io_hi) {
-        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
-            ext->stop_reason = COPROC_CPU_STATUS_IO_WRITE;
-            ext->trap_addr = port;
-            ext->trap_val = v;
-            return;
-        }
-        if (ext->io_mode == COPROC_IO_HOOK_VM) {
-            (void)io_hook_run_vm(ext, port, v, 1u);
-            return;
+        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO)) {
+        uint16_t pchk = (ext->io_hi <= 0xFFu) ? (uint16_t)port8 : port;
+        if (pchk >= ext->io_lo && pchk <= ext->io_hi) {
+            if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+                ext->stop_reason = COPROC_CPU_STATUS_IO_WRITE;
+                ext->trap_addr = port;
+                ext->trap_val = v;
+                return;
+            }
+            if (ext->io_mode == COPROC_IO_HOOK_VM) {
+                (void)io_hook_run_vm(ext, port, v, 1u);
+                return;
+            }
         }
     }
     if (m && m->log_enabled && m->log_buf &&
-        (m->log_flags & COPROC_MMIO_LOG_Z80_IO) &&
-        port >= m->log_lo && port <= m->log_hi) {
-        mmio_log_push(m, port, v);
+        (m->log_flags & COPROC_MMIO_LOG_Z80_IO)) {
+        uint16_t lp = (m->log_hi <= 0xFFu) ? (uint16_t)port8 : port;
+        if (lp >= m->log_lo && lp <= m->log_hi) {
+            mmio_log_push(m, port, v);
+        }
     }
 }
-static uint8_t z80_io_in(coproc_cpu_bus_t *b, uint8_t port) {
+static uint8_t z80_io_in(coproc_cpu_bus_t *b, uint16_t port) {
+    uint8_t port8 = (uint8_t)(port & 0xFFu);
     coproc_cpu_ext_t *ext = b->ext;
     if (ext && ext->io_mode != COPROC_IO_HOOK_OFF &&
-        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO) &&
-        port >= ext->io_lo && port <= ext->io_hi) {
-        if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
-            if (ext->trap_reply_ready && ext->trap_reply_addr == (uint16_t)port) {
-                ext->trap_reply_ready = 0u;
-                return ext->trap_reply_val;
+        (ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO)) {
+        uint16_t pchk = (ext->io_hi <= 0xFFu) ? (uint16_t)port8 : port;
+        if (pchk >= ext->io_lo && pchk <= ext->io_hi) {
+            if (ext->io_mode == COPROC_IO_HOOK_TRAP) {
+                if (ext->trap_reply_ready && ext->trap_reply_addr == port) {
+                    ext->trap_reply_ready = 0u;
+                    return ext->trap_reply_val;
+                }
+                ext->stop_reason = COPROC_CPU_STATUS_IO_READ;
+                ext->trap_addr = port;
+                return 0u;
             }
-            ext->stop_reason = COPROC_CPU_STATUS_IO_READ;
-            ext->trap_addr = port;
-            return 0u;
-        }
-        if (ext->io_mode == COPROC_IO_HOOK_VM) {
-            return io_hook_run_vm(ext, port, 0u, 0u);
+            if (ext->io_mode == COPROC_IO_HOOK_VM) {
+                return io_hook_run_vm(ext, port, 0u, 0u);
+            }
         }
     }
     coproc_mmio_t *m = b->mmio;
     if (m && m->log_enabled && m->log_buf &&
         (m->log_flags & (COPROC_MMIO_LOG_Z80_IO | COPROC_MMIO_LOG_TRAP_READS)) ==
-            (COPROC_MMIO_LOG_Z80_IO | COPROC_MMIO_LOG_TRAP_READS) &&
-        port >= m->log_lo && port <= m->log_hi) {
-        mmio_log_push(m, port, 0u);
+            (COPROC_MMIO_LOG_Z80_IO | COPROC_MMIO_LOG_TRAP_READS)) {
+        uint16_t lp = (m->log_hi <= 0xFFu) ? (uint16_t)port8 : port;
+        if (lp >= m->log_lo && lp <= m->log_hi) {
+            mmio_log_push(m, port, 0u);
+        }
     }
-    return 0u;
+    return 0xFFu;
 }
 static inline void z80_set_szp(coproc_z80_t *c, uint8_t v) {
     c->f = (uint8_t)((c->f & Z80_C) | (v & Z80_S) | (v == 0u ? Z80_Z : 0u) | z80_parity(v));
@@ -1337,12 +1349,12 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
             uint8_t r = (uint8_t)((op >> 3) & 7u);
             uint8_t v = (r == 0) ? c->b : (r == 1) ? c->c : (r == 2) ? c->d : (r == 3) ? c->e
                       : (r == 4) ? c->h : (r == 5) ? c->l : c->a;
-            z80_io_out(b, c->c, v);
+            z80_io_out(b, z80_bc(c), v);
             return 12u;
         }
         case 0x40: case 0x48: case 0x50: case 0x58: case 0x60: case 0x68: case 0x78: {
             /* IN r, (C) */
-            uint8_t v = z80_io_in(b, c->c);
+            uint8_t v = z80_io_in(b, z80_bc(c));
             uint8_t r = (uint8_t)((op >> 3) & 7u);
             if (r == 0) c->b = v; else if (r == 1) c->c = v; else if (r == 2) c->d = v;
             else if (r == 3) c->e = v; else if (r == 4) c->h = v; else if (r == 5) c->l = v;
@@ -1422,7 +1434,7 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
         case 0xA2: case 0xB2: case 0xAA: case 0xBA: {
             int step = (op & 0x08u) ? -1 : 1;
             uint16_t hl = z80_hl(c);
-            mem_wr(b, hl, z80_io_in(b, c->c));
+            mem_wr(b, hl, z80_io_in(b, z80_bc(c)));
             hl = (uint16_t)(hl + step); c->b--;
             c->h = (uint8_t)(hl >> 8); c->l = (uint8_t)hl;
             c->f = (uint8_t)((c->f & Z80_C) | (c->b == 0u ? Z80_Z : 0u) | Z80_N);
@@ -1432,7 +1444,7 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
         case 0xA3: case 0xB3: case 0xAB: case 0xBB: {
             int step = (op & 0x08u) ? -1 : 1;
             uint16_t hl = z80_hl(c);
-            z80_io_out(b, c->c, mem_rd(b, hl));
+            z80_io_out(b, z80_bc(c), mem_rd(b, hl));
             hl = (uint16_t)(hl + step); c->b--;
             c->h = (uint8_t)(hl >> 8); c->l = (uint8_t)hl;
             c->f = (uint8_t)((c->f & Z80_C) | (c->b == 0u ? Z80_Z : 0u) | Z80_N);
@@ -1466,7 +1478,9 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                 ext->io_nmi_edge = 0u;
                 c->nmi_pending = 1u;
             }
-            if (ext->io_irq_level) {
+            if (ext->io_mode == COPROC_IO_HOOK_VM) {
+                c->irq_pending = ext->io_irq_level ? 1u : 0u;
+            } else if (ext->io_irq_level) {
                 c->irq_pending = 1u;
             }
         }
@@ -1508,7 +1522,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
         c->r = (uint8_t)((c->r & 0x80u) | ((c->r + 1u) & 0x7Fu));
         uint32_t cyc = 4u;
 
-        if (op == 0x76) { c->halted = 1; used += 4u; break; }
+        if (op == 0x76) { c->halted = 1; used += 4u; if (ext) ext->total_cycles += 4u; continue; }
         if (op >= 0x40 && op <= 0x7F) {
             uint8_t dst = (uint8_t)((op >> 3) & 7u), src = (uint8_t)(op & 7u);
             z80_wr_r(c, b, dst, z80_rd_r(c, b, src));
@@ -1690,11 +1704,11 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                                     : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) ^ Z80_C);
                 break;
             case 0xD3:
-                if (!c->sm83_mode) { z80_io_out(b, z80_fetch(c, b), c->a); cyc = 11u; }
+                if (!c->sm83_mode) { z80_io_out(b, (uint16_t)(((uint16_t)c->a << 8) | z80_fetch(c, b)), c->a); cyc = 11u; }
                 else cyc = 4u;
                 break;
             case 0xDB:
-                if (!c->sm83_mode) { c->a = z80_io_in(b, z80_fetch(c, b)); cyc = 11u; }
+                if (!c->sm83_mode) { c->a = z80_io_in(b, (uint16_t)(((uint16_t)c->a << 8) | z80_fetch(c, b))); cyc = 11u; }
                 else cyc = 4u;
                 break;
             case 0x07: { uint8_t co = (c->a >> 7) & 1u; c->a = (uint8_t)((c->a << 1) | co); c->f = c->sm83_mode ? (uint8_t)(co ? SM83_C : 0u) : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | co); break; }
