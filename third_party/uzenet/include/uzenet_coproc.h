@@ -66,6 +66,7 @@ extern "C" {
 #define COPROC_EXT_CAP_CPU_MMU   (1u << 4) /* Sparse MMU / MEM_IO / CTL / HOOK  */
 #define COPROC_EXT_CAP_FW_OTA    (1u << 5) /* FW_INFO & dual-slot OTA commands  */
 #define COPROC_EXT_CAP_TMS9918   (1u << 6) /* Native TMS9918A VDP + PACKED_4BPP */
+#define COPROC_EXT_CAP_UMX_V2    (1u << 7) /* Stream-1 RX ring + OP_DRAIN/S1_CFG*/
 
 #define COPROC_EXT_CAPS_CORE ( \
     COPROC_EXT_CAP_PORTAL_3D | COPROC_EXT_CAP_APU | COPROC_EXT_CAP_CCC_DELTA | \
@@ -832,7 +833,8 @@ enum {
     COPROC_FB_OP_TEX_SPANS      = 0x18, /* Batched horizontal textured floor/ceiling spans */
     COPROC_FB_OP_LIGHT_TABLE    = 0x19, /* Select 256B light remap table bank */
     COPROC_FB_OP_POLY_FLAT      = 0x1A,
-    COPROC_FB_OP_STIC           = 0x1B  /* Native Intellivision AY-3-8900 STIC 16-color renderer */
+    COPROC_FB_OP_STIC           = 0x1B, /* Native Intellivision AY-3-8900 STIC 16-color renderer */
+    COPROC_FB_OP_RASTER_LAYERS  = 0x1C  /* Generic 1bpp scanline bit-layer compositor + overlap mask */
 };
 
 typedef struct COPROC_PACKED {
@@ -1033,6 +1035,47 @@ typedef struct COPROC_PACKED {
     uint16_t stic_off;     /* byte offset of STIC regs ($0000..$003F) inside stic_slot */
     uint16_t status_off;   /* optional offset in stic_slot for [dmin, dmax, dcnt, pad] (0xFFFF=none) */
 } coproc_fb_op_stic_t;
+
+/* Generic 1bpp scanline bit-layer compositor with 15-bit pairwise overlap mask */
+#define COPROC_RL_OP_CLEAR_OVERLAP  (1u << 0) /* Zero uint16 overlap_mask before compositing */
+#define COPROC_RL_OP_DIFF_DIRTY     (1u << 1) /* Only mark fb_dirty_rows when pixels change */
+
+#define COPROC_RL_LAYER_REFLECT     (1u << 0) /* Bit 0 leftmost (LSB-first); else MSB-first */
+#define COPROC_RL_LAYER_WRAP_X      (1u << 1) /* Wrap X modulo fb_w */
+#define COPROC_RL_LAYER_COLLIDE     (1u << 2) /* Include in 15-bit pairwise overlap mask */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FB_OP_RASTER_LAYERS (0x1C) */
+    uint8_t  flags;        /* COPROC_RL_OP_* */
+    uint8_t  batch_slot;   /* Arena slot holding span stream */
+    uint8_t  overlap_slot; /* Arena slot for uint16_t overlap bitmask (0xFF = none) */
+    uint16_t batch_off;    /* Byte offset of span stream in batch_slot */
+    uint16_t span_count;   /* Number of spans in batch */
+    uint16_t overlap_off;  /* Byte offset of uint16_t overlap mask in overlap_slot */
+    uint16_t reserved;
+} coproc_fb_op_raster_layers_t;
+
+typedef struct COPROC_PACKED {
+    uint16_t y;            /* Target scanline row */
+    uint8_t  x0;           /* Span start X (inclusive) */
+    uint8_t  x1;           /* Span end X (exclusive; clamped to fb_w) */
+    uint8_t  bg_color;     /* Fill color where no layer bit is active */
+    uint8_t  layer_count;  /* 0..6 trailing coproc_raster_layer_t entries */
+    uint8_t  flags;        /* Reserved (0) */
+    uint8_t  pad;
+} coproc_raster_span_hdr_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  color;        /* Palette index (low nibble in 4bpp, full byte in 8bpp) */
+    uint8_t  prio_id;      /* bits 0..2 = overlap channel (0..5), bits 4..6 = prio (0..7) */
+    uint8_t  x;            /* Start X (0..255) */
+    uint8_t  bit_len;      /* Pattern bit length (1..40) */
+    uint8_t  scale_copies; /* bits 0..3 = px/bit (1..8), bits 4..5 = extra copies (0..3) */
+    uint8_t  copy_stride;  /* Pixel spacing between copies */
+    uint8_t  flags;        /* COPROC_RL_LAYER_* */
+    uint8_t  bits_hi;      /* Pattern bits 32..39 */
+    uint32_t bits_lo;      /* Pattern bits 0..31 */
+} coproc_raster_layer_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_CLIP (w==0 or h==0 resets to full FB) */
@@ -1404,7 +1447,6 @@ typedef struct COPROC_PACKED {
 
 #define COPROC_CPU_CFG_RESET   (1u << 0)
 #define COPROC_CPU_CFG_SM83    (1u << 1) /* SM83 opcodes & flags on Z80 core */
-#define COPROC_CPU_CFG_FLASH   (1u << 2) /* A2600: cartridge ROM backed by SPI Flash */
 
 #define COPROC_BANK_FLAG_ENABLE     (1u << 0)
 #define COPROC_BANK_FLAG_ZERO_IS_1  (1u << 1) /* MBC1-style bank 0 -> 1 quirk */
@@ -1542,8 +1584,7 @@ enum {
     COPROC_CPU_6502   = 1,
     COPROC_CPU_Z80    = 2,
     COPROC_CPU_68000  = 3,
-    COPROC_CPU_CP1610 = 4, /* General Instrument CP1610 16-bit word-addressed core (Intellivision) */
-    COPROC_CPU_A2600  = 5  /* Native Atari 2600 (6507 + TIA + RIOT 6532 + 2K/4K/F8/F6/F4) */
+    COPROC_CPU_CP1610 = 4  /* General Instrument CP1610 16-bit word-addressed core (Intellivision) */
 };
 
 enum {
@@ -1568,6 +1609,14 @@ enum {
 
 #define COPROC_MEM_MAP_PAGES       16u
 #define COPROC_MAX_CPU_BREAKPOINTS 4u
+#define COPROC_MAX_ADDR_MAP_RULES  8u
+
+typedef struct COPROC_PACKED {
+    uint16_t mask;         /* bits tested against match */
+    uint16_t match;        /* required value of (addr & mask) */
+    uint16_t keep_mask;    /* bits preserved from addr */
+    uint16_t base;         /* OR'd with (addr & keep_mask) */
+} coproc_addr_map_rule_t;
 
 enum {
     COPROC_MAP_UNMAPPED  = 0, /* reads return fill_byte; writes ignored */
@@ -1627,7 +1676,8 @@ enum {
     COPROC_CPU_CTL_GET_REGS        = 0,
     COPROC_CPU_CTL_SET_REGS        = 1,
     COPROC_CPU_CTL_SET_BREAKPOINTS = 2,
-    COPROC_CPU_CTL_IO_REPLY        = 3
+    COPROC_CPU_CTL_IO_REPLY        = 3,
+    COPROC_CPU_CTL_SET_ADDR_MAP    = 4 /* arg0 = rule_count (0..8), followed by coproc_addr_map_rule_t[] */
 };
 
 typedef struct COPROC_PACKED {
@@ -1693,6 +1743,9 @@ typedef struct COPROC_PACKED {
 #define COPROC_BEAM_FLAG_TAPE_RESET   (1u << 6) /* Reset tape_count (keep beam_cyc) */
 #define COPROC_BEAM_FLAG_BARRIER_VBL  (1u << 7) /* Barrier fires only when line < vblank_line */
 
+#define COPROC_BEAM_EXT_TAPE_SWALLOW  (1u << 0) /* Swallow logged writes in [tape_lo, tape_hi] (preserve RAM) */
+#define COPROC_BEAM_EXT_VM_FLUSH      (1u << 1) /* Auto-invoke IO_HOOK_VM (op=4) on barrier/tape_full/end */
+
 #define COPROC_BTMR_FLAG_ENABLE       (1u << 0)
 #define COPROC_BTMR_FLAG_16BIT        (1u << 1) /* val_addr=lo, val_addr+1=hi */
 #define COPROC_BTMR_FLAG_COUNT_UP     (1u << 2) /* Count up (GB TIMA) vs down (RIOT/CIA) */
@@ -1733,7 +1786,7 @@ typedef struct COPROC_PACKED {
     uint16_t barrier_lo;      /* Read-barrier addr low */
     uint16_t barrier_hi;      /* Read-barrier addr high */
     uint8_t  timer_count;     /* 0..COPROC_BEAM_MAX_TIMERS trailing timer cfgs */
-    uint8_t  reserved;
+    uint8_t  ext_flags;       /* COPROC_BEAM_EXT_* */
 } coproc_cmd_cpu_beam_t;
 
 typedef struct {
@@ -1751,6 +1804,7 @@ typedef struct {
 typedef struct coproc_beam_state_s {
     uint8_t  enabled;
     uint8_t  flags;
+    uint8_t  ext_flags;
     uint8_t  tape_slot;
     uint8_t  timer_count;
     uint8_t  sync_hit;
@@ -1863,8 +1917,14 @@ enum {
     COPROC_UMX_OP_RESET      = 3,
     COPROC_UMX_OP_SEND       = 4,
     COPROC_UMX_OP_START      = 5, /* payload: coproc_umx_start_t (42 B) */
-    COPROC_UMX_OP_STOP       = 6  /* close UDP socket & free umx_ctx */
+    COPROC_UMX_OP_STOP       = 6, /* close UDP socket & free umx_ctx */
+    COPROC_UMX_OP_DRAIN      = 7, /* drain Stream-1 RX ring (arg0 = max_bytes/16, 0=512) */
+    COPROC_UMX_OP_S1_CFG     = 8  /* configure Stream-1 RX ring (arg0 = COPROC_UMX_S1_*) */
 };
+
+#define COPROC_UMX_S1_RING       (1u << 0) /* Route Stream-1 DATA into dedicated RX byte ring */
+#define COPROC_UMX_S1_LZ4        (1u << 1) /* Decompress [u16_le raw_len][lz4_block] into ring */
+#define COPROC_UMX_DRAIN_MAX     768u      /* Max bytes per OP_DRAIN reply (fits 1 KiB arena) */
 
 typedef struct COPROC_PACKED {
     uint32_t session_id; /* UMX1 session_id, little-endian (e.g. 0x555A5442) */
@@ -2209,6 +2269,10 @@ typedef struct coproc_cpu_ext_s {
     uint8_t             bp_skip_once;
     uint16_t            bp_pc[COPROC_MAX_CPU_BREAKPOINTS];
 
+    uint8_t                addr_map_count;
+    uint8_t                addr_map_pad;
+    coproc_addr_map_rule_t addr_map[COPROC_MAX_ADDR_MAP_RULES];
+
     uint8_t             io_mode;           /* COPROC_IO_HOOK_* */
     uint8_t             io_flags;
     uint16_t            io_lo;
@@ -2236,17 +2300,15 @@ typedef struct coproc_cpu_ext_s {
 } coproc_cpu_ext_t;
 
 /* Memory view handed to CPU cores (flat arena slot or 4 KiB paged cache). */
-struct coproc_a2600_state_s;
 typedef struct {
-    uint8_t                     *mem;
-    uint32_t                     mem_sz;
-    coproc_pager_t              *pager;
-    coproc_mmio_t               *mmio;
-    int                        (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
-    void                        *plat_user;
-    coproc_beam_state_t         *beam;
-    coproc_cpu_ext_t            *ext;
-    struct coproc_a2600_state_s *a2600;
+    uint8_t             *mem;
+    uint32_t             mem_sz;
+    coproc_pager_t      *pager;
+    coproc_mmio_t       *mmio;
+    int                (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len);
+    void                *plat_user;
+    coproc_beam_state_t *beam;
+    coproc_cpu_ext_t    *ext;
 } coproc_cpu_bus_t;
 
 enum {
@@ -2256,8 +2318,7 @@ enum {
     COPROC_ENGINE_6502   = 3,
     COPROC_ENGINE_Z80    = 4,
     COPROC_ENGINE_68000  = 5,
-    COPROC_ENGINE_CP1610 = 6,
-    COPROC_ENGINE_A2600  = 7
+    COPROC_ENGINE_CP1610 = 6
 };
 
 typedef struct {
@@ -2334,10 +2395,6 @@ typedef struct {
 
     /* Lazily allocated CPU emulation-offload extensions (0 B when inactive) */
     coproc_cpu_ext_t          *cpu_ext;
-
-    /* Lazily allocated native Atari 2600 TIA+RIOT state (0 B when inactive) */
-    struct coproc_a2600_state_s *a2600;
-    uint8_t                     *a2600_flash_buf;
 } coproc_ctx_t;
 
 /* =========================================================================
@@ -2861,6 +2918,8 @@ void     coproc_ctx_free(coproc_ctx_t *ctx);
 void     coproc_ctx_reset_arena(coproc_ctx_t *ctx);
 uint32_t coproc_ctx_capabilities(const coproc_ctx_t *ctx);
 uint8_t  coproc_ctx_ext_capabilities(const coproc_ctx_t *ctx);
+int      coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
+                                     uint8_t *dst, uint32_t dst_cap);
 
 /* Command dispatch */
 void     coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
@@ -2887,21 +2946,6 @@ void     coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
 uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
 void     coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp);
 uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
-size_t   coproc_a2600_state_size(void);
-void     coproc_a2600_init(struct coproc_a2600_state_s *st,
-                           const uint8_t *rom, uint32_t rom_sz,
-                           int use_flash, uint32_t flash_base,
-                           int (*flash_read_fn)(void *user, uint32_t offset, uint8_t *data, uint16_t len),
-                           void *plat_user, uint8_t *flash_buf);
-void     coproc_a2600_bind_io(struct coproc_a2600_state_s *st,
-                              uint8_t *fb_pixels, uint16_t fb_w, uint16_t fb_h,
-                              uint16_t fb_stride, uint8_t fb_4bpp, uint8_t *fb_dirty_rows,
-                              void (*audio_push_fn)(void *ctx, int16_t sample), void *audio_ctx);
-void     coproc_a2600_set_inputs(struct coproc_a2600_state_s *st, uint16_t pad0, uint16_t pad1);
-void     coproc_a2600_finish_step(struct coproc_a2600_state_s *st, coproc_mmio_t *mmio);
-uint8_t  coproc_a2600_bus_rd(struct coproc_a2600_state_s *st, uint16_t addr);
-void     coproc_a2600_bus_wr(struct coproc_a2600_state_s *st, uint16_t addr, uint8_t val);
-uint32_t coproc_a2600_tick(struct coproc_a2600_state_s *st, uint32_t cpu_cyc);
 uint8_t  coproc_cpu_bus_read(coproc_cpu_bus_t *bus, uint32_t addr);
 void     coproc_cpu_bus_write(coproc_cpu_bus_t *bus, uint32_t addr, uint8_t val, int bypass_ro);
 uint8_t  coproc_cpu_io_vm_invoke(coproc_cpu_ext_t *ext, uint32_t addr, uint8_t val, uint32_t op);
