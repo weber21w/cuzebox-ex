@@ -43,4 +43,16 @@ void un_session_rx_reset(UnSession *s);
 /* Optional transport backend. Requests and replies stay UART grant driven. */
 uint8_t un_session_extension(uint8_t type,const uint8_t *payload,uint8_t length);
 uint8_t un_session_can_exit(void);
+/* Optional in-session baud switch (0 restores entry baud). Reply is sent at
+ * the old baud before the platform drains TX and switches. */
+uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual_out);
+/* Optional cap on PA7 TX burst batch for the next UN_SET_BAUD switch. */
+uint8_t un_session_set_baud_cap(uint8_t max_batch);
+/* Optional in-session receive-filter / feature policy mask (AT+F equivalent). */
+uint8_t un_session_set_features(uint16_t mask,uint16_t *actual_out);
+/* Optional saved UzeNet link status/start (0=query, 1=start held link).
+ * out: [saved, state, wifi_connected, tls_open, build_id le32]. */
+uint8_t un_session_link_ctrl(uint8_t action,uint8_t out[8]);
+/* Optional exit mode notification (0=AT mode/restore, 1=keep/passthrough). */
+void un_session_set_exit_mode(uint8_t mode);
 #endif

@@ -14,6 +14,12 @@ static uint32_t boot6_pending_baud;
 static bool boot6_release_pending;
 static UnBoot6Prefs boot6_mem_prefs;
 static bool boot6_has_mem_prefs;
+/* Realistic ESP8266 RX_TOUT=1 + RTOS wakeup turnaround (~160 us = ~4580 AVR cyc) */
+#define CU_BOOT6_ESP8266_TURNAROUND_CYC 4580u
+static uint8_t boot6_tx_q[1024];
+static uint16_t boot6_tx_q_len;
+static uint32_t boot6_tx_ready_cyc;
+static bool boot6_esp8266_timing;
 
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
 static CURL *boot6_curl;
@@ -211,9 +217,22 @@ static bool cu_uzenet_boot6_active(void)
 static void cu_boot6_io_tx(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
-    if (len > 0) {
-        un_raw_write(data, (unsigned)len);
+    if (len == 0u) {
+        return;
     }
+    if (boot6_esp8266_timing && len <= (size_t)(sizeof(boot6_tx_q) - boot6_tx_q_len)) {
+        if (boot6_tx_q_len == 0u) {
+            boot6_tx_ready_cyc = (uint32_t)cu_avr_get_state()->cycle + CU_BOOT6_ESP8266_TURNAROUND_CYC;
+        }
+        memcpy(boot6_tx_q + boot6_tx_q_len, data, len);
+        boot6_tx_q_len = (uint16_t)(boot6_tx_q_len + (uint16_t)len);
+        return;
+    }
+    if (boot6_tx_q_len > 0u) {
+        un_raw_write(boot6_tx_q, boot6_tx_q_len);
+        boot6_tx_q_len = 0u;
+    }
+    un_raw_write(data, (unsigned)len);
 }
 
 static void cu_boot6_io_set_baud(void *ctx, uint32_t baud)
@@ -245,16 +264,26 @@ static void cu_uzenet_boot6_reset(void)
     boot6_probe_pos = 0u;
     boot6_pending_baud = 0u;
     boot6_release_pending = false;
+    boot6_tx_q_len = 0u;
+    boot6_tx_ready_cyc = 0u;
+    boot6_esp8266_timing = false;
 }
 
 static void cu_uzenet_boot6_tick(void)
 {
-    if (boot6_pending_baud && un_output_empty()) {
+    if (boot6_tx_q_len > 0u) {
+        uint32_t now_cyc = (uint32_t)cu_avr_get_state()->cycle;
+        if ((int32_t)(now_cyc - boot6_tx_ready_cyc) >= 0) {
+            un_raw_write(boot6_tx_q, boot6_tx_q_len);
+            boot6_tx_q_len = 0u;
+        }
+    }
+    if (boot6_pending_baud && boot6_tx_q_len == 0u && un_output_empty()) {
         uint32_t b = boot6_pending_baud;
         boot6_pending_baud = 0u;
         (void)cu_esp_set_baud_rate((auint)b);
     }
-    if (boot6_release_pending && un_output_empty() && !boot6_pending_baud) {
+    if (boot6_release_pending && boot6_tx_q_len == 0u && un_output_empty() && !boot6_pending_baud) {
         cu_uzenet_boot6_reset();
     }
 }
@@ -301,7 +330,9 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
 #endif
             io.load_prefs = cu_boot6_io_load_prefs;
             io.save_prefs = cu_boot6_io_save_prefs;
-            uint8_t bcfg = BL6_BAUD_CFG_1790K;
+            bool is_esp8266 = (es->emulation_model == 1u);
+            boot6_esp8266_timing = is_esp8266;
+            uint8_t bcfg = is_esp8266 ? BL6_BAUD_CFG_99K : BL6_BAUD_CFG_1790K;
             const char *benv = getenv("CUZEBOX_BL6_BAUD_CFG");
             if (benv && benv[0]) {
                 int v = atoi(benv);

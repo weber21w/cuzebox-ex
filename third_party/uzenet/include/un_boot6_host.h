@@ -386,7 +386,7 @@ typedef struct {
     /* Optional: persistent user preferences (ESP8266 NVS / CUzeBox-EX prefs file) */
     bool (*load_prefs)(void *ctx, UnBoot6Prefs *out);
     bool (*save_prefs)(void *ctx, const UnBoot6Prefs *in);
-    /* Optional: LAN Dev Push (TCP :6060 POST /run & POST /run?save=NAME.UZE) */
+    /* Optional: LAN Dev Push (TCP :6060 GET /s, POST /p & POST /p?f=NAME.UZE) */
     bool (*lan_poll)(void *ctx, UnBoot6LanReq *out_req);
     int  (*lan_read)(void *ctx, uint32_t offset, uint8_t *dst, size_t len);
     void (*lan_finish)(void *ctx, bool ok, uint16_t pages_written,
@@ -510,18 +510,29 @@ typedef struct {
     uint8_t            net_t5_win_active;
     uint32_t           net_t5_win_end;
 
-    /* Minimal FAT16/FAT32 writer state for SD install/update via OP_SD_WRITE */
+    /* Streaming FAT16/FAT32 writer state for SD install/update via OP_SD_WRITE */
+    uint8_t            num_fats;
     uint32_t           fat_sz_sectors;
     uint32_t           fat_cur_lba;
-    uint32_t           sd_inst_clusters[64]; /* Up to 64 clusters (>= 64 KiB even @ 1K/clus) */
-    uint8_t            sd_inst_clus_count;
-    uint8_t            sd_inst_clus_need;
-    uint8_t            sd_inst_is_new;
-    uint8_t            sd_inst_clus_pos;
-    uint8_t            sd_inst_sec_in_clus;
+    uint32_t           sd_inst_first_clus;
+    uint32_t           sd_inst_cur_clus;
+    uint32_t           sd_inst_prev_clus;
+    uint32_t           sd_inst_fat_sec;      /* FAT sector index currently in fat_sec_buf */
+    uint32_t           sd_inst_fat_scan_sec; /* Next FAT sector index to scan for free clusters */
+    uint16_t           sd_inst_fat_scan_ent; /* Next entry index inside sd_inst_fat_scan_sec */
+    uint32_t           sd_inst_dir_clus;     /* Current FAT32 root cluster while scanning dir */
+    uint16_t           sd_inst_dir_sec_idx;  /* Sector index within FAT16 root or FAT32 cluster */
     uint32_t           sd_inst_dir_lba;
+    uint32_t           sd_inst_last_lba;     /* Last data LBA written (for CRC retry) */
     uint8_t            sd_inst_dir_slot;
-    uint16_t           sd_inst_fat_scan_idx;
+    uint8_t            sd_inst_reusing;      /* 1 while following existing file's cluster chain */
+    uint8_t            sd_inst_sec_in_clus;
+    uint8_t            sd_inst_fat_loaded;   /* 1 when fat_sec_buf holds sd_inst_fat_sec */
+    uint8_t            sd_inst_fat_dirty;    /* 1 when fat_sec_buf has uncommitted writes */
+    uint8_t            sd_inst_fat_copy;     /* 0 = FAT1, 1 = FAT2 during multi-FAT flush */
+    uint8_t            sd_inst_fat_op;       /* Current FAT read action */
+    uint8_t            sd_inst_fat_after;    /* Action after FAT flush completes */
+    uint8_t            sd_write_retries;
 
     /* Direct OP_FLASH_PAGE streaming state */
     uint16_t     flash_total_pages;
@@ -529,6 +540,7 @@ typedef struct {
     uint16_t     flash_written;
     uint16_t     flash_unchanged;
     uint8_t      flash_err;
+    uint8_t      flash_retries;
 
     /* Direct OP_SD_WRITE streaming state (for installers / tests) */
     const uint8_t *sdw_data;
@@ -554,14 +566,20 @@ typedef struct {
     uint8_t      cur_buf[BL6_CUR_BUF_SIZE];
     uint8_t      ui_ctrl[16];
     uint8_t      theme_sent;
+    uint8_t      theme_send_step;
     uint8_t      font_dirty;
     uint8_t      font_send_page;
     uint8_t      font_is_custom; /* 1 when ram_font holds SD UZENET.UZE/.THM glyphs */
     uint8_t      vram_dirty;
     uint8_t      vram_send_row;
+    uint32_t     vram_row_valid;
+    uint16_t     vram_row_hash[BL6_ROWS];
     uint8_t      icon_dirty;
+    uint8_t      icon_send_part;
+    uint8_t      icon_dwell_ticks;
     uint8_t      icon_cur_overlap;
     uint8_t      cur_dirty;
+    uint8_t      cur_send_part;
     uint8_t      ctrl_dirty;
     uint8_t      theme_preset;
     uint8_t      sd_theme_found;

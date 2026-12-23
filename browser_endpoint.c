@@ -2,6 +2,7 @@
 #include <emscripten.h>
 #include <string.h>
 #include "un_endpoint.h"
+#include "un_flow.h"
 #include "un_recovery.h"
 
 static UnEndpoint endpoint;
@@ -16,6 +17,9 @@ extern int web_uart_push(unsigned value);
 extern int web_uart_output_idle(void);
 extern unsigned web_uart_queued(void);
 extern unsigned web_uart_is_paused(void);
+#ifdef __EMSCRIPTEN__
+extern int web_coproc_mux_byte(uint8_t value, unsigned idle_boundary);
+#endif
 void web_endpoint_uart_delivered(void){client.metrics.uart_tx++;}
 
 EM_JS(void, web_packet_send, (unsigned kind,const uint8_t *p,unsigned n), {
@@ -78,9 +82,31 @@ void web_endpoint_connect(unsigned enabled){
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
 void web_endpoint_byte(uint8_t value){
     if(!connected)return;
+#ifdef __EMSCRIPTEN__
+    if(web_coproc_mux_byte(value, rx.count == 0u && !(rx.flags & 2u)))return;
+#endif
     client.metrics.uart_rx++;
     unsigned n=un_receive(&rx,value);
     if(n==1 && rx.data[0]==UN_CANCEL){ue_cancel_control(&endpoint,&game,&client,now_ms());}
+    else if(n && rx.data[0]==UN_SET_BAUD){
+        if(n==5 || (n==6 && rx.data[5]>=1u && rx.data[5]<=UN_ENCODED_MAX)){
+            uint32_t baud=(uint32_t)rx.data[1]|((uint32_t)rx.data[2]<<8)|
+                          ((uint32_t)rx.data[3]<<16)|((uint32_t)rx.data[4]<<24);
+            uint8_t cap=(n==6)?rx.data[5]:0u;
+            if(baud>=9600u && baud<=2000000u){
+                uint8_t batch=(uint8_t)UN_PA7_TX_BATCH_FOR_BAUD(baud);
+                if(cap && cap<batch)batch=cap;
+                uint8_t reply[5]={(uint8_t)baud,(uint8_t)(baud>>8),(uint8_t)(baud>>16),(uint8_t)(baud>>24),batch};
+                un_send(UN_SET_BAUD_REPLY,reply,5);
+            }else{
+                uint8_t err[2]={UN_SET_BAUD,1};
+                un_send(UN_ERROR,err,2);
+            }
+        }else{
+            uint8_t err[2]={UN_SET_BAUD,1};
+            un_send(UN_ERROR,err,2);
+        }
+    }
     else if(n && rx.data[0]==UE_REQUEST){
         ue_command(&endpoint,&game,&client,rx.data+1,n-1,now_ms());
         web_net_tick();

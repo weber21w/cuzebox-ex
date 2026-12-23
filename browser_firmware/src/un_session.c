@@ -4,6 +4,19 @@ __attribute__((weak)) uint8_t un_session_extension(uint8_t type,const uint8_t *p
     (void)type;(void)p;(void)n;return 0;
 }
 __attribute__((weak)) uint8_t un_session_can_exit(void) {return 1;}
+__attribute__((weak)) uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual_out) {
+    (void)baud;(void)actual_out;return 0;
+}
+__attribute__((weak)) uint8_t un_session_set_baud_cap(uint8_t max_batch) {
+    (void)max_batch;return 0;
+}
+__attribute__((weak)) uint8_t un_session_set_features(uint16_t mask,uint16_t *actual_out) {
+    (void)mask;(void)actual_out;return 0;
+}
+__attribute__((weak)) uint8_t un_session_link_ctrl(uint8_t action,uint8_t out[8]) {
+    (void)action;(void)out;return 0;
+}
+__attribute__((weak)) void un_session_set_exit_mode(uint8_t mode) { (void)mode; }
 uint8_t un_trigger_sample(UnTrigger *t,uint8_t high,uint32_t now) {
     uint32_t elapsed=now-t->since;
     switch(t->phase) {
@@ -78,9 +91,46 @@ uint8_t un_session_dispatch(UnSession *s,uint8_t n) {
         reply[0]=2;reply[1]=s->tx_batch+1;
         reply[2]=s->tx_batch;reply[3]=UN_PA7_ACK_MS;
         un_send(0x84,reply,4);
-    } else if(type==UN_EXIT && n==1) {
-        if(un_session_can_exit()){un_send(0x83,0,0);return 1;}
+    } else if(type==UN_EXIT && (n==1 || (n==2 && s->rx.data[1]<=1u))) {
+        if(un_session_can_exit()){
+            un_session_set_exit_mode(n==2?s->rx.data[1]:0u);
+            un_send(0x83,0,0);return 1;
+        }
         reply[0]=type;reply[1]=2;un_send(UN_ERROR,reply,2);
+    } else if(type==UN_SET_FEATURES && n==3) {
+        uint16_t mask=(uint16_t)s->rx.data[1]|((uint16_t)s->rx.data[2]<<8);
+        uint16_t actual=0;
+        if(un_session_set_features(mask,&actual)) {
+            reply[0]=(uint8_t)actual;reply[1]=(uint8_t)(actual>>8);
+            un_send(UN_SET_FEATURES_REPLY,reply,2);
+        } else {
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        }
+    } else if(type==UN_LINK_CTRL && n==2 && s->rx.data[1]<=1u) {
+        if(un_session_link_ctrl(s->rx.data[1],reply)) {
+            un_send(UN_LINK_CTRL_REPLY,reply,8);
+        } else {
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        }
+    } else if(type==UN_SET_BAUD && (n==5 || (n==6 && s->rx.data[5]>=1u && s->rx.data[5]<=UN_ENCODED_MAX))) {
+        uint32_t baud=(uint32_t)s->rx.data[1]|((uint32_t)s->rx.data[2]<<8)|
+                      ((uint32_t)s->rx.data[3]<<16)|((uint32_t)s->rx.data[4]<<24);
+        uint32_t actual=0;
+        uint8_t req_batch=(n==6)?s->rx.data[5]:0u;
+        if(req_batch && !un_session_set_baud_cap(req_batch)) {
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        } else if(un_session_set_baud(baud,&actual)) {
+            uint8_t batch=UN_PA7_TX_BATCH_FOR_BAUD(actual);
+            if(req_batch && req_batch<batch) batch=req_batch;
+            (void)un_session_set_baud_cap(req_batch?batch:0u);
+            reply[0]=(uint8_t)actual;reply[1]=(uint8_t)(actual>>8);
+            reply[2]=(uint8_t)(actual>>16);reply[3]=(uint8_t)(actual>>24);
+            reply[4]=batch;
+            un_send(UN_SET_BAUD_REPLY,reply,5);
+        } else {
+            if(req_batch) (void)un_session_set_baud_cap(0u);
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        }
     } else if(type==UN_PULL && n==2 && s->rx.data[1]>=6) {
         /* Budget is encoded bytes, so escaping cannot exceed the grant. */
         uint8_t budget=(s->rx.data[1]-6)/2,used=0;

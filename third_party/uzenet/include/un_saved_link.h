@@ -12,6 +12,8 @@
 #define UN_LINK_ARM_MS 100u
 #define UN_LINK_PULSE_MIN_MS 150u
 #define UN_LINK_PULSE_MAX_MS 400u
+#define UN_COPROC_PULSE_MIN_MS 500u
+#define UN_COPROC_PULSE_MAX_MS 900u
 
 typedef struct{uint32_t since;uint8_t phase;} UnLinkPulse;
 
@@ -32,6 +34,31 @@ static inline int unlp_sample(UnLinkPulse *p,int high,uint32_t now){
             return elapsed>=UN_LINK_PULSE_MIN_MS && elapsed<=UN_LINK_PULSE_MAX_MS;
         }
         if(elapsed>UN_LINK_PULSE_MAX_MS)p->phase=0;            /* held low: never a request */
+        break;
+    default: p->phase=0; break;
+    }
+    return 0;
+}
+
+/* No-TLS coprocessor/UMX PA7 entry pulse: 500..900 ms low after >=100 ms high.
+ * Enters PA7 binary mode WITHOUT starting the deferred mbedTLS UzeNet link,
+ * keeping ~34 KiB DRAM free for UMX1 + Stream-1 RX ring + coprocessor ops.
+ * Non-overlapping with 20..100 ms (PA7+link) and 150..400 ms (link-only). */
+static inline int uncp_sample(UnLinkPulse *p,int high,uint32_t now){
+    uint32_t elapsed=now-p->since;
+    switch(p->phase){
+    case 0: if(high){p->phase=1;p->since=now;} break;
+    case 1:
+        if(!high)p->phase=0;
+        else if(elapsed>=UN_LINK_ARM_MS)p->phase=2;
+        break;
+    case 2: if(!high){p->phase=3;p->since=now;} break;
+    case 3:
+        if(high){
+            p->phase=1;p->since=now;
+            return elapsed>=UN_COPROC_PULSE_MIN_MS && elapsed<=UN_COPROC_PULSE_MAX_MS;
+        }
+        if(elapsed>UN_COPROC_PULSE_MAX_MS)p->phase=0;
         break;
     default: p->phase=0; break;
     }
@@ -127,6 +154,12 @@ static inline int unsl_hold(int defer,const uint8_t *record){
  * Returns UNSL_ENTER (enter now), UNSL_WAIT, or UNSL_REQUEST (ask for the
  * start, then wait). Asks once per entry. Wrap-safe millisecond clock. */
 #define UN_LINK_ENTRY_WAIT_MS 50u
+#define UN_LINK_FAST_KICK_MS 10u
+#define UN_LINK_FAST_RETRY_100MS 1u
+static inline uint16_t unsl_reconnect_100ms(const UnLinkRecord *r,int fast_initial){
+    if(fast_initial)return UN_LINK_FAST_RETRY_100MS;
+    return (r && r->reconnect)?r->reconnect:10u;
+}
 enum{UNSL_WAIT=0,UNSL_ENTER=1,UNSL_REQUEST=2};
 typedef struct{uint32_t at;uint8_t asked;} UnLinkEntry;
 static inline int unsl_entry(UnLinkEntry *e,int state,int transparent,uint32_t now){

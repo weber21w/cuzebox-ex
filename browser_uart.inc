@@ -1,6 +1,8 @@
 /* Browser UART adapter: native builds and all other peripherals stay unchanged. */
 #include <emscripten.h>
 #include "cu_avr.h"
+#include "uzenet_coproc.h"
+#include <stdlib.h>
 #include <string.h>
 static unsigned web_phase,web_low,web_reset_low;
 static auint web_edge;
@@ -10,10 +12,66 @@ static uint8 web_rx[4096];
 static auint web_rx_at,web_tx_at;
 static unsigned web_rx_wait,web_connected;
 static auint web_service_cycle;
-static char web_at_line[64];
+static char web_at_line[160];
 static unsigned web_at_size,web_at_overflow;
 static unsigned web_radio,web_passthrough,web_pluses;
 static auint web_last_raw;
+/* UzeNet AT+UNMUX + AT+COPROC=1 (UCP_CMD_UMX_IO 0x60) browser bridge state.
+ * Active only when enabled or when a cartridge sends AT+UNMUX=1,...; all
+ * existing uart-v4, packets-v1, and radio-v1 cartridges stay completely untouched. */
+static unsigned web_unmux_mode,web_coproc;
+#define WEB_UMX_EVQ_CAP 16
+#define WEB_UMX_MAX_DATA 248
+typedef struct {
+    uint8_t stream_id;
+    uint8_t ev_type;
+    uint8_t flags;
+    uint16_t len;
+    uint8_t data[WEB_UMX_MAX_DATA];
+} web_umx_ev_t;
+static web_umx_ev_t web_umx_evq[WEB_UMX_EVQ_CAP];
+static unsigned web_umx_qh,web_umx_qt;
+static uint8_t web_umx_rx_staging[256];
+static unsigned web_ucp_state;
+#define WEB_COPROC_ARENA_BYTES 65536u
+#define WEB_COPROC_FLASH_BYTES (1984u * 1024u)
+static coproc_ctx_t *web_ucp_ctx;
+static coproc_rx_t  *web_ucp_rx;
+static uint8_t      *web_ucp_flash;
+static uint32_t      web_ucp_rng = 0x9E3779B9u;
+extern void un_put(uint8_t value);
+
+EM_JS(void, web_unmux_open_js, (const char *line), {
+    if(Module.uzenetUnmuxOpen) Module.uzenetUnmuxOpen(UTF8ToString(line));
+});
+EM_JS(void, web_unmux_close_js, (void), {
+    if(Module.uzenetUnmuxClose) Module.uzenetUnmuxClose();
+});
+EM_JS(void, web_umx_tx_js, (const uint8_t *ptr, unsigned len), {
+    if(Module.uzenetUmxTx) Module.uzenetUmxTx(HEAPU8.slice(ptr, ptr + len));
+});
+static unsigned web_umx_evq_count(void){
+    return (web_umx_qh - web_umx_qt) & (WEB_UMX_EVQ_CAP - 1);
+}
+EMSCRIPTEN_KEEPALIVE void web_uart_unmux(unsigned enabled){
+    web_unmux_mode = enabled ? 1U : 0U;
+    web_coproc = 0; web_ucp_state = 0; web_umx_qh = web_umx_qt = 0;
+    web_at_size = web_at_overflow = 0;
+}
+EMSCRIPTEN_KEEPALIVE uint8_t *web_umx_rx_buf(void){ return web_umx_rx_staging; }
+EMSCRIPTEN_KEEPALIVE int web_umx_rx_push(unsigned stream_id, unsigned ev_type, unsigned flags, unsigned len){
+    unsigned next = (web_umx_qh + 1U) & (WEB_UMX_EVQ_CAP - 1U);
+    if(next == web_umx_qt) return 0;
+    if(len > WEB_UMX_MAX_DATA) len = WEB_UMX_MAX_DATA;
+    web_umx_ev_t *ev = &web_umx_evq[web_umx_qh];
+    ev->stream_id = (uint8_t)stream_id;
+    ev->ev_type = (uint8_t)ev_type;
+    ev->flags = (uint8_t)flags;
+    ev->len = (uint16_t)len;
+    if(len) memcpy(ev->data, web_umx_rx_staging, len);
+    web_umx_qh = next;
+    return 1;
+}
 EMSCRIPTEN_KEEPALIVE void web_uart_radio(unsigned enabled){web_radio=enabled;}
 static auint web_uart_byte_cycles(void){
     const uint8 *io=cu_avr_get_state()->iors;
@@ -35,6 +93,7 @@ EM_JS(void, web_reset_connection, (), {
 EMSCRIPTEN_KEEPALIVE void web_uart_connect(unsigned enabled){
     web_connected=enabled;web_phase=web_low=0;web_rx_head=web_rx_tail=web_rx_wait=0;
     web_at_size=web_at_overflow=0;
+    web_coproc=0;web_ucp_state=0;web_umx_qh=web_umx_qt=0;
     web_passthrough=1;web_pluses=0;web_last_raw=0;
     web_service_cycle=cu_avr_get_state()->cycle;
     web_tx_at=web_service_cycle; /* A cartridge restart also resets the AVR clock. */
@@ -52,20 +111,224 @@ extern void web_endpoint_uart_delivered(void);
 static void web_at_reply(const char *text){
     while(*text)web_uart_push((uint8)*text++);
 }
+static void web_ucp_reply_short(uint8_t op, const uint8_t *pl, uint8_t len){
+    web_uart_push(0xA6);
+    web_uart_push(op);
+    web_uart_push(len);
+    for(unsigned i=0;i<len;i++) web_uart_push(pl[i]);
+}
+static uint32_t web_ucp_trng(void *user){
+    (void)user;
+    uint32_t x = web_ucp_rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    web_ucp_rng = x ? x : 0x9E3779B9u;
+    return web_ucp_rng;
+}
+static int web_ucp_set_baud(void *user, uint32_t baud){
+    (void)user; (void)baud;
+    return 0;
+}
+static int web_ucp_flash_info(void *user, coproc_rsp_flash_info_t *out){
+    (void)user;
+    out->total_bytes = WEB_COPROC_FLASH_BYTES;
+    out->page_size = 4096u;
+    out->writable = 1u;
+    out->reserved[0] = out->reserved[1] = out->reserved[2] = 0u;
+    return 0;
+}
+static int web_ucp_flash_write(void *user, uint32_t off, const uint8_t *d, uint16_t n){
+    (void)user;
+    if(off > WEB_COPROC_FLASH_BYTES || n > WEB_COPROC_FLASH_BYTES - off) return -1;
+    if(!web_ucp_flash){
+        web_ucp_flash = (uint8_t *)malloc(WEB_COPROC_FLASH_BYTES);
+        if(!web_ucp_flash) return -1;
+        memset(web_ucp_flash, 0xFF, WEB_COPROC_FLASH_BYTES);
+    }
+    uint32_t first_sec = (off + 4095u) & ~4095u;
+    for(uint32_t sa = first_sec; sa < off + n; sa += 4096u){
+        memset(web_ucp_flash + sa, 0xFF, 4096u);
+    }
+    memcpy(web_ucp_flash + off, d, n);
+    return 0;
+}
+static int web_ucp_flash_read(void *user, uint32_t off, uint8_t *d, uint16_t n){
+    (void)user;
+    if(off > WEB_COPROC_FLASH_BYTES || n > WEB_COPROC_FLASH_BYTES - off) return -1;
+    if(!web_ucp_flash){
+        memset(d, 0xFF, n);
+        return 0;
+    }
+    memcpy(d, web_ucp_flash + off, n);
+    return 0;
+}
+static int web_ucp_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
+                          const uint8_t *data, uint16_t data_len,
+                          coproc_rsp_umx_io_t *out, uint8_t *out_data,
+                          uint16_t out_cap, uint16_t *out_len){
+    (void)user;
+    memset(out, 0, sizeof(*out));
+    *out_len = 0u;
+    if(cmd->op == COPROC_UMX_OP_POLL){
+        if(web_umx_qh != web_umx_qt){
+            web_umx_ev_t *ev = &web_umx_evq[web_umx_qt];
+            web_umx_qt = (web_umx_qt + 1U) & (WEB_UMX_EVQ_CAP - 1U);
+            unsigned rem = web_umx_evq_count();
+            unsigned dlen = ev->len;
+            if(dlen > out_cap) dlen = out_cap;
+            out->status = 0u;
+            out->ev_type = ev->ev_type;
+            out->stream_id = ev->stream_id;
+            out->ext = ev->flags;
+            out->connected = 0u;
+            out->pending = (uint8_t)(rem > 255U ? 255U : rem);
+            if(dlen) memcpy(out_data, ev->data, dlen);
+            *out_len = (uint16_t)dlen;
+        }
+        return 0;
+    }
+    if(cmd->op == COPROC_UMX_OP_SEND){
+        uint8_t msg[260];
+        unsigned dlen = data_len;
+        if(dlen > 256U) dlen = 256U;
+        msg[0] = 4u; msg[1] = cmd->stream_id; msg[2] = cmd->arg0;
+        if(dlen) memcpy(&msg[3], data, dlen);
+        web_umx_tx_js(msg, 3U + dlen);
+        out->stream_id = cmd->stream_id;
+        out->pending = (uint8_t)web_umx_evq_count();
+        return 0;
+    }
+    {
+        uint8_t msg[2] = {cmd->op, cmd->stream_id};
+        web_umx_tx_js(msg, 2u);
+        if(cmd->op == COPROC_UMX_OP_RESET) web_umx_qh = web_umx_qt = 0u;
+        out->stream_id = cmd->stream_id;
+        out->pending = (uint8_t)web_umx_evq_count();
+        return 0;
+    }
+}
+static int web_ucp_ensure(void){
+    if(web_ucp_ctx && web_ucp_rx) return 1;
+    coproc_ctx_t *ctx = (coproc_ctx_t *)calloc(1, sizeof(*ctx));
+    coproc_rx_t  *rx  = (coproc_rx_t *)calloc(1, sizeof(*rx));
+    uint8_t *arena = (uint8_t *)malloc(WEB_COPROC_ARENA_BYTES);
+    if(!ctx || !rx || !arena){
+        free(ctx); free(rx); free(arena);
+        return 0;
+    }
+    coproc_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    plat.trng_fn = web_ucp_trng;
+    plat.flash_info_fn = web_ucp_flash_info;
+    plat.flash_write_fn = web_ucp_flash_write;
+    plat.flash_read_fn = web_ucp_flash_read;
+    plat.set_baud_fn = web_ucp_set_baud;
+    plat.umx_io_fn = web_ucp_umx_io;
+    plat.cpu_mhz = 160u;
+    coproc_ctx_init(ctx, &plat, arena, WEB_COPROC_ARENA_BYTES);
+    ctx->owns_arena = 1u;
+    ctx->xport_mode = COPROC_XPORT_UART;
+    coproc_rx_reset(rx);
+    web_ucp_ctx = ctx;
+    web_ucp_rx = rx;
+    return 1;
+}
+static void web_ucp_teardown(void){
+    if(web_ucp_ctx){
+        coproc_ctx_free(web_ucp_ctx);
+        free(web_ucp_ctx);
+        web_ucp_ctx = NULL;
+    }
+    if(web_ucp_rx){
+        free(web_ucp_rx);
+        web_ucp_rx = NULL;
+    }
+    web_ucp_state = 0u;
+}
+static void web_ucp_send(void *user, uint8_t opcode, uint8_t seq, const void *payload, uint16_t len){
+    (void)user;
+    uint8_t frame[COPROC_MAX_FRAME_BYTES];
+    uint16_t n;
+    if(web_ucp_rx && web_ucp_rx->hdr.magic == COPROC_SYNC_SHORT && len <= 255u){
+        n = coproc_encode_short(opcode, payload, (uint8_t)len, frame, (uint16_t)sizeof(frame));
+    }else{
+        uint8_t flags = web_ucp_rx ? (uint8_t)(web_ucp_rx->hdr.flags & COPROC_FLAG_NO_CRC) : 0u;
+        n = coproc_encode_frame(opcode, seq, flags, payload, len, frame, (uint16_t)sizeof(frame));
+    }
+    for(uint16_t i = 0u; i < n; i++){
+        if(web_phase == 3u) un_put(frame[i]);
+        else web_uart_push(frame[i]);
+    }
+}
+static void web_ucp_byte(uint8_t v){
+    (void)web_ucp_reply_short;
+    if(!web_ucp_state){
+        web_ucp_teardown();
+        if(!web_ucp_ensure()){ web_coproc = 0u; return; }
+        web_ucp_state = 1u;
+    }
+    if(coproc_rx_feed(web_ucp_rx, v)){
+        coproc_handle_packet(web_ucp_ctx, &web_ucp_rx->hdr,
+                             web_ucp_rx->buf + COPROC_HDR_SIZE, web_ucp_send);
+        if(web_ucp_ctx && web_ucp_ctx->exit_requested){
+            web_coproc = 0u;
+            web_ucp_teardown();
+        }
+    }
+}
+int web_coproc_mux_byte(uint8_t v, unsigned idle_boundary){
+    if(web_ucp_state && web_ucp_rx && web_ucp_rx->pos > 0u){
+        if(coproc_rx_feed(web_ucp_rx, v)){
+            coproc_handle_packet(web_ucp_ctx, &web_ucp_rx->hdr,
+                                 web_ucp_rx->buf + COPROC_HDR_SIZE, web_ucp_send);
+            if(web_ucp_ctx && web_ucp_ctx->exit_requested){
+                web_ucp_teardown();
+            }
+        }
+        return 1;
+    }
+    if(idle_boundary && (v == COPROC_SYNC_MAGIC || v == COPROC_SYNC_SHORT)){
+        if(!web_ucp_state){
+            web_ucp_teardown();
+            if(!web_ucp_ensure()) return 0;
+            web_ucp_state = 1u;
+        }
+        (void)coproc_rx_feed(web_ucp_rx, v);
+        return 1;
+    }
+    return 0;
+}
 /* Provisioned browser connections expose only the UART bootstrap commands.
  * Wi-Fi configuration and flashing remain native-emulator features. */
 static void web_at_byte(uint8 value){
     if(value=='\n'){
         web_at_line[web_at_size]=0;
-        if(!web_at_overflow && (!strcmp(web_at_line,"AT") || !strcmp(web_at_line,"ATE0") ||
+        if(!web_at_overflow && !strncmp(web_at_line,"AT+UNMUX=1,",11)){
+            web_unmux_mode=1;web_coproc=0;web_ucp_state=0;web_umx_qh=web_umx_qt=0;
+            web_unmux_open_js(web_at_line);
+            web_at_reply("\r\nOK\r\n");
+        }else if(!web_at_overflow && (!strcmp(web_at_line,"AT+COPROC=1") || !strncmp(web_at_line,"AT+COPROC=1,",12))){
+            web_coproc=1;web_ucp_state=0;
+            web_at_reply("\r\nOK\r\n");
+        }else if(!web_connected && !web_unmux_mode){
+            /* Stay completely silent for offline non-UNMUX/non-COPROC cartridges. */
+        }else if(!web_at_overflow && !strncmp(web_at_line,"AT+UNMUX=2,",11)){
+            web_at_reply("\r\nOK\r\n");
+        }else if(!web_at_overflow && !strcmp(web_at_line,"AT+UNMUX=0")){
+            web_unmux_close_js();
+            web_at_reply("\r\nOK\r\n");
+        }else if(!web_at_overflow && (!strcmp(web_at_line,"AT") || !strcmp(web_at_line,"ATE0") ||
            !strcmp(web_at_line,"AT+UART_CUR=57600,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=115200,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=149148,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=223460,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=223722,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=298295,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=447443,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=894886,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=1193182,8,1,0,0") ||
+           !strcmp(web_at_line,"AT+UART_CUR=1789772,8,1,0,0") ||
            !strcmp(web_at_line,"AT+UART_CUR=9600,8,1,0,0") ||
-           (web_radio && (!strcmp(web_at_line,"AT+F=3FFE") ||
-                          !strcmp(web_at_line,"AT+UART_CUR=447443,8,1,0,0")))))web_at_reply("\r\nOK\r\n");
+           (web_radio && !strcmp(web_at_line,"AT+F=3FFE"))))web_at_reply("\r\nOK\r\n");
         else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSTAMAC?"))
             web_at_reply("\r\n+CIPSTAMAC:\"02:55:4e:4f:53:01\"\r\nOK\r\n");
         else if(!web_at_overflow && !strcmp(web_at_line,"AT+CIPSEND")){
@@ -76,17 +339,18 @@ static void web_at_byte(uint8 value){
     }else if(value!='\r'){
         if(web_at_size<sizeof(web_at_line)-1)web_at_line[web_at_size++]=(char)value;
         else web_at_overflow=1;
-        if(web_at_size==3 && !memcmp(web_at_line,"+++",3)){
+        if(web_at_size==3 && !memcmp(web_at_line,"+++",3) && (web_connected || web_unmux_mode)){
             web_at_size=0;web_at_reply("\r\nOK\r\n");
         }
     }
 }
 void cu_esp_uzebox_write(uint8 val,auint cycle){
     web_tx_at=WRAP32(cycle+web_uart_byte_cycles());
+    if(web_coproc){web_ucp_byte(val);return;}
+    if(web_unmux_mode && !web_radio){web_at_byte(val);return;}
     if(web_connected && web_radio){
         if(!web_passthrough){web_at_byte(val);return;}
-        /* ESP-AT escape starts after >20 ms of UART silence. */
-        if(val=='+' && (web_pluses || (uint32)(cycle-web_last_raw)>572727U)){
+        if(val=='+' && (web_pluses || (uint32)(cycle-web_last_raw)>=28636360U)){
             if(++web_pluses==3){web_pluses=0;web_passthrough=0;web_at_reply("\r\nOK\r\n");}
         }else{
             while(web_pluses){web_send_byte('+');--web_pluses;}
@@ -94,13 +358,24 @@ void cu_esp_uzebox_write(uint8 val,auint cycle){
         }
         web_last_raw=cycle;return;
     }
-    if(web_connected){web_send_byte(val);if(web_phase==3)web_endpoint_byte(val);else web_at_byte(val);}
+    if(web_connected){
+        /* Connect online already authenticated the browser transport. Reply to
+         * the ordinary Room link probe before PA7 game entry, and keep this
+         * binary byte out of the AT line buffer. Game frames and Radio retain
+         * their existing byte paths. */
+        if(web_phase<3 && !web_at_size && val==0x37){web_uart_push(0x38);return;}
+        web_send_byte(val);
+        if(web_phase==3)web_endpoint_byte(val);else web_at_byte(val);
+    }else if(!web_radio){
+        /* Allow AT+UNMUX / AT+COPROC cartridges to bootstrap directly on boot. */
+        if((web_at_size || val=='A') && (val=='\n' || val=='\r' || (val>=0x20 && val<=0x7E))) web_at_byte(val);
+    }
 }
 auint cu_esp_uzebox_status(auint cycle){
     web_gpio_tick(cycle);
     auint flags=0;
     if((sint32)(cycle-web_tx_at)>=0)flags=(1u<<UDRE0)|(1u<<TXC0);
-    if(web_rx_head!=web_rx_tail && (web_radio || web_phase<2 || (web_phase==3 && web_low))){
+    if(web_rx_head!=web_rx_tail && (web_radio || web_unmux_mode || web_coproc || web_phase<2 || (web_phase==3 && web_low))){
         if(!web_rx_wait){web_rx_at=WRAP32(cycle+web_uart_byte_cycles());web_rx_wait=1;}
         if((sint32)(cycle-web_rx_at)>=0)flags|=(1u<<RXC0);
     }
@@ -109,7 +384,7 @@ auint cu_esp_uzebox_status(auint cycle){
 auint cu_esp_uzebox_read(auint cycle){
     if(!(cu_esp_uzebox_status(cycle)&(1u<<RXC0)))return 255;
     auint value=web_rx[web_rx_tail];web_rx_tail=(web_rx_tail+1)&4095;
-    if(web_connected && !web_radio)web_endpoint_uart_delivered();
+    if(web_connected && !web_radio && !web_unmux_mode)web_endpoint_uart_delivered();
     /* Serial reception continues while the AVR handles the previous byte.
      * Starting a whole new character here charged ISR/decoder time twice and
      * reduced 115200-baud Radio to roughly 5.7 KB/s. Keep the wire clock, with
@@ -124,7 +399,7 @@ auint cu_esp_uzebox_read(auint cycle){
 void cu_esp_uzebox_modify(auint port,auint val,auint cycle){(void)port;(void)val;(void)cycle;}
 auint cu_esp_uzebox_read_ready(auint cycle){return cu_esp_uzebox_status(cycle)&(1u<<RXC0);}
 auint cu_esp_uzebox_write_ready(auint cycle){return cu_esp_uzebox_status(cycle)&((1u<<UDRE0)|(1u<<TXC0));}
-void cu_esp_reset_uart(void){web_rx_head=web_rx_tail=web_rx_wait=0;web_tx_at=0;}
+void cu_esp_reset_uart(void){web_rx_head=web_rx_tail=web_rx_wait=0;web_tx_at=0;web_unmux_mode=0;web_coproc=0;web_ucp_state=0;web_umx_qh=web_umx_qt=0;web_at_size=web_at_overflow=0;}
 
 /* GPIO0/PA7 open-drain entry and flow control, in emulated time. */
 static void web_gpio_tick(auint cycle){
@@ -174,7 +449,7 @@ auint web_uart_pina(auint value,auint cycle){
 }
 void web_uart_reset_gpio(auint ddrd,auint portd){
     unsigned low=(ddrd&8) && !(portd&8);
-    if(low && !web_reset_low && web_connected){
+    if(low && !web_reset_low && web_connected && !web_unmux_mode){
         web_uart_connect(0);
         web_reset_connection();
     }

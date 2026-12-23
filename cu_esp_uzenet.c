@@ -26,7 +26,8 @@
 #define UN_ENTRY_RETRY_MS 1500u
 static UnSession un_session;
 static UnTrigger un_trigger;
-static UnLinkPulse un_link_pulse; /* deferred-link start pulse (150..400 ms low) */
+static UnLinkPulse un_link_pulse;   /* deferred-link start pulse (150..400 ms low) */
+static UnLinkPulse un_coproc_pulse; /* no-TLS coproc/UMX PA7 entry (500..900 ms low) */
 static UnLinkEntry un_link_entry;
 static uint8_t un_entry_link_ready;
 static uint8_t un_tx[UN_ENCODED_MAX], un_tx_used, un_tx_pos;
@@ -133,6 +134,7 @@ void cu_uzenet_reset(void)
  un_net_disconnect();
  memset(&un_session,0,sizeof(un_session));
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
+ memset(&un_coproc_pulse,0,sizeof(un_coproc_pulse));
  memset(&un_link_entry,0,sizeof(un_link_entry));un_entry_link_ready=0u;
  uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
  un_capture=un_ticket_pending=false;un_control_used=0;un_cancelling=0;un_cancel_at=0;
@@ -204,6 +206,7 @@ static void un_exit(void)
  un_session.active=0;un_session_rx_reset(&un_session);
  un_exiting=un_ack_low=un_entry_pending=false;un_entry_link_ready=0u;un_rx_pending_n=0;
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
+ memset(&un_coproc_pulse,0,sizeof(un_coproc_pulse));
  memset(&un_link_entry,0,sizeof(un_link_entry));
  if(count)un_raw_write(bytes,count);
 }
@@ -248,6 +251,10 @@ void cu_uzenet_tick(auint cycle)
   if(!un_session.active && un_trigger_sample(&un_trigger,un_line_high(),un_ms)){
    un_entry_pending=true;un_entry_at=un_ms;
    un_entry_link_ready=0u;memset(&un_link_entry,0,sizeof(un_link_entry));
+  }
+  if(!un_session.active && uncp_sample(&un_coproc_pulse,un_line_high(),un_ms)){
+   un_entry_pending=true;un_entry_at=un_ms;
+   un_entry_link_ready=1u;memset(&un_link_entry,0,sizeof(un_link_entry));
   }
   if(!un_session.active && cu_esp_get_state()->translink_state==UNSL_HELD &&
      unlp_sample(&un_link_pulse,un_line_high(),un_ms) && cu_esp_unlink_start())

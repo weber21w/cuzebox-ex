@@ -48,12 +48,11 @@ static int umx_send_queued(umx_ctx_t *ctx, uint8_t type, uint8_t stream_id,
 static int umx_send_direct(umx_ctx_t *ctx, uint8_t type, uint8_t stream_id,
                            uint8_t flags, uint8_t ext, const void *payload,
                            uint16_t len) {
-    uint8_t wire[UMX_MAX_PACKET];
     uint32_t seq = ctx->tx_seq + 1u;
-    int n = umx_seal(ctx, type, stream_id, flags, ext, seq, payload, len, wire);
+    int n = umx_seal(ctx, type, stream_id, flags, ext, seq, payload, len, ctx->scratch_wire);
     if (n < 0) return -1;
     ctx->tx_seq = seq;
-    if (ctx->send_fn) ctx->send_fn(ctx->user, wire, (uint16_t)n);
+    if (ctx->send_fn) ctx->send_fn(ctx->user, ctx->scratch_wire, (uint16_t)n);
     return 0;
 }
 
@@ -90,7 +89,7 @@ int umx_send_ping(umx_ctx_t *ctx, uint32_t now_ms) {
 int umx_open_stream(umx_ctx_t *ctx, uint8_t stream_id, uint8_t svc_type,
                     const void *target, uint16_t target_len, uint32_t now_ms) {
     if (stream_id >= UMX_MAX_STREAMS || 1u + target_len > UMX_MAX_PAYLOAD) return -1;
-    uint8_t body[UMX_MAX_PAYLOAD];
+    uint8_t *body = ctx->scratch_wire;
     body[0] = svc_type;
     if (target_len && target) memcpy(body + 1u, target, target_len);
     umx_stream_t *st = &ctx->streams[stream_id];
@@ -162,29 +161,29 @@ int umx_rx(umx_ctx_t *ctx, const uint8_t *wire, uint16_t len, uint32_t now_ms) {
     for (uint8_t i = 0; i < UMX_TAG_SIZE; i++) diff |= (uint8_t)(tag[i] ^ wire[UMX_HDR_SIZE + plen + i]);
     if (diff != 0u) return UMX_RX_ERR_MAC;
 
-    umx_pkt_t pkt;
-    pkt.pkt_seq = ur_get32(wire + 8);
-    pkt.ack_seq = ur_get32(wire + 12);
-    pkt.type = wire[16];
-    pkt.stream_id = wire[17];
-    pkt.flags = wire[18];
-    pkt.ext = wire[19];
-    pkt.payload_len = plen;
-    if (plen) memcpy(pkt.payload, wire + UMX_HDR_SIZE, plen);
+    umx_pkt_t *pkt = &ctx->rx_pkt;
+    pkt->pkt_seq = ur_get32(wire + 8);
+    pkt->ack_seq = ur_get32(wire + 12);
+    pkt->type = wire[16];
+    pkt->stream_id = wire[17];
+    pkt->flags = wire[18];
+    pkt->ext = wire[19];
+    pkt->payload_len = plen;
+    if (plen) memcpy(pkt->payload, wire + UMX_HDR_SIZE, plen);
 
     /* Always retire ACKs on authenticated packets, then enforce replay window. */
-    umx_retire_acks(ctx, pkt.ack_seq);
-    if (!ur_replay(&ctx->replay, pkt.pkt_seq)) return UMX_RX_DUP;
+    umx_retire_acks(ctx, pkt->ack_seq);
+    if (!ur_replay(&ctx->replay, pkt->pkt_seq)) return UMX_RX_DUP;
 
     /* Advance cumulative contiguous ACK for non-unreliable packets. */
-    if (!(pkt.flags & UMX_FLAG_UNRELIABLE) && pkt.pkt_seq == ctx->rx_contig + 1u) {
-        ctx->rx_contig = pkt.pkt_seq;
-    } else if (pkt.type != UMX_ACK && !(pkt.flags & UMX_FLAG_UNRELIABLE) &&
-               (int32_t)(pkt.pkt_seq - ctx->rx_contig) > 0) {
-        ctx->rx_contig = pkt.pkt_seq;
+    if (!(pkt->flags & UMX_FLAG_UNRELIABLE) && pkt->pkt_seq == ctx->rx_contig + 1u) {
+        ctx->rx_contig = pkt->pkt_seq;
+    } else if (pkt->type != UMX_ACK && !(pkt->flags & UMX_FLAG_UNRELIABLE) &&
+               (int32_t)(pkt->pkt_seq - ctx->rx_contig) > 0) {
+        ctx->rx_contig = pkt->pkt_seq;
     }
 
-    switch (pkt.type) {
+    switch (pkt->type) {
         case UMX_HELLO:
             ctx->connected = 1u;
             (void)umx_send_direct(ctx, UMX_HELLO_OK, 0u, UMX_FLAG_UNRELIABLE, 0u, NULL, 0u);
@@ -194,56 +193,56 @@ int umx_rx(umx_ctx_t *ctx, const uint8_t *wire, uint16_t len, uint32_t now_ms) {
             break;
         case UMX_PING:
             (void)umx_send_direct(ctx, UMX_PONG, 0u, UMX_FLAG_UNRELIABLE, 0u,
-                                  pkt.payload, pkt.payload_len);
+                                  pkt->payload, pkt->payload_len);
             break;
         case UMX_OPEN:
-            if (pkt.stream_id < UMX_MAX_STREAMS && pkt.payload_len >= 1u) {
-                umx_stream_t *st = &ctx->streams[pkt.stream_id];
+            if (pkt->stream_id < UMX_MAX_STREAMS && pkt->payload_len >= 1u) {
+                umx_stream_t *st = &ctx->streams[pkt->stream_id];
                 st->state = UMX_ST_OPEN;
-                st->svc_type = pkt.payload[0];
-                st->tx_credits = pkt.ext ? pkt.ext : UMX_INIT_CREDITS;
+                st->svc_type = pkt->payload[0];
+                st->tx_credits = pkt->ext ? pkt->ext : UMX_INIT_CREDITS;
                 st->rx_credits = UMX_INIT_CREDITS;
-                (void)umx_send_direct(ctx, UMX_OPEN_OK, pkt.stream_id,
+                (void)umx_send_direct(ctx, UMX_OPEN_OK, pkt->stream_id,
                                       UMX_FLAG_UNRELIABLE, UMX_INIT_CREDITS, NULL, 0u);
             }
             break;
         case UMX_OPEN_OK:
-            if (pkt.stream_id < UMX_MAX_STREAMS) {
-                ctx->streams[pkt.stream_id].state = UMX_ST_OPEN;
-                ctx->streams[pkt.stream_id].tx_credits = pkt.ext ? pkt.ext : UMX_INIT_CREDITS;
+            if (pkt->stream_id < UMX_MAX_STREAMS) {
+                ctx->streams[pkt->stream_id].state = UMX_ST_OPEN;
+                ctx->streams[pkt->stream_id].tx_credits = pkt->ext ? pkt->ext : UMX_INIT_CREDITS;
             }
             break;
         case UMX_ACK:
-            if (pkt.stream_id < UMX_MAX_STREAMS && pkt.ext) {
-                uint16_t nc = (uint16_t)ctx->streams[pkt.stream_id].tx_credits + pkt.ext;
-                ctx->streams[pkt.stream_id].tx_credits = (nc > 255u) ? 255u : (uint8_t)nc;
+            if (pkt->stream_id < UMX_MAX_STREAMS && pkt->ext) {
+                uint16_t nc = (uint16_t)ctx->streams[pkt->stream_id].tx_credits + pkt->ext;
+                ctx->streams[pkt->stream_id].tx_credits = (nc > 255u) ? 255u : (uint8_t)nc;
             }
             break;
         case UMX_DATA:
-            if (pkt.stream_id < UMX_MAX_STREAMS && !(pkt.flags & UMX_FLAG_UNRELIABLE) &&
-                ctx->streams[pkt.stream_id].rx_credits > 0u) {
-                ctx->streams[pkt.stream_id].rx_credits--;
+            if (pkt->stream_id < UMX_MAX_STREAMS && !(pkt->flags & UMX_FLAG_UNRELIABLE) &&
+                ctx->streams[pkt->stream_id].rx_credits > 0u) {
+                ctx->streams[pkt->stream_id].rx_credits--;
             }
-            if (pkt.flags & UMX_FLAG_ACK_REQ) {
-                (void)umx_send_ack(ctx, pkt.stream_id, 0u);
+            if (pkt->flags & UMX_FLAG_ACK_REQ) {
+                (void)umx_send_ack(ctx, pkt->stream_id, 0u);
             }
             break;
         case UMX_CLOSE:
-            if (pkt.stream_id < UMX_MAX_STREAMS) {
-                ctx->streams[pkt.stream_id].state = UMX_ST_CLOSED;
-                (void)umx_send_ack(ctx, pkt.stream_id, 0u);
+            if (pkt->stream_id < UMX_MAX_STREAMS) {
+                ctx->streams[pkt->stream_id].state = UMX_ST_CLOSED;
+                (void)umx_send_ack(ctx, pkt->stream_id, 0u);
             }
             break;
         case UMX_RST:
-            if (pkt.stream_id < UMX_MAX_STREAMS) {
-                ctx->streams[pkt.stream_id].state = UMX_ST_CLOSED;
+            if (pkt->stream_id < UMX_MAX_STREAMS) {
+                ctx->streams[pkt->stream_id].state = UMX_ST_CLOSED;
             }
             break;
         default:
             break;
     }
 
-    if (ctx->event_fn) ctx->event_fn(ctx->user, &pkt);
+    if (ctx->event_fn) ctx->event_fn(ctx->user, pkt);
     return UMX_RX_OK;
 }
 

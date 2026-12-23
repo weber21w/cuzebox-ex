@@ -9,8 +9,11 @@
 #include "third_party/uzenet/include/uzenet_coproc.h"
 
 #define CU_COPROC_ARENA_BYTES        65536u
-#define CU_COPROC_ONLINE_ARENA_BYTES 16384u
-#define CU_COPROC_FLASH_BYTES        (4u * 1024u * 1024u)
+#define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
+#define CU_COPROC_ONLINE_HEAP_LIMIT  28672u /* Matches real ESP8266 ~28 KiB free DRAM in PA7 online mode */
+#define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone AT+COPROC */
+#define CU_COPROC_CTX_RX_ESP_BYTES   2816u  /* Approximate 32-bit ESP8266 sizeof(ctx)+sizeof(rx) overhead */
+#define CU_COPROC_FLASH_BYTES        (1984u * 1024u) /* Matches 4 MiB ESP8266 [0x200000..0x3F0000) */
 #define CU_COPROC_ESP_MHZ            160u
 
 static bool          ucp_active;      /* true only in standalone AT+COPROC mode */
@@ -22,6 +25,31 @@ static uint8_t       ucp_reply_flags;
 static uint32_t      ucp_saved_baud;
 static int           ucp_pa7_prev = 1;
 static bool          ucp_borrowed_client;
+static size_t        ucp_heap_used;
+static size_t        ucp_heap_limit;  /* 0 = unlimited (standalone), >0 = simulated ESP8266 DRAM cap */
+
+static void *ucp_host_alloc(void *user, size_t n) {
+    (void)user;
+    if (n == 0u) return NULL;
+    if (ucp_heap_limit > 0u && (n > ucp_heap_limit || ucp_heap_used + n > ucp_heap_limit)) {
+        return NULL;
+    }
+    size_t *hdr = (size_t *)malloc(sizeof(size_t) + n);
+    if (!hdr) return NULL;
+    *hdr = n;
+    ucp_heap_used += n;
+    return (void *)(hdr + 1);
+}
+
+static void ucp_host_free(void *user, void *p) {
+    (void)user;
+    if (!p) return;
+    size_t *hdr = ((size_t *)p) - 1;
+    size_t n = *hdr;
+    if (ucp_heap_used >= n) ucp_heap_used -= n;
+    else ucp_heap_used = 0u;
+    free(hdr);
+}
 
 /* Deferred reply queue for rough simulated ESP8266 execution latency */
 static uint8_t       ucp_tx_q[COPROC_MAX_FRAME_BYTES];
@@ -171,6 +199,7 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             break;
         case COPROC_CMD_FLASH_LOAD:
         case COPROC_CMD_FLASH_WRITE:
+        case COPROC_CMD_FLASH_SLOT:
             cyc += 60000u + (uint32_t)req->length * 16u;
             break;
         case COPROC_CMD_VOICE_TICK:
@@ -213,8 +242,20 @@ static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
 static void ucp_host_flush_pending(uint32_t now_cycle) {
     if (ucp_tx_pending) {
         if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
-        /* During an active PA7 UzeNet session, never interleave mid-packet with 0x7E frames */
-        if (un_session.active && (un_tx_used > 0u || un_ack_low || !un_output_empty())) return;
+        /* During an active PA7 UzeNet session, never interleave mid-packet with 0x7E frames
+         * and route compact replies through un_tx[] so PA7 tx_batch flow control paces them. */
+        if (un_session.active) {
+            if (un_ack_low || (un_tx_used > 0u && ucp_tx_q_len > (uint16_t)(sizeof(un_tx) - un_tx_used)))
+                return;
+            if (ucp_tx_q_len <= (uint16_t)(sizeof(un_tx) - un_tx_used)) {
+                memcpy(un_tx + un_tx_used, ucp_tx_q, ucp_tx_q_len);
+                un_tx_used = (uint8_t)(un_tx_used + ucp_tx_q_len);
+                ucp_tx_pending = false;
+                ucp_tx_q_len = 0;
+                return;
+            }
+            if (un_tx_used > 0u || !un_output_empty()) return;
+        }
         un_raw_write(ucp_tx_q, ucp_tx_q_len);
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
@@ -302,8 +343,14 @@ static int ucp_host_flash_write(void *user, uint32_t off, const uint8_t *d, uint
     (void)user;
     if (off > CU_COPROC_FLASH_BYTES || n > CU_COPROC_FLASH_BYTES - off) return -1;
     if (!ucp_flash) {
-        ucp_flash = (uint8_t *)calloc(1, CU_COPROC_FLASH_BYTES);
+        ucp_flash = (uint8_t *)malloc(CU_COPROC_FLASH_BYTES);
         if (!ucp_flash) return -1;
+        memset(ucp_flash, 0xFF, CU_COPROC_FLASH_BYTES);
+    }
+    /* Emulate 4 KiB sector erase on sector-boundary writes */
+    uint32_t first_sec = (off + 4095u) & ~4095u;
+    for (uint32_t sa = first_sec; sa < off + n; sa += 4096u) {
+        memset(ucp_flash + sa, 0xFF, 4096u);
     }
     memcpy(ucp_flash + off, d, n);
     return 0;
@@ -351,6 +398,16 @@ static int ucp_host_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
 
 static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
     if (ucp_ctx && ucp_rx) return true;
+    /* Enforce realistic ESP8266 DRAM budget in BOTH PA7 online (~28 KiB) and standalone
+     * AT+COPROC (~29 KiB when emulation_model == ESP8266) so ROMs fail in CUzeBoxEX just
+     * like real ESP8266 hardware! ESP32 models (>=2) remain uncapped. */
+    cu_state_esp_t *es_mem = cu_esp_get_state();
+    bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
+    ucp_heap_used = 0u;
+    ucp_heap_limit = un_session.active ? (size_t)CU_COPROC_ONLINE_HEAP_LIMIT
+                   : (is_esp8266 ? (size_t)CU_COPROC_ESP8266_HEAP_LIMIT : 0u);
+    if (ucp_heap_limit > 0u) ucp_heap_used += CU_COPROC_CTX_RX_ESP_BYTES;
+
     coproc_ctx_t *ctx = (coproc_ctx_t *)calloc(1, sizeof(*ctx));
     coproc_rx_t  *rx  = (coproc_rx_t *)calloc(1, sizeof(*rx));
     uint8_t *arena = NULL;
@@ -362,23 +419,27 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
         owns_arena = 0;
         ucp_borrowed_client = true;
     } else {
-        if (!arena_bytes) arena_bytes = CU_COPROC_ARENA_BYTES;
+        if (!arena_bytes) arena_bytes = is_esp8266 ? 16384u : CU_COPROC_ARENA_BYTES;
         if (arena_bytes < 1024u) arena_bytes = 1024u;
         if (arena_bytes > 65536u) arena_bytes = 65536u;
-        arena = (uint8_t *)malloc(arena_bytes);
+        arena = (uint8_t *)ucp_host_alloc(NULL, arena_bytes);
     }
     if (!ctx || !rx || !arena) {
         if (ucp_borrowed_client) {
             uc_reset(&un_client);
             ucp_borrowed_client = false;
         } else {
-            free(arena);
+            ucp_host_free(NULL, arena);
         }
+        ucp_heap_used = 0u;
+        ucp_heap_limit = 0u;
         free(ctx); free(rx);
         return false;
     }
     coproc_platform_t plat;
     memset(&plat, 0, sizeof(plat));
+    plat.alloc_fn = ucp_host_alloc;
+    plat.free_fn = ucp_host_free;
     plat.trng_fn = ucp_host_trng;
     plat.flash_info_fn = ucp_host_flash_info;
     plat.flash_write_fn = ucp_host_flash_write;
@@ -410,6 +471,8 @@ void cu_uzenet_coproc_exit(void) {
         free(ucp_ctx);
         ucp_ctx = NULL;
     }
+    ucp_heap_used = 0u;
+    ucp_heap_limit = 0u;
     if (ucp_borrowed_client) {
         uc_reset(&un_client);
         ucp_borrowed_client = false;

@@ -123,6 +123,11 @@ typedef struct {
     UrReplay       replay;
     umx_stream_t   streams[UMX_MAX_STREAMS];
     umx_tx_slot_t  txq[UMX_TX_SLOTS];
+    uint8_t        scratch_wire[UMX_MAX_PACKET];
+    uint8_t        scratch_pad[2];
+    uint8_t        rx_wire[UMX_MAX_PACKET];
+    uint8_t        rx_pad[2];
+    umx_pkt_t      rx_pkt;
     void          *user;
     umx_send_fn_t  send_fn;
     umx_event_fn_t event_fn;
