@@ -3374,7 +3374,7 @@ void cu_esp_at_gmr(void){
 	}else cu_esp_txp(at_gmr_string);
 }
 
-/* AT+UNDIAG? on the UzeNet firmware: page 0 opens with the running app's
+/* Running app UN_BUILD_ID (for binary COPROC_CMD_DIAG / FW_INFO): page 0 opens with the running app's
  * UN_BUILD_ID (little-endian), which UN_TOOL compares after an app update.
  * The app is the OTA slot otadata selects, as the bootloader would. The
  * other diagnostic pages and counters are not modelled. */
@@ -3401,18 +3401,6 @@ int cu_esp_at_build_id(uint32 *build){
 		return *build && *build!=0xffffffffu;
 	}
 	return 0;
-}
-static void cu_esp_at_undiag(sint8 *cmd){
-	const char *suffix=(const char *)cmd+9;
-	uint32 build;
-	char line[80];
-	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET ||
-	   suffix[0]!='?' || strspn(suffix+1,"\r\n")!=strlen(suffix+1) || !cu_esp_at_build_id(&build)){
-		cu_esp_txp_error();return;
-	}
-	snprintf(line,sizeof(line),"+UNDIAG:0,%02x%02x%02x%02x%040u\r\n\r\nOK\r\n",
-		(unsigned)(build&0xffu),(unsigned)((build>>8)&0xffu),(unsigned)((build>>16)&0xffu),(unsigned)(build>>24),0u);
-	cu_esp_txp(line);
 }
 
 /* Separate UzeNet-only saved link (UzeNet firmware, UZENET_LINK.md):
@@ -3782,49 +3770,6 @@ static void cu_esp_at_unreturn(sint8 *cmd){
 	cu_esp_txp_error();
 }
 
-static void cu_esp_at_coproc(sint8 *cmd){
-	const char *suffix=(const char *)cmd+9;
-	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
-	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
-		cu_esp_txp("+COPROC:1,1\r\n\r\nOK\r\n");
-		return;
-	}
-	if(suffix[0]=='='){
-		unsigned long mode=0, param=0, arena=0, borrow=0;
-		char *end=NULL;
-		mode=strtoul(suffix+1,&end,10);
-		if(end==suffix+1){cu_esp_txp_error();return;}
-		if(*end==','){
-			char *end2=NULL;
-			param=strtoul(end+1,&end2,10);
-			if(end2==end+1){cu_esp_txp_error();return;}
-			end=end2;
-			if(*end==','){
-				char *end3=NULL;
-				arena=strtoul(end+1,&end3,10);
-				if(end3==end+1){cu_esp_txp_error();return;}
-				end=end3;
-				if(*end==','){
-					char *end4=NULL;
-					borrow=strtoul(end+1,&end4,10);
-					if(end4==end+1){cu_esp_txp_error();return;}
-					end=end4;
-				}
-			}
-		}
-		if(strspn(end,"\r\n")!=strlen(end)){cu_esp_txp_error();return;}
-		if(mode==0){
-			cu_uzenet_coproc_exit();
-			cu_esp_txp("\r\nOK\r\n");
-			return;
-		}
-		if(cu_uzenet_coproc_enter_ex((auint)mode,(auint)param,(auint)arena,(auint)(borrow<0?0:(borrow>2?2:borrow)))==0){
-			if(param>0) (void)cu_esp_set_baud_rate((auint)param);
-			return;
-		}
-	}
-	cu_esp_txp_error();
-}
 
 /* ------------------------------------------------------------------------- */
 /* Baud helpers                                                               */
@@ -4243,7 +4188,6 @@ typedef enum{
 	CU_AT_ID_F,
 	CU_AT_ID_FD,
 	CU_AT_ID_UNCRASH,
-	CU_AT_ID_UNDIAG,
 	CU_AT_ID_UNLINK,
 	CU_AT_ID_UNLINKDEL,
 	CU_AT_ID_UNLINKSAVE,
@@ -4251,7 +4195,6 @@ typedef enum{
 	CU_AT_ID_UNROOM,
 	CU_AT_ID_UNRETURN,
 	CU_AT_ID_UZFW,
-	CU_AT_ID_COPROC,
 	CU_AT_ID_GSLP,
 	CU_AT_ID_IPR,
 	CU_AT_ID_MDNS,
@@ -4344,7 +4287,6 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("CIPV6", CU_AT_ID_CIPV6),
 	CU_AT_ENTRY("CIUPDATE", CU_AT_ID_CIUPDATE),
 	CU_AT_ENTRY("CMD", CU_AT_ID_CMD),
-	CU_AT_ENTRY("COPROC", CU_AT_ID_COPROC),
 	CU_AT_ENTRY("CWAPPROTO", CU_AT_ID_CWAPPROTO),
 	CU_AT_ENTRY("CWAUTOCONN", CU_AT_ID_CWAUTOCONN),
 	CU_AT_ENTRY("CWDHCP", CU_AT_ID_CWDHCP),
@@ -4406,7 +4348,6 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UART_CUR", CU_AT_ID_UART_CUR),
 	CU_AT_ENTRY("UART_DEF", CU_AT_ID_UART_DEF),
 	CU_AT_ENTRY("UNCRASH", CU_AT_ID_UNCRASH),
-	CU_AT_ENTRY("UNDIAG", CU_AT_ID_UNDIAG),
 	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
 	CU_AT_ENTRY("UNLINKDEL", CU_AT_ID_UNLINKDEL),
 	CU_AT_ENTRY("UNLINKSAVE", CU_AT_ID_UNLINKSAVE),
@@ -4504,7 +4445,6 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_F: cu_esp_at_f(cmd_buf); return;
 		case CU_AT_ID_FD: cu_esp_at_fd(cmd_buf); return;
 		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
-		case CU_AT_ID_UNDIAG: cu_esp_at_undiag(cmd_buf); return;
 		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
 		case CU_AT_ID_UNLINKDEL: cu_esp_at_unlinkdel(cmd_buf); return;
 		case CU_AT_ID_UNLINKSAVE: cu_esp_at_unlinksave(cmd_buf); return;
@@ -4512,7 +4452,6 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_UNROOM: cu_esp_at_unroom(cmd_buf); return;
 		case CU_AT_ID_UNRETURN: cu_esp_at_unreturn(cmd_buf); return;
 		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
-		case CU_AT_ID_COPROC: cu_esp_at_coproc(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;
 		case CU_AT_ID_IPR: cu_esp_at_ipr(cmd_buf); return;
 		case CU_AT_ID_MDNS: cu_esp_at_mdns(cmd_buf); return;

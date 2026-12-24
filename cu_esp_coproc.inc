@@ -11,19 +11,23 @@
 #define CU_COPROC_ARENA_BYTES        65536u
 #define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
 #define CU_COPROC_ONLINE_HEAP_LIMIT  28672u /* Matches real ESP8266 ~28 KiB free DRAM in PA7 online mode */
-#define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone AT+COPROC */
+#define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone binary PING */
 #define CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT 51200u /* Matches real ESP8266 ~50 KiB free DRAM with Wi-Fi stopped (mem_mode=2) */
 #define CU_COPROC_CTX_RX_ESP_BYTES   2816u  /* Approximate 32-bit ESP8266 sizeof(ctx)+sizeof(rx) overhead */
 #define CU_COPROC_FLASH_BYTES        (1984u * 1024u) /* Matches 4 MiB ESP8266 [0x200000..0x3F0000) */
 #define CU_COPROC_ESP_MHZ            160u
 
-static bool          ucp_active;      /* true only in standalone AT+COPROC mode */
+static bool          ucp_active;      /* true only in standalone binary PING mode */
 static coproc_ctx_t *ucp_ctx;
 static coproc_rx_t  *ucp_rx;
 static uint8_t      *ucp_flash;
 static uint32_t      ucp_rng_state = 0x9E3779B9u;
 static uint8_t       ucp_reply_flags;
 static uint32_t      ucp_saved_baud;
+static uint32_t      ucp_pending_baud;
+static uint8_t       ucp_probe_buf[16];
+static uint8_t       ucp_probe_pos;
+extern int           cu_esp_at_build_id(uint32 *build);
 static int           ucp_pa7_prev = 1;
 static bool          ucp_borrowed_client;
 static bool          ucp_stopped_wifi;
@@ -254,6 +258,8 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
                 memcpy(un_tx + un_tx_used, ucp_tx_q, ucp_tx_q_len);
                 un_tx_used = (uint8_t)(un_tx_used + ucp_tx_q_len);
                 ucp_tx_pending = false;
+    ucp_pending_baud = 0u;
+    ucp_probe_pos = 0u;
                 ucp_tx_q_len = 0;
                 return;
             }
@@ -262,6 +268,11 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
         un_raw_write(ucp_tx_q, ucp_tx_q_len);
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
+    }
+    if (ucp_pending_baud && !ucp_tx_pending && un_output_empty()) {
+        uint32_t b = ucp_pending_baud;
+        ucp_pending_baud = 0u;
+        (void)cu_esp_set_baud_rate((auint)b);
     }
     if (ucp_ctx && ucp_ctx->exit_requested && un_output_empty()) {
         cu_uzenet_coproc_exit();
@@ -466,10 +477,34 @@ static int ucp_host_clock_io(void *user, const coproc_cmd_clock_t *cmd,
     return 0;
 }
 
+static int ucp_host_fw_info(void *user, coproc_rsp_fw_info_t *out) {
+    (void)user;
+    memset(out, 0, sizeof(*out));
+    uint32 bld = 0;
+    if (cu_esp_at_build_id(&bld)) out->build_id = (uint32_t)bld;
+    else out->build_id = 2026122402UL;
+    out->ota_capable = 1u;
+    return 0;
+}
+
+static int ucp_host_diag_page(void *user, uint8_t page, uint8_t out[24], uint8_t *total_pages) {
+    (void)user;
+    if (total_pages) *total_pages = 1u;
+    if (page != 0u) return -1;
+    memset(out, 0, 24);
+    uint32 bld = 0;
+    if (!cu_esp_at_build_id(&bld)) bld = 2026122402UL;
+    out[0] = (uint8_t)(bld);
+    out[1] = (uint8_t)(bld >> 8);
+    out[2] = (uint8_t)(bld >> 16);
+    out[3] = (uint8_t)(bld >> 24);
+    return 0;
+}
+
 static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     if (ucp_ctx && ucp_rx) return true;
     /* Enforce realistic ESP8266 DRAM budget in PA7 online (~28 KiB), standalone
-     * AT+COPROC (~29 KiB), and offline Wi-Fi-stopped mode (mem_mode=2, ~50 KiB)
+     * binary PING (~29 KiB), and offline Wi-Fi-stopped mode (mem_mode=2, ~50 KiB)
      * so ROMs match real ESP8266 hardware! ESP32 models (>=2) remain uncapped. */
     cu_state_esp_t *es_mem = cu_esp_get_state();
     bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
@@ -523,6 +558,8 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.umx_io_fn = ucp_host_umx_io;
     plat.voice_io_fn = ucp_host_voice_io;
     plat.clock_io_fn = ucp_host_clock_io;
+    plat.fw_info_fn = ucp_host_fw_info;
+    plat.diag_page_fn = ucp_host_diag_page;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
     plat.us_fn = ucp_host_us;
     plat.perf_fn = ucp_host_perf;
@@ -585,8 +622,84 @@ int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes) {
     return cu_uzenet_coproc_enter_ex(mode, param, arena_bytes, 0u);
 }
 
+static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
+    if (un_session.active || ucp_active) return false;
+    uint32_t target_baud = 0u;
+    auint arena_bytes = 0u;
+    bool borrow_net = false;
+    if (frm[4] == sizeof(coproc_cmd_ping_open_t)) {
+        coproc_cmd_ping_open_t op;
+        memcpy(&op, frm + COPROC_HDR_SIZE, sizeof(op));
+        target_baud = op.baud;
+        arena_bytes = (op.arena_bytes == 0xFFFFu) ? 65536u : (auint)op.arena_bytes;
+        borrow_net = (op.flags & COPROC_OPEN_FLAG_BORROW_NET) != 0u;
+    }
+    if (!ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, borrow_net ? 1u : 0u)) {
+        uint8_t err_pl[4] = { (uint8_t)COPROC_ERR_ARENA_OOM, COPROC_CMD_PING, 0u, 0u };
+        uint8_t ebuf[COPROC_HDR_SIZE + 4u + 1u];
+        ebuf[0] = COPROC_SYNC_MAGIC;
+        ebuf[1] = COPROC_RSP_ERROR;
+        ebuf[2] = frm[2];
+        ebuf[3] = 0u;
+        ebuf[4] = 4u;
+        ebuf[5] = 0u;
+        memcpy(ebuf + COPROC_HDR_SIZE, err_pl, 4u);
+        ebuf[COPROC_HDR_SIZE + 4u] = coproc_crc8(ebuf, COPROC_HDR_SIZE + 4u);
+        un_raw_write(ebuf, sizeof(ebuf));
+        return true;
+    }
+    if (target_baud > 0u) {
+        cu_state_esp_t *es = cu_esp_get_state();
+        if (es && !ucp_saved_baud) ucp_saved_baud = (uint32_t)es->baud_rate;
+        ucp_pending_baud = target_baud;
+    }
+    ucp_active = true;
+    for (uint8_t i = 0u; i < need; i++) {
+        if (coproc_rx_feed(ucp_rx, frm[i])) {
+            ucp_reply_flags = ucp_rx->hdr.flags;
+            coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
+                                 ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
+        }
+    }
+    return true;
+}
+
 static bool ucp_host_rx_byte(uint8_t byte) {
-    if (!ucp_active || !ucp_ctx || !ucp_rx) return false;
+    if (!ucp_active || !ucp_ctx || !ucp_rx) {
+        if (un_session.active) { ucp_probe_pos = 0u; return false; }
+        if (ucp_probe_pos == 0u) {
+            if (byte != COPROC_SYNC_MAGIC) return false;
+            ucp_probe_buf[0] = byte;
+            ucp_probe_pos = 1u;
+            return true;
+        }
+        bool ok = true;
+        if (ucp_probe_pos == 1u && byte != COPROC_CMD_PING) ok = false;
+        else if (ucp_probe_pos == 3u && (byte & COPROC_FLAG_NO_CRC) != 0u) ok = false;
+        else if (ucp_probe_pos == 4u && byte != 0u && byte != sizeof(coproc_cmd_ping_open_t)) ok = false;
+        else if (ucp_probe_pos == 5u && byte != 0u) ok = false;
+        if (!ok) {
+            ucp_probe_pos = 0u;
+            if (byte == COPROC_SYNC_MAGIC) {
+                ucp_probe_buf[0] = byte;
+                ucp_probe_pos = 1u;
+                return true;
+            }
+            return false;
+        }
+        ucp_probe_buf[ucp_probe_pos++] = byte;
+        if (ucp_probe_pos >= 6u) {
+            uint8_t need = (uint8_t)(7u + ucp_probe_buf[4]);
+            if (ucp_probe_pos == need) {
+                uint8_t want_crc = coproc_crc8(ucp_probe_buf, (size_t)(need - 1u));
+                ucp_probe_pos = 0u;
+                if (byte == want_crc) {
+                    return ucp_host_try_binary_open(ucp_probe_buf, need);
+                }
+            }
+        }
+        return true;
+    }
     if (coproc_rx_feed(ucp_rx, byte)) {
         ucp_reply_flags = ucp_rx->hdr.flags;
         coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
