@@ -37,7 +37,7 @@
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_wire.h": "8d2f13ebe86b75c601e66936bf613e8f9939c3180036e84176888f3c141a4bea",
     "include/uzenet_coproc.h": "f9c04fc7ab1fcbf1c21e41532ce10c0ca7888818ca0c0acd708579a03d9ad977",
-    "src/uzenet_coproc.c": "1e46186e0ec53e9a6af60b6fcdf73d8d7530528f27279d1aa0ae1ec9006fa168",
+    "src/uzenet_coproc.c": "56e13200f66640c6424fb84939987b880719d08f3d7e9bf261cc29fe14bc76ba",
     "src/uzenet_coproc_cpu.c": "79cc86a5dfa764595f28869e8f31d58defcb6c24934ee30b2441893a8fb830c8",
     "include/un_room_core.h": "522eedd6a679193fff14d541958bd16ad53f7533b3592f8244b3a41ed98b1d4a",
     "src/un_room_core.c": "83fb5ca3352f1e561329e0a11d111b5a35a26fad0839ccb4bb97f14ee016d602",

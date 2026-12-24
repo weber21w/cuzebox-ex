@@ -6056,6 +6056,12 @@ static void mui_build_config_page_window(mu_Context* ctx)
 			if (mu_checkbox(ctx, "ON-SCREEN MESSAGES", &state)){
 				mainui_set_system_messages(state ? TRUE : FALSE);
 			}
+			mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+			state = mainui_get_mouse_hide_cursor() ? 1 : 0;
+			if (mu_checkbox(ctx, "HIDE HOST CURSOR", &state)){
+				mainui_set_mouse_hide_cursor(state ? TRUE : FALSE);
+			}
+			mu_tooltip(ctx, "Hides the host mouse cursor inside the emulator window/canvas unless the menu/GUI is open.");
 			mu_tooltip(ctx, "Shows emulator notices in the bottom-left corner. Off hides them.");
 			{
 				static const char* const levels[] = { "OFF", "ERRORS", "INFO", "DEBUG", "TRACE" };
@@ -6266,10 +6272,10 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				}
 				state = mainui_get_mouse_hide_cursor() ? 1 : 0;
-				if (mu_checkbox(ctx, "HIDE HOST POINTER", &state)){
+				if (mu_checkbox(ctx, "HIDE HOST CURSOR", &state)){
 					mainui_set_mouse_hide_cursor(state ? TRUE : FALSE);
 				}
-				mu_tooltip(ctx, "Hides the host pointer inside the window/canvas for mouse games when the host mouse is used as input, unless the GUI is open.");
+				mu_tooltip(ctx, "Hides the host mouse cursor inside the window/canvas unless the menu/GUI is open.");
 				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
 				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
