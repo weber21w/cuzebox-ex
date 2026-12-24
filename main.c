@@ -141,6 +141,14 @@ static boole main_hex_esp8266;
 static boole main_hex_esp8266_ap;
 static boole main_hex_uzelink;
 static auint main_hex_sd_timing;
+static void main_mic_apply_policy(void);
+static void main_mic_reset_for_rom(void);
+static void main_mic_consent_requested(void);
+static uint32 main_mic_current_rom_crc(void);
+static boole main_mic_crc_is_allowed(uint32 crc);
+static void main_mic_crc_add_allowed(uint32 crc);
+static void main_mic_crc_remove_allowed(uint32 crc);
+
 static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t const* ufhead);
 static void main_seed_builtin_bootloader(uint8* crom);
 static boole main_try_external_bootloader_override(uint8* crom);
@@ -305,6 +313,9 @@ static cu_ufile_header_t main_rom_head;
 static boole             main_rom_is_uze = FALSE;
 static boole             main_rom_mouse_auto = FALSE;
 static boole             main_rom_mouse_user_override = FALSE;
+static boole             main_rom_mic_hint = FALSE;
+static boole             main_rom_mic_default = FALSE;
+static boole             main_mic_ask_pending = FALSE;
 static char              main_rom_name[64] = "";
 static uint32            main_frame_counter = 0U;
 
@@ -3157,6 +3168,188 @@ auint mainui_get_esp_softap_mode(void)
 	return main_cfg.esp_softap_mode;
 }
 
+static uint32 main_mic_current_rom_crc(void)
+{
+	return main_rom_is_uze ? (uint32)main_rom_head.crc32 : 0U;
+}
+
+static boole main_mic_crc_is_allowed(uint32 crc)
+{
+	auint i;
+	if (crc == 0U){ return FALSE; }
+	for (i = 0U; (i < main_cfg.mic_allowed_rom_count) && (i < APPCFG_MIC_ALLOW_MAX); ++i){
+		if (main_cfg.mic_allowed_roms[i] == crc){ return TRUE; }
+	}
+	return FALSE;
+}
+
+static void main_mic_crc_add_allowed(uint32 crc)
+{
+	if (crc == 0U){ return; }
+	if (main_mic_crc_is_allowed(crc)){ return; }
+	if (main_cfg.mic_allowed_rom_count >= APPCFG_MIC_ALLOW_MAX){
+		memmove(&main_cfg.mic_allowed_roms[0], &main_cfg.mic_allowed_roms[1],
+			(APPCFG_MIC_ALLOW_MAX - 1U) * sizeof(uint32));
+		main_cfg.mic_allowed_rom_count = APPCFG_MIC_ALLOW_MAX - 1U;
+	}
+	main_cfg.mic_allowed_roms[main_cfg.mic_allowed_rom_count++] = crc;
+	main_cfg_mark_dirty();
+	main_cfg_save_immediate();
+}
+
+static void main_mic_crc_remove_allowed(uint32 crc)
+{
+	auint i;
+	if (crc == 0U){ return; }
+	for (i = 0U; (i < main_cfg.mic_allowed_rom_count) && (i < APPCFG_MIC_ALLOW_MAX); ++i){
+		if (main_cfg.mic_allowed_roms[i] == crc){
+			if ((i + 1U) < main_cfg.mic_allowed_rom_count){
+				memmove(&main_cfg.mic_allowed_roms[i], &main_cfg.mic_allowed_roms[i + 1U],
+					(main_cfg.mic_allowed_rom_count - i - 1U) * sizeof(uint32));
+			}
+			main_cfg.mic_allowed_rom_count--;
+			main_cfg_mark_dirty();
+			main_cfg_save_immediate();
+			return;
+		}
+	}
+}
+
+static void main_mic_consent_requested(void)
+{
+	if (main_headless || main_mic_ask_pending){ return; }
+	if (cu_mic_is_disabled() || (cu_mic_get_source() != CU_MIC_SRC_HOST)){ return; }
+	if (cu_mic_get_consent() != CU_MIC_CONSENT_UNASKED){ return; }
+	main_mic_ask_pending = TRUE;
+}
+
+static void main_mic_reset_for_rom(void)
+{
+	uint32 crc = main_mic_current_rom_crc();
+	main_mic_ask_pending = FALSE;
+	cu_mic_reset_rom_session();
+	cu_mic_set_consent(main_mic_crc_is_allowed(crc) ? CU_MIC_CONSENT_ALLOWED : CU_MIC_CONSENT_UNASKED);
+}
+
+static void main_mic_apply_policy(void)
+{
+	if (main_cli_mic_p2){
+		cu_mic_set_disabled(FALSE);
+		cu_mic_set_policy_attached(FALSE);
+		return;
+	}
+	switch (mainui_get_mic_mode()){
+		case MAINUI_MIC_MODE_DISABLE:
+			cu_mic_set_disabled(TRUE);
+			cu_mic_set_policy_attached(FALSE);
+			break;
+		case MAINUI_MIC_MODE_ENABLE:
+			cu_mic_set_disabled(FALSE);
+			cu_mic_set_policy_attached(TRUE);
+			break;
+		default:
+			cu_mic_set_disabled(FALSE);
+			cu_mic_set_policy_attached(main_rom_mic_hint);
+			break;
+	}
+}
+
+auint mainui_get_mic_mode(void)
+{
+	if (main_cfg.mic_mode > MAINUI_MIC_MODE_ENABLE){ return MAINUI_MIC_MODE_HINT; }
+	return main_cfg.mic_mode;
+}
+
+boole mainui_get_mic_rom_hint(void)
+{
+	return main_rom_mic_hint;
+}
+
+boole mainui_get_mic_effective_attached(void)
+{
+	return (cu_mic_is_port_attached(0U) || cu_mic_is_port_attached(1U)) ? TRUE : FALSE;
+}
+
+boole mainui_get_mic_muted(void)
+{
+	return cu_mic_get_muted();
+}
+
+boole mainui_mic_ask_take(char* rom_name, auint rom_name_size, char* dev_name, auint dev_name_size, boole* out_has_network, boole* out_can_remember)
+{
+	boole has_net = FALSE;
+	if (!main_mic_ask_pending){ return FALSE; }
+	main_mic_ask_pending = FALSE;
+	if (main_headless || cu_mic_is_disabled() || (cu_mic_get_source() != CU_MIC_SRC_HOST)){ return FALSE; }
+	if (cu_mic_get_consent() != CU_MIC_CONSENT_UNASKED){ return FALSE; }
+	if ((rom_name != NULL) && (rom_name_size != 0U)){
+		snprintf(rom_name, rom_name_size, "%s", (main_rom_name[0] != 0) ? main_rom_name : "THIS GAME");
+	}
+	if ((dev_name != NULL) && (dev_name_size != 0U)){
+#ifdef __EMSCRIPTEN__
+		snprintf(dev_name, dev_name_size, "BROWSER MICROPHONE");
+#else
+		char const* dev = cu_mic_get_host_device();
+		snprintf(dev_name, dev_name_size, "%s", ((dev != NULL) && (dev[0] != 0)) ? dev : "SYSTEM DEFAULT");
+#endif
+	}
+	if (cu_esp_get_serial_route() != CU_ESP_SERIAL_DISCONNECTED){ has_net = TRUE; }
+	if (main_rom_is_uze){
+		if (((main_rom_head.pdefault | main_rom_head.psupport) & (PERIPHERAL_ESP8266 | PERIPHERAL_ESP8266_AP)) != 0U){
+			has_net = TRUE;
+		}
+		if ((main_rom_head.uart & (UART_UZELINK_SUPPORT | UART_UZELINK_DEFAULT)) != 0U){
+			has_net = TRUE;
+		}
+	}
+	if (out_has_network != NULL){ *out_has_network = has_net; }
+	if (out_can_remember != NULL){ *out_can_remember = (main_mic_current_rom_crc() != 0U) ? TRUE : FALSE; }
+	return TRUE;
+}
+
+void mainui_mic_consent_decide(boole allow, boole always_allow)
+{
+	uint32 crc = main_mic_current_rom_crc();
+	main_mic_ask_pending = FALSE;
+	if (allow){
+		cu_mic_set_consent(CU_MIC_CONSENT_ALLOWED);
+		if (always_allow && (crc != 0U)){
+			main_mic_crc_add_allowed(crc);
+		}
+		cu_mic_notify_host_open_if_ready();
+	}else{
+		cu_mic_set_consent(CU_MIC_CONSENT_DENIED);
+	}
+}
+
+boole mainui_mic_is_rom_always_allowed(void)
+{
+	return main_mic_crc_is_allowed(main_mic_current_rom_crc());
+}
+
+auint mainui_mic_get_always_allowed_count(void)
+{
+	return main_cfg.mic_allowed_rom_count;
+}
+
+void mainui_mic_revoke_current_rom_allow(void)
+{
+	uint32 crc = main_mic_current_rom_crc();
+	if (crc != 0U){
+		main_mic_crc_remove_allowed(crc);
+	}
+	cu_mic_set_consent(CU_MIC_CONSENT_DENIED);
+	main_mic_ask_pending = FALSE;
+}
+
+void mainui_mic_clear_all_always_allowed(void)
+{
+	memset(main_cfg.mic_allowed_roms, 0, sizeof(main_cfg.mic_allowed_roms));
+	main_cfg.mic_allowed_rom_count = 0U;
+	main_cfg_mark_dirty();
+	main_cfg_save_immediate();
+}
+
 auint mainui_get_serial_route_selection(void)
 {
 	return cu_esp_get_serial_route_selection();
@@ -3644,6 +3837,7 @@ void mainui_reset_rom(void)
 		main_seed_builtin_bootloader(&(ecpu->crom[0]));
 		(void)main_try_external_bootloader_override(&(ecpu->crom[0]));
 		cu_avr_autofuse(TRUE);
+		main_mic_reset_for_rom();
 		main_apply_rom_peripheral_policy(FALSE, NULL);
 	}
 	main_avr_reset();
@@ -4746,6 +4940,23 @@ void mainui_set_esp_softap_mode(auint mode)
 	main_cfg.esp_softap_mode = mode;
 	main_cfg_apply_runtime();
 	main_cfg_mark_dirty();
+}
+
+void mainui_set_mic_mode(auint mode)
+{
+	if (mode > MAINUI_MIC_MODE_ENABLE){ mode = MAINUI_MIC_MODE_HINT; }
+	if (main_cfg.mic_mode == mode){ return; }
+	main_cfg.mic_mode = mode;
+	if (mode == MAINUI_MIC_MODE_DISABLE){
+		main_mic_ask_pending = FALSE;
+	}
+	main_mic_apply_policy();
+	main_cfg_mark_dirty();
+}
+
+void mainui_set_mic_muted(boole muted)
+{
+	cu_mic_set_muted(muted);
 }
 
 void mainui_set_serial_route(auint route)
@@ -7913,12 +8124,16 @@ static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t con
     boole ap_default = FALSE;
     boole mouse_hint = FALSE;
     boole mouse_default = FALSE;
+    boole mic_hint = FALSE;
+    boole mic_default = FALSE;
     if(is_uze && ufhead != NULL){
         ap_default = (ufhead->pdefault & PERIPHERAL_ESP8266_AP) != 0U;
         esp_default = (ufhead->pdefault & PERIPHERAL_ESP8266) != 0U || ap_default;
         link_default = (ufhead->uart & UART_UZELINK_DEFAULT) != 0U;
         mouse_default = (ufhead->pdefault & PERIPHERAL_MOUSE) != 0U;
         mouse_hint = mouse_default || ((ufhead->psupport & PERIPHERAL_MOUSE) != 0U);
+        mic_default = (ufhead->pdefault & PERIPHERAL_MIC) != 0U;
+        mic_hint = mic_default || ((ufhead->psupport & PERIPHERAL_MIC) != 0U);
     }else if(!is_uze){
         ap_default = main_hex_esp8266_ap;
         esp_default = main_hex_esp8266 || ap_default;
@@ -7959,6 +8174,9 @@ static void main_apply_rom_peripheral_policy(boole is_uze, cu_ufile_header_t con
 			break;
 	}
 	cu_esp_set_softap_enabled(enable);
+	main_rom_mic_default = mic_default;
+	main_rom_mic_hint = mic_hint;
+	main_mic_apply_policy();
 }
 
 static void main_apply_loaded_uzerom(cu_ufile_header_t const* ufhead)
@@ -8009,6 +8227,7 @@ static void main_apply_loaded_uzerom(cu_ufile_header_t const* ufhead)
 	if (np_features == 0U){ np_features = (uint32)NETPLAY_FEATURES_DEFAULT; }
 	netplay_set_local_identity(main_rom_head.crc32, netplay_build_id(), np_features, np_player, np_max);
 	main_serial_profile_load();
+	main_mic_reset_for_rom();
 	main_apply_rom_peripheral_policy(TRUE, ufhead);
 }
 
@@ -8570,6 +8789,7 @@ if (main_input_profile_dirty){ (void)mainui_input_profile_save_current(); }
 		strncpy((char*)(&(textgui_getelementptr()->game[0])), main_rom_name, TEXTGUI_STR_MAX);
 		((char*)(&(textgui_getelementptr()->auth[0])))[0] = 0;
 		main_serial_profile_load();
+		main_mic_reset_for_rom();
   main_apply_rom_peripheral_policy(FALSE, NULL);
 		netplay_get_local_identity(&np_rom, &np_build, &np_features, &np_player, &np_max);
 		if (np_features == 0U){ np_features = (uint32)NETPLAY_FEATURES_DEFAULT; }
@@ -9252,22 +9472,26 @@ static void main_gui_pause_tick(void)
  if (main_headless){ return; }
 #ifdef ENABLE_MICROUI
 	boole gui_open = mui_is_open();
+	boole mic_prompt = mui_mic_consent_open();
 	if (main_gui_pause_owned && (!mainui_debug_is_paused())){
 		main_gui_pause_owned = FALSE;
 	}
-	if ((!main_cfg.gui_pause_while_open && !ginput_mapping_capture_active() && !mui_shortcuts_capture_active()) || (!gui_open)){
+	if ((!mic_prompt && !main_cfg.gui_pause_while_open && !ginput_mapping_capture_active() && !mui_shortcuts_capture_active()) || (!gui_open)){
 		if (main_gui_pause_owned){
 			main_gui_pause_owned = FALSE;
 			mainui_debug_set_paused(FALSE);
 		}
+		cu_mic_set_paused(mainui_debug_is_paused());
 		return;
 	}
 	if ((!mainui_debug_is_paused()) && (!main_gui_pause_owned)){
 		mainui_debug_set_paused(TRUE);
 		main_gui_pause_owned = TRUE;
 	}
+	cu_mic_set_paused(mainui_debug_is_paused());
 #else
 	main_gui_pause_owned = FALSE;
+	cu_mic_set_paused(mainui_debug_is_paused());
 #endif
 }
 
@@ -9575,6 +9799,7 @@ int main (int argc, char** argv)
  if (!main_headless){ (void)(ginput_init()); }
  cu_hap_init(!main_headless);
  cu_mic_init(!main_headless);
+ cu_mic_set_consent_hook(main_mic_consent_requested);
  cu_kbd_set_enqueue_hook(main_netplay_kbd_enqueue_hook);
 	cu_kbd_set_visible_hook(main_input_trace_kbd_visible_byte);
  main_cfg_apply_runtime();
@@ -9604,6 +9829,7 @@ int main (int argc, char** argv)
   guicore_seticon_uze(NULL);
   guicore_set_jamma(0U);
   main_serial_profile_load();
+  main_mic_reset_for_rom();
   main_apply_rom_peripheral_policy(FALSE, NULL);
  }else if (uzefile){
   main_apply_loaded_uzerom(&ufhead);
@@ -9627,6 +9853,7 @@ int main (int argc, char** argv)
   main_apply_spiram_policy(FALSE, 0U);
   cu_spir_reset(0U);
   main_serial_profile_load();
+  main_mic_reset_for_rom();
   main_apply_rom_peripheral_policy(FALSE, NULL);
  }
  api_server_notify_rom_loaded();

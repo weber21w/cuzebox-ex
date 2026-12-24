@@ -30,6 +30,7 @@
  * 1.5: 12/15/2024 - Added extract ability, and dependency file support(SD file append)
  * 1.6: 9/19/2025 - Added SPI RAM banks count, removed spiram=default, use spiram=<banks>
  * 1.7: 4/5/2026 - Added esp8266_ap support replacing old PERIPHERAL_FUTURE0 bit, fixed keyboard extract typo
+ * 1.8: 12/23/2026 - Added PERIPHERAL_MIC bit
  */
 
 #include <iostream>
@@ -42,7 +43,7 @@
 
 #define HEADER_VERSION 1
 #define VERSION_MAJOR 1
-#define VERSION_MINOR 7
+#define VERSION_MINOR 8
 #define MAX_PROG_SIZE 61440 //65536-4096
 #define HEADER_SIZE 512
 #define MARKER_SIZE 6
@@ -55,10 +56,10 @@
 #define PERIPHERAL_SPIRAM		16
 #define PERIPHERAL_ESP8266		32
 #define PERIPHERAL_ESP8266_AP	64
-#define PERIPHERAL_FUTURE0		128
+#define PERIPHERAL_MIC			128
 
-#define UART_UZELINK_SUPPORT 0x01U
-#define UART_UZELINK_DEFAULT 0x10U
+#define UART_UZELINK_SUPPORT	1
+#define UART_UZELINK_DEFAULT	16
 
 #define JAMMA_ROTATE_90 1
 #define JAMMA_ROTATE_180 2
@@ -443,11 +444,8 @@ const char *out_filename1, const char *out_filename2, const char *out_filename3,
 		fprintf(out_file2, "esp8266=supported\n");
 	if(psupport & PERIPHERAL_ESP8266_AP)
 		fprintf(out_file2, "esp8266_ap=supported\n");
-
-	if(rom.header.uart & UART_UZELINK_DEFAULT)
-		fprintf(out_file2, "uzelink=default\n");
-	else if(rom.header.uart & UART_UZELINK_SUPPORT)
-		fprintf(out_file2, "uzelink=support\n");
+	if(psupport & PERIPHERAL_MIC)
+		fprintf(out_file2, "mic=supported\n");
 
 	u8 pdefault = rom.header.pdefault;//default peripherals
 	if(pdefault & PERIPHERAL_MOUSE)
@@ -462,6 +460,13 @@ const char *out_filename1, const char *out_filename2, const char *out_filename3,
 		fprintf(out_file2, "esp8266=default\n");
 	if(pdefault & PERIPHERAL_ESP8266_AP)
 		fprintf(out_file2, "esp8266_ap=default\n");
+	if(pdefault & PERIPHERAL_MIC)
+		fprintf(out_file2, "mic=default\n");
+
+	if(rom.header.uart & UART_UZELINK_DEFAULT)
+		fprintf(out_file2, "uzelink=default\n");
+	else if(rom.header.uart & UART_UZELINK_SUPPORT)
+		fprintf(out_file2, "uzelink=supported\n");
 
 	u8 jamma = rom.header.jamma;//JAMMA options
 	if(jamma & JAMMA_ROTATE_90)
@@ -605,6 +610,10 @@ int main(int argc,char **argv){
 				rom.header.psupport |= PERIPHERAL_ESP8266_AP;
 				fprintf(stderr,"\tESP8266 AP: Supported\n");
 
+			}else if(!strncmp(line,"mic=support",11)){
+				rom.header.psupport |= PERIPHERAL_MIC;
+				fprintf(stderr,"\tMic: Supported\n");
+
 			}else if(!strncmp(line,"mouse=default",13)){
 				rom.header.psupport |= PERIPHERAL_MOUSE;
 				rom.header.pdefault |= PERIPHERAL_MOUSE;
@@ -636,14 +645,23 @@ int main(int argc,char **argv){
 				rom.header.pdefault |= PERIPHERAL_ESP8266_AP;
 				fprintf(stderr,"\tESP8266 AP: Default\n");
 
+			}else if(!strncmp(line,"mic=default",11)){
+				rom.header.psupport |= PERIPHERAL_MIC;
+				rom.header.pdefault |= PERIPHERAL_MIC;
+				fprintf(stderr,"\tMic: Default\n");
+
 			}else if(!strcmp(line,"uzelink=support") || !strcmp(line,"uzelink=supported")){
-                rom.header.uart |= UART_UZELINK_SUPPORT;
-            }else if(!strcmp(line,"uzelink=default")){
-                rom.header.uart |= UART_UZELINK_SUPPORT | UART_UZELINK_DEFAULT;
-            }else if(!strncmp(line,"uzelink=",8)){
-                fprintf(stderr,"Error: UzeLink requires support or default.\n");
-                fclose(file);
-                return 1;
+				rom.header.uart |= UART_UZELINK_SUPPORT;
+				fprintf(stderr,"\tUzeLink: Supported\n");
+
+			}else if(!strcmp(line,"uzelink=default")){
+				rom.header.uart |= UART_UZELINK_SUPPORT | UART_UZELINK_DEFAULT;
+				fprintf(stderr,"\tUzeLink: Default\n");
+
+			}else if(!strncmp(line,"uzelink=",8)){
+				fprintf(stderr,"\tError: UzeLink requires support or default.\n");
+				fclose(file);
+				return 1;
             }else if(!strcmp(line,"interlace=field") || !strcmp(line,"interlace=on") || !strcmp(line,"interlace=default")){
                 rom.header.video = (rom.header.video & ~3) | 1;
             }else if(!strcmp(line,"interlace=weave")){
@@ -765,11 +783,11 @@ int main(int argc,char **argv){
 		return 1;
 	}
 
-    if((rom.header.uart & UART_UZELINK_DEFAULT) &&
-       (rom.header.pdefault & (PERIPHERAL_ESP8266 | PERIPHERAL_ESP8266_AP))){
-        fprintf(stderr,"Error: UzeLink and ESP8266 cannot both be default UART connections.\n");
-        return 1;
-    }
+	if((rom.header.uart & UART_UZELINK_DEFAULT) &&
+	   (rom.header.pdefault & (PERIPHERAL_ESP8266 | PERIPHERAL_ESP8266_AP))){
+		fprintf(stderr,"\tError: UzeLink and ESP8266 cannot both be default UART connections.\n");
+		return 1;
+	}
 
 	if(mode == 0){//create new .uze
 		if(!load_hex(argv[1])){

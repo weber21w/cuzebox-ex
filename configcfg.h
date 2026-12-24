@@ -13,6 +13,7 @@
 #define APPCFG_PATH_MAX 256U
 #define APPCFG_RECENT_ROMS 10U
 #define APPCFG_GUI_COLOR_COUNT 14U
+#define APPCFG_MIC_ALLOW_MAX 32U
 
 #define APPCFG_GUI_PADDING        4U
 #define APPCFG_GUI_SPACING        4U
@@ -88,12 +89,15 @@ typedef struct{
 	auint audio_monitor_width;
 	auint audio_reverb;
 	auint audio_master_volume;
+	auint mic_mode; /* 0=.UZE hint, 1=disable, 2=enable */
 	auint mic_source;
 	char  mic_device[128];
 	char  mic_wav_path[APPCFG_PATH_MAX];
 	boole mic_ptt_only;
 	boole mic_vad_enabled;
 	auint mic_gain_pct;
+	uint32 mic_allowed_roms[APPCFG_MIC_ALLOW_MAX];
+	auint  mic_allowed_rom_count;
 	boole mouse_enable;
 	auint mouse_scale;
 	boole mouse_hide_cursor;

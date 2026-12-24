@@ -43,6 +43,7 @@
 #define PERIPHERAL_SPIRAM 16
 #define PERIPHERAL_ESP8266 32
 #define PERIPHERAL_ESP8266_AP 64
+#define PERIPHERAL_MIC 128
 
 /* 0x19B: low nibble = supported UART types, high nibble = defaults. */
 #define VIDEO_AREA_WEIGHTED 0x04U /* 0x19C: areaweight=0/1 */

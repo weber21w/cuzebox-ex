@@ -5,6 +5,10 @@
 #define MAINUI_ESP_SOFTAP_MODE_DISABLE 1U
 #define MAINUI_ESP_SOFTAP_MODE_ENABLE  2U
 
+#define MAINUI_MIC_MODE_HINT    0U
+#define MAINUI_MIC_MODE_DISABLE 1U
+#define MAINUI_MIC_MODE_ENABLE  2U
+
 #include "types.h"
 #include "shortcuts.h"
 #include "cheats.h"
@@ -119,6 +123,16 @@ boole mainui_get_sd_subfolders(void);
 auint mainui_get_sd_timing_preset(void);
 void mainui_get_sd_timing_model(cu_spisd_model_t* out);
 auint mainui_get_esp_softap_mode(void);
+auint mainui_get_mic_mode(void);
+boole mainui_get_mic_rom_hint(void);
+boole mainui_get_mic_effective_attached(void);
+boole mainui_get_mic_muted(void);
+boole mainui_mic_ask_take(char* rom_name, auint rom_name_size, char* dev_name, auint dev_name_size, boole* out_has_network, boole* out_can_remember);
+void  mainui_mic_consent_decide(boole allow, boole always_allow);
+boole mainui_mic_is_rom_always_allowed(void);
+auint mainui_mic_get_always_allowed_count(void);
+void  mainui_mic_revoke_current_rom_allow(void);
+void  mainui_mic_clear_all_always_allowed(void);
 auint mainui_get_serial_route(void);
 auint mainui_get_serial_route_selection(void);
 boole mainui_serial_profile_save(void);
@@ -313,6 +327,8 @@ void mainui_set_sd_timing_preset(auint preset);
 void mainui_set_sd_timing_custom(cu_spisd_model_t const* model);
 void mainui_reset_sd_card(void);
 void mainui_set_esp_softap_mode(auint mode);
+void mainui_set_mic_mode(auint mode);
+void mainui_set_mic_muted(boole muted);
 void mainui_set_serial_route(auint route);
 void mainui_set_serial_esp_model(auint model);
 void mainui_set_esp_at_firmware_profile(auint profile);

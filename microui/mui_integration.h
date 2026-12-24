@@ -11,6 +11,7 @@ int   mui_handle_event(SDL_Event const* ev);
 void  mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh);
 boole mui_is_visible(void);
 boole mui_is_open(void);
+boole mui_mic_consent_open(void);
 boole mui_wants_mouse(void);
 boole mui_wants_keyboard(void);
 void  mui_open_rom_load_window(void);

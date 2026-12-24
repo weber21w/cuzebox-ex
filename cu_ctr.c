@@ -316,22 +316,6 @@ static boole cu_ctr_slot_is_mic_vdev(auint player, auint slot)
 	return (dev->type == CU_VDEV_TYPE_MIC) ? TRUE : FALSE;
 }
 
-static boole cu_ctr_slot_has_mic_ubus(auint player, auint slot)
-{
-	auint vdev;
-	cu_vdev_t const* dev;
-
-	vdev = cu_multitap_get_slot_vdev(player, slot);
-	if (vdev == CU_VDEV_INVALID){
-		return FALSE;
-	}
-	dev = cu_vdev_get(vdev);
-	if (dev == NULL){
-		return FALSE;
-	}
-	return ((dev->type == CU_VDEV_TYPE_MIC) || dev->mic_enabled) ? TRUE : FALSE;
-}
-
 static auint cu_ctr_ubus_process_port(auint port, auint prev, auint curr, boole present_kbd, boole present_hap, boole present_mic)
 {
 	cu_ctr_ubus_port_t* up;
@@ -594,8 +578,8 @@ auint cu_ctr_process(auint prev, auint curr)
 		}
 		port_kbd_vdev[i] = cu_ctr_slot_is_keyboard_vdev(i, slot[i]);
 		port_hap_vdev[i] = cu_ctr_slot_is_haptic_vdev(i, slot[i]);
-		port_mic_vdev[i] = cu_ctr_slot_is_mic_vdev(i, slot[i]);
-		port_mic_ubus[i] = cu_ctr_slot_has_mic_ubus(i, slot[i]);
+		port_mic_vdev[i] = (!cu_mic_is_disabled()) && cu_ctr_slot_is_mic_vdev(i, slot[i]);
+		port_mic_ubus[i] = cu_mic_is_port_attached(i);
 		ubus_idle[i] = (cu_ctr_ubus_bus_active(i) == 0U) ? TRUE : FALSE;
 		ubus_bits[i] = cu_ctr_ubus_process_port(i, prev, curr, port_kbd_vdev[i] && (cu_kbd_bypassed == 0U), port_hap_vdev[i], port_mic_ubus[i]);
 		port_use_ctr[i] = TRUE;

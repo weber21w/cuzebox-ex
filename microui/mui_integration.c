@@ -128,6 +128,7 @@ typedef struct{
 	boole       show_controller_mapping;
 	boole       show_config_devices;
 	boole       show_sd_write_warning;
+	boole       show_mic_consent;
 	boole       show_config_audio;
 	boole       show_config_paths;
 	boole       show_config_gui;
@@ -175,6 +176,7 @@ typedef enum{
 	MUI_WIN_CONTROLLER_MAPPING,
 	MUI_WIN_CFG_DEVICES,
 	MUI_WIN_SD_WRITE_WARNING,
+	MUI_WIN_MIC_CONSENT,
 	MUI_WIN_CFG_AUDIO,
 	MUI_WIN_CFG_PATHS,
 	MUI_WIN_CFG_GUI,
@@ -235,6 +237,7 @@ static mui_window_desc_t const mui_window_descs[MUI_WIN_COUNT] = {
 	MUI_WINDOW_DESC("CONTROLLER MAPPING", show_controller_mapping, 12, MUI_BAR_HEIGHT + 6, 500, 500, MU_OPT_NORESIZE, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("DEVICES",        show_config_devices,  8,     MUI_BAR_HEIGHT + 10, 428, 520, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("ALLOW NEW SD FILES?", show_sd_write_warning, 92, MUI_BAR_HEIGHT + 54, 560, 280, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
+	MUI_WINDOW_DESC("ALLOW MICROPHONE?", show_mic_consent, 92, MUI_BAR_HEIGHT + 48, 540, 268, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_TOOL),
 	MUI_WINDOW_DESC("AUDIO",          show_config_audio,    8,     MUI_BAR_HEIGHT + 10, 432, 430, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("PATHS",          show_config_paths,    8,     MUI_BAR_HEIGHT + 10, 448, 338, MU_OPT_NORESIZE | MU_OPT_NOSCROLL, MUI_WCLASS_CHILD),
 	MUI_WINDOW_DESC("GUI",            show_config_gui,      8,     MUI_BAR_HEIGHT + 4,  600, 392, MU_OPT_NORESIZE,                 MUI_WCLASS_CHILD),
@@ -1187,6 +1190,19 @@ static const char* mui_esp_softap_mode_names[] = {
 	"ENABLE"
 };
 
+static const char* mui_mic_mode_names[] = {
+	".UZE HINT",
+	"DISABLE",
+	"ENABLE"
+};
+
+static const char* mui_mic_source_names[] = {
+	"HOST MIC",
+	"SINE 440HZ",
+	"WAV FILE",
+	"SILENCE"
+};
+
 static const char* mui_bootloader_version_names[] = {
 	"V6 (UZENET)",
 	"V5 (CLASSIC)"
@@ -1641,7 +1657,7 @@ static boole mui_window_available(mui_window_id_t id)
 {
 #ifdef TARGET_EMSCRIPTEN
     mui_window_desc_t const* desc = mui_window_desc(id);
-    if (id == MUI_WIN_TOOLS || (desc && (desc->wclass & MUI_WCLASS_TOOL) && id != MUI_WIN_SD_WRITE_WARNING)) return FALSE;
+    if (id == MUI_WIN_TOOLS || (desc && (desc->wclass & MUI_WCLASS_TOOL) && id != MUI_WIN_SD_WRITE_WARNING && id != MUI_WIN_MIC_CONSENT)) return FALSE;
 #endif
     return TRUE;
 }
@@ -3177,6 +3193,12 @@ static void mui_close_all_windows(void)
 
 static boole mui_close_topmost_window(void)
 {
+	if (mui_window_is_open(mui_state.ctx, MUI_WIN_MIC_CONSENT)){
+		mui_window_close(mui_state.ctx, MUI_WIN_MIC_CONSENT);
+		mainui_mic_consent_decide(FALSE, FALSE);
+		mui_system_message("MICROPHONE KEPT OFF");
+		return TRUE;
+	}
 	if (mui_filedialog_is_open(&mui_rom_dialog)){ mui_filedialog_close(&mui_rom_dialog); return TRUE; }
 	if (mui_filedialog_is_open(&mui_dir_dialog)){ mui_filedialog_close(&mui_dir_dialog); return TRUE; }
 	if (mui_filedialog_is_open(&mui_cfg_file_dialog)){ mui_filedialog_close(&mui_cfg_file_dialog); return TRUE; }
@@ -6406,6 +6428,133 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					}
 					mui_choice_tip(ctx, "Lets emulated ESP modules find and join each other as Wi-Fi access points. .UZE HINT follows the game, else off.");
 				}
+				{
+					auint mic_mode = mainui_get_mic_mode();
+					if (mic_mode > MAINUI_MIC_MODE_ENABLE){ mic_mode = MAINUI_MIC_MODE_HINT; }
+					if (mui_labeled_choice_popup(ctx, "MIC", "mic_mode_popup", mui_mic_mode_names[mic_mode], mui_mic_mode_names, 3U, &mic_mode, 132, 220)){
+						mainui_set_mic_mode(mic_mode);
+					}
+					mui_choice_tip(ctx, "UzeMic microphone peripheral. .UZE HINT enables when the ROM sets the MIC bit, and prompts before opening host audio capture.");
+					{
+						char const* consent_lbl = "STANDBY";
+						cu_mic_consent_t cst = cu_mic_get_consent();
+						if (mic_mode == MAINUI_MIC_MODE_DISABLE){
+							consent_lbl = "DISABLED";
+						}else if (cu_mic_get_source() != CU_MIC_SRC_HOST){
+							consent_lbl = cu_mic_source_name(cu_mic_get_source());
+						}else if (mainui_get_mic_muted()){
+							consent_lbl = "MUTED";
+						}else if (cst == CU_MIC_CONSENT_ALLOWED){
+							consent_lbl = cu_mic_is_host_capturing() ? "LIVE" : "ALLOWED";
+						}else if (cst == CU_MIC_CONSENT_DENIED){
+							consent_lbl = "DENIED";
+						}
+						mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+						if (mic_mode == MAINUI_MIC_MODE_HINT){
+							snprintf(buf, sizeof(buf), "MIC HINT -> %s (%s)",
+								mainui_get_mic_rom_hint() ? "ACTIVE" : "OFF", consent_lbl);
+						}else{
+							snprintf(buf, sizeof(buf), "MIC -> %s (%s)",
+								mainui_get_mic_effective_attached() ? "ACTIVE" : "OFF", consent_lbl);
+						}
+						mu_label(ctx, buf);
+					}
+					if (mic_mode != MAINUI_MIC_MODE_DISABLE){
+						auint src_choice = (auint)cu_mic_get_source();
+						auint dev_cnt = cu_mic_get_host_device_count();
+						mu_Real gain_val = (mu_Real)cu_mic_get_gain_pct();
+						if (src_choice > 3U){ src_choice = 0U; }
+						if (mui_labeled_choice_popup(ctx, "MIC SOURCE", "cfg_mic_src_popup", mui_mic_source_names[src_choice], mui_mic_source_names, 4U, &src_choice, 132, 220)){
+							cu_mic_set_source((cu_mic_source_t)src_choice);
+							mainui_touch_config();
+						}
+						mui_choice_tip(ctx, "Audio input source for the virtual UzeMic peripheral.");
+						if (cu_mic_get_source() == CU_MIC_SRC_HOST){
+							if (dev_cnt > 0U){
+								char const* dev_labels[17];
+								auint dev_choice = 0U;
+								auint max_devs = (dev_cnt > 16U) ? 16U : dev_cnt;
+								char const* cur_dev = cu_mic_get_host_device();
+								dev_labels[0] = "SYSTEM DEFAULT";
+								for (auint d = 0U; d < max_devs; ++d){
+									char const* nm = cu_mic_get_host_device_name(d);
+									dev_labels[d + 1U] = (nm != NULL) ? nm : "(unnamed)";
+									if ((cur_dev != NULL) && (cur_dev[0] != 0) && (nm != NULL) && (strcmp(cur_dev, nm) == 0)){
+										dev_choice = d + 1U;
+									}
+								}
+								if (mui_labeled_choice_popup(ctx, "HOST MIC", "cfg_mic_dev_popup", dev_labels[dev_choice], dev_labels, max_devs + 1U, &dev_choice, 132, 220)){
+									cu_mic_set_host_device((dev_choice == 0U) ? "" : dev_labels[dev_choice]);
+									mainui_touch_config();
+								}
+								mui_choice_tip(ctx, "Which host microphone capture device to open once allowed.");
+							}else{
+								mu_layout_row(ctx, 2, (int[]){ 132, -1 }, 20);
+								mu_label(ctx, "HOST MIC");
+#ifdef TARGET_EMSCRIPTEN
+								mu_label(ctx, "BROWSER DEFAULT");
+#else
+								mu_label(ctx, "SYSTEM DEFAULT");
+#endif
+							}
+						}
+						mu_layout_row(ctx, 2, (int[]){ 132, -1 }, 22);
+						mu_label(ctx, "MIC GAIN");
+						if (mu_slider_ex(ctx, &gain_val, 0.0f, 400.0f, 5.0f, "%.0f%%", MU_OPT_ALIGNCENTER)){
+							cu_mic_set_gain_pct((auint)(gain_val + 0.5f));
+							mainui_touch_config();
+						}
+						mu_layout_row(ctx, 1, (int[]){ -1 }, 22);
+						state = cu_mic_get_ptt_only() ? 1 : 0;
+						if (mu_checkbox(ctx, "MIC PUSH-TO-TALK (RIGHT CTRL)", &state)){
+							cu_mic_set_ptt_only(state ? TRUE : FALSE);
+							mainui_touch_config();
+						}
+						state = cu_mic_get_vad_enabled() ? 1 : 0;
+						if (mu_checkbox(ctx, "MIC VOICE GATE (VAD)", &state)){
+							cu_mic_set_vad_enabled(state ? TRUE : FALSE);
+							mainui_touch_config();
+						}
+						state = mainui_get_mic_muted() ? 1 : 0;
+						if (mu_checkbox(ctx, "MUTE MICROPHONE", &state)){
+							mainui_set_mic_muted(state ? TRUE : FALSE);
+						}
+						mu_tooltip(ctx, "Immediately stops host audio capture and feeds silence to the game.");
+						mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+						snprintf(buf, sizeof(buf), "VU: %u%%  PTT: %s  HOST: %s",
+							(unsigned)cu_mic_get_vu_pct(),
+							cu_mic_get_ptt_pressed() ? "HELD" : "UP",
+							cu_mic_get_host_status());
+						mu_text(ctx, buf);
+						if (cu_mic_get_source() == CU_MIC_SRC_HOST){
+							auint saved_cnt = mainui_mic_get_always_allowed_count();
+							boole is_allowed = (cu_mic_get_consent() == CU_MIC_CONSENT_ALLOWED) ? TRUE : FALSE;
+							char clear_lbl[40];
+							snprintf(clear_lbl, sizeof(clear_lbl), "CLEAR ALLOWS (%u)", (unsigned)saved_cnt);
+							mu_layout_row(ctx, 2, (int[]){ mui_button_width(is_allowed ? "REVOKE MIC" : "ALLOW MIC"), mui_button_width(clear_lbl) }, 24);
+							if (is_allowed){
+								if (mu_button(ctx, "REVOKE MIC")){
+									mainui_mic_revoke_current_rom_allow();
+									mui_system_message("MICROPHONE REVOKED");
+								}
+								mu_tooltip(ctx, "Stops host mic capture and removes this game from the saved allow list.");
+							}else{
+								if (mu_button(ctx, "ALLOW MIC")){
+									mainui_mic_consent_decide(TRUE, FALSE);
+									mui_system_message("MICROPHONE ALLOWED FOR SESSION");
+								}
+								mu_tooltip(ctx, "Allows host microphone capture for this game until you load another ROM.");
+							}
+							if (saved_cnt > 0U){
+								if (mu_button(ctx, clear_lbl)){
+									mainui_mic_clear_all_always_allowed();
+									mui_system_message("SAVED MIC ALLOWS CLEARED");
+								}
+								mu_tooltip(ctx, "Clears all games saved via ALWAYS ALLOW so they prompt again next time.");
+							}
+						}
+					}
+				}
 				if ((serial_route == CU_ESP_SERIAL_HOST_SERIAL) || (serial_route == CU_ESP_SERIAL_HOST_MIDI) || (serial_route == CU_ESP_SERIAL_VIRTUAL_MIDI) || (serial_route == CU_ESP_SERIAL_TCP_SERIAL)){
 					mu_layout_row(ctx, 2, (int[]){ 132, mui_button_width("WEB SERIAL...") }, 24);
 					mu_label(ctx, "BACKEND DETAILS");
@@ -6698,6 +6847,126 @@ static void mui_build_sd_write_warning_window(mu_Context* ctx)
 		mui_sd_ask_name[0] = 0;
 	}
 	mui_window_end(ctx, MUI_WIN_SD_WRITE_WARNING);
+}
+
+static char  mui_mic_ask_rom[64];
+static char  mui_mic_ask_dev[128];
+static boole mui_mic_ask_has_net = FALSE;
+static boole mui_mic_ask_can_remember = FALSE;
+static int   mui_mic_ask_always = 0;
+static boole mui_mic_consent_was_open = FALSE;
+
+static void mui_build_mic_consent_window(mu_Context* ctx)
+{
+	char line[224];
+	if (!mui_window_begin(ctx, MUI_WIN_MIC_CONSENT)){
+		if (mui_mic_consent_was_open){
+			mui_mic_consent_was_open = FALSE;
+			if (cu_mic_get_consent() == CU_MIC_CONSENT_UNASKED){
+				mainui_mic_consent_decide(FALSE, FALSE);
+				mui_system_message("MICROPHONE KEPT OFF");
+			}
+		}
+		return;
+	}
+	mui_mic_consent_was_open = TRUE;
+	mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
+	snprintf(line, sizeof(line), "%.56s IS REQUESTING MICROPHONE ACCESS.",
+		mui_mic_ask_rom[0] ? mui_mic_ask_rom : "THIS GAME");
+	mu_text(ctx, line);
+	snprintf(line, sizeof(line), "INPUT DEVICE: %.96s",
+		mui_mic_ask_dev[0] ? mui_mic_ask_dev : "SYSTEM DEFAULT");
+	mu_text(ctx, line);
+	mu_label(ctx, "");
+	if (mui_mic_ask_has_net){
+		mu_text(ctx, "WARNING: NETWORK (ESP8266/UZELINK) IS ENABLED. AUDIO CAPTURED BY THIS GAME MAY BE SENT OVER THE NETWORK. ALLOW ONLY FOR GAMES YOU TRUST.");
+	}else{
+		mu_text(ctx, "AUDIO IS FED ONLY TO THE EMULATED UZEMIC HARDWARE AND IS NOT SAVED TO DISK. YOU CAN MUTE OR REVOKE ACCESS AT ANY TIME IN CONFIG -> DEVICES.");
+	}
+	mu_label(ctx, "");
+	if (mui_mic_ask_can_remember){
+		mu_layout_row(ctx, 1, (int[]){ -1 }, 22);
+		mu_checkbox(ctx, "ALWAYS ALLOW FOR THIS GAME", &mui_mic_ask_always);
+		mu_tooltip(ctx, "Saves this game's CRC32 so future launches skip this prompt.");
+	}
+	mu_layout_row(ctx, 2, (int[]){ mui_button_width("CANCEL"), mui_button_width("OK (ALLOW)") }, 24);
+	if (mu_button(ctx, "CANCEL")){
+		mui_mic_consent_was_open = FALSE;
+		mainui_mic_consent_decide(FALSE, FALSE);
+		mui_window_close(ctx, MUI_WIN_MIC_CONSENT);
+		mui_system_message("MICROPHONE KEPT OFF");
+	}
+	if (mu_button(ctx, "OK (ALLOW)")){
+		boole remember = (mui_mic_ask_can_remember && (mui_mic_ask_always != 0)) ? TRUE : FALSE;
+		mui_mic_consent_was_open = FALSE;
+		mainui_mic_consent_decide(TRUE, remember);
+		mui_window_close(ctx, MUI_WIN_MIC_CONSENT);
+		mui_system_message(remember ? "MICROPHONE ALLOWED (SAVED FOR GAME)" : "MICROPHONE ALLOWED");
+	}
+	mui_window_end(ctx, MUI_WIN_MIC_CONSENT);
+}
+
+static void mui_draw_mic_indicator(void)
+{
+	boole capturing = cu_mic_is_host_capturing();
+	boole show_muted = (!capturing) && cu_mic_has_rom_requested() &&
+		(cu_mic_get_source() == CU_MIC_SRC_HOST) &&
+		(cu_mic_get_consent() == CU_MIC_CONSENT_ALLOWED) &&
+		cu_mic_get_muted();
+	int pill_w;
+	int pill_h = 18;
+	int px;
+	int py;
+	mu_Color bg;
+	mu_Color border;
+	mu_Color fg;
+
+	if (!capturing && !show_muted){ return; }
+	if ((mui_state.dest == NULL) || (mui_state.texw < 120U) || (mui_state.texh < 40U)){ return; }
+
+	pill_w = capturing ? 92 : 76;
+	px = (int)mui_state.texw - pill_w - 8;
+	py = (mui_state.bar_visible || mui_state.bar_pinned) ? (MUI_BAR_HEIGHT + 6) : 8;
+	bg = mu_color(20, 20, 24, 255);
+	border = capturing ? mu_color(220, 48, 48, 255) : mu_color(120, 120, 130, 255);
+	fg = capturing ? mu_color(255, 240, 240, 255) : mu_color(180, 180, 190, 255);
+
+	/* Outer border + background */
+	mui_draw_rect(mu_rect(px, py, pill_w, pill_h), border);
+	mui_draw_rect(mu_rect(px + 1, py + 1, pill_w - 2, pill_h - 2), bg);
+
+	if (capturing){
+		uint32 fc = mainui_get_frame_counter();
+		boole pulse = ((fc / 20U) & 1U) == 0U;
+		mu_Color dot = pulse ? mu_color(255, 48, 48, 255) : mu_color(160, 28, 28, 255);
+		auint vu = cu_mic_get_vu_pct();
+		int bar_w = 24;
+		int fill_w = (int)((vu * (auint)bar_w) / 100U);
+		mu_Color vuc = (vu >= 85U) ? mu_color(240, 64, 64, 255)
+			: ((vu >= 55U) ? mu_color(240, 200, 48, 255) : mu_color(64, 220, 96, 255));
+		int ix = px + 6;
+		int iy = py + 3;
+
+		/* Pulsing recording dot */
+		mui_draw_rect(mu_rect(ix, iy + 3, 5, 5), dot);
+		/* Minimalist pixel microphone glyph */
+		mui_draw_rect(mu_rect(ix + 9, iy + 1, 5, 6), fg);
+		mui_draw_rect(mu_rect(ix + 8, iy + 5, 1, 3), fg);
+		mui_draw_rect(mu_rect(ix + 14, iy + 5, 1, 3), fg);
+		mui_draw_rect(mu_rect(ix + 9, iy + 8, 5, 1), fg);
+		mui_draw_rect(mu_rect(ix + 11, iy + 9, 1, 2), fg);
+		mui_draw_rect(mu_rect(ix + 9, iy + 11, 5, 1), fg);
+		/* Label + live VU bar */
+		mui_draw_text("MIC", mu_vec2(px + 26, py + 5), fg);
+		mui_draw_rect(mu_rect(px + 60, py + 6, bar_w + 2, 6), mu_color(60, 60, 68, 255));
+		mui_draw_rect(mu_rect(px + 61, py + 7, bar_w, 4), mu_color(28, 28, 34, 255));
+		if (fill_w > 0){
+			if (fill_w > bar_w){ fill_w = bar_w; }
+			mui_draw_rect(mu_rect(px + 61, py + 7, fill_w, 4), vuc);
+		}
+	}else{
+		mui_draw_text("MIC MUTE", mu_vec2(px + 9, py + 5), fg);
+	}
 }
 
 static boole mui_find_first_used_cheat(auint* out_idx)
@@ -10123,6 +10392,12 @@ boole mui_is_open(void)
 	return mui_state.bar_pinned;
 }
 
+boole mui_mic_consent_open(void)
+{
+	if (mui_state.ctx == NULL){ return FALSE; }
+	return mui_window_is_open(mui_state.ctx, MUI_WIN_MIC_CONSENT);
+}
+
 boole mui_wants_mouse(void)
 {
 	if (mui_state.bar_pinned){ return TRUE; }
@@ -10328,8 +10603,26 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	if (mainui_sd_ask_take(mui_sd_ask_name, sizeof(mui_sd_ask_name))){
 		mui_window_open(mui_state.ctx, MUI_WIN_SD_WRITE_WARNING);
 	}
+	/* If the mic consent prompt was dismissed (X, Esc, close-all) without Allow, deny for session. */
+	if (mui_mic_consent_was_open && !mui_window_is_open(mui_state.ctx, MUI_WIN_MIC_CONSENT)){
+		mui_mic_consent_was_open = FALSE;
+		if (cu_mic_get_consent() == CU_MIC_CONSENT_UNASKED){
+			mainui_mic_consent_decide(FALSE, FALSE);
+			mui_system_message("MICROPHONE KEPT OFF");
+		}
+	}
+	/* A game probed UzeMic with host audio selected: ask consent before opening mic. */
+	if (mainui_mic_ask_take(mui_mic_ask_rom, sizeof(mui_mic_ask_rom),
+	                        mui_mic_ask_dev, sizeof(mui_mic_ask_dev),
+	                        &mui_mic_ask_has_net, &mui_mic_ask_can_remember)){
+		mui_mic_ask_always = 0;
+		mui_window_open(mui_state.ctx, MUI_WIN_MIC_CONSENT);
+	}
 	mui_refresh_visibility();
-	if (!mui_state.bar_visible && !mui_state.bar_pinned){ return; }
+	if (!mui_state.bar_visible && !mui_state.bar_pinned){
+		mui_draw_mic_indicator();
+		return;
+	}
 
 	mui_state.ctx->tooltip_bounds = mu_rect(0, 0, (int)mui_state.texw, (int)mui_state.texh);
 	mui_state.ctx->tooltip_off = mainui_get_gui_hover_help() ? 0 : 1;
@@ -10366,7 +10659,8 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 					break;
 			}
 		}
-		mui_gamepad_draw_cursor();
+		mui_draw_mic_indicator();
+	mui_gamepad_draw_cursor();
 		return;
 	}
 	mui_build_game_window(mui_state.ctx);
@@ -10375,6 +10669,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 	mui_build_config_page_window(mui_state.ctx);
 	mui_build_controller_mapping_window(mui_state.ctx);
 	mui_build_sd_write_warning_window(mui_state.ctx);
+	mui_build_mic_consent_window(mui_state.ctx);
 	mui_build_serial_window(mui_state.ctx);
 	mui_build_tools_window(mui_state.ctx);
 	mui_build_shortcuts_window(mui_state.ctx);
@@ -10444,6 +10739,7 @@ void mui_render_overlay(uint32* dest, auint pitch, auint texw, auint texh)
 				break;
 		}
 	}
+	mui_draw_mic_indicator();
 	mui_gamepad_draw_cursor();
 	mui_refresh_visibility();
  if (mui_screenshot_pending){

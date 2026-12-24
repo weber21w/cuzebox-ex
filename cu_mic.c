@@ -65,46 +65,55 @@ typedef struct{
 } cu_mic_port_t;
 
 static struct{
-	boole           initialized;
-	boole           allow_host_audio;
-	cu_mic_source_t source;
-	char            host_dev_name[CU_MIC_NAME_MAX];
-	char            wav_path[CU_MIC_PATH_MAX];
-	boole           ptt_only_default;
-	boole           vad_default;
-	boole           ptt_pressed;
-	auint           gain_pct;
-	auint           vu_pct;
+	boole               initialized;
+	boole               allow_host_audio;
+	boole               disabled;
+	boole               policy_attached;
+	cu_mic_consent_t    consent;
+	cu_mic_consent_cb_t consent_cb;
+	boole               host_requested;
+	boole               muted;
+	boole               paused;
+	cu_mic_source_t     source;
+	char                host_dev_name[CU_MIC_NAME_MAX];
+	char                wav_path[CU_MIC_PATH_MAX];
+	boole               ptt_only_default;
+	boole               vad_default;
+	boole               ptt_pressed;
+	auint               gain_pct;
+	auint               vu_pct;
 
 	/* Synthetic sine generator */
-	double          sine_phase;
+	double              sine_phase;
 
 	/* Loaded WAV PCM (mono int16) */
-	int16_t*        wav_samples;
-	auint           wav_count;
-	auint           wav_rate;
-	double          wav_pos;
+	int16_t*            wav_samples;
+	auint               wav_count;
+	auint               wav_rate;
+	double              wav_pos;
 
 	/* Per-port virtual UzeMic devices */
-	cu_mic_port_t   port[CU_MIC_PORTS];
+	cu_mic_port_t       port[CU_MIC_PORTS];
 
 #if CU_MIC_HAVE_SDL2_CAPTURE
-	SDL_AudioDeviceID sdl_dev;
-	char              sdl_opened_name[CU_MIC_NAME_MAX];
-	char              sdl_status[160];
-	auint             sdl_freq;
-	auint             sdl_channels;
-	uint32            sdl_resamp_acc;
-	uint32            sdl_resamp_step; /* Q16.16: CU_MIC_SAMPLE_RATE / sdl_freq */
-	int16_t           stage[CU_MIC_STAGE_CAP];
-	auint             stage_wr;
-	auint             stage_rd;
+	SDL_AudioDeviceID   sdl_dev;
+	boole               sdl_paused;
+	char                sdl_opened_name[CU_MIC_NAME_MAX];
+	char                sdl_status[160];
+	auint               sdl_freq;
+	auint               sdl_channels;
+	uint32              sdl_resamp_acc;
+	uint32              sdl_resamp_step; /* Q16.16: CU_MIC_SAMPLE_RATE / sdl_freq */
+	int16_t             stage[CU_MIC_STAGE_CAP];
+	auint               stage_wr;
+	auint               stage_rd;
 #elif CU_MIC_HAVE_WEB_CAPTURE
-	boole             web_started;
-	char              web_status[96];
-	int16_t           stage[CU_MIC_STAGE_CAP];
-	auint             stage_wr;
-	auint             stage_rd;
+	boole               web_started;
+	boole               web_live;
+	char                web_status[96];
+	int16_t             stage[CU_MIC_STAGE_CAP];
+	auint               stage_wr;
+	auint               stage_rd;
 #endif
 } cu_mic_ctx;
 
@@ -155,10 +164,11 @@ static void cu_mic_port_reset_all(cu_mic_port_t* p)
 	cu_mic_port_reset_bus(p);
 }
 
-static boole cu_mic_port_attached(auint port)
+boole cu_mic_is_port_attached(auint port)
 {
 	auint slot;
-	if (port >= CU_MIC_PORTS){ return FALSE; }
+	if (!cu_mic_ctx.initialized || cu_mic_ctx.disabled || (port >= CU_MIC_PORTS)){ return FALSE; }
+	if (cu_mic_ctx.policy_attached){ return TRUE; }
 	for (slot = 0U; slot < CU_MULTITAP_MAX_SLOTS; ++slot){
 		auint id = cu_multitap_get_slot_vdev(port, slot);
 		cu_vdev_t const* dev;
@@ -170,6 +180,11 @@ static boole cu_mic_port_attached(auint port)
 		}
 	}
 	return FALSE;
+}
+
+static boole cu_mic_port_attached(auint port)
+{
+	return cu_mic_is_port_attached(port);
 }
 
 #if CU_MIC_HAVE_SDL2_CAPTURE
@@ -215,12 +230,22 @@ static void cu_mic_sdl_close(void)
 		SDL_CloseAudioDevice(cu_mic_ctx.sdl_dev);
 		cu_mic_ctx.sdl_dev = 0U;
 	}
+	cu_mic_ctx.sdl_paused = FALSE;
 	cu_mic_ctx.sdl_opened_name[0] = 0;
 	cu_mic_ctx.sdl_freq = 0U;
 	cu_mic_ctx.sdl_channels = 0U;
 	cu_mic_ctx.sdl_resamp_acc = 0U;
 	cu_mic_ctx.stage_wr = 0U;
 	cu_mic_ctx.stage_rd = 0U;
+	cu_mic_copy_str(cu_mic_ctx.sdl_status, sizeof(cu_mic_ctx.sdl_status), "CLOSED");
+}
+
+static void cu_mic_sdl_set_paused(boole paused)
+{
+	if (cu_mic_ctx.sdl_dev == 0U){ return; }
+	if (cu_mic_ctx.sdl_paused == (paused ? TRUE : FALSE)){ return; }
+	cu_mic_ctx.sdl_paused = paused ? TRUE : FALSE;
+	SDL_PauseAudioDevice(cu_mic_ctx.sdl_dev, cu_mic_ctx.sdl_paused ? 1 : 0);
 }
 
 static void cu_mic_sdl_ensure_open(void)
@@ -276,6 +301,7 @@ static void cu_mic_sdl_ensure_open(void)
 		print_info("UzeMic: opened host capture '%s' (%u Hz, %u ch -> 7867 Hz)\n",
 			req_name ? req_name : "default", (unsigned)freq, (unsigned)cu_mic_ctx.sdl_channels);
 		SDL_PauseAudioDevice(cu_mic_ctx.sdl_dev, 0);
+		cu_mic_ctx.sdl_paused = FALSE;
 	}else{
 		snprintf(cu_mic_ctx.sdl_status, sizeof(cu_mic_ctx.sdl_status),
 			"OPEN FAILED: %s", SDL_GetError());
@@ -288,6 +314,7 @@ EMSCRIPTEN_KEEPALIVE void cu_mic_web_push_pcm(int16_t const* samples, int count)
 {
 	int i;
 	if (!cu_mic_ctx.initialized || (samples == NULL) || (count <= 0)){ return; }
+	if (cu_mic_ctx.muted || cu_mic_ctx.paused || (cu_mic_ctx.consent != CU_MIC_CONSENT_ALLOWED)){ return; }
 	for (i = 0; i < count; ++i){
 		auint next_wr = (cu_mic_ctx.stage_wr + 1U) & (CU_MIC_STAGE_CAP - 1U);
 		if (next_wr == cu_mic_ctx.stage_rd){
@@ -298,25 +325,98 @@ EMSCRIPTEN_KEEPALIVE void cu_mic_web_push_pcm(int16_t const* samples, int count)
 	}
 }
 
+EMSCRIPTEN_KEEPALIVE void cu_mic_web_on_state(int state)
+{
+	if (!cu_mic_ctx.initialized){ return; }
+	switch (state){
+		case 2:
+			cu_mic_ctx.web_live = TRUE;
+			cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "LIVE (BROWSER MIC)");
+			break;
+		case 3:
+			cu_mic_ctx.web_started = FALSE;
+			cu_mic_ctx.web_live = FALSE;
+			cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "BROWSER MIC DENIED");
+			break;
+		case 4:
+			cu_mic_ctx.web_started = FALSE;
+			cu_mic_ctx.web_live = FALSE;
+			cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "BROWSER MIC UNAVAILABLE");
+			break;
+		default:
+			cu_mic_ctx.web_started = FALSE;
+			cu_mic_ctx.web_live = FALSE;
+			cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "CLOSED");
+			break;
+	}
+}
+
+static void cu_mic_web_close(void)
+{
+	if (cu_mic_ctx.web_started || cu_mic_ctx.web_live){
+		EM_ASM({
+			window._cuMicSession = (window._cuMicSession || 0) + 1;
+			window._cuMicActive = false;
+			try { if (window._cuMicProc) { window._cuMicProc.onaudioprocess = null; window._cuMicProc.disconnect(); } } catch (e) {}
+			try { if (window._cuMicGain) { window._cuMicGain.disconnect(); } } catch (e) {}
+			try { if (window._cuMicSrc) { window._cuMicSrc.disconnect(); } } catch (e) {}
+			try {
+				if (window._cuMicStream) {
+					var tracks = window._cuMicStream.getTracks();
+					for (var i = 0; i < tracks.length; ++i) tracks[i].stop();
+				}
+			} catch (e) {}
+			try { if (window._cuMicCtx && window._cuMicCtx.close) window._cuMicCtx.close(); } catch (e) {}
+			try { if (window._cuMicScratchPtr && Module._free) Module._free(window._cuMicScratchPtr); } catch (e) {}
+			window._cuMicProc = null;
+			window._cuMicGain = null;
+			window._cuMicSrc = null;
+			window._cuMicStream = null;
+			window._cuMicCtx = null;
+			window._cuMicScratchPtr = 0;
+		});
+	}
+	cu_mic_ctx.web_started = FALSE;
+	cu_mic_ctx.web_live = FALSE;
+	cu_mic_ctx.stage_wr = 0U;
+	cu_mic_ctx.stage_rd = 0U;
+	cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "CLOSED");
+}
+
 static void cu_mic_web_ensure_open(void)
 {
 	if (!cu_mic_ctx.allow_host_audio || cu_mic_ctx.web_started){ return; }
 	cu_mic_ctx.web_started = TRUE;
-	cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "WEBAUDIO MIC REQUESTED");
+	cu_mic_ctx.web_live = FALSE;
+	cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "REQUESTING BROWSER MIC...");
 	EM_ASM({
-		if (typeof window === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+		if (typeof window === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(4);
+			return;
+		}
 		if (window._cuMicActive) return;
+		var session = (window._cuMicSession || 0) + 1;
+		window._cuMicSession = session;
 		window._cuMicActive = true;
 		navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(function(stream) {
+			if (window._cuMicSession !== session) {
+				try { stream.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
+				return;
+			}
 			var AC = window.AudioContext || window.webkitAudioContext;
 			var ctx = new AC();
 			var src = ctx.createMediaStreamSource(stream);
 			var proc = ctx.createScriptProcessor(1024, 1, 1);
+			var gain = ctx.createGain();
+			gain.gain.value = 0.0;
 			var step = 7867.0 / ctx.sampleRate;
 			var acc = 0.0;
 			var scratchPtr = Module._malloc(256 * 2);
 			proc.onaudioprocess = function(ev) {
+				if (window._cuMicSession !== session) return;
 				var inp = ev.inputBuffer.getChannelData(0);
+				var outp = ev.outputBuffer.getChannelData(0);
+				if (outp) outp.fill(0);
 				var n = 0;
 				var heap = Module.HEAP16;
 				var base = scratchPtr >> 1;
@@ -333,12 +433,33 @@ static void cu_mic_web_ensure_open(void)
 				}
 			};
 			src.connect(proc);
-			proc.connect(ctx.destination);
+			proc.connect(gain);
+			gain.connect(ctx.destination);
+			if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(function() {});
+			window._cuMicStream = stream;
 			window._cuMicCtx = ctx;
-		}).catch(function() { window._cuMicActive = false; });
+			window._cuMicSrc = src;
+			window._cuMicProc = proc;
+			window._cuMicGain = gain;
+			window._cuMicScratchPtr = scratchPtr;
+			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(2);
+		}).catch(function() {
+			if (window._cuMicSession !== session) return;
+			window._cuMicActive = false;
+			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(3);
+		});
 	});
 }
 #endif
+
+static void cu_mic_host_close_backend(void)
+{
+#if CU_MIC_HAVE_SDL2_CAPTURE
+	if (cu_mic_ctx.sdl_dev != 0U){ cu_mic_sdl_close(); }
+#elif CU_MIC_HAVE_WEB_CAPTURE
+	if (cu_mic_ctx.web_started || cu_mic_ctx.web_live){ cu_mic_web_close(); }
+#endif
+}
 
 static void cu_mic_wav_free(void)
 {
@@ -564,9 +685,7 @@ void cu_mic_init(boole allow_host_audio)
 
 void cu_mic_quit(void)
 {
-#if CU_MIC_HAVE_SDL2_CAPTURE
-	cu_mic_sdl_close();
-#endif
+	cu_mic_host_close_backend();
 	cu_mic_wav_free();
 	memset(&cu_mic_ctx, 0, sizeof(cu_mic_ctx));
 }
@@ -577,6 +696,42 @@ void cu_mic_reset_sessions(void)
 	for (i = 0U; i < CU_MIC_PORTS; ++i){
 		cu_mic_port_reset_bus(&cu_mic_ctx.port[i]);
 	}
+}
+
+void cu_mic_reset_rom_session(void)
+{
+	auint i;
+	if (!cu_mic_ctx.initialized){ return; }
+	cu_mic_host_close_backend();
+	cu_mic_ctx.host_requested = FALSE;
+	cu_mic_ctx.vu_pct = 0U;
+	for (i = 0U; i < CU_MIC_PORTS; ++i){
+		cu_mic_port_reset_all(&cu_mic_ctx.port[i]);
+	}
+}
+
+static boole cu_mic_any_port_attached(void)
+{
+	auint port;
+	for (port = 0U; port < CU_MIC_PORTS; ++port){
+		if (cu_mic_port_attached(port)){ return TRUE; }
+	}
+	return FALSE;
+}
+
+void cu_mic_notify_host_open_if_ready(void)
+{
+	if (!cu_mic_ctx.initialized || cu_mic_ctx.disabled){ return; }
+	if (!cu_mic_ctx.allow_host_audio || (cu_mic_ctx.source != CU_MIC_SRC_HOST)){ return; }
+	if (cu_mic_ctx.consent != CU_MIC_CONSENT_ALLOWED){ return; }
+	if (cu_mic_ctx.muted || cu_mic_ctx.paused){ return; }
+	if (!cu_mic_ctx.host_requested || !cu_mic_any_port_attached()){ return; }
+#if CU_MIC_HAVE_SDL2_CAPTURE
+	cu_mic_sdl_ensure_open();
+	cu_mic_sdl_set_paused(FALSE);
+#elif CU_MIC_HAVE_WEB_CAPTURE
+	cu_mic_web_ensure_open();
+#endif
 }
 
 void cu_mic_frame_boundary(void)
@@ -597,17 +752,37 @@ void cu_mic_frame_boundary(void)
 	}
 
 	if (!any_active){
-#if CU_MIC_HAVE_SDL2_CAPTURE
-		if (cu_mic_ctx.sdl_dev != 0U){ cu_mic_sdl_close(); }
-#endif
+		cu_mic_host_close_backend();
 		cu_mic_ctx.vu_pct = 0U;
 		return;
 	}
 
 	if (cu_mic_ctx.source == CU_MIC_SRC_HOST){
+		if (!cu_mic_ctx.allow_host_audio || !cu_mic_ctx.host_requested){
+			cu_mic_host_close_backend();
+			count = CU_MIC_SAMPLES_PER_FRM;
+			memset(pcm, 0, count * sizeof(int16_t));
+		}else if (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED){
+			cu_mic_host_close_backend();
+			if (cu_mic_ctx.consent_cb != NULL){
+				cu_mic_ctx.consent_cb();
+			}
+			count = CU_MIC_SAMPLES_PER_FRM;
+			memset(pcm, 0, count * sizeof(int16_t));
+		}else if ((cu_mic_ctx.consent != CU_MIC_CONSENT_ALLOWED) || cu_mic_ctx.muted){
+			cu_mic_host_close_backend();
+			count = CU_MIC_SAMPLES_PER_FRM;
+			memset(pcm, 0, count * sizeof(int16_t));
+		}else if (cu_mic_ctx.paused){
 #if CU_MIC_HAVE_SDL2_CAPTURE
-		if (cu_mic_ctx.allow_host_audio){
+			cu_mic_sdl_set_paused(TRUE);
+#endif
+			cu_mic_ctx.vu_pct = 0U;
+			return;
+		}else{
+#if CU_MIC_HAVE_SDL2_CAPTURE
 			cu_mic_sdl_ensure_open();
+			cu_mic_sdl_set_paused(FALSE);
 			if (cu_mic_ctx.sdl_dev != 0U){
 				SDL_LockAudioDevice(cu_mic_ctx.sdl_dev);
 				/* Trim stale capture backlog (e.g. while paused or in menu) so voice stays low-latency */
@@ -624,27 +799,27 @@ void cu_mic_frame_boundary(void)
 				}
 				SDL_UnlockAudioDevice(cu_mic_ctx.sdl_dev);
 			}
-		}
 #elif CU_MIC_HAVE_WEB_CAPTURE
-		if (cu_mic_ctx.allow_host_audio){
-			auint avail_st;
-			cu_mic_web_ensure_open();
-			avail_st = (cu_mic_ctx.stage_wr - cu_mic_ctx.stage_rd) & (CU_MIC_STAGE_CAP - 1U);
-			if (avail_st > (CU_MIC_SAMPLES_PER_FRM * 4U)){
-				cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_wr - CU_MIC_SAMPLES_PER_FRM) & (CU_MIC_STAGE_CAP - 1U);
+			{
+				auint avail_st;
+				cu_mic_web_ensure_open();
+				avail_st = (cu_mic_ctx.stage_wr - cu_mic_ctx.stage_rd) & (CU_MIC_STAGE_CAP - 1U);
+				if (avail_st > (CU_MIC_SAMPLES_PER_FRM * 4U)){
+					cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_wr - CU_MIC_SAMPLES_PER_FRM) & (CU_MIC_STAGE_CAP - 1U);
+				}
+				while ((cu_mic_ctx.stage_rd != cu_mic_ctx.stage_wr) && (count < (UZEMIC_MAX_BURST_BYTES * 2U))){
+					pcm[count++] = cu_mic_ctx.stage[cu_mic_ctx.stage_rd];
+					cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_rd + 1U) & (CU_MIC_STAGE_CAP - 1U);
+				}
 			}
-			while ((cu_mic_ctx.stage_rd != cu_mic_ctx.stage_wr) && (count < (UZEMIC_MAX_BURST_BYTES * 2U))){
-				pcm[count++] = cu_mic_ctx.stage[cu_mic_ctx.stage_rd];
-				cu_mic_ctx.stage_rd = (cu_mic_ctx.stage_rd + 1U) & (CU_MIC_STAGE_CAP - 1U);
-			}
+#endif
 		}
-#endif
 	}else{
-#if CU_MIC_HAVE_SDL2_CAPTURE
-		if (cu_mic_ctx.sdl_dev != 0U){ cu_mic_sdl_close(); }
-#endif
+		cu_mic_host_close_backend();
 		count = CU_MIC_SAMPLES_PER_FRM;
-		if (cu_mic_ctx.source == CU_MIC_SRC_SINE){
+		if (cu_mic_ctx.muted){
+			memset(pcm, 0, count * sizeof(int16_t));
+		}else if (cu_mic_ctx.source == CU_MIC_SRC_SINE){
 			const double step = (2.0 * 3.14159265358979323846 * 440.0) / (double)CU_MIC_SAMPLE_RATE;
 			for (i = 0U; i < count; ++i){
 				pcm[i] = (int16_t)(sin(cu_mic_ctx.sine_phase) * 24000.0);
@@ -723,17 +898,32 @@ boole cu_mic_ubus_on_byte(auint port, uint8 rx_byte)
 			}
 			switch (rx_byte){
 				case UZEMIC_CMD_PROBE:
+					cu_mic_ctx.host_requested = TRUE;
+					if ((cu_mic_ctx.source == CU_MIC_SRC_HOST) && cu_mic_ctx.allow_host_audio &&
+					    (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED) && (cu_mic_ctx.consent_cb != NULL)){
+						cu_mic_ctx.consent_cb();
+					}
 					p->bus_state = CU_MIC_BUS_PROBE_STATUS;
 					p->bus_tx_next = UZEMIC_DEVICE_ID;
 					return TRUE;
 
 				case UZEMIC_CMD_READ:
+					cu_mic_ctx.host_requested = TRUE;
+					if ((cu_mic_ctx.source == CU_MIC_SRC_HOST) && cu_mic_ctx.allow_host_audio &&
+					    (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED) && (cu_mic_ctx.consent_cb != NULL)){
+						cu_mic_ctx.consent_cb();
+					}
 					p->bus_tx_next = p->flags;
 					p->flags &= (uint8)~(UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_OVERFLOW);
 					p->bus_state = CU_MIC_BUS_READ_LEN;
 					return TRUE;
 
 				case UZEMIC_CMD_CONFIG:
+					cu_mic_ctx.host_requested = TRUE;
+					if ((cu_mic_ctx.source == CU_MIC_SRC_HOST) && cu_mic_ctx.allow_host_audio &&
+					    (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED) && (cu_mic_ctx.consent_cb != NULL)){
+						cu_mic_ctx.consent_cb();
+					}
 					p->bus_state = CU_MIC_BUS_CFG_RECV;
 					p->bus_tx_next = 0xFFU;
 					return TRUE;
@@ -802,6 +992,87 @@ boole cu_mic_ubus_on_byte(auint port, uint8 rx_byte)
 	}
 }
 
+void cu_mic_set_disabled(boole disabled)
+{
+	cu_mic_ctx.disabled = disabled ? TRUE : FALSE;
+	if (cu_mic_ctx.disabled){
+		cu_mic_host_close_backend();
+		cu_mic_ctx.vu_pct = 0U;
+	}
+}
+
+boole cu_mic_is_disabled(void)
+{
+	return cu_mic_ctx.disabled;
+}
+
+void cu_mic_set_policy_attached(boole attached)
+{
+	cu_mic_ctx.policy_attached = attached ? TRUE : FALSE;
+	if (!cu_mic_any_port_attached()){
+		cu_mic_host_close_backend();
+		cu_mic_ctx.vu_pct = 0U;
+	}
+}
+
+boole cu_mic_get_policy_attached(void)
+{
+	return cu_mic_ctx.policy_attached;
+}
+
+void cu_mic_set_consent(cu_mic_consent_t consent)
+{
+	cu_mic_ctx.consent = consent;
+	if (consent != CU_MIC_CONSENT_ALLOWED){
+		cu_mic_host_close_backend();
+		cu_mic_ctx.vu_pct = 0U;
+	}
+}
+
+cu_mic_consent_t cu_mic_get_consent(void)
+{
+	return cu_mic_ctx.consent;
+}
+
+void cu_mic_set_consent_hook(cu_mic_consent_cb_t cb)
+{
+	cu_mic_ctx.consent_cb = cb;
+}
+
+void cu_mic_set_muted(boole muted)
+{
+	cu_mic_ctx.muted = muted ? TRUE : FALSE;
+	if (cu_mic_ctx.muted){
+		cu_mic_host_close_backend();
+		cu_mic_ctx.vu_pct = 0U;
+	}
+}
+
+boole cu_mic_get_muted(void)
+{
+	return cu_mic_ctx.muted;
+}
+
+void cu_mic_set_paused(boole paused)
+{
+	boole next = paused ? TRUE : FALSE;
+	if (cu_mic_ctx.paused == next){ return; }
+	cu_mic_ctx.paused = next;
+#if CU_MIC_HAVE_SDL2_CAPTURE
+	if (cu_mic_ctx.sdl_dev != 0U){
+		cu_mic_sdl_set_paused(next);
+	}
+#endif
+	if (next){
+		cu_mic_ctx.vu_pct = 0U;
+	}
+}
+
+boole cu_mic_has_rom_requested(void)
+{
+	return cu_mic_ctx.host_requested;
+}
+
 void cu_mic_set_ptt_pressed(boole pressed)
 {
 	cu_mic_ctx.ptt_pressed = pressed ? TRUE : FALSE;
@@ -819,11 +1090,9 @@ void cu_mic_set_source(cu_mic_source_t src)
 	if (src == CU_MIC_SRC_WAV && cu_mic_ctx.wav_samples == NULL && cu_mic_ctx.wav_path[0] != 0){
 		(void)cu_mic_wav_load(cu_mic_ctx.wav_path);
 	}
-#if CU_MIC_HAVE_SDL2_CAPTURE
 	if (src != CU_MIC_SRC_HOST){
-		cu_mic_sdl_close();
+		cu_mic_host_close_backend();
 	}
-#endif
 }
 
 cu_mic_source_t cu_mic_get_source(void)
@@ -969,17 +1238,34 @@ boole cu_mic_is_host_open(void)
 #if CU_MIC_HAVE_SDL2_CAPTURE
 	return (cu_mic_ctx.sdl_dev != 0U) ? TRUE : FALSE;
 #elif CU_MIC_HAVE_WEB_CAPTURE
-	return cu_mic_ctx.web_started;
+	return cu_mic_ctx.web_live;
 #else
 	return FALSE;
 #endif
 }
 
+boole cu_mic_is_host_capturing(void)
+{
+	if (!cu_mic_ctx.initialized || cu_mic_ctx.disabled){ return FALSE; }
+	if ((cu_mic_ctx.source != CU_MIC_SRC_HOST) || (cu_mic_ctx.consent != CU_MIC_CONSENT_ALLOWED)){ return FALSE; }
+	if (cu_mic_ctx.muted || cu_mic_ctx.paused){ return FALSE; }
+	return cu_mic_is_host_open();
+}
+
 char const* cu_mic_get_host_status(void)
 {
+	if (cu_mic_ctx.disabled){ return "DISABLED"; }
+	if (cu_mic_ctx.muted){ return "MUTED"; }
+	if (cu_mic_ctx.consent == CU_MIC_CONSENT_DENIED){ return "DENIED (SESSION)"; }
 #if CU_MIC_HAVE_SDL2_CAPTURE
+	if ((cu_mic_ctx.sdl_dev == 0U) && (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED)){
+		return cu_mic_ctx.host_requested ? "AWAITING CONSENT" : "STANDBY (PROMPT ON USE)";
+	}
 	return cu_mic_ctx.sdl_status[0] ? cu_mic_ctx.sdl_status : "CLOSED";
 #elif CU_MIC_HAVE_WEB_CAPTURE
+	if (!cu_mic_ctx.web_started && !cu_mic_ctx.web_live && (cu_mic_ctx.consent == CU_MIC_CONSENT_UNASKED)){
+		return cu_mic_ctx.host_requested ? "AWAITING CONSENT" : "STANDBY (PROMPT ON USE)";
+	}
 	return cu_mic_ctx.web_status[0] ? cu_mic_ctx.web_status : "IDLE";
 #else
 	return "UNSUPPORTED";

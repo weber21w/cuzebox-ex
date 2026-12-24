@@ -286,12 +286,15 @@ void appcfg_defaults(app_config_t* cfg)
 	cfg->api_server_port = API_SERVER_DEFAULT_PORT;
 	cfg->cheats_enabled = TRUE;
 	cfg->cheats_autoloadsave = TRUE;
+	cfg->mic_mode = 0U; /* .UZE HINT */
 	cfg->mic_source = 0U;
 	cfg->mic_device[0] = 0;
 	cfg->mic_wav_path[0] = 0;
 	cfg->mic_ptt_only = FALSE;
 	cfg->mic_vad_enabled = FALSE;
 	cfg->mic_gain_pct = 100U;
+	memset(cfg->mic_allowed_roms, 0, sizeof(cfg->mic_allowed_roms));
+	cfg->mic_allowed_rom_count = 0U;
 	for (i = 0U; i < CU_MULTITAP_MAX_PORTS; i++){
 		cfg->tap_present[i] = FALSE;
 		cfg->tap_active_slot[i] = 0U;
@@ -578,12 +581,19 @@ boole appcfg_save(app_config_t const* cfg, const char* path)
 	}
 	fprintf(f, "\n");
 	fprintf(f, "# UzeMic virtual microphone\n");
+	fprintf(f, "# MicMode: 0=.UZE hint, 1=disable, 2=enable\n");
+	fprintf(f, "MicMode=%u\n", (unsigned)cfg->mic_mode);
 	fprintf(f, "MicSource=%u\n", (unsigned)cfg->mic_source);
 	fprintf(f, "MicDevice=%s\n", cfg->mic_device);
 	fprintf(f, "MicWavPath=%s\n", cfg->mic_wav_path);
 	fprintf(f, "MicPttOnly=%u\n", cfg->mic_ptt_only ? 1U : 0U);
 	fprintf(f, "MicVadEnabled=%u\n", cfg->mic_vad_enabled ? 1U : 0U);
-	fprintf(f, "MicGainPct=%u\n\n", (unsigned)cfg->mic_gain_pct);
+	fprintf(f, "MicGainPct=%u\n", (unsigned)cfg->mic_gain_pct);
+	fprintf(f, "MicAllowedRoms=");
+	for (i = 0U; (i < cfg->mic_allowed_rom_count) && (i < APPCFG_MIC_ALLOW_MAX); i++){
+		fprintf(f, "%s%08X", (i > 0U) ? "," : "", (unsigned)cfg->mic_allowed_roms[i]);
+	}
+	fprintf(f, "\n\n");
 
 #ifdef ENABLE_ESP
 	if (cu_esp_config_live_ready()){
@@ -915,6 +925,8 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 		}else if (strncmp(key, "VDevMicEnabled", 14) == 0){
 			auint id = (auint)strtoul(key + 14, NULL, 0);
 			if (id < CU_VDEV_MAX){ cfg->vdev[id].mic_enabled = appcfg_parse_bool(val, cfg->vdev[id].mic_enabled); }
+		}else if (strcmp(key, "MicMode") == 0){
+			cfg->mic_mode = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "MicSource") == 0){
 			cfg->mic_source = (auint)strtoul(val, NULL, 0);
 		}else if (strcmp(key, "MicDevice") == 0){
@@ -927,6 +939,21 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 			cfg->mic_vad_enabled = appcfg_parse_bool(val, cfg->mic_vad_enabled);
 		}else if (strcmp(key, "MicGainPct") == 0){
 			cfg->mic_gain_pct = (auint)strtoul(val, NULL, 0);
+		}else if (strcmp(key, "MicAllowedRoms") == 0){
+			char const* p = val;
+			cfg->mic_allowed_rom_count = 0U;
+			while ((*p != 0) && (cfg->mic_allowed_rom_count < APPCFG_MIC_ALLOW_MAX)){
+				char* endp = NULL;
+				unsigned long crc;
+				while ((*p == ' ') || (*p == '\t') || (*p == ',')){ p++; }
+				if (*p == 0){ break; }
+				crc = strtoul(p, &endp, 16);
+				if (endp == p){ break; }
+				if (crc != 0UL){
+					cfg->mic_allowed_roms[cfg->mic_allowed_rom_count++] = (uint32)crc;
+				}
+				p = endp;
+			}
 		}else if (strncmp(key, "VDevLow16", 9) == 0){
 			auint id = (auint)strtoul(key + 9, NULL, 0);
 			if (id < CU_VDEV_MAX){ cfg->vdev[id].low16 = (auint)strtoul(val, NULL, 0); }
@@ -1041,8 +1068,10 @@ boole appcfg_load_or_create(app_config_t* cfg, const char* path)
 		appcfg_copy_str(cfg->video_dump_file, APPCFG_PATH_MAX, "video/CAPTURE001.MP4");
 	}
 	if (cfg->api_server_port == 0U){ cfg->api_server_port = API_SERVER_DEFAULT_PORT; }
+	if (cfg->mic_mode > 2U){ cfg->mic_mode = 0U; }
 	if (cfg->mic_source > 3U){ cfg->mic_source = 0U; }
 	if (cfg->mic_gain_pct > 400U){ cfg->mic_gain_pct = 100U; }
+	if (cfg->mic_allowed_rom_count > APPCFG_MIC_ALLOW_MAX){ cfg->mic_allowed_rom_count = APPCFG_MIC_ALLOW_MAX; }
 	for (i = 0U; i < CU_MULTITAP_MAX_PORTS; i++){
 		if (cfg->tap_active_slot[i] >= CU_MULTITAP_MAX_SLOTS){ cfg->tap_active_slot[i] = 0U; }
 		for (auint s = 0U; s < CU_MULTITAP_MAX_SLOTS; s++){
