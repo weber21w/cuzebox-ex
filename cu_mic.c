@@ -111,6 +111,7 @@ static struct{
 	boole               web_started;
 	boole               web_live;
 	char                web_status[96];
+	int16_t             web_scratch[256];
 	int16_t             stage[CU_MIC_STAGE_CAP];
 	auint               stage_wr;
 	auint               stage_rd;
@@ -367,13 +368,11 @@ static void cu_mic_web_close(void)
 				}
 			} catch (e) {}
 			try { if (window._cuMicCtx && window._cuMicCtx.close) window._cuMicCtx.close(); } catch (e) {}
-			try { if (window._cuMicScratchPtr && Module._free) Module._free(window._cuMicScratchPtr); } catch (e) {}
 			window._cuMicProc = null;
 			window._cuMicGain = null;
 			window._cuMicSrc = null;
 			window._cuMicStream = null;
 			window._cuMicCtx = null;
-			window._cuMicScratchPtr = 0;
 		});
 	}
 	cu_mic_ctx.web_started = FALSE;
@@ -390,8 +389,9 @@ static void cu_mic_web_ensure_open(void)
 	cu_mic_ctx.web_live = FALSE;
 	cu_mic_copy_str(cu_mic_ctx.web_status, sizeof(cu_mic_ctx.web_status), "REQUESTING BROWSER MIC...");
 	EM_ASM({
+		var scratchPtr = $0;
 		if (typeof window === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(4);
+			_cu_mic_web_on_state(4);
 			return;
 		}
 		if (window._cuMicActive) return;
@@ -411,25 +411,23 @@ static void cu_mic_web_ensure_open(void)
 			gain.gain.value = 0.0;
 			var step = 7867.0 / ctx.sampleRate;
 			var acc = 0.0;
-			var scratchPtr = Module._malloc(256 * 2);
 			proc.onaudioprocess = function(ev) {
 				if (window._cuMicSession !== session) return;
 				var inp = ev.inputBuffer.getChannelData(0);
 				var outp = ev.outputBuffer.getChannelData(0);
 				if (outp) outp.fill(0);
 				var n = 0;
-				var heap = Module.HEAP16;
 				var base = scratchPtr >> 1;
 				for (var i = 0; i < inp.length; ++i) {
 					acc += step;
 					while (acc >= 1.0 && n < 256) {
 						acc -= 1.0;
 						var s = Math.max(-32768, Math.min(32767, (inp[i] * 32767) | 0));
-						heap[base + n++] = s;
+						HEAP16[base + n++] = s;
 					}
 				}
-				if (n > 0 && Module._cu_mic_web_push_pcm) {
-					Module._cu_mic_web_push_pcm(scratchPtr, n);
+				if (n > 0) {
+					_cu_mic_web_push_pcm(scratchPtr, n);
 				}
 			};
 			src.connect(proc);
@@ -441,14 +439,13 @@ static void cu_mic_web_ensure_open(void)
 			window._cuMicSrc = src;
 			window._cuMicProc = proc;
 			window._cuMicGain = gain;
-			window._cuMicScratchPtr = scratchPtr;
-			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(2);
+			_cu_mic_web_on_state(2);
 		}).catch(function() {
 			if (window._cuMicSession !== session) return;
 			window._cuMicActive = false;
-			if (Module._cu_mic_web_on_state) Module._cu_mic_web_on_state(3);
+			_cu_mic_web_on_state(3);
 		});
-	});
+	}, cu_mic_ctx.web_scratch);
 }
 #endif
 
