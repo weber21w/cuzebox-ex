@@ -15,7 +15,69 @@ void uc_rtt(UrLink *link,uint32_t elapsed) {
     if(link->samples<65535)link->samples++;
 }
 void uc_reset(UrClient *c) {volatile uint8_t *p=(volatile uint8_t*)c;size_t n=sizeof(*c);while(n--)*p++=0;}
-void uc_restart(UrClient *c){UrFailure saved=c->failure;uc_reset(c);c->failure=saved;}
+void uc_restart(UrClient *c){
+    UrFailure saved=c->failure;
+    uint8_t v3=c->wire_v3;
+    void (*vcb)(void*,const uint8_t*,uint8_t,uint32_t)=c->voice.rx_cb;
+    void *vuser=c->voice.rx_user;
+    uc_reset(c);
+    c->failure=saved;c->wire_v3=v3;c->voice.rx_cb=vcb;c->voice.rx_user=vuser;
+}
+void uc_enable_v3(UrClient *c,uint8_t enabled){if(c)c->wire_v3=enabled?1u:0u;}
+void uc_set_voice_rx(UrClient *c,void (*fn)(void *user,const uint8_t *rec,uint8_t len,uint32_t now),void *user){
+    if(!c)return;
+    c->voice.rx_cb=fn;c->voice.rx_user=user;
+}
+int uc_voice_queue(UrClient *c,const uint8_t *rec,uint8_t len,uint32_t now){
+    if(!c || !c->wire_v3 || !rec || len<UV3_VOICE_HDR_SIZE || len>UV3_VOICE_MAX_REC)return 0;
+    if(c->state<UC_WAITING || c->state>UC_READY)return 0;
+    memcpy(c->voice.data,rec,len);
+    c->voice.data[0]=c->peer;
+    c->voice.len=len;
+    c->voice.queued_at=now;
+    uint8_t direct=ud_mask(c,now);
+    uint8_t direct_seats=0;
+    for(unsigned i=0;i<4;i++)if(direct&(1u<<i))direct_seats|=c->peers[i].mask;
+    uint8_t remote=(uint8_t)(c->history.all&~c->history.local);
+    c->voice.pending_direct=direct;
+    c->voice.pending_relay=(!remote || (remote&~direct_seats))?1u:0u;
+    return 1;
+}
+int uc_voice_next(UrClient *c,uint32_t now,uint8_t packet[UV3_PACKET_MAX],uint8_t destination[6]){
+    if(!c || !c->wire_v3 || !c->voice.len || c->state<UC_WAITING || c->state>UC_READY)return 0;
+    /* Let active 60 Hz gameplay piggyback for up to 6 ms; flush immediately when
+     * in lobby/idle or once 6 ms have elapsed so latency stays sub-frame. */
+    int has_pending_input=0;
+    if(c->state==UC_READY && c->protocol!=UR_PROFILE_LOBBY && c->protocol!=UR_PROFILE_LIVE &&
+       !(c->protocol==UR_PROFILE_READYSTART && c->lobby.phase!=2)){
+        for(unsigned i=0;i<UR_WINDOW;i++){
+            const UrFrame *f=&c->history.frames[i];
+            if(f->valid && f->pending && !f->transmitted && f->frame>=c->history.floor){
+                has_pending_input=1;break;
+            }
+        }
+    }
+    if(has_pending_input && (uint32_t)(now-c->voice.queued_at)<6u)return 0;
+    if(c->voice.pending_direct){
+        for(unsigned i=0;i<4;i++)if(c->voice.pending_direct&(1u<<i)){
+            c->voice.pending_direct&=(uint8_t)~(1u<<i);
+            UrPeer *p=&c->peers[i];
+            if(!p->known || !p->active)continue;
+            if(c->voice.peer_tx_seq[i]==UINT32_MAX){uc_fail(c,9);return 0;}
+            memcpy(destination,p->address,6);
+            return uv3_seal_voice_only(packet,p->key,UV3_FLAG_DIRECT,c->match,c->peer,
+                                       ++c->voice.peer_tx_seq[i],c->voice.data,c->voice.len);
+        }
+    }
+    if(c->voice.pending_relay){
+        c->voice.pending_relay=0;
+        if(c->voice.tx_seq==UINT32_MAX){uc_fail(c,9);return 0;}
+        memcpy(destination,c->endpoint,6);
+        return uv3_seal_voice_only(packet,c->key,0u,c->match,c->peer,
+                                   ++c->voice.tx_seq,c->voice.data,c->voice.len);
+    }
+    return 0;
+}
 void uc_uart_metrics(UrClient *c,uint32_t now,unsigned rx,unsigned tx,unsigned queued,int paused){
     UrMetrics *m=&c->metrics;m->uart_rx+=rx;m->uart_tx+=tx;
     if(m->paused)m->paused_ms+=now-m->pause_at;
@@ -64,9 +126,27 @@ int uc_ticket(UrClient *c,const uint8_t t[68],uint32_t now) {
 }
 int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
     uint32_t frame;
-    if(c->state<UC_BINDING || c->state>UC_READY || n<48 || (n>48 && !(un_snapshot_arena(c->config) && p[4]==UN_JNB_ARENA_STATE && n==56) && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
-       p[5]!=c->peer || (p[23]&63)!=c->history.width ||
-       !ur_open(p,n,c->key,UR_IS_OOB(p[4])?7:1,c->match,UR_IS_OOB(p[4])?&c->oob.replay:&c->replay))return 0;
+    uint8_t view[UR_PACKET_MAX];
+    if(c->state<UC_BINDING || c->state>UC_READY)return 0;
+    if(uv3_is_packet(p,n)){
+        uint8_t flags=(uint8_t)(p[0]&0x0Fu);
+        if(!(flags&UV3_FLAG_S2C) || (flags&UV3_FLAG_DIRECT) || uv3_peer(p[0])!=c->peer)return 0;
+        UrReplay *rep=(flags&UV3_FLAG_VOICE_ONLY)?&c->voice.rx_replay:
+                      (flags&UV3_FLAG_OOB)?&c->oob.replay:&c->replay;
+        UrV3Decoded dec;
+        if(!uv3_open(p,n,c->key,flags,c->match,c->history.width,rep,&dec))return 0;
+        c->last_rx=now;
+        if(dec.has_voice && c->voice.rx_cb)
+            c->voice.rx_cb(c->voice.rx_user,dec.voice,dec.voice_len,now);
+        if(!dec.has_primary)return 1;
+        n=uv3_to_legacy_view(&dec,c->match,view);
+        if(!n)return 0;
+        p=view;
+    }else{
+        if(n<48 || (n>48 && !(un_snapshot_arena(c->config) && p[4]==UN_JNB_ARENA_STATE && n==56) && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
+           p[5]!=c->peer || (p[23]&63)!=c->history.width ||
+           !ur_open(p,n,c->key,UR_IS_OOB(p[4])?7:1,c->match,UR_IS_OOB(p[4])?&c->oob.replay:&c->replay))return 0;
+    }
     frame=ur_get32(p+18);c->last_rx=now;
     switch(p[4]){
     case UN_JNB_ARENA_STATE:{
@@ -251,7 +331,16 @@ int uc_release(UrClient *c,uint32_t next) {
 static int uc_packet(UrClient *c,uint8_t p[48],uint8_t type,uint32_t frame,uint8_t mask,uint8_t width,const uint8_t pads[8],uint32_t now) {
     if(c->seq==UINT32_MAX){uc_fail(c,9);return 0;}
     c->last_tx=now;
-    return ur_seal(p,c->key,0,c->match,c->peer,type,++c->seq,frame,mask,width,pads);
+    if(c->wire_v3){
+        const uint8_t *vrec=NULL;
+        uint8_t vlen=0;
+        if(c->voice.pending_relay && c->voice.len && c->state>=UC_WAITING && c->state<=UC_READY &&
+           type!=UR_HELLO && type!=UR_CONFIRM && type!=UR_LEAVE){
+            vrec=c->voice.data;vlen=c->voice.len;c->voice.pending_relay=0;
+        }
+        return uv3_seal_fields(p,c->key,0u,c->match,c->peer,type,++c->seq,frame,mask,width,pads,vrec,vlen);
+    }
+    return ur_seal(p,c->key,0,c->match,c->peer,type,++c->seq,frame,mask,width,pads)?(int)UR_SIZE(p):0;
 }
 int uc_next(UrClient *c,uint32_t now,uint8_t p[48]) {
     unsigned i,pass;

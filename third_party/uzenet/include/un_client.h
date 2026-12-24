@@ -77,12 +77,31 @@ typedef struct UrClient {
     uint32_t next;
     UrLink relay;
     uint16_t tx_errors,retries;
+    /* Unified v3 wire protocol + piggybacked / standalone match voice */
+    uint8_t wire_v3;
+    struct {
+        uint8_t data[UV3_VOICE_MAX_REC];
+        uint8_t len;
+        uint8_t pending_relay;
+        uint8_t pending_direct;
+        uint32_t queued_at;
+        uint32_t tx_seq;
+        UrReplay rx_replay;
+        uint32_t peer_tx_seq[4];
+        UrReplay peer_rx_replay[4];
+        void (*rx_cb)(void *user,const uint8_t *rec,uint8_t len,uint32_t now);
+        void *rx_user;
+    } voice;
 } UrClient;
 static inline uint8_t uc_join_host(const UrClient *c){
     return UR_REJOIN_CONFIG(c->config)?(uint8_t)(1u<<c->lobby.host):1u;
 }
 void uc_reset(UrClient *c); /* cold initialization: clears diagnostics too */
-void uc_restart(UrClient *c); /* initialized clients only: retain failure */
+void uc_restart(UrClient *c); /* initialized clients only: retain failure & wire_v3/voice cb */
+void uc_enable_v3(UrClient *c,uint8_t enabled);
+void uc_set_voice_rx(UrClient *c,void (*fn)(void *user,const uint8_t *rec,uint8_t len,uint32_t now),void *user);
+int uc_voice_queue(UrClient *c,const uint8_t *rec,uint8_t len,uint32_t now);
+int uc_voice_next(UrClient *c,uint32_t now,uint8_t packet[UV3_PACKET_MAX],uint8_t destination[6]);
 void uc_note_failure(UrClient *c,uint8_t source,uint8_t reason,uint8_t peers);
 int uc_begin(UrClient *c,const uint8_t config[19],const uint8_t nonce[4],uint32_t now,uint8_t request[25]);
 int uc_ticket(UrClient *c,const uint8_t ticket[68],uint32_t now);

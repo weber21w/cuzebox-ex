@@ -49,10 +49,10 @@ static uint32_t un_peer_query_at,un_direct_at,un_open_sent_at;
 static uint8_t un_cancelling;
 static uint32_t un_cancel_at;
 
-static void un_net_send(const uint8_t *packet,const uint8_t address[6]) {
+static void un_net_send(const uint8_t *packet,size_t len,const uint8_t address[6]) {
     struct sockaddr_in endpoint={0};endpoint.sin_family=AF_INET;
     memcpy(&endpoint.sin_addr.s_addr,address,4);endpoint.sin_port=htons((uint16_t)address[4]|((uint16_t)address[5]<<8));
-    if(sendto(un_socket,(const char *)packet,UR_SIZE(packet),0,(struct sockaddr*)&endpoint,sizeof(endpoint))!=(int)UR_SIZE(packet) &&
+    if(sendto(un_socket,(const char *)packet,(int)len,0,(struct sockaddr*)&endpoint,sizeof(endpoint))!=(int)len &&
        un_client.tx_errors<65535)un_client.tx_errors++;
 }
 #ifdef ENABLE_OPENSSL
@@ -157,9 +157,12 @@ static void un_net_close(void) {
      * happens halfway through a ticket. Keep filtering until that fence. */
     if(un_capture && un_transparent){un_inject[0]=UR_CLOSE;un_inject_pos=0;un_inject_count=1;}
     if(un_socket!=ESP_INVALID_SOCKET && un_client.state>=UC_BINDING && un_client.state<=UC_READY && un_client.seq<UINT32_MAX){
-        uint8_t packet[48];
-        if(ur_seal(packet,un_client.key,0,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0))
-            un_net_send(packet,un_client.endpoint);
+        uint8_t packet[UV3_PACKET_MAX];
+        if(un_client.wire_v3){
+            int out_n=uv3_seal_fields(packet,un_client.key,0u,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0,NULL,0);
+            if(out_n>0)un_net_send(packet,(size_t)out_n,un_client.endpoint);
+        }else if(ur_seal(packet,un_client.key,0,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0))
+            un_net_send(packet,UR_SIZE(packet),un_client.endpoint);
     }
     un_net_disconnect();uc_restart(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
 }
@@ -224,9 +227,9 @@ uint8_t ue_start(const uint8_t p[19],uint32_t now) {
         uint32_t nonce=0;
         if(!un_random(&nonce) || !nonce)nonce=now^0x9E3779B9u;
         if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
-        if(!un_power_begin()){uc_reset(&un_client);return UE_BACKEND;}
+        if(!un_power_begin()){uc_restart(&un_client);return UE_BACKEND;}
         uint8_t tkt[UR_TICKET];
-        if(cu_uzenet_unroom_open(un_inject,tkt)!=0 || !uc_ticket(&un_client,tkt,now)){uc_reset(&un_client);return UE_BACKEND;}
+        if(cu_uzenet_unroom_open(un_inject,tkt)!=0 || !uc_ticket(&un_client,tkt,now)){uc_restart(&un_client);return UE_BACKEND;}
         un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=0;
         un_capture=un_ticket_pending=false;un_peer_query_at=now;un_peer_query=0;return 0;
     }
@@ -234,7 +237,7 @@ uint8_t ue_start(const uint8_t p[19],uint32_t now) {
     uint32_t nonce;
     if(!un_random(&nonce))return UE_BACKEND;
     if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
-    if(!un_power_begin()){uc_reset(&un_client);return UE_BACKEND;}
+    if(!un_power_begin()){uc_restart(&un_client);return UE_BACKEND;}
     memcpy(un_open_req,un_inject,25);
     un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
     un_open_sent_at=now;un_open_retries=0;
@@ -249,7 +252,7 @@ uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
     ue_command(&un_endpoint,&un_game,&un_client,p,n,un_now());return 1;
 }
 static void un_net_poll(void) {
-    uint8_t packet[UR_PACKET_MAX+1],direct[UR_PACKET_MAX],address[6];uint32_t now=un_now();
+    uint8_t packet[UV3_PACKET_MAX+1],direct[UV3_PACKET_MAX],address[6];uint32_t now=un_now();
     cu_state_esp_t *es=cu_esp_get_state();
     un_transparent=es->user_input_mode==ESP_USER_MODE_UNVARNISHED && es->link_state[0]==CU_ESP_LS_OPEN;
     if(un_inject_count && un_transparent){
@@ -295,19 +298,27 @@ static void un_net_poll(void) {
     }
     ue_tick(&un_endpoint,&un_client,now);
     if(!un_endpoint.input_duplex)ug_recover(&un_game,&un_client);
-    if(uc_next(&un_client,now,packet) && un_socket!=ESP_INVALID_SOCKET){
-        for(unsigned i=0;i<4;i++)if(ud_input(&un_client,i,packet,now,direct,address))un_net_send(direct,address);
-        un_net_send(packet,un_client.endpoint);
+    int pkt_len;
+    if((pkt_len=uc_next(&un_client,now,packet))>0 && un_socket!=ESP_INVALID_SOCKET){
+        for(unsigned i=0;i<4;i++){
+            int dlen=ud_input(&un_client,i,packet,now,direct,address);
+            if(dlen>0)un_net_send(direct,(size_t)dlen,address);
+        }
+        un_net_send(packet,(size_t)pkt_len,un_client.endpoint);
     }
     if(un_socket!=ESP_INVALID_SOCKET && now-un_direct_at>=5){
         un_direct_at=now;
-        for(unsigned i=0;i<4;i++)if(ud_next(&un_client,i,now,direct,address))un_net_send(direct,address);
+        for(unsigned i=0;i<4;i++){
+            int dlen=ud_next(&un_client,i,now,direct,address);
+            if(dlen>0)un_net_send(direct,(size_t)dlen,address);
+        }
     }
-    if(un_socket!=ESP_INVALID_SOCKET && up_next(&un_client,now,packet,address))un_net_send(packet,address);
+    if(un_socket!=ESP_INVALID_SOCKET && (pkt_len=up_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
     /* OOB gets idle scheduling slots only, after inputs/recovery and control.
      * It continues buffering while PA7 is paused, never pushes UART text. */
     else if(un_socket!=ESP_INVALID_SOCKET && now-un_client.last_tx>=2 && now-un_direct_at>=2 &&
-        uo_next(&un_client,now,packet,address))un_net_send(packet,address);
+        (pkt_len=uo_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
+    if(un_socket!=ESP_INVALID_SOCKET && (pkt_len=uc_voice_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
     /* Mirror un_net.inc: retry UR_OPEN with the same nonce after 1 s (up to 4
      * times) if it was dropped or unacknowledged while entering passthrough. */
     if(un_session.active && un_transparent && un_client.state==UC_TICKET && un_ticket_pending &&

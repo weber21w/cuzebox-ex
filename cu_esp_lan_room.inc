@@ -181,7 +181,7 @@ static void cu_uzenet_unroom_tick(void) {
     }
     /* 2. Pump incoming UNR2 UDP datagrams */
     if (ulr_udp_fd != ESP_INVALID_SOCKET) {
-        uint8_t pkt[UR_PACKET_MAX];
+        uint8_t pkt[UV3_PACKET_MAX];
         for (unsigned n = 0; n < 16u; n++) {
             struct sockaddr_in src;
             socklen_t slen = sizeof(src);

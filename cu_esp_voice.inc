@@ -170,34 +170,37 @@ static uint32_t uv_h_fnv1a(const uint8_t *data, size_t n) {
     return h ? h : 1u;
 }
 
+static void uv_h_session_voice_rx(void *user, const uint8_t *rec, uint8_t len, uint32_t now) {
+    (void)user;
+    if (!uv_h_ctx || !uv_h_ctx->active) return;
+    uint8_t uv_pkt[UN_VOICE_UDP_MAX_PKT];
+    uint16_t uv_len = uv3_unpack_voice_to_uv(rec, len, uv_h_ctx->room_id, uv_pkt, (uint16_t)sizeof(uv_pkt));
+    if (uv_len) un_voice_rx_udp(uv_h_ctx, uv_pkt, uv_len, now);
+}
+
 static void uv_h_send_udp(void *user, const uint8_t *pkt, uint16_t len) {
     (void)user;
-    if (uv_h_fd == ESP_INVALID_SOCKET || !pkt || !len) return;
+    if (!pkt || !len) return;
+    /* In UZENET_SESSION mode, route voice over the unified v3 match UDP socket
+     * (piggybacked on gameplay packets or standalone voice-only; direct P2P + relay). */
+    if (uv_h_ctx && uv_h_ctx->mode == UN_VOICE_MODE_UZENET_SESSION) {
+        if (un_client.wire_v3 && un_client.state >= UC_WAITING && un_client.state <= UC_READY) {
+            uint8_t rec[UV3_VOICE_MAX_REC];
+            uint8_t rlen = uv3_pack_voice_from_uv(pkt, len, rec);
+            if (rlen) (void)uc_voice_queue(&un_client, rec, rlen, un_ms);
+        }
+        return;
+    }
+    if (uv_h_fd == ESP_INVALID_SOCKET) return;
     if (uv_h_peer_valid) {
         (void)sendto(uv_h_fd, (const char *)pkt, (int)len, 0,
                      (struct sockaddr *)&uv_h_peer, sizeof(uv_h_peer));
         return;
     }
-    /* In UZENET_SESSION mode without an explicit remote host, fan out to known direct match peers */
-    if (uv_h_ctx && uv_h_ctx->mode == UN_VOICE_MODE_UZENET_SESSION && un_client.state >= UC_BINDING) {
-        for (unsigned i = 0u; i < 4u; ++i) {
-            if (!un_client.peers[i].known) continue;
-            struct sockaddr_in sa;
-            uint16_t pport = (uint16_t)(((uint16_t)un_client.peers[i].address[4] << 8) |
-                                        (uint16_t)un_client.peers[i].address[5]);
-            uint16_t vport = uv_h_ctx->remote_port ? uv_h_ctx->remote_port : (uint16_t)(pport + 1u);
-            if (!vport) continue;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            memcpy(&sa.sin_addr.s_addr, un_client.peers[i].address, 4);
-            sa.sin_port = htons(vport);
-            (void)sendto(uv_h_fd, (const char *)pkt, (int)len, 0,
-                         (struct sockaddr *)&sa, sizeof(sa));
-        }
-    }
 }
 
 static void cu_uzenet_voice_reset(void) {
+    uc_set_voice_rx(&un_client, NULL, NULL);
     ulr_close_sock(&uv_h_fd);
     uv_h_peer_valid = false;
     uv_h_pace_valid = false;
@@ -376,9 +379,9 @@ static int cu_uzenet_voice_bridge_io(uint8_t opcode,
                 if (cmd.peer_id == 0u && un_client.state >= UC_BINDING) {
                     cmd.peer_id = un_client.peer;
                 }
-            }
-
-            if (cmd.mode != UN_VOICE_MODE_LOOPBACK) {
+                bound_port = 0u;
+                uc_set_voice_rx(&un_client, uv_h_session_voice_rx, NULL);
+            } else if (cmd.mode != UN_VOICE_MODE_LOOPBACK) {
                 struct sockaddr_in sa;
                 socklen_t salen = (socklen_t)sizeof(sa);
                 uv_h_fd = socket(AF_INET, SOCK_DGRAM, 0);

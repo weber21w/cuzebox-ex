@@ -114,14 +114,20 @@ int up_next(UrClient *c,uint32_t now,uint8_t packet[48],uint8_t destination[6]){
             UrPeer *remote=&c->peers[i];
             if(remote->seq==UINT32_MAX){uc_fail(c,9);return 0;}
             memcpy(destination,remote->address,6);
+            if(c->wire_v3)
+                return uv3_seal_fields(packet,remote->key,UV3_FLAG_DIRECT,c->match,c->peer,
+                    response?UD_PACE_REPLY:UD_PACE,++remote->seq,frame,c->history.local,c->history.width,payload,NULL,0);
             return ur_seal(packet,remote->key,2+c->peer,c->match,c->peer,
-                response?UD_PACE_REPLY:UD_PACE,++remote->seq,frame,c->history.local,c->history.width,payload);
+                response?UD_PACE_REPLY:UD_PACE,++remote->seq,frame,c->history.local,c->history.width,payload)?(int)UR_SIZE(packet):0;
         }
         if(!response)v->direct=0;
         if(c->seq==UINT32_MAX){uc_fail(c,9);return 0;}
         memcpy(destination,c->endpoint,6);
+        if(c->wire_v3)
+            return uv3_seal_fields(packet,c->key,0u,c->match,c->peer,response?UR_PACE_REPLY:UR_PACE,
+                ++c->seq,frame,1u<<i,c->history.width,payload,NULL,0);
         return ur_seal(packet,c->key,0,c->match,c->peer,response?UR_PACE_REPLY:UR_PACE,
-            ++c->seq,frame,1u<<i,c->history.width,payload);
+            ++c->seq,frame,1u<<i,c->history.width,payload)?(int)UR_SIZE(packet):0;
     }
     return 0;
 }

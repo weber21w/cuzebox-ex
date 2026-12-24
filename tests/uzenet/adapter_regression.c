@@ -108,23 +108,23 @@ static void network(void)
  cu_esp_txl((const char*)ticket+13,55);
  assert(!output_n && !un_session.count);
  step(1);assert(un_client.state==UC_BINDING);
- uint8_t packet[UR_PACKET_MAX];int got=-1;
+ uint8_t packet[UV3_PACKET_MAX];int got=-1;
  for(unsigned i=0;i<100 && got<0;i++){
   size=sizeof(client_address);
   got=recvfrom(relay,packet,sizeof(packet),0,(struct sockaddr*)&client_address,&size);
   if(got<0){usleep(1000);step(1);}
  }
- assert(got==48 && packet[4]==UR_HELLO);
- UrReplay replay={0};
- assert(ur_open(packet,got,ticket+32,0,ticket+10,&replay));
- assert(ur_seal(packet,ticket+32,1,ticket+10,0,UR_READY,1,0,3,1,NULL));
- assert(sendto(relay,packet,48,0,(struct sockaddr*)&client_address,size)==48);
+ assert(got==29 && uv3_is_packet(packet,(size_t)got));
+ UrReplay replay={0};UrV3Decoded dec;
+ assert(uv3_open(packet,(size_t)got,ticket+32,0,ticket+10,1,&replay,&dec) && dec.type==UR_HELLO);
+ int rlen=uv3_seal_fields(packet,ticket+32,UV3_FLAG_S2C,ticket+10,0,UR_READY,1,0,3,1,NULL,NULL,0);
+ assert(rlen==28 && sendto(relay,packet,(size_t)rlen,0,(struct sockaddr*)&client_address,size)==rlen);
  for(unsigned i=0;i<100 && un_client.state!=UC_READY;i++){usleep(1000);step(1);}
  assert(un_client.state==UC_READY);
  /* Reject unauthenticated packets and duplicate authenticated sequences. */
- packet[24]^=1;
- assert(!uc_receive(&un_client,packet,48,un_ms));
- packet[24]^=1;assert(!uc_receive(&un_client,packet,48,un_ms));
+ packet[10]^=1;
+ assert(!uc_receive(&un_client,packet,(size_t)rlen,un_ms));
+ packet[10]^=1;assert(!uc_receive(&un_client,packet,(size_t)rlen,un_ms));
  un_net_close();step(1);
  assert(control[control_n-1]==UR_CLOSE);
  cu_esp_txl("UNCX",4);assert(!un_capture && !output_n);
@@ -193,13 +193,13 @@ static void duplex_uart(void)
 #ifdef ENABLE_OPENSSL
 static unsigned count_fetches(int relay,unsigned duration,unsigned frame,uint32_t *last)
 {
- unsigned count=0;uint8_t packet[UR_PACKET_MAX];
+ unsigned count=0;uint8_t packet[UV3_PACKET_MAX];
  for(unsigned i=0;i<duration;i++){
   step(1);assert(un_client.state==UC_READY && !un_io_failed && !un_tx_pos && !output_n);
   ssize_t n;
   while((n=recv(relay,packet,sizeof packet,MSG_DONTWAIT))>0){
-   if(packet[4]!=UR_FETCH)continue;
-   assert(n==48 && ur_get32(packet+18)==frame);
+   if(!uv3_is_packet(packet,(size_t)n) || packet[UV3_HEADER_SIZE]!=UV3_REC_FETCH)continue;
+   assert(n==32 && packet[UV3_HEADER_SIZE+1]==4 && ur_get32(packet+UV3_HEADER_SIZE+2)==frame);
    if(*last)assert(un_ms-*last>=40);
    *last=un_ms;count++;
   }

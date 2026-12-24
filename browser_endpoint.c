@@ -9,7 +9,7 @@ static UnEndpoint endpoint;
 static UrGame game;
 static UrClient client;
 static UnRx rx;
-static uint8_t incoming[UR_PACKET_MAX];
+static uint8_t incoming[UV3_PACKET_MAX];
 static unsigned connected, serviced, ready_waiting_roster, cancel_state;
 static uint32_t cancel_at;
 static uint32_t last_service;
@@ -53,7 +53,7 @@ int us_profile_read(uint8_t local,uint8_t text[US_NAME_MAX]){
  * Reject a non-redacted key so this adapter cannot masquerade as native crypto. */
 int ur_mac(const uint8_t key[32],uint8_t domain,const uint8_t *body,size_t n,uint8_t tag[16]){
     (void)body;
-    if(n>UR_PACKET_MAX-16 || (domain!=0 && domain!=1 && domain!=6 && domain!=7))return 0;
+    if(n>UV3_PACKET_MAX-16 || (domain!=0 && domain!=1 && domain!=6 && domain!=7 && domain!=12 && domain!=13))return 0;
     for(unsigned i=0;i<32;i++)if(key[i])return 0;
     memset(tag,0,16);return 1;
 }
@@ -74,12 +74,33 @@ uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){
     if(now-cancel_at>=5000){uc_note_failure(c,5,UE_SESSION_TIMEOUT,0);return 2;}
     return 0;
 }
+EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
 void web_endpoint_connect(unsigned enabled){
     connected=enabled;serviced=0;cancel_state=0;ready_waiting_roster=0;
-    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);memset(&rx,0,sizeof(rx));
+    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);uc_enable_v3(&client,1);memset(&rx,0,sizeof(rx));
     memset(incoming,0,sizeof(incoming));
 }
-EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
+int web_endpoint_voice_active(void){
+    return connected && client.state>=UC_BINDING && client.state<=UC_READY;
+}
+uint8_t web_endpoint_voice_peer(void){
+    return (connected && client.state>=UC_BINDING)?client.peer:0u;
+}
+uint32_t web_endpoint_voice_room_id(void){
+    if(!connected || client.state<UC_BINDING)return 0x554E5631u;
+    uint32_t h=2166136261u;
+    for(unsigned i=0;i<8u;i++){h^=client.match[i];h*=16777619u;}
+    return h?h:1u;
+}
+void web_endpoint_voice_set_rx(void (*fn)(void *user,const uint8_t *rec,uint8_t len,uint32_t now),void *user){
+    uc_set_voice_rx(&client,fn,user);
+}
+int web_endpoint_voice_queue(const uint8_t *rec,uint8_t len){
+    if(!connected)return 0;
+    int ok=uc_voice_queue(&client,rec,len,now_ms());
+    if(ok)web_net_tick();
+    return ok;
+}
 void web_endpoint_byte(uint8_t value){
     if(!connected)return;
 #ifdef __EMSCRIPTEN__
@@ -125,10 +146,12 @@ EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
         serviced=1;last_service=now;
         ue_tick(&endpoint,&client,now);
     }
-    uint8_t packet[UR_PACKET_MAX],destination[6];
-    if(uc_next(&client,now,packet))web_packet_send(2,packet,UR_SIZE(packet));
-    if(up_next(&client,now,packet,destination))web_packet_send(2,packet,UR_SIZE(packet));
-    if(uo_next(&client,now,packet,destination))web_packet_send(2,packet,UR_SIZE(packet));
+    uint8_t packet[UV3_PACKET_MAX],destination[6];
+    int pkt_len;
+    if((pkt_len=uc_next(&client,now,packet))>0)web_packet_send(2,packet,(unsigned)pkt_len);
+    if((pkt_len=up_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
+    if((pkt_len=uo_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
+    if((pkt_len=uc_voice_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
     if(web_uart_output_idle())ue_service(&endpoint,&game,&client,now);
 }
 EMSCRIPTEN_KEEPALIVE uint8_t *web_net_buffer(void){return incoming;}
@@ -139,7 +162,7 @@ EMSCRIPTEN_KEEPALIVE int web_net_receive(unsigned kind,unsigned n){
     if(cancel_state==1)return 1; /* old in-flight traffic precedes CLOSE fence */
     if(kind==1 && n==UR_TICKET){
         if(!uc_ticket(&client,incoming,now_ms()))return 0;
-    }else if(kind==2 && n>=UR_PACKET && n<=UR_PACKET_MAX){
+    }else if(kind==2 && n>=UV3_PACKET_MIN && n<=UV3_PACKET_MAX){
         (void)uc_receive(&client,incoming,n,now_ms());
         /* READY and the initial roster are separate relay datagrams. Do not
          * start services with the ticket's capacity mask: a solo drop-in host

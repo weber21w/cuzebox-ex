@@ -75,6 +75,10 @@ typedef struct {
     uint8_t        lobby_error;
     UrReplay       replay;
     UrReplay       oob_replay;
+    uint8_t        wire_v3;
+    UrReplay       voice_replay;
+    uint32_t       voice_seq;
+    uint64_t       voice_at;
 } UrCorePeer;
 
 typedef struct {

@@ -243,13 +243,19 @@ static int next_lane(UrClient *c,UrOob *o,uint32_t now,uint8_t packet[UR_PACKET_
             UoPeer *wire=&c->oob.peer[peer];
             if(wire->seq==UINT32_MAX){uc_fail(c,9);return 0;}
             memcpy(destination,c->peers[peer].address,6);
+            if(c->wire_v3)
+                return uv3_seal_fields(packet,c->peers[peer].key,UV3_FLAG_DIRECT|UV3_FLAG_OOB,c->match,c->peer,
+                    ack?UD_OOB_ACK:UD_OOB,++wire->seq,id,c->history.local,width,payload,NULL,0);
             return ur_seal(packet,c->peers[peer].key,8+c->peer,c->match,c->peer,
-                ack?UD_OOB_ACK:UD_OOB,++wire->seq,id,c->history.local,width,payload);
+                ack?UD_OOB_ACK:UD_OOB,++wire->seq,id,c->history.local,width,payload)?(int)UR_SIZE(packet):0;
         }
         if(c->oob.seq==UINT32_MAX){uc_fail(c,9);return 0;}
         memcpy(destination,c->endpoint,6);
+        if(c->wire_v3)
+            return uv3_seal_fields(packet,c->key,UV3_FLAG_OOB,c->match,c->peer,ack?UR_OOB_ACK:UR_OOB,
+                ++c->oob.seq,id,1u<<peer,width,payload,NULL,0);
         return ur_seal(packet,c->key,6,c->match,c->peer,ack?UR_OOB_ACK:UR_OOB,
-            ++c->oob.seq,id,1u<<peer,width,payload);
+            ++c->oob.seq,id,1u<<peer,width,payload)?(int)UR_SIZE(packet):0;
     }
     return 0;
 }
@@ -266,7 +272,10 @@ static int snapshot_next(UrClient *c,uint32_t now,uint8_t packet[UR_PACKET_MAX],
             if(c->snapshots.sequence==UINT32_MAX || c->oob.seq==UINT32_MAX){uc_fail(c,9);return 0;}
             memcpy(destination,c->endpoint,6);c->snapshots.pending[car]=0;
             c->snapshots.stream_scan=(car+1u)&3u;c->oob.last_tx=now;c->metrics.stream_tx++;
-            return ur_seal(packet,c->key,6,c->match,c->peer,UR_OOB,++c->oob.seq,++c->snapshots.sequence,0,c->history.width|0xc0,data);
+            if(c->wire_v3)
+                return uv3_seal_fields(packet,c->key,UV3_FLAG_OOB,c->match,c->peer,UR_OOB,
+                    ++c->oob.seq,++c->snapshots.sequence,0,c->history.width|0xc0,data,NULL,0);
+            return ur_seal(packet,c->key,6,c->match,c->peer,UR_OOB,++c->oob.seq,++c->snapshots.sequence,0,c->history.width|0xc0,data)?(int)UR_SIZE(packet):0;
         }
         return 0;
     }
@@ -304,41 +313,48 @@ static int snapshot_next(UrClient *c,uint32_t now,uint8_t packet[UR_PACKET_MAX],
             UoPeer *wire=&c->oob.peer[peer];
             if(wire->seq==UINT32_MAX){uc_fail(c,9);return 0;}
             memcpy(destination,c->peers[peer].address,6);
+            if(c->wire_v3)
+                return uv3_seal_fields(packet,c->peers[peer].key,UV3_FLAG_DIRECT|UV3_FLAG_OOB,c->match,c->peer,
+                    UD_OOB,++wire->seq,id,c->history.local,c->history.width|0xc0,payload,NULL,0);
             return ur_seal(packet,c->peers[peer].key,8+c->peer,c->match,c->peer,
-                UD_OOB,++wire->seq,id,c->history.local,c->history.width|0xc0,payload);
+                UD_OOB,++wire->seq,id,c->history.local,c->history.width|0xc0,payload)?(int)UR_SIZE(packet):0;
         }
         if(c->oob.seq==UINT32_MAX){uc_fail(c,9);return 0;}
         memcpy(destination,c->endpoint,6);
+        if(c->wire_v3)
+            return uv3_seal_fields(packet,c->key,UV3_FLAG_OOB,c->match,c->peer,UR_OOB,++c->oob.seq,id,
+                1u<<peer,c->history.width|0xc0,payload,NULL,0);
         return ur_seal(packet,c->key,6,c->match,c->peer,UR_OOB,++c->oob.seq,id,
-            1u<<peer,c->history.width|0xc0,payload);
+            1u<<peer,c->history.width|0xc0,payload)?(int)UR_SIZE(packet):0;
     }
     return 0;
 }
 int uo_next(UrClient *c,uint32_t now,uint8_t packet[UR_PACKET_MAX],uint8_t destination[6]){
+    int n;
     /* Bounded fairness: at most seven foreground OOB packets before giving
      * pending names/chat one slot. Control precedes fresh state, which in
      * turn precedes background traffic and its consumption ACKs. */
     if(c->message_streak>=7)for(unsigned k=0;k<2;k++){
         unsigned lane=(c->message_turn+k)&1;
-        if(next_lane(c,lane?&c->service:&c->oob,now,packet,destination,2)){
-            c->message_turn=lane^1;c->message_streak=0;c->metrics.background_packets++;return 1;
+        if((n=next_lane(c,lane?&c->service:&c->oob,now,packet,destination,2))>0){
+            c->message_turn=lane^1;c->message_streak=0;c->metrics.background_packets++;return n;
         }
     }
     for(unsigned k=0;k<2;k++){
         unsigned lane=(c->message_turn+k)&1;
-        if(next_lane(c,lane?&c->service:&c->oob,now,packet,destination,1)){
+        if((n=next_lane(c,lane?&c->service:&c->oob,now,packet,destination,1))>0){
             if(c->message_streak<7)c->message_streak++;
-            c->metrics.critical_packets++;return 1;
+            c->metrics.critical_packets++;return n;
         }
     }
-    if(snapshot_next(c,now,packet,destination)){
+    if((n=snapshot_next(c,now,packet,destination))>0){
         if(c->message_streak<7)c->message_streak++;
-        c->metrics.gameplay_packets++;return 1;
+        c->metrics.gameplay_packets++;return n;
     }
     for(unsigned k=0;k<2;k++){
         unsigned lane=(c->message_turn+k)&1;
-        if(next_lane(c,lane?&c->service:&c->oob,now,packet,destination,2)){
-            c->message_turn=lane^1;c->message_streak=0;c->metrics.background_packets++;return 1;
+        if((n=next_lane(c,lane?&c->service:&c->oob,now,packet,destination,2))>0){
+            c->message_turn=lane^1;c->message_streak=0;c->metrics.background_packets++;return n;
         }
     }
     return 0;

@@ -2,6 +2,8 @@
 #include <emscripten.h>
 #include "cu_avr.h"
 #include "uzenet_coproc.h"
+#include "un_relay.h"
+#include "un_voice_core.h"
 #include <stdlib.h>
 #include <string.h>
 static unsigned web_phase,web_low,web_reset_low;
@@ -84,6 +86,177 @@ EMSCRIPTEN_KEEPALIVE unsigned web_uart_baud(void){
 extern void web_endpoint_connect(unsigned);
 extern void web_endpoint_byte(uint8_t);
 extern void web_net_tick(void);
+extern int web_endpoint_voice_active(void);
+extern uint8_t web_endpoint_voice_peer(void);
+extern uint32_t web_endpoint_voice_room_id(void);
+extern void web_endpoint_voice_set_rx(void (*fn)(void *user,const uint8_t *rec,uint8_t len,uint32_t now),void *user);
+extern int web_endpoint_voice_queue(const uint8_t *rec,uint8_t len);
+static un_voice_ctx_t *web_voice_ctx;
+static void web_voice_reset(void){
+    web_endpoint_voice_set_rx(NULL,NULL);
+    if(web_voice_ctx){
+        un_voice_close(web_voice_ctx);
+        free(web_voice_ctx);
+        web_voice_ctx=NULL;
+    }
+}
+static uint32_t web_voice_now_ms(void){
+    return (uint32_t)emscripten_get_now();
+}
+static void web_voice_on_rx(void *user,const uint8_t *rec,uint8_t len,uint32_t now){
+    (void)user;
+    if(!web_voice_ctx || !web_voice_ctx->active)return;
+    uint8_t uv_pkt[UN_VOICE_UDP_MAX_PKT];
+    uint16_t uv_len=uv3_unpack_voice_to_uv(rec,len,web_voice_ctx->room_id,uv_pkt,(uint16_t)sizeof(uv_pkt));
+    if(uv_len)un_voice_rx_udp(web_voice_ctx,uv_pkt,uv_len,now);
+}
+static void web_voice_send_udp(void *user,const uint8_t *pkt,uint16_t len){
+    (void)user;
+    if(!web_voice_ctx || !web_voice_ctx->active || !pkt || !len)return;
+    if(web_voice_ctx->mode==UN_VOICE_MODE_UZENET_SESSION){
+        uint8_t rec[UV3_VOICE_MAX_REC];
+        uint8_t rlen=uv3_pack_voice_from_uv(pkt,len,rec);
+        if(rlen)(void)web_endpoint_voice_queue(rec,rlen);
+    }
+}
+static void web_voice_fill_status(coproc_rsp_voice_status_t *st,uint8_t err){
+    memset(st,0,sizeof(*st));
+    st->err_code=err;
+    if(web_voice_ctx && web_voice_ctx->active){
+        st->call_state=web_voice_ctx->call_state;
+        st->peer_count=un_voice_active_peer_count(web_voice_ctx,web_voice_now_ms());
+        st->uart_codec=web_voice_ctx->uart_codec;
+        st->local_port=web_voice_ctx->local_port;
+        st->sample_div=web_voice_ctx->sample_div;
+    }
+}
+static int web_ucp_flash_read(void *user,uint32_t off,uint8_t *d,uint16_t n);
+static int web_ucp_voice_io(void *user,uint8_t opcode,
+                            const uint8_t *payload,uint16_t len,
+                            uint8_t *out_opcode,
+                            uint8_t *out_buf,uint16_t out_cap,
+                            uint16_t *out_len){
+    (void)user;
+    if(!out_opcode || !out_buf || !out_len)return -1;
+    *out_len=0u;
+    switch(opcode){
+    case COPROC_CMD_VOICE_OPEN:{
+        coproc_cmd_voice_open_t cmd;
+        coproc_rsp_voice_status_t st;
+        if(len<sizeof(cmd) || out_cap<sizeof(st))return -1;
+        memcpy(&cmd,payload,sizeof(cmd));
+        if((uint16_t)(sizeof(cmd)+cmd.host_len)>len)return -1;
+        web_voice_reset();
+        web_voice_ctx=(un_voice_ctx_t*)calloc(1,sizeof(*web_voice_ctx));
+        if(!web_voice_ctx){
+            web_voice_fill_status(&st,1u);
+            memcpy(out_buf,&st,sizeof(st));
+            *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+            return 0;
+        }
+        {
+            un_voice_plat_t pl={NULL,web_voice_send_udp,web_ucp_flash_read};
+            un_voice_init(web_voice_ctx,&pl);
+        }
+        if(cmd.mode==UN_VOICE_MODE_UZENET_SESSION){
+            if(cmd.room_id==0u)cmd.room_id=web_endpoint_voice_room_id();
+            if(cmd.peer_id==0u && web_endpoint_voice_active())cmd.peer_id=web_endpoint_voice_peer();
+            web_endpoint_voice_set_rx(web_voice_on_rx,NULL);
+        }
+        un_voice_open(web_voice_ctx,cmd.mode,cmd.uart_codec,cmd.net_codec,
+                      cmd.sample_div,cmd.cfg_flags,cmd.room_id,cmd.peer_id,0u,cmd.remote_port);
+        web_voice_fill_status(&st,0u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_CLOSE:{
+        coproc_rsp_voice_status_t st;
+        if(out_cap<sizeof(st))return -1;
+        web_voice_reset();
+        web_voice_fill_status(&st,0u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_CTRL:{
+        coproc_cmd_voice_ctrl_t cmd;
+        coproc_rsp_voice_status_t st;
+        if(len<sizeof(cmd) || out_cap<sizeof(st))return -1;
+        memcpy(&cmd,payload,sizeof(cmd));
+        if(web_voice_ctx && web_voice_ctx->active){
+            un_voice_ctrl(web_voice_ctx,cmd.tx_gain,cmd.rx_gain,cmd.ctrl_flags,cmd.mute_peer_mask);
+            if(len>=sizeof(cmd)+1u)un_voice_set_fx(web_voice_ctx,payload[sizeof(cmd)]);
+            if(len>=sizeof(cmd)+1u+UN_VOICE_MAX_PEERS)un_voice_set_peer_gains(web_voice_ctx,payload+sizeof(cmd)+1u);
+            web_voice_fill_status(&st,0u);
+        }else web_voice_fill_status(&st,4u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_CLIP:{
+        coproc_cmd_voice_clip_t cmd;
+        coproc_rsp_voice_status_t st;
+        if(len<sizeof(cmd) || out_cap<sizeof(st))return -1;
+        memcpy(&cmd,payload,sizeof(cmd));
+        if(web_voice_ctx && web_voice_ctx->active){
+            un_voice_clip(web_voice_ctx,cmd.flash_off,cmd.byte_len,cmd.codec,cmd.gain,cmd.flags);
+            web_voice_fill_status(&st,0u);
+        }else web_voice_fill_status(&st,4u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_DTMF:{
+        coproc_cmd_voice_dtmf_t cmd;
+        coproc_rsp_voice_status_t st;
+        if(len<sizeof(cmd) || out_cap<sizeof(st))return -1;
+        memcpy(&cmd,payload,sizeof(cmd));
+        if(web_voice_ctx && web_voice_ctx->active){
+            un_voice_dtmf(web_voice_ctx,cmd.tone_id,cmd.duration_ms,cmd.flags);
+            web_voice_fill_status(&st,0u);
+        }else web_voice_fill_status(&st,4u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_STATUS:{
+        coproc_rsp_voice_status_t st;
+        if(out_cap<sizeof(st))return -1;
+        web_voice_fill_status(&st,(web_voice_ctx && web_voice_ctx->active)?0u:4u);
+        memcpy(out_buf,&st,sizeof(st));
+        *out_opcode=COPROC_RSP_VOICE_STATUS;*out_len=(uint16_t)sizeof(st);
+        return 0;
+    }
+    case COPROC_CMD_VOICE_TICK:{
+        coproc_cmd_voice_tick_t cmd;
+        coproc_rsp_voice_tick_t rsp;
+        uint8_t rx_n=0u;
+        uint16_t tx_len;
+        uint8_t max_rx;
+        if(len<sizeof(cmd) || out_cap<sizeof(rsp))return -1;
+        memcpy(&cmd,payload,sizeof(cmd));
+        tx_len=(uint16_t)(len-sizeof(cmd));
+        if(tx_len>UN_VOICE_MAX_UART_DATA)tx_len=UN_VOICE_MAX_UART_DATA;
+        memset(&rsp,0,sizeof(rsp));
+        max_rx=(out_cap-sizeof(rsp)>UN_VOICE_MAX_UART_DATA)
+               ?(uint8_t)UN_VOICE_MAX_UART_DATA
+               :(uint8_t)(out_cap-sizeof(rsp));
+        if(web_voice_ctx && web_voice_ctx->active){
+            rx_n=un_voice_tick(web_voice_ctx,cmd.flags,cmd.rx_want,
+                               payload+sizeof(cmd),(uint8_t)tx_len,
+                               &rsp.status,&rsp.talkers,
+                               out_buf+sizeof(rsp),max_rx,web_voice_now_ms());
+        }
+        memcpy(out_buf,&rsp,sizeof(rsp));
+        *out_opcode=COPROC_RSP_VOICE_TICK;
+        *out_len=(uint16_t)(sizeof(rsp)+rx_n);
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
 EM_JS(void, web_send_byte, (unsigned value), {
     if(Module.uzenetByte) Module.uzenetByte(value);
 });
@@ -97,6 +270,7 @@ EMSCRIPTEN_KEEPALIVE void web_uart_connect(unsigned enabled){
     web_passthrough=1;web_pluses=0;web_last_raw=0;
     web_service_cycle=cu_avr_get_state()->cycle;
     web_tx_at=web_service_cycle; /* A cartridge restart also resets the AVR clock. */
+    if(!enabled)web_voice_reset();
     web_endpoint_connect(enabled && !web_radio);
 }
 EMSCRIPTEN_KEEPALIVE int web_uart_push(unsigned value){
@@ -271,6 +445,7 @@ static int web_ucp_ensure(void){
     plat.set_baud_fn = web_ucp_set_baud;
     plat.umx_io_fn = web_ucp_umx_io;
     plat.clock_io_fn = web_ucp_clock_io;
+    plat.voice_io_fn = web_ucp_voice_io;
     plat.cpu_mhz = 160u;
     coproc_ctx_init(ctx, &plat, arena, WEB_COPROC_ARENA_BYTES);
     ctx->owns_arena = 1u;
@@ -281,6 +456,7 @@ static int web_ucp_ensure(void){
     return 1;
 }
 static void web_ucp_teardown(void){
+    web_voice_reset();
     if(web_ucp_ctx){
         coproc_ctx_free(web_ucp_ctx);
         free(web_ucp_ctx);
