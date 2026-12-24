@@ -33,8 +33,30 @@
 #ifdef TARGET_EMSCRIPTEN
 extern void web_uart_gpio(auint,auint,auint);
 extern void web_uart_reset_gpio(auint,auint);
+extern void web_uart_break(void);
 extern auint web_uart_pina(auint,auint);
+#else
+extern void cu_esp_uart_break(auint cycle);
 #endif
+static uint8  avr_uart_brk_low = 0U;
+static auint  avr_uart_brk_start = 0U;
+static void cu_avr_check_uart_break(auint ddrd, auint portd, auint ucsr0b, auint cycle){
+ uint8 low = (!(ucsr0b & 0x08U) && (ddrd & 0x02U) && !(portd & 0x02U)) ? 1U : 0U;
+ if (low && !avr_uart_brk_low){
+  avr_uart_brk_low = 1U;
+  avr_uart_brk_start = cycle;
+ }else if (!low && avr_uart_brk_low){
+  auint dur = WRAP32(cycle - avr_uart_brk_start);
+  avr_uart_brk_low = 0U;
+  if (dur >= 42954U){ /* >= 1.5 ms at 28.63636 MHz */
+#ifdef TARGET_EMSCRIPTEN
+   web_uart_break();
+#else
+   cu_esp_uart_break(cycle);
+#endif
+  }
+ }
+}
 #ifdef ENABLE_DEBUGGER
 #include "debug_source.h"
 #endif
@@ -1586,6 +1608,10 @@ static void  cu_avr_write_io(auint port, auint val)
      cu_esp_reset_pin((!(esp_ddr&8u)||(esp_port&8u))?1:0, cpu_state.cycle);
    }
 
+   cu_avr_check_uart_break(
+    (port==CU_IO_DDRD)?cval:cpu_state.iors[CU_IO_DDRD],
+    (port==CU_IO_PORTD)?cval:cpu_state.iors[CU_IO_PORTD],
+    cpu_state.iors[CU_IO_UCSR0B], cpu_state.cycle);
    if (port == CU_IO_PORTD){
     cio = cval & cpu_state.iors[CU_IO_DDRD];
    }else{
@@ -1714,6 +1740,7 @@ static void  cu_avr_write_io(auint port, auint val)
 
   case CU_IO_UCSR0B: /* Interrupt mask changes may expose a latched TXC. */
    if ((pval ^ cval) & 0x1DU){ cu_esp_uzebox_modify(port, cval, cpu_state.cycle); }
+   cu_avr_check_uart_break(cpu_state.iors[CU_IO_DDRD], cpu_state.iors[CU_IO_PORTD], cval, cpu_state.cycle);
    event_it = TRUE;
    break;
 
@@ -2302,6 +2329,8 @@ void  cu_avr_reset(void)
  }
 
  cpu_state.cycle    = 0U;
+ avr_uart_brk_low   = 0U;
+ avr_uart_brk_start = 0U;
  video_pulsectr     = 0U;
  video_pedge        = cpu_state.cycle;
  video_prise        = cpu_state.cycle;
@@ -2399,6 +2428,7 @@ void  cu_avr_reset(void)
  cu_ctr_reset();
  cu_spi_reset(cpu_state.cycle);
  cu_esp_reset_pin(0U, 0U);
+ cu_esp_reset_pin(1U, 0U); /* ESP_RESET board pull-up releases reset on Hi-Z DDRD=0 */
  if (hex_hint_hook) hex_hint_hook(0xFFU, 0U);
  cpu_state.crom_mod = FALSE; /* Initial code ROM state: not modified. */
 }

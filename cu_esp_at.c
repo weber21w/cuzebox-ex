@@ -93,6 +93,7 @@ void cu_esp_send(auint data, auint cycle){ (void)data; (void)cycle; }
 auint cu_esp_recv(auint cycle){ (void)cycle; return 0xFFu; }
 void cu_esp_clear_at_command(void){}
 void cu_esp_reset_pin(uint8 state, auint cycle){ (void)state; (void)cycle; }
+void cu_esp_uart_break(auint cycle){ (void)cycle; }
 
 void cu_esp_reset_network(void){}
 auint cu_esp_verify_mac_string(auint pos){ (void)pos; return 0u; }
@@ -748,8 +749,25 @@ auint cu_esp_atoi(char *str){
 }
 
 /* ------------------------------------------------------------------------- */
-/* Reset pin                                                                   */
+/* Reset pin & UART BREAK soft-reset                                           */
 /* ------------------------------------------------------------------------- */
+void cu_esp_uart_break(auint cycle){
+	(void)cycle;
+	if(!cu_esp_config_live_ready())
+		cu_esp_load_config();
+	if(esp_state.serial_route != CU_ESP_SERIAL_ESP_MODULE || !esp_state.reset_pin)
+		return;
+	cu_uzenet_reset();
+	esp_state.user_input_mode = ESP_USER_MODE_AT;
+	esp_state.write_buf_pos_in = 0;
+	esp_state.unvarnished_bytes = 0;
+	esp_state.unvarnished_end_cycle = 0;
+	esp_state.num_plus = 0;
+	esp_state.state &= ~ESP_AWAITING_SEND;
+	cu_esp_reset_uart();
+	(void)cu_esp_set_baud_rate(9600u);
+}
+
 void cu_esp_reset_pin(uint8 state, auint cycle){
 	/*
 	 * Raw UART routes (TCP SERIAL / HOST SERIAL / LOOPBACK / MIDI serial paths)
