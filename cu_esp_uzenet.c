@@ -337,6 +337,7 @@ boole cu_uzenet_uart_write(uint8 byte,auint cycle)
 {
  if(!cu_uzenet_enabled())return FALSE;
  cu_uzenet_tick(cycle);
+ if(cu_uzenet_boot6_active()&&cu_uzenet_boot6_rx_byte(byte))return TRUE;
  if(ucp_host_rx_byte(byte))return TRUE;
  if(cu_uzenet_boot6_rx_byte(byte))return TRUE;
  if(!un_session.active)return FALSE;

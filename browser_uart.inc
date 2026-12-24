@@ -16,7 +16,7 @@ static char web_at_line[160];
 static unsigned web_at_size,web_at_overflow;
 static unsigned web_radio,web_passthrough,web_pluses;
 static auint web_last_raw;
-/* UzeNet AT+UNMUX + AT+COPROC=1 (UCP_CMD_UMX_IO 0x60) browser bridge state.
+/* UzeNet AT+UNMUX + binary PING=1 (UCP_CMD_UMX_IO 0x60) browser bridge state.
  * Active only when enabled or when a cartridge sends AT+UNMUX=1,...; all
  * existing uart-v4, packets-v1, and radio-v1 cartridges stay completely untouched. */
 static unsigned web_unmux_mode,web_coproc;
@@ -354,9 +354,7 @@ static void web_at_byte(uint8 value){
             web_unmux_mode=1;web_coproc=0;web_ucp_state=0;web_umx_qh=web_umx_qt=0;
             web_unmux_open_js(web_at_line);
             web_at_reply("\r\nOK\r\n");
-        }else if(!web_at_overflow && (!strcmp(web_at_line,"AT+COPROC=1") || !strncmp(web_at_line,"AT+COPROC=1,",12))){
-            web_coproc=1;web_ucp_state=0;
-            web_at_reply("\r\nOK\r\n");
+
         }else if(!web_connected && !web_unmux_mode){
             /* Stay completely silent for offline non-UNMUX/non-COPROC cartridges. */
         }else if(!web_at_overflow && !strncmp(web_at_line,"AT+UNMUX=2,",11)){
@@ -415,7 +413,7 @@ void cu_esp_uzebox_write(uint8 val,auint cycle){
         web_send_byte(val);
         if(web_phase==3)web_endpoint_byte(val);else web_at_byte(val);
     }else if(!web_radio){
-        /* Allow AT+UNMUX / AT+COPROC cartridges to bootstrap directly on boot. */
+        /* Allow AT+UNMUX / binary PING cartridges to bootstrap directly on boot. */
         if((web_at_size || val=='A') && (val=='\n' || val=='\r' || (val>=0x20 && val<=0x7E))) web_at_byte(val);
     }
 }

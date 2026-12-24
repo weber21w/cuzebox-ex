@@ -176,6 +176,7 @@ enum {
     COPROC_CMD_FW_INFO       = 0x56, /* Query running ESP firmware build ID & OTA capability */
     COPROC_CMD_FW_OTA        = 0x57, /* Stream 2/4 MiB inactive-slot OTA (BEGIN/WRITE/FINISH/ABORT) */
     COPROC_CMD_CLOCK         = 0x58, /* Firmware NTP/RTC UTC clock + local timezone offset */
+    COPROC_CMD_DIAG          = 0x59, /* Binary diagnostics page query (replaces AT+UNDIAG?) */
     COPROC_CMD_UMX_IO        = 0x60,
     COPROC_CMD_VOICE_OPEN    = 0x70,
     COPROC_CMD_VOICE_CLOSE   = 0x71,
@@ -227,6 +228,7 @@ enum {
     COPROC_RSP_FW_INFO       = 0xD6,
     COPROC_RSP_FW_OTA        = 0xD7,
     COPROC_RSP_CLOCK         = 0xD8,
+    COPROC_RSP_DIAG          = 0xD9,
     COPROC_RSP_UMX_IO        = 0xE0,
     COPROC_RSP_VOICE_STATUS  = 0xE1,
     COPROC_RSP_VOICE_TICK    = 0xE2,
@@ -253,6 +255,19 @@ typedef struct COPROC_PACKED {
     uint8_t  bad_opcode;
     uint16_t detail;
 } coproc_rsp_error_t;
+
+/* Optional 8-byte payload for COPROC_CMD_PING (0x01) binary open probe
+ * (replaces legacy AT+COPROC=<mode>,<baud>,<arena>,<borrow_net>).
+ * Send as a CRC-8-verified 0xA5 0x01 frame (or len=0 for defaults).
+ * Firmware replies COPROC_RSP_PONG at current baud, then switches to baud if >0. */
+#define COPROC_OPEN_FLAG_BORROW_NET (1u << 0)
+
+typedef struct COPROC_PACKED {
+    uint32_t baud;         /* 0 = keep current baud; else switch after PONG TX drains */
+    uint16_t arena_bytes;  /* 0 = firmware default; 0xFFFF = 65536; else exact bytes */
+    uint8_t  flags;        /* COPROC_OPEN_FLAG_* */
+    uint8_t  reserved;     /* 0 */
+} coproc_cmd_ping_open_t;  /* 8 B */
 
 typedef struct COPROC_PACKED {
     uint8_t  proto_version;
@@ -2249,6 +2264,18 @@ typedef struct COPROC_PACKED {
     uint16_t uptime_min;  /* ESP uptime in minutes */
 } coproc_rsp_clock_t;     /* 12 B */
 
+typedef struct COPROC_PACKED {
+    uint8_t  page;        /* 0..10 (0-byte payload also valid -> page 0) */
+} coproc_cmd_diag_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  page;
+    uint8_t  total_pages;
+    uint8_t  valid;       /* 1 if page was populated, 0 if unavailable */
+    uint8_t  reserved;
+    uint8_t  data[24];
+} coproc_rsp_diag_t;      /* 28 B */
+
 /* =========================================================================
  * 9. Voice Chat / UzeNetPhone Coprocessor Service (COPROC_CMD_VOICE_*)
  * ========================================================================= */
@@ -2385,6 +2412,9 @@ typedef struct {
     /* Optional firmware NTP/RTC wall-clock & timezone service. */
     int      (*clock_io_fn)(void *user, const coproc_cmd_clock_t *cmd,
                             coproc_rsp_clock_t *out);
+    /* Optional binary diagnostics page reader (replaces AT+UNDIAG?). */
+    int      (*diag_page_fn)(void *user, uint8_t page, uint8_t out[24],
+                             uint8_t *total_pages);
 } coproc_platform_t;
 
 typedef struct {

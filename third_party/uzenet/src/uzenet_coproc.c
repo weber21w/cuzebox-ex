@@ -6175,6 +6175,21 @@ btc_done:
             break;
         }
 
+        case COPROC_CMD_DIAG: {
+            uint8_t page = (hdr->length >= 1u) ? payload[0] : 0u;
+            coproc_rsp_diag_t rsp; memset(&rsp, 0, sizeof(rsp));
+            rsp.page = page;
+            if (!ctx->plat.diag_page_fn) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
+            }
+            uint8_t tot = 0u;
+            int r = ctx->plat.diag_page_fn(u, page, rsp.data, &tot);
+            rsp.total_pages = tot;
+            rsp.valid = (r == 0) ? 1u : 0u;
+            send_fn(u, COPROC_RSP_DIAG, seq, &rsp, (uint16_t)sizeof(rsp));
+            break;
+        }
+
         case COPROC_CMD_FLASH_WRITE: {
             if (hdr->length < sizeof(coproc_cmd_flash_write_t)) {
                 send_err_len(send_fn, u, hdr); return;
