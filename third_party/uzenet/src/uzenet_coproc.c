@@ -6163,6 +6163,18 @@ btc_done:
             break;
         }
 
+        case COPROC_CMD_CLOCK: {
+            coproc_cmd_clock_t cc; memset(&cc, 0, sizeof(cc));
+            if (hdr->length >= sizeof(cc)) memcpy(&cc, payload, sizeof(cc));
+            else if (hdr->length > 0u) { send_err_len(send_fn, u, hdr); return; }
+            coproc_rsp_clock_t rsp; memset(&rsp, 0, sizeof(rsp));
+            if (!ctx->plat.clock_io_fn || ctx->plat.clock_io_fn(u, &cc, &rsp) != 0) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
+            }
+            send_fn(u, COPROC_RSP_CLOCK, seq, &rsp, (uint16_t)sizeof(rsp));
+            break;
+        }
+
         case COPROC_CMD_FLASH_WRITE: {
             if (hdr->length < sizeof(coproc_cmd_flash_write_t)) {
                 send_err_len(send_fn, u, hdr); return;

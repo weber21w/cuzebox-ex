@@ -388,12 +388,60 @@ static int ucp_host_voice_io(void *user, uint8_t opcode,
                                      out_opcode, out_buf, out_cap, out_len);
 }
 
+#include <time.h>
+
 static int ucp_host_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
                            const uint8_t *data, uint16_t data_len,
                            coproc_rsp_umx_io_t *out, uint8_t *out_data,
                            uint16_t out_cap, uint16_t *out_len) {
     (void)user;
     return cu_uzenet_unmux_bridge_io(cmd, data, data_len, out, out_data, out_cap, out_len);
+}
+
+static int16_t ucp_host_tz_override = 0;
+static uint8_t ucp_host_tz_set = 0u;
+static time_t  ucp_host_boot_sec = 0;
+
+static int ucp_host_clock_io(void *user, const coproc_cmd_clock_t *cmd,
+                             coproc_rsp_clock_t *out) {
+    (void)user;
+    if (!out) return -1;
+    time_t now = time(NULL);
+    if (!ucp_host_boot_sec) ucp_host_boot_sec = now;
+    if (cmd && (cmd->flags & COPROC_CLK_FLAG_SET_TZ)) {
+        if (cmd->tz_min >= -720 && cmd->tz_min <= 840) {
+            ucp_host_tz_override = cmd->tz_min;
+            ucp_host_tz_set = 1u;
+        }
+    }
+    int16_t tz_min = ucp_host_tz_override;
+    if (!ucp_host_tz_set) {
+        struct tm *lp = localtime(&now);
+        if (lp) {
+            struct tm lt = *lp;
+            struct tm *gp = gmtime(&now);
+            if (gp) {
+                struct tm gt = *gp;
+                int dm = (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+                int dd = lt.tm_yday - gt.tm_yday;
+                if (dd > 1) dd = -1; else if (dd < -1) dd = 1;
+                tz_min = (int16_t)(dm + dd * 1440);
+            } else { tz_min = 0; }
+        } else {
+            tz_min = 0;
+        }
+    }
+    int64_t loc = (int64_t)now + (int64_t)tz_min * 60;
+    int64_t sod = loc % 86400;
+    if (sod < 0) sod += 86400;
+    out->unix_utc   = (uint32_t)now;
+    out->tz_min     = tz_min;
+    out->hour       = (uint8_t)(sod / 3600);
+    out->minute     = (uint8_t)((sod % 3600) / 60);
+    out->second     = (uint8_t)(sod % 60);
+    out->flags      = COPROC_CLK_FLAG_SYNCED;
+    out->uptime_min = (uint16_t)((now >= ucp_host_boot_sec) ? ((now - ucp_host_boot_sec) / 60) : 0);
+    return 0;
 }
 
 static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
@@ -447,6 +495,7 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
     plat.set_baud_fn = ucp_host_set_baud;
     plat.umx_io_fn = ucp_host_umx_io;
     plat.voice_io_fn = ucp_host_voice_io;
+    plat.clock_io_fn = ucp_host_clock_io;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
     coproc_ctx_init(ctx, &plat, arena, arena_bytes);
     ctx->owns_arena = owns_arena;
