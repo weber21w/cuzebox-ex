@@ -262,15 +262,20 @@ typedef struct COPROC_PACKED {
     uint16_t detail;
 } coproc_rsp_error_t;
 
-/* Optional 8-byte payload for COPROC_CMD_PING (0x01) binary open probe
- * (replaces legacy AT+COPROC=<mode>,<baud>,<arena>,<borrow_net>).
+/* Optional 8-byte payload for COPROC_CMD_PING (0x01) binary open probe.
  * Send as a CRC-8-verified 0xA5 0x01 frame (or len=0 for defaults).
- * Firmware replies COPROC_RSP_PONG at current baud, then switches to baud if >0. */
-#define COPROC_OPEN_FLAG_BORROW_NET (1u << 0)
+ * Firmware replies COPROC_RSP_PONG (or 3B short ACK when SHORT_ACK is set)
+ * at current baud, then switches to baud if >0. */
+#define COPROC_OPEN_FLAG_BORROW_NET  (1u << 0) /* Always borrow static net client DRAM */
+#define COPROC_OPEN_FLAG_ARENA_RANGE (1u << 1) /* arena_bytes = (min_kb) | (max_kb<<8) */
+#define COPROC_OPEN_FLAG_AUTO_BORROW (1u << 2) /* Fall back to borrow_net if heap fails */
+#define COPROC_OPEN_FLAG_SHORT_ACK   (1u << 3) /* Reply 3B [0xA6,0x81,0x00] / 4B [0xA6,0xFE,0x01,err] */
+#define COPROC_OPEN_ARENA_RANGE(min_kb, max_kb) \
+    ((uint16_t)(((uint16_t)(min_kb) & 0xFFu) | (((uint16_t)(max_kb) & 0xFFu) << 8)))
 
 typedef struct COPROC_PACKED {
-    uint32_t baud;         /* 0 = keep current baud; else switch after PONG TX drains */
-    uint16_t arena_bytes;  /* 0 = firmware default; 0xFFFF = 65536; else exact bytes */
+    uint32_t baud;         /* 0 = keep current baud; else switch after reply TX drains */
+    uint16_t arena_bytes;  /* 0=default, 0xFFFF=64KiB, exact bytes, or ARENA_RANGE(min,max) */
     uint8_t  flags;        /* COPROC_OPEN_FLAG_* */
     uint8_t  reserved;     /* 0 */
 } coproc_cmd_ping_open_t;  /* 8 B */

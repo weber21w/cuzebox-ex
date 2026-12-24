@@ -482,7 +482,7 @@ static int ucp_host_fw_info(void *user, coproc_rsp_fw_info_t *out) {
     memset(out, 0, sizeof(*out));
     uint32 bld = 0;
     if (cu_esp_at_build_id(&bld)) out->build_id = (uint32_t)bld;
-    else out->build_id = 2026122402UL;
+    else out->build_id = 2026122403UL;
     out->ota_capable = 1u;
     return 0;
 }
@@ -493,7 +493,7 @@ static int ucp_host_diag_page(void *user, uint8_t page, uint8_t out[24], uint8_t
     if (page != 0u) return -1;
     memset(out, 0, 24);
     uint32 bld = 0;
-    if (!cu_esp_at_build_id(&bld)) bld = 2026122402UL;
+    if (!cu_esp_at_build_id(&bld)) bld = 2026122403UL;
     out[0] = (uint8_t)(bld);
     out[1] = (uint8_t)(bld >> 8);
     out[2] = (uint8_t)(bld >> 16);
@@ -579,6 +579,8 @@ boole cu_uzenet_coproc_active(void) {
 void cu_uzenet_coproc_exit(void) {
     ucp_tx_pending = false;
     ucp_tx_q_len = 0;
+    ucp_probe_pos = 0u;
+    ucp_pending_baud = 0u;
     ucp_pa7_prev = 1;
     ucp_last_esp_cycles = 0;
     if (ucp_ctx) {
@@ -625,16 +627,54 @@ int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes) {
 static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     if (un_session.active || ucp_active) return false;
     uint32_t target_baud = 0u;
-    auint arena_bytes = 0u;
-    bool borrow_net = false;
+    uint16_t raw_arena = 0u;
+    uint8_t  oflags = 0u;
     if (frm[4] == sizeof(coproc_cmd_ping_open_t)) {
         coproc_cmd_ping_open_t op;
         memcpy(&op, frm + COPROC_HDR_SIZE, sizeof(op));
         target_baud = op.baud;
-        arena_bytes = (op.arena_bytes == 0xFFFFu) ? 65536u : (auint)op.arena_bytes;
-        borrow_net = (op.flags & COPROC_OPEN_FLAG_BORROW_NET) != 0u;
+        raw_arena = op.arena_bytes;
+        oflags = op.flags;
     }
-    if (!ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, borrow_net ? 1u : 0u)) {
+    bool borrow_net  = (oflags & COPROC_OPEN_FLAG_BORROW_NET) != 0u;
+    bool auto_borrow = (oflags & COPROC_OPEN_FLAG_AUTO_BORROW) != 0u;
+    bool short_ack   = (oflags & COPROC_OPEN_FLAG_SHORT_ACK) != 0u;
+    bool ok = false;
+
+    if (oflags & COPROC_OPEN_FLAG_ARENA_RANGE) {
+        auint min_b = (auint)(raw_arena & 0xFFu) * 1024u;
+        auint max_b = (auint)((raw_arena >> 8) & 0xFFu) * 1024u;
+        if (min_b < 1024u) min_b = 1024u;
+        if (max_b < min_b) max_b = min_b;
+        if (borrow_net) {
+            ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
+        } else {
+            cu_state_esp_t *es_mem = cu_esp_get_state();
+            bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
+            auint try_b = (is_esp8266 && max_b > 30720u) ? 30720u : (max_b > 65536u ? 65536u : max_b);
+            for (;;) {
+                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, 0u)) { ok = true; break; }
+                if (try_b <= min_b) break;
+                try_b = (try_b > min_b + 2048u) ? (try_b - 2048u) : min_b;
+            }
+            if (!ok && auto_borrow) {
+                ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
+            }
+        }
+    } else {
+        auint arena_bytes = (raw_arena == 0xFFFFu) ? 65536u : (auint)raw_arena;
+        ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, borrow_net ? 1u : 0u);
+        if (!ok && !borrow_net && auto_borrow) {
+            ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, 1u);
+        }
+    }
+
+    if (!ok) {
+        if (short_ack) {
+            uint8_t sh[4] = { COPROC_SYNC_SHORT, COPROC_RSP_ERROR, 1u, (uint8_t)COPROC_ERR_ARENA_OOM };
+            un_raw_write(sh, sizeof(sh));
+            return true;
+        }
         uint8_t err_pl[4] = { (uint8_t)COPROC_ERR_ARENA_OOM, COPROC_CMD_PING, 0u, 0u };
         uint8_t ebuf[COPROC_HDR_SIZE + 4u + 1u];
         ebuf[0] = COPROC_SYNC_MAGIC;
@@ -654,6 +694,11 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         ucp_pending_baud = target_baud;
     }
     ucp_active = true;
+    if (short_ack) {
+        uint8_t sh[3] = { COPROC_SYNC_SHORT, COPROC_RSP_PONG, 0u };
+        un_raw_write(sh, sizeof(sh));
+        return true;
+    }
     for (uint8_t i = 0u; i < need; i++) {
         if (coproc_rx_feed(ucp_rx, frm[i])) {
             ucp_reply_flags = ucp_rx->hdr.flags;

@@ -943,6 +943,7 @@ cu_state_esp_t* cu_esp_get_state(void);
 
 void	cu_esp_clear_at_command(void);
 void	cu_esp_reset_pin(uint8 state, auint cycle);
+void	cu_esp_uart_break(auint cycle);
 
 void	cu_esp_uzebox_write(uint8 val, auint cycle);
 auint	cu_esp_uzebox_read(auint cycle);

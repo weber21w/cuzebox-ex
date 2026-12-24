@@ -669,6 +669,12 @@ auint web_uart_pina(auint value,auint cycle){
     if(!web_connected)return value;
     return (value&127)|((web_low || web_phase==2)?0:128);
 }
+void web_uart_break(void){
+    web_coproc = 0; web_ucp_state = 0;
+    web_phase = 0; web_passthrough = 0; web_pluses = 0;
+    web_rx_head = web_rx_tail = web_rx_wait = 0;
+    web_at_size = web_at_overflow = 0;
+}
 void web_uart_reset_gpio(auint ddrd,auint portd){
     unsigned low=(ddrd&8) && !(portd&8);
     if(low && !web_reset_low && web_connected && !web_unmux_mode){
