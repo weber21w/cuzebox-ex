@@ -2020,7 +2020,7 @@ void guicore_update(boole drop)
  int     pitch;
 
 #ifdef ENABLE_MICROUI
- ginput_update_host_cursor(mui_is_open());
+ ginput_update_host_cursor(mui_wants_mouse());
 #else
  ginput_update_host_cursor(FALSE);
 #endif

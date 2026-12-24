@@ -1071,7 +1071,7 @@ void ginput_update_host_cursor(boole gui_open)
    mode = GINPUT_CURSOR_GUN; /* The gun aims with the absolute pointer */
   }else if (mouse && cu_mouse_get_trap_host_cursor()){
    mode = GINPUT_CURSOR_MOUSE_TRAP;
-  }else if (mouse && cu_mouse_get_rom_hint() && cu_mouse_get_hide_host_cursor()){
+  }else if (cu_mouse_get_hide_host_cursor()){
    mode = GINPUT_CURSOR_MOUSE;
   }
  }
