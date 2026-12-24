@@ -76,15 +76,8 @@ typedef struct {uint32_t frame,sent;uint8_t pads[UR_PAD_MAX],mask,valid,pending,
 typedef struct {UrFrame frames[UR_WINDOW];uint32_t floor;uint8_t all,local,width;} UrHistory;
 uint32_t ur_get32(const uint8_t *p);
 void ur_put32(uint8_t *p,uint32_t n);
-/* Implement with the platform crypto library. Domain 0=C->S, 1=S->C. */
+/* Implement with the platform crypto library. */
 int ur_mac(const uint8_t key[32],uint8_t domain,const uint8_t *body,size_t n,uint8_t tag[16]);
-/* Output needs UR_SIZE bytes. Input pads use UR_PAD_BYTES(width) per
- * sample; control/OOB pads retain eight bytes per encoded sample. */
-int ur_seal(uint8_t *p,const uint8_t key[32],uint8_t domain,
-            const uint8_t match[8],uint8_t peer,uint8_t type,uint32_t seq,
-            uint32_t frame,uint8_t mask,uint8_t width,const uint8_t pads[8]);
-int ur_open(const uint8_t *p,size_t n,const uint8_t key[32],uint8_t domain,
-            const uint8_t match[8],UrReplay *replay);
 int ur_replay(UrReplay *r,uint32_t seq);
 int ur_history_init(UrHistory *h,uint8_t all,uint8_t local,uint8_t width);
 UrFrame *ur_frame(UrHistory *h,uint32_t frame,int create);
@@ -95,7 +88,7 @@ int ur_release(UrHistory *h,uint32_t next);
 /* Gather current and up to three consecutive earlier actual samples. The
  * returned width encodes count-1 in bits 7:6. Caller provides 32 pad bytes. */
 uint8_t ur_samples(const UrHistory *h,uint32_t frame,uint8_t mask,uint8_t pads[32],int redundant);
-int ur_merge_packet(UrHistory *h,const uint8_t *packet);
+int ur_merge_fields(UrHistory *h,uint32_t frame,uint8_t mask,uint8_t width,const uint8_t *pads);
 
 /* =========================================================================
  * UzeNet Unified Wire Protocol v3 (UV3)
@@ -200,7 +193,7 @@ static inline uint8_t uv3_domain(uint8_t hdr0){
 
 /* Seal a v3 packet carrying a primary gameplay/control/OOB record, optionally
  * piggybacking a UV3_REC_VOICE TLV in the same datagram under a single HMAC.
- * Caller must provide at least UV3_PACKET_MAX bytes when wire_v3 is enabled.
+ * Caller must provide at least UV3_PACKET_MAX bytes.
  * Returns total wire length (28..UV3_PACKET_MAX), or 0 on error. */
 int uv3_seal_fields(uint8_t *out,const uint8_t key[32],uint8_t flags,
                     const uint8_t match[8],uint8_t peer,uint8_t legacy_type,uint32_t seq,
@@ -217,11 +210,6 @@ int uv3_seal_voice_only(uint8_t *out,const uint8_t key[32],uint8_t flags,
  * flags, TLV framing, HMAC-SHA256[:16], and replay filter. Returns 1 on success. */
 int uv3_open(const uint8_t *p,size_t n,const uint8_t key[32],uint8_t expected_flags,
              const uint8_t match[8],uint8_t room_width,UrReplay *replay,UrV3Decoded *out);
-
-/* Materialize a decoded v3 primary record into a legacy 48..72 B UNR2-shaped view
- * (no MAC computation) so existing state machines can inspect p[4], p[18..23], p+24.
- * Returns view length (48..72), or 0 if no primary record. */
-size_t uv3_to_legacy_view(const UrV3Decoded *m,const uint8_t match[8],uint8_t view[UR_PACKET_MAX]);
 
 /* Convert between un_voice_core's 14-byte 'UV' UDP packet and the compact 7-byte
  * UV3_REC_VOICE payload (dropping redundant 'U','V', room_id[4], and plen[1]). */

@@ -184,7 +184,7 @@ static void uv_h_send_udp(void *user, const uint8_t *pkt, uint16_t len) {
     /* In UZENET_SESSION mode, route voice over the unified v3 match UDP socket
      * (piggybacked on gameplay packets or standalone voice-only; direct P2P + relay). */
     if (uv_h_ctx && uv_h_ctx->mode == UN_VOICE_MODE_UZENET_SESSION) {
-        if (un_client.wire_v3 && un_client.state >= UC_WAITING && un_client.state <= UC_READY) {
+        if (un_client.state >= UC_WAITING && un_client.state <= UC_READY) {
             uint8_t rec[UV3_VOICE_MAX_REC];
             uint8_t rlen = uv3_pack_voice_from_uv(pkt, len, rec);
             if (rlen) (void)uc_voice_queue(&un_client, rec, rlen, un_ms);

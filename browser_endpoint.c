@@ -77,7 +77,7 @@ uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
 void web_endpoint_connect(unsigned enabled){
     connected=enabled;serviced=0;cancel_state=0;ready_waiting_roster=0;
-    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);uc_enable_v3(&client,1);memset(&rx,0,sizeof(rx));
+    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);memset(&rx,0,sizeof(rx));
     memset(incoming,0,sizeof(incoming));
 }
 int web_endpoint_voice_active(void){

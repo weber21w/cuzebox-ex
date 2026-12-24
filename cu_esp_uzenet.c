@@ -136,7 +136,7 @@ void cu_uzenet_reset(void)
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
  memset(&un_coproc_pulse,0,sizeof(un_coproc_pulse));
  memset(&un_link_entry,0,sizeof(un_link_entry));un_entry_link_ready=0u;
- uc_reset(&un_client);uc_enable_v3(&un_client,1);ug_reset(&un_game);ue_reset(&un_endpoint);
+ uc_reset(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
  un_capture=un_ticket_pending=false;un_control_used=0;un_cancelling=0;un_cancel_at=0;
  memset(un_control,0,sizeof(un_control));
  un_inject_count=un_inject_pos=0;un_peer_query=0;un_open_retries=0;

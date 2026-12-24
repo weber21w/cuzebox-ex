@@ -75,7 +75,6 @@ typedef struct {
     uint8_t        lobby_error;
     UrReplay       replay;
     UrReplay       oob_replay;
-    uint8_t        wire_v3;
     UrReplay       voice_replay;
     uint32_t       voice_seq;
     uint64_t       voice_at;
@@ -116,7 +115,7 @@ int ur_core_open(UrRoomCore *r, const UrRoomCorePlatform *plat,
                  uint8_t reply[UR_TICKET]);
 
 /* Handle an incoming UDP datagram from `src`.
- * Returns 1 if recognized as a UNR2 room datagram, 0 otherwise. */
+ * Returns 1 if recognized as a UV3 room datagram, 0 otherwise. */
 int ur_core_receive(UrRoomCore *r, const UrRoomCorePlatform *plat,
                     const uint8_t *packet, size_t len,
                     const ur_core_addr_t *src);

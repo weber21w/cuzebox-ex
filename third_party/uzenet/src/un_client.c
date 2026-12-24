@@ -17,19 +17,17 @@ void uc_rtt(UrLink *link,uint32_t elapsed) {
 void uc_reset(UrClient *c) {volatile uint8_t *p=(volatile uint8_t*)c;size_t n=sizeof(*c);while(n--)*p++=0;}
 void uc_restart(UrClient *c){
     UrFailure saved=c->failure;
-    uint8_t v3=c->wire_v3;
     void (*vcb)(void*,const uint8_t*,uint8_t,uint32_t)=c->voice.rx_cb;
     void *vuser=c->voice.rx_user;
     uc_reset(c);
-    c->failure=saved;c->wire_v3=v3;c->voice.rx_cb=vcb;c->voice.rx_user=vuser;
+    c->failure=saved;c->voice.rx_cb=vcb;c->voice.rx_user=vuser;
 }
-void uc_enable_v3(UrClient *c,uint8_t enabled){if(c)c->wire_v3=enabled?1u:0u;}
 void uc_set_voice_rx(UrClient *c,void (*fn)(void *user,const uint8_t *rec,uint8_t len,uint32_t now),void *user){
     if(!c)return;
     c->voice.rx_cb=fn;c->voice.rx_user=user;
 }
 int uc_voice_queue(UrClient *c,const uint8_t *rec,uint8_t len,uint32_t now){
-    if(!c || !c->wire_v3 || !rec || len<UV3_VOICE_HDR_SIZE || len>UV3_VOICE_MAX_REC)return 0;
+    if(!c || !rec || len<UV3_VOICE_HDR_SIZE || len>UV3_VOICE_MAX_REC)return 0;
     if(c->state<UC_WAITING || c->state>UC_READY)return 0;
     memcpy(c->voice.data,rec,len);
     c->voice.data[0]=c->peer;
@@ -44,7 +42,7 @@ int uc_voice_queue(UrClient *c,const uint8_t *rec,uint8_t len,uint32_t now){
     return 1;
 }
 int uc_voice_next(UrClient *c,uint32_t now,uint8_t packet[UV3_PACKET_MAX],uint8_t destination[6]){
-    if(!c || !c->wire_v3 || !c->voice.len || c->state<UC_WAITING || c->state>UC_READY)return 0;
+    if(!c || !c->voice.len || c->state<UC_WAITING || c->state>UC_READY)return 0;
     /* Let active 60 Hz gameplay piggyback for up to 6 ms; flush immediately when
      * in lobby/idle or once 6 ms have elapsed so latency stays sub-frame. */
     int has_pending_input=0;
@@ -125,53 +123,43 @@ int uc_ticket(UrClient *c,const uint8_t t[68],uint32_t now) {
     c->state=UC_BINDING;return 1;
 }
 int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
-    uint32_t frame;
-    uint8_t view[UR_PACKET_MAX];
-    if(c->state<UC_BINDING || c->state>UC_READY)return 0;
-    if(uv3_is_packet(p,n)){
-        uint8_t flags=(uint8_t)(p[0]&0x0Fu);
-        if(!(flags&UV3_FLAG_S2C) || (flags&UV3_FLAG_DIRECT) || uv3_peer(p[0])!=c->peer)return 0;
-        UrReplay *rep=(flags&UV3_FLAG_VOICE_ONLY)?&c->voice.rx_replay:
-                      (flags&UV3_FLAG_OOB)?&c->oob.replay:&c->replay;
-        UrV3Decoded dec;
-        if(!uv3_open(p,n,c->key,flags,c->match,c->history.width,rep,&dec))return 0;
-        c->last_rx=now;
-        if(dec.has_voice && c->voice.rx_cb)
-            c->voice.rx_cb(c->voice.rx_user,dec.voice,dec.voice_len,now);
-        if(!dec.has_primary)return 1;
-        n=uv3_to_legacy_view(&dec,c->match,view);
-        if(!n)return 0;
-        p=view;
-    }else{
-        if(n<48 || (n>48 && !(un_snapshot_arena(c->config) && p[4]==UN_JNB_ARENA_STATE && n==56) && !UR_IS_OOB(p[4]) && c->protocol!=UR_PROFILE_REDUNDANT && !((c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_DROPIN) && UR_IS_INPUT(p[4]) && c->history.width>2 && !(p[23]>>6))) ||
-           p[5]!=c->peer || (p[23]&63)!=c->history.width ||
-           !ur_open(p,n,c->key,UR_IS_OOB(p[4])?7:1,c->match,UR_IS_OOB(p[4])?&c->oob.replay:&c->replay))return 0;
-    }
-    frame=ur_get32(p+18);c->last_rx=now;
-    switch(p[4]){
+    if(c->state<UC_BINDING || c->state>UC_READY || !uv3_is_packet(p,n))return 0;
+    uint8_t flags=(uint8_t)(p[0]&0x0Fu);
+    if(!(flags&UV3_FLAG_S2C) || (flags&UV3_FLAG_DIRECT) || uv3_peer(p[0])!=c->peer)return 0;
+    UrReplay *rep=(flags&UV3_FLAG_VOICE_ONLY)?&c->voice.rx_replay:
+                  (flags&UV3_FLAG_OOB)?&c->oob.replay:&c->replay;
+    UrV3Decoded dec;
+    if(!uv3_open(p,n,c->key,flags,c->match,c->history.width,rep,&dec))return 0;
+    c->last_rx=now;
+    if(dec.has_voice && c->voice.rx_cb)
+        c->voice.rx_cb(c->voice.rx_user,dec.voice,dec.voice_len,now);
+    if(!dec.has_primary)return 1;
+    uint32_t frame=dec.frame;
+    const uint8_t *d=dec.pads;
+    switch(dec.type){
     case UN_JNB_ARENA_STATE:{
-        if(!un_snapshot_arena(c->config) || n!=56 || p[22] || p[23]!=65 ||
-           ((uint16_t)p[24]|((uint16_t)p[25]<<8))!=c->lobby.epoch)return 0;
+        if(!un_snapshot_arena(c->config) || dec.mask || dec.width!=65 ||
+           ((uint16_t)d[0]|((uint16_t)d[1]<<8))!=c->lobby.epoch)return 0;
         uint8_t record[14];
-        if(!un_snapshot_unpack(record,p+26))return 0;
+        if(!un_snapshot_unpack(record,d+2))return 0;
         unsigned car=record[0];
         if(frame<=c->snapshots.received[car])return 1;
         c->snapshots.received[car]=frame;
         if(c->snapshots.unread&(1u<<car))c->metrics.replaced++;
         if(!(c->snapshots.valid&(1u<<car)))c->snapshots.stream_scan|=1u<<car;
         memcpy(c->snapshots.data[car],record,14);
-        memcpy(c->snapshots.data[car+8],p+37,3);
+        memcpy(c->snapshots.data[car+8],d+13,3);
         c->snapshots.valid|=1u<<car;c->snapshots.unread|=1u<<car;
         c->metrics.received_at[car]=now;
         break;
     }
     case UR_RECOVERY_STATUS:{
-        uint16_t gen=(uint16_t)p[28]|((uint16_t)p[29]<<8);
-        if(!un_recovery_enabled(c->config) || !gen || p[24]>15 || p[25]>15 ||
-           (p[24]&p[25]) || (p[26]&~p[25]) || p[30]>3 || p[31] ||
-           (p[24]?(p[27]>3 || !(p[24]&(1u<<p[27]))):p[27]!=255))return 0;
-        if(gen<c->recovery.generation || ur_get32(p+14)<c->recovery.received)return 1;
-        c->recovery.received=ur_get32(p+14);c->lobby.roster_seq=ur_get32(p+14);
+        uint16_t gen=(uint16_t)d[4]|((uint16_t)d[5]<<8);
+        if(!un_recovery_enabled(c->config) || !gen || d[0]>15 || d[1]>15 ||
+           (d[0]&d[1]) || (d[2]&~d[1]) || d[6]>3 || d[7] ||
+           (d[0]?(d[3]>3 || !(d[0]&(1u<<d[3]))):d[3]!=255))return 0;
+        if(gen<c->recovery.generation || dec.seq<c->recovery.received)return 1;
+        c->recovery.received=dec.seq;c->lobby.roster_seq=dec.seq;
         uint8_t changed=gen!=c->recovery.generation;
         if(changed){
             c->recovery.generation=gen;c->recovery.game_ack=c->recovery.ack=0;
@@ -179,32 +167,26 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
             memset(c->snapshots.received,0,sizeof c->snapshots.received);
             memset(c->snapshots.pending,0,sizeof c->snapshots.pending);
             c->snapshots.unread&=(uint16_t)~15u;
-            /* Reset reliable consumption on both participants at this fence,
-             * retaining outer anti-replay counters. Every message has gen16. */
             UrReplay replay=c->oob.replay;uint32_t seq=c->oob.seq;
             memset(&c->oob,0,sizeof c->oob);memset(&c->service,0,sizeof c->service);
             c->oob.replay=replay;c->oob.seq=seq;
             for(unsigned i=0;i<4;i++)c->oob.peer[i].mask=c->service.peer[i].mask=1u<<i;
             c->services.dirty|=c->history.local;
         }
-        c->lobby.active=p[24];c->recovery.reserved=p[25];c->recovery.returning=p[26];
-        c->lobby.host=p[27];c->recovery.countdown=p[30];
-        /* A generation fence can discard an in-flight reliable transfer.
-         * Retained setup/config records owned by us must be offered again. */
+        c->lobby.active=d[0];c->recovery.reserved=d[1];c->recovery.returning=d[2];
+        c->lobby.host=d[3];c->recovery.countdown=d[6];
         for(unsigned i=4;changed && i<13;i++)if(c->snapshots.valid&(1u<<i)){
-            unsigned owner=i>=8?(p[27]<4?1u<<p[27]:0):un_recovery_owner(p[24],p[27],i&3u);
+            unsigned owner=i>=8?(d[3]<4?1u<<d[3]:0):un_recovery_owner(d[0],d[3],i&3u);
             if(owner==c->history.local)c->snapshots.dirty|=1u<<i;
         }
         break;
     }
     case UR_ROSTER:
-        if(c->protocol<UR_PROFILE_LOBBY || (!p[24] && !un_recovery_enabled(c->config)) || p[24]>15 || p[25]>15 ||
-           (p[24]&p[25]) || p[26]>2 || (p[27]&~p[24]))return 0;
-        if(ur_get32(p+14)<=c->lobby.roster_seq)return 1;
-        c->lobby.roster_seq=ur_get32(p+14);
-        if(un_snapshot_arena(c->config) && c->lobby.epoch!=((uint16_t)p[28]|((uint16_t)p[29]<<8))){
-            /* Fence delayed state/input and discard reliable lanes owned by
-             * departed occupants before a seat is reused. Keep anti-replay. */
+        if(c->protocol<UR_PROFILE_LOBBY || (!d[0] && !un_recovery_enabled(c->config)) || d[0]>15 || d[1]>15 ||
+           (d[0]&d[1]) || d[2]>2 || (d[3]&~d[0]))return 0;
+        if(dec.seq<=c->lobby.roster_seq)return 1;
+        c->lobby.roster_seq=dec.seq;
+        if(un_snapshot_arena(c->config) && c->lobby.epoch!=((uint16_t)d[4]|((uint16_t)d[5]<<8))){
             UrReplay replay=c->oob.replay;uint32_t seq=c->oob.seq;
             memset(&c->oob,0,sizeof c->oob);c->oob.replay=replay;c->oob.seq=seq;
             for(unsigned i=0;i<4;i++)c->oob.peer[i].mask=1u<<i;
@@ -212,36 +194,31 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
             c->snapshots.unread=0;
         }
         if(c->protocol==UR_PROFILE_READYSTART){
-            if(p[25] || (p[26]!=0 && p[26]!=2) || !(p[24]&c->history.local) ||
-               (c->lobby.phase==2 && (p[24]!=c->lobby.active || p[26]!=2))){uc_fail(c,7);return 0;}
-            c->history.all=p[24];
+            if(d[1] || (d[2]!=0 && d[2]!=2) || !(d[0]&c->history.local) ||
+               (c->lobby.phase==2 && (d[0]!=c->lobby.active || d[2]!=2))){uc_fail(c,7);return 0;}
+            c->history.all=d[0];
         }
-        /* Membership and reliable name packets can cross in flight. Refresh
-         * local metadata throughout initial setup, even if an early name was
-         * acknowledged before its sender appeared in the receiver's roster. */
-        if(c->lobby.active!=p[24] || (c->protocol==UR_PROFILE_READYSTART &&
-           (p[26]!=2 || !c->released)))c->services.dirty|=c->history.local;
+        if(c->lobby.active!=d[0] || (c->protocol==UR_PROFILE_READYSTART &&
+           (d[2]!=2 || !c->released)))c->services.dirty|=c->history.local;
         if(c->protocol==UR_PROFILE_DROPIN){
             uint8_t capacity=c->config[17]==4?15:3;
-            uint16_t epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
-            if((p[24]|p[25])&~capacity)return 0;
-            uint8_t replaced=p[31];
+            uint16_t epoch=(uint16_t)d[4]|((uint16_t)d[5]<<8);
+            if((d[0]|d[1])&~capacity)return 0;
+            uint8_t replaced=d[7];
             if(UR_REJOIN_CONFIG(c->config)){
-                unsigned host=p[31]>>4;
-                if(!host || host>4 || !(p[24]&(1u<<(host-1))) || (p[30]&0x7fu))return 0;
-                c->lobby.host=host-1;c->lobby.fence=!!(p[30]&0x80u);replaced&=15;
+                unsigned host=d[7]>>4;
+                if(!host || host>4 || !(d[0]&(1u<<(host-1))) || (d[6]&0x7fu))return 0;
+                c->lobby.host=host-1;c->lobby.fence=!!(d[6]&0x80u);replaced&=15;
             }
             if(replaced&~capacity)return 0;
-            if(p[26] && (!c->join.reset || (capacity==15 && epoch!=c->lobby.epoch))){
+            if(d[2] && (!c->join.reset || (capacity==15 && epoch!=c->lobby.epoch))){
                 uint8_t local=c->history.local,width=c->history.width;
-                if(!(p[24]&local))break; /* An arrival after the cutoff waits. */
+                if(!(d[0]&local))break;
                 if(capacity==15)for(unsigned peer=0;peer<4;peer++)
                     if(replaced&(1u<<peer))ud_reset_peer(c,peer);
                 if(UR_REJOIN_CONFIG(c->config)){
                     UrReplay replay=c->oob.replay,peer_replay[4];uint32_t seq=c->oob.seq,peer_seq[4];
                     for(unsigned peer=0;peer<4;peer++){peer_replay[peer]=c->oob.peer[peer].replay;peer_seq[peer]=c->oob.peer[peer].seq;}
-                    /* Fence each fragment as well as the completed image.
-                     * Old epoch fragments must not consume fresh message IDs. */
                     memset(&c->oob,0,sizeof c->oob);memset(&c->service,0,sizeof c->service);
                     c->oob.replay=replay;c->oob.seq=seq;
                     for(unsigned peer=0;peer<4;peer++){
@@ -249,59 +226,59 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
                         c->oob.peer[peer].replay=peer_replay[peer];c->oob.peer[peer].seq=peer_seq[peer];
                     }
                 }
-                if(!ur_history_init(&c->history,p[24],local,width))return 0;
+                if(!ur_history_init(&c->history,d[0],local,width))return 0;
                 c->history.floor=c->released=c->acked=c->next=frame;
                 memset(&c->join,0,sizeof c->join);
                 c->join.base=frame;c->join.reset=1;
                 c->wanted=0;memset(&c->pace,0,sizeof c->pace);
                 memset(&c->services,0,sizeof c->services);
-            }else if(!p[26] && !c->join.reset)c->history.all=p[24];
+            }else if(!d[2] && !c->join.reset)c->history.all=d[0];
         }
         if(c->protocol==UR_PROFILE_LIVE){
-            if(!(p[24]&c->history.local) || p[31]>3 || !(p[24]&(1u<<p[31])) || p[26]>1)return 0;
-            uint16_t epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
+            if(!(d[0]&c->history.local) || d[7]>3 || !(d[0]&(1u<<d[7])) || d[2]>1)return 0;
+            uint16_t epoch=(uint16_t)d[4]|((uint16_t)d[5]<<8);
             if(epoch!=c->lobby.epoch){
                 memset(c->live.sequence,0,sizeof c->live.sequence);
                 memset(c->live.unread,0,sizeof c->live.unread);
             }
-            c->lobby.host=p[31];
+            c->lobby.host=d[7];
         }
-        c->lobby.active=p[24];c->lobby.pending=p[25];c->lobby.phase=p[26];c->lobby.ready=p[27];
-        c->lobby.epoch=(uint16_t)p[28]|((uint16_t)p[29]<<8);
-        if(c->lobby.waiting && frame==c->lobby.request){c->lobby.waiting=0;c->lobby.ack=frame;c->lobby.error=p[30];}
+        c->lobby.active=d[0];c->lobby.pending=d[1];c->lobby.phase=d[2];c->lobby.ready=d[3];
+        c->lobby.epoch=(uint16_t)d[4]|((uint16_t)d[5]<<8);
+        if(c->lobby.waiting && frame==c->lobby.request){c->lobby.waiting=0;c->lobby.ack=frame;c->lobby.error=d[6];}
         break;
     case UR_OOB_FROM:case UR_OOB_ACK_FROM:
-        return uo_receive(c,p[22]>>4,p[22]&15,p[4]==UR_OOB_ACK_FROM,frame,p+24,now);
+        return uo_receive(c,dec.mask>>4,dec.mask&15,dec.type==UR_OOB_ACK_FROM,frame,d,now);
     case UR_PACE_FROM:case UR_PACE_REPLY_FROM:
-        return up_receive(c,p[22]>>4,p[22]&15,p[4]==UR_PACE_REPLY_FROM,frame,p+24,now);
+        return up_receive(c,dec.mask>>4,dec.mask&15,dec.type==UR_PACE_REPLY_FROM,frame,d,now);
     case UR_CHALLENGE:
-        memcpy(c->challenge,p+24,8);c->challenged=1;c->challenge_at=now;c->last_tx=now-250;break;
+        memcpy(c->challenge,d,8);c->challenged=1;c->challenge_at=now;c->last_tx=now-250;break;
     case UR_BOUND:if(c->state==UC_BINDING)c->state=UC_WAITING;break;
     case UR_READY:c->state=UC_READY;break;
     case UR_FRAME:
         if(c->protocol==UR_PROFILE_LIVE){
-            uint8_t mask=p[22],key=p[26];uint16_t epoch=(uint16_t)p[24]|((uint16_t)p[25]<<8);
+            uint8_t mask=dec.mask,key=d[2];uint16_t epoch=(uint16_t)d[0]|((uint16_t)d[1]<<8);
             if(!mask || mask>8 || (mask&(mask-1)) || !(mask&c->lobby.active) || (mask&c->history.local) || key>=16 || epoch!=c->lobby.epoch)return 0;
             unsigned seat=0;while(!(mask&(1u<<seat)))seat++;
             unsigned index=seat*16+key;
             if(frame>c->live.sequence[index]){
-                c->live.sequence[index]=frame;memcpy(c->live.value[index],p+27,4);c->live.unread[seat]|=1u<<key;
+                c->live.sequence[index]=frame;memcpy(c->live.value[index],d+3,4);c->live.unread[seat]|=1u<<key;
             }
             break;
         }
-        if((p[22]&c->history.local)==c->history.local){
+        if((dec.mask&c->history.local)==c->history.local){
             UrFrame *f=ur_frame(&c->history,frame,0);
             if(f && f->pending && f->transmitted==1)uc_rtt(&c->relay,now-f->sent);
         }
-        if(p[22]>15 || !ur_merge_packet(&c->history,p))uc_fail(c,7);
+        if(dec.mask>15 || !ur_merge_fields(&c->history,frame,dec.mask,dec.width,d))uc_fail(c,7);
         else if(frame>=c->history.floor && frame-c->history.floor<UR_WINDOW){
             if(frame>=c->relay.next)c->relay.next=frame+1;
-            for(unsigned i=0;i<4;i++)if(c->peers[i].known && (p[22]&c->peers[i].mask)==c->peers[i].mask &&
+            for(unsigned i=0;i<4;i++)if(c->peers[i].known && (dec.mask&c->peers[i].mask)==c->peers[i].mask &&
                 frame>=c->peers[i].link.next)c->peers[i].link.next=frame+1;
         }
         break;
     case UR_RELEASED:if(frame<=c->history.floor && frame>c->acked)c->acked=frame;break;
-    case UR_ERROR:if(p[24]==2)uc_fail(c,7);break;
+    case UR_ERROR:if(d[0]==2)uc_fail(c,7);break;
     case UR_END:uc_fail(c,8);break;
     default:return 0;
     }
@@ -328,21 +305,18 @@ int uc_release(UrClient *c,uint32_t next) {
     }
     c->released=next;return 1;
 }
-static int uc_packet(UrClient *c,uint8_t p[48],uint8_t type,uint32_t frame,uint8_t mask,uint8_t width,const uint8_t pads[8],uint32_t now) {
+static int uc_packet(UrClient *c,uint8_t *p,uint8_t type,uint32_t frame,uint8_t mask,uint8_t width,const uint8_t *pads,uint32_t now) {
     if(c->seq==UINT32_MAX){uc_fail(c,9);return 0;}
     c->last_tx=now;
-    if(c->wire_v3){
-        const uint8_t *vrec=NULL;
-        uint8_t vlen=0;
-        if(c->voice.pending_relay && c->voice.len && c->state>=UC_WAITING && c->state<=UC_READY &&
-           type!=UR_HELLO && type!=UR_CONFIRM && type!=UR_LEAVE){
-            vrec=c->voice.data;vlen=c->voice.len;c->voice.pending_relay=0;
-        }
-        return uv3_seal_fields(p,c->key,0u,c->match,c->peer,type,++c->seq,frame,mask,width,pads,vrec,vlen);
+    const uint8_t *vrec=NULL;
+    uint8_t vlen=0;
+    if(c->voice.pending_relay && c->voice.len && c->state>=UC_WAITING && c->state<=UC_READY &&
+       type!=UR_HELLO && type!=UR_CONFIRM && type!=UR_LEAVE){
+        vrec=c->voice.data;vlen=c->voice.len;c->voice.pending_relay=0;
     }
-    return ur_seal(p,c->key,0,c->match,c->peer,type,++c->seq,frame,mask,width,pads)?(int)UR_SIZE(p):0;
+    return uv3_seal_fields(p,c->key,0u,c->match,c->peer,type,++c->seq,frame,mask,width,pads,vrec,vlen);
 }
-int uc_next(UrClient *c,uint32_t now,uint8_t p[48]) {
+int uc_next(UrClient *c,uint32_t now,uint8_t *p) {
     unsigned i,pass;
     if(c->state==UC_TICKET){if(now-c->born>10000)uc_fail(c,10);return 0;}
     if(c->state<UC_BINDING || c->state>UC_READY)return 0;

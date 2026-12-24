@@ -65,7 +65,7 @@ int ur_mac(const uint8_t key[32],uint8_t domain,const uint8_t *body,size_t bytes
  memcpy(tag,output,16);return 1;
 }
 #else
-/* Self-contained C99 SHA-256 + HMAC-SHA256 fallback so UNR2 UDP works in
+/* Self-contained C99 SHA-256 + HMAC-SHA256 fallback so UV3 UDP works in
  * default cuzebox-ex builds that do not link OpenSSL. */
 static uint32_t un_rotr32(uint32_t x,unsigned n){return (x>>n)|(x<<(32u-n));}
 static void un_sha256_block(uint32_t st[8],const uint8_t blk[64])
@@ -158,11 +158,8 @@ static void un_net_close(void) {
     if(un_capture && un_transparent){un_inject[0]=UR_CLOSE;un_inject_pos=0;un_inject_count=1;}
     if(un_socket!=ESP_INVALID_SOCKET && un_client.state>=UC_BINDING && un_client.state<=UC_READY && un_client.seq<UINT32_MAX){
         uint8_t packet[UV3_PACKET_MAX];
-        if(un_client.wire_v3){
-            int out_n=uv3_seal_fields(packet,un_client.key,0u,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0,NULL,0);
-            if(out_n>0)un_net_send(packet,(size_t)out_n,un_client.endpoint);
-        }else if(ur_seal(packet,un_client.key,0,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0))
-            un_net_send(packet,UR_SIZE(packet),un_client.endpoint);
+        int out_n=uv3_seal_fields(packet,un_client.key,0u,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0,NULL,0);
+        if(out_n>0)un_net_send(packet,(size_t)out_n,un_client.endpoint);
     }
     un_net_disconnect();uc_restart(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
 }
