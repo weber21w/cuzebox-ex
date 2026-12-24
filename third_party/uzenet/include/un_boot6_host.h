@@ -56,8 +56,8 @@ extern "C" {
 #define BL6_CUR_H              10u
 #define BL6_CUR_HIDDEN         200u    /* Safe hidden Y (>= 192, never wraps into < 16) */
 #define BL6_ADDR_AUDIO_BUF     0x0C00u
-#define BL6_AUDIO_BUF_SIZE     512u    /* 256 pairs x 2 B = ~2 frames @ 15.18 kHz 8-bit PCM */
-#define BL6_AUDIO_SAMPLE_RATE  15180u  /* 253 HSYNC scanlines/frame x 60 Hz */
+#define BL6_AUDIO_BUF_SIZE     512u    /* 256 pairs x 2 B = ~1.95 frames @ 15.734 kHz 8-bit PCM */
+#define BL6_AUDIO_SAMPLE_RATE  15734u  /* All 262 NTSC scanlines/frame (including VSYNC) */
 #define BL6_RAM_WRITE_LO       0x0100u
 #define BL6_RAM_WRITE_HI       0x0E00u /* Exclusive upper bound (protects res_sd_sector @ 0x0E00) */
 
@@ -213,6 +213,11 @@ typedef enum {
     BL6_PHASE_NET_SD_WRITE_FAT,
     BL6_PHASE_NET_SD_DIR_READ,
     BL6_PHASE_NET_SD_DIR_WRITE,
+    BL6_PHASE_UNFS_SEEK_FAT,
+    BL6_PHASE_UNFS_UNPK,
+    BL6_PHASE_UNFS_SUPER,
+    BL6_PHASE_UNFS_HDR,
+    BL6_PHASE_UNFS_FLASH,
     BL6_PHASE_BOOTING
 } UnBoot6Phase;
 
@@ -232,6 +237,13 @@ typedef enum {
 #define BL6_MAX_ONLINE         64u
 #endif
 #endif
+#ifndef BL6_MAX_LIVE
+#ifdef __XTENSA__
+#define BL6_MAX_LIVE           16u
+#else
+#define BL6_MAX_LIVE           32u
+#endif
+#endif
 #define BL6_LIST_VISIBLE_ROWS  15u
 #define BL6_MAX_FAVS           12u
 #define BL6_MAX_DIR_DEPTH      4u
@@ -241,6 +253,18 @@ typedef enum {
 #define BL6_RUCAT3_MAGIC       "RUCAT3\0\0"
 #define BL6_RUCAT3_HEADER_LEN  10u
 #define BL6_RUCAT3_RECORD_LEN  64u
+
+/* Live UzeNet players / active rooms feed (RULIV1 via HTTP "live.bin") */
+#define BL6_RULIV1_MAGIC       "RULIV1\0\0"
+#define BL6_RULIV1_HEADER_LEN  12u
+#define BL6_RULIV1_RECORD_LEN  28u
+
+enum {
+    BL6_LIVE_STATE_WEB   = 0u,
+    BL6_LIVE_STATE_WAIT  = 1u,
+    BL6_LIVE_STATE_PLAY  = 2u,
+    BL6_LIVE_STATE_RADIO = 3u
+};
 
 #define BL6_T5_CMD_CHECK       0x01u
 #define BL6_T5_CMD_CATALOG     0x02u
@@ -261,7 +285,8 @@ enum {
     BL6_VIEW_SD       = 0u,
     BL6_VIEW_ONLINE   = 1u,
     BL6_VIEW_SETTINGS = 2u,
-    BL6_VIEW_COLORS   = 3u
+    BL6_VIEW_COLORS   = 3u,
+    BL6_VIEW_LIVE     = 4u
 };
 
 enum {
@@ -292,12 +317,13 @@ enum {
     BL6_THEME_COUNT      = 11u
 };
 
-#define BL6_SETTINGS_COUNT     10u
+#define BL6_SETTINGS_COUNT     12u
+#define BL6_SETTINGS_VISIBLE   10u
 #define BL6_LAN_PUSH_PORT      6060u
 
 /* Persistent user preferences (stored in ESP8266 NVS or CUzeBox-EX prefs file) */
 #define BL6_PREFS_MAGIC        0x364C4255u /* "UBL6" */
-#define BL6_PREFS_VERSION      2u
+#define BL6_PREFS_VERSION      3u
 
 typedef struct {
     uint32_t magic;
@@ -315,6 +341,8 @@ typedef struct {
     uint8_t  lan_push;          /* 0 = OFF (default), 1 = listen on LAN TCP :6060 */
     uint8_t  return_sticky;     /* 0 = one-shot return_rom, 1 = sticky shell return */
     char     return_rom[13];    /* Optional 8.3 SD ROM to auto-boot on next reset (e.g. "UNOS.UZE") */
+    /* v3 additions (backward-compatible with v1/v2 blobs) */
+    uint8_t  hide_presence;     /* 0 = SHOW (default ON), 1 = HIDE online presence */
 } UnBoot6Prefs;
 
 typedef struct {
@@ -367,6 +395,14 @@ typedef struct {
 } UnBoot6OnlineEntry;
 
 typedef struct {
+    char     name[16];     /* Display name + NUL */
+    char     rom_id[9];    /* 8-byte Room ROM ID + NUL (empty if web/idle) */
+    uint8_t  state;        /* BL6_LIVE_STATE_* */
+    uint8_t  players;      /* Active players in room/game */
+    uint8_t  slots;        /* Room slot capacity (0 if solo/web) */
+} UnBoot6LiveEntry;
+
+typedef struct {
     /* Transmit bytes to AVR UART */
     void (*tx)(void *ctx, const uint8_t *data, size_t len);
     /* Drain UART TX and switch baud rate */
@@ -415,6 +451,7 @@ typedef struct {
     int16_t      mouse_x;       /* 0..227 px (38*6) */
     int16_t      mouse_y;       /* 0..191 px (24*8) */
     uint8_t      mouse_active;
+    uint8_t      mouse_absent_ticks; /* Debounce frames without BL6_MOUSE_SIG_BIT */
     uint8_t      audio_rd_pair; /* Latest AVR OCR0B ring read cursor (0..255 pairs) */
     uint8_t      audio_wr_pair; /* Shadow of ui_ctrl[6] ring write cursor (0..255 pairs) */
     uint32_t     audio_phase;   /* 16.16 fixed-point synth phase */
@@ -492,7 +529,16 @@ typedef struct {
     uint8_t            online_scroll_top;
     uint8_t            online_source;     /* BL6_NET_SRC_* */
     uint8_t            online_synced;
-    uint8_t            view_mode;         /* BL6_VIEW_SD or BL6_VIEW_ONLINE */
+    uint8_t            view_mode;         /* BL6_VIEW_* */
+
+    /* Live UzeNet players & active rooms (RULIV1 via HTTP "live.bin") */
+    UnBoot6LiveEntry   live[BL6_MAX_LIVE];
+    uint16_t           live_total;
+    uint8_t            live_count;
+    uint8_t            live_sel_idx;
+    uint8_t            live_scroll_top;
+    uint8_t            live_synced;
+    uint16_t           live_refresh_ticks;
     uint8_t            auto_update;       /* 1 = auto-update outdated ROMs on launch */
     uint8_t            t5_catalog_active;
     uint8_t            t5_poll_ticks;
@@ -602,16 +648,31 @@ typedef struct {
     uint8_t      fav_count;
     char         favs[BL6_MAX_FAVS][13];
     uint8_t      settings_sel;
+    uint8_t      settings_scroll;
     uint8_t      prev_view_mode;
     uint8_t      kb_scan;
     uint8_t      kb_up;
     uint8_t      kb_ext;
     uint8_t      kb_pause;
-    /* Return-to-ROM (AT+UNRETURN) & LAN Dev Push (:6060) state */
+    /* Return-to-ROM (AT+UNRETURN), Presence Privacy, AT+UNBOOT & U:/ UNOSFS state */
     uint8_t      lan_push;
+    uint8_t      hide_presence;      /* 0 = SHOW (default), 1 = HIDE */
     uint8_t      return_sticky;
+    uint8_t      return_ram_only;    /* 1 = transient RAM-only return (0 NVS flash writes) */
     char         return_rom[13];
     uint32_t     return_boot_cluster;
+    char         pending_boot_target[24]; /* RAM-only AT+UNBOOT target (ROM, ID, or "@U:/NAME.UZE") */
+    uint32_t     unfs_img_cluster;   /* Optional SD:/UNOSFS.IMG root cluster */
+    uint32_t     unfs_cont_clus;     /* Active container first cluster (UNOSFS.IMG or UNOS.UZE) */
+    uint32_t     unfs_cur_clus;      /* Current FAT cluster while seeking/streaming UNOSFS */
+    uint16_t     unfs_sec_in_clus;   /* Sector offset within unfs_cur_clus */
+    uint16_t     unfs_skip_secs;     /* Remaining sectors to skip during FAT seek */
+    uint16_t     unfs_base_sec;      /* Sector offset of UNOSFS Block 0 inside container */
+    uint8_t      unfs_super_sec;     /* 0..3 sector index inside Block 0 scan */
+    uint8_t      unfs_next_phase;    /* Phase to enter when FAT seek completes */
+    uint8_t      unfs_page_half;     /* 0 or 1 within 512 B sector for OP_FLASH_PAGE */
+    uint32_t     unfs_file_size;     /* Matched .UZE size in bytes inside U:/ */
+    char         unfs_target[13];    /* Target 8.3 filename inside U:/ */
     char         lan_ip[16];
     uint8_t      lan_dl_active;
     char         lan_filename[13];
@@ -627,6 +688,12 @@ uint32_t un_boot6_crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 
 /* Parse a RUCAT3 binary catalog buffer into h->online[]; returns parsed count or <0 on invalid header */
 int un_boot6_parse_rucat3(UnBoot6Host *h, const uint8_t *buf, size_t len);
+
+/* Parse a RULIV1 binary live-players payload into h->live[]; returns parsed count or <0 on invalid header */
+int un_boot6_parse_ruliv1(UnBoot6Host *h, const uint8_t *buf, size_t len);
+
+/* Sync live UzeNet players from HTTP "live.bin" (RULIV1) */
+bool un_boot6_sync_live(UnBoot6Host *h);
 
 /* Encode a 25-byte Room Tunnel 5 CMD_GET request (matching uzenet_roms_encode_get) */
 size_t un_boot6_t5_encode_get(uint8_t out[25], const char id[8], uint32_t build,
@@ -675,6 +742,12 @@ void un_boot6_play_sfx(UnBoot6Host *h, uint8_t sfx);
 
 /* Set the station IPv4 string shown in Settings for LAN Dev Push (:6060) */
 void un_boot6_set_lan_ip(UnBoot6Host *h, const char *ip);
+
+/* Arm a transient RAM-only one-shot return-to-ROM (0 NVS flash writes) */
+void un_boot6_set_ram_return(UnBoot6Host *h, const char *rom);
+
+/* Arm a transient RAM-only one-shot launch handoff (SD ROM, Online ID, or "@U:/NAME.UZE") */
+void un_boot6_set_pending_boot(UnBoot6Host *h, const char *target);
 
 #ifdef __cplusplus
 }

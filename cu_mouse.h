@@ -91,6 +91,21 @@ auint  cu_mouse_get_scale(void);
 void  cu_mouse_set_scale(uint8 val);
 
 /*
+** Hide the host pointer inside the window/canvas for mouse games when the
+** host mouse is used as input and the GUI is closed (default on).
+** Applied by ginput_update_host_cursor().
+*/
+boole cu_mouse_get_hide_host_cursor(void);
+void  cu_mouse_set_hide_host_cursor(boole val);
+
+/*
+** Whether the currently loaded ROM hints mouse support (.uze PERIPHERAL_MOUSE
+** in pdefault/psupport, or built-in Bootloader 6).
+*/
+boole cu_mouse_get_rom_hint(void);
+void  cu_mouse_set_rom_hint(boole val);
+
+/*
 ** Keep the host cursor inside the window (relative mouse mode) while an
 ** emulated SNES mouse is active. Applied by ginput_update_host_cursor().
 */

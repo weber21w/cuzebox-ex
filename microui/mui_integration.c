@@ -6265,6 +6265,11 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					}
 					mu_layout_row(ctx, 1, (int[]){ -1 }, 0);
 				}
+				state = mainui_get_mouse_hide_cursor() ? 1 : 0;
+				if (mu_checkbox(ctx, "HIDE HOST POINTER", &state)){
+					mainui_set_mouse_hide_cursor(state ? TRUE : FALSE);
+				}
+				mu_tooltip(ctx, "Hides the host pointer inside the window/canvas for mouse games when the host mouse is used as input, unless the GUI is open.");
 				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
 				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
 					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);

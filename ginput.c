@@ -37,6 +37,9 @@
 #include "cu_gun.h"
 #include "cu_multitap.h"
 #include "cu_vdev.h"
+#if defined(__EMSCRIPTEN__) || defined(TARGET_EMSCRIPTEN)
+#include <emscripten.h>
+#endif
 
 extern auint guicore_getflags(void);
 extern SDL_Window*   guicore_window;
@@ -987,7 +990,7 @@ void ginput_host_consume_mouse_delta(sint32* dx, sint32* dy)
  ginput_host_mouse_dy -= sy * div;
 }
 
-#if !defined(__EMSCRIPTEN__) && !defined(TARGET_EMSCRIPTEN) && !defined(USE_SDL1)
+#ifndef USE_SDL1
 typedef enum{
  GINPUT_CURSOR_DEFAULT = 0,
  GINPUT_CURSOR_GUN,
@@ -995,10 +998,12 @@ typedef enum{
  GINPUT_CURSOR_MOUSE_TRAP
 }ginput_cursor_mode_t;
 
+static ginput_cursor_mode_t ginput_cursor_mode = GINPUT_CURSOR_DEFAULT;
+
+#if !defined(__EMSCRIPTEN__) && !defined(TARGET_EMSCRIPTEN)
 /* 14x14 red crosshair with a 2x2 hole in the middle, hotspot at its centre */
 #define GINPUT_GUN_CURSOR_W 14
 #define GINPUT_GUN_CURSOR_H 14
-static ginput_cursor_mode_t ginput_cursor_mode = GINPUT_CURSOR_DEFAULT;
 static SDL_Cursor* ginput_gun_cursor = NULL;
 static boole ginput_gun_cursor_tried = FALSE;
 
@@ -1027,6 +1032,7 @@ static SDL_Cursor* ginput_get_gun_cursor(void)
  }
  return ginput_gun_cursor; /* NULL if the platform has no color cursors */
 }
+#endif
 
 /* Light gun or SNES mouse fed by the host mouse on a connected vdev slot */
 static void ginput_scan_vdev_pointers(boole* gun, boole* mouse)
@@ -1052,7 +1058,7 @@ static void ginput_scan_vdev_pointers(boole* gun, boole* mouse)
 
 void ginput_update_host_cursor(boole gui_open)
 {
-#if !defined(__EMSCRIPTEN__) && !defined(TARGET_EMSCRIPTEN) && !defined(USE_SDL1)
+#ifndef USE_SDL1
  ginput_cursor_mode_t mode = GINPUT_CURSOR_DEFAULT;
  boole gun = FALSE;
  boole mouse = FALSE;
@@ -1063,12 +1069,24 @@ void ginput_update_host_cursor(boole gui_open)
   ginput_scan_vdev_pointers(&gun, &mouse);
   if (gun){
    mode = GINPUT_CURSOR_GUN; /* The gun aims with the absolute pointer */
-  }else if (mouse){
-   mode = cu_mouse_get_trap_host_cursor() ? GINPUT_CURSOR_MOUSE_TRAP : GINPUT_CURSOR_MOUSE;
+  }else if (mouse && cu_mouse_get_trap_host_cursor()){
+   mode = GINPUT_CURSOR_MOUSE_TRAP;
+  }else if (mouse && cu_mouse_get_rom_hint() && cu_mouse_get_hide_host_cursor()){
+   mode = GINPUT_CURSOR_MOUSE;
   }
  }
  if (mode == ginput_cursor_mode){ return; }
 
+#if defined(__EMSCRIPTEN__) || defined(TARGET_EMSCRIPTEN)
+ {
+  int hide = ((mode == GINPUT_CURSOR_MOUSE) || (mode == GINPUT_CURSOR_MOUSE_TRAP)) ? 1 : 0;
+  int crosshair = (mode == GINPUT_CURSOR_GUN) ? 1 : 0;
+  EM_ASM_({
+   var c = (typeof Module !== 'undefined' && Module['canvas']) ? Module['canvas'] : document.getElementById('canvas');
+   if (c){ c.style.cursor = $0 ? 'none' : ($1 ? 'crosshair' : ''); }
+  }, hide, crosshair);
+ }
+#else
  if (ginput_cursor_mode == GINPUT_CURSOR_MOUSE_TRAP){
   (void)SDL_SetRelativeMouseMode(SDL_FALSE);
  }
@@ -1083,6 +1101,7 @@ void ginput_update_host_cursor(boole gui_open)
  if (mode == GINPUT_CURSOR_MOUSE_TRAP){
   (void)SDL_SetRelativeMouseMode(SDL_TRUE);
  }
+#endif
  ginput_cursor_mode = mode;
 #else
  (void)gui_open;

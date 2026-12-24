@@ -1,6 +1,6 @@
 {
   "source": "uzenet custom-firmware UART v4",
-  "snapshot_date": "2026-12-22",
+  "snapshot_date": "2026-12-23",
   "files": {
     "src/un_boot_pace.c": "beeea2ff9f64f78a8085f7991a265c81ccb587f065179c805f6f3fb9e03d465e",
     "src/un_boot_stream.c": "32810a42caddd189a0f020b2eeccba78e3d29346d85013dd02f219bb8b3bd7e1",
@@ -36,18 +36,18 @@
     "include/un_session.h": "783821f8028c946842e8866fd745d78639c715cc95dcbc5008c5936706e00b6d",
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_wire.h": "8d2f13ebe86b75c601e66936bf613e8f9939c3180036e84176888f3c141a4bea",
-    "include/uzenet_coproc.h": "245cfe341487f903b31df20047f840e75d3e2d2ef3cab3fa4ada99f5dbc76bb6",
-    "src/uzenet_coproc.c": "6a62837d0bf7227ce7a19e02de70bab1af282905c8c97cbaff1f75c41b07e24e",
-    "src/uzenet_coproc_cpu.c": "98d1e544202bbd29773a61d17cb9a7a5ee000eaea35907be44bb4461f5931d71",
+    "include/uzenet_coproc.h": "5347718bc83d9be0aa10369816057e6d5e9611a9221c36b489641d90f00a641f",
+    "src/uzenet_coproc.c": "acf41d80db7b5b4c06b80ce06fa77215bb2e0280d24a137f19cffdf5e8bf731f",
+    "src/uzenet_coproc_cpu.c": "79cc86a5dfa764595f28869e8f31d58defcb6c24934ee30b2441893a8fb830c8",
     "include/un_room_core.h": "522eedd6a679193fff14d541958bd16ad53f7533b3592f8244b3a41ed98b1d4a",
     "src/un_room_core.c": "83fb5ca3352f1e561329e0a11d111b5a35a26fad0839ccb4bb97f14ee016d602",
     "include/un_mux_core.h": "8285049c7dd81bacf10bf3f9e9c8c9f68d2db01b522a3c414b379e44a360996b",
-    "src/un_mux_core.c": "92eed8349f504b1d973c28b88b8adc1b8a9ace1d7960211707413cbb233215e6",
-    "include/un_boot6_host.h": "0fadeff5b0360190b496e402df02c8c553aea4dded0fbefa422f9cda186e4dc6",
-    "src/un_boot6_host.c": "38a37fd652dba7ece73019623d7530ec01af1364dffcbfe1abe70904f00e61e9",
+    "src/un_mux_core.c": "f3773ed750e893ef0210fe4ac5b148059f903a870f4fb08068fa4ae43b25c5dc",
+    "include/un_boot6_host.h": "ccb15994497ec3dcf49a13ab61e5fa9257497c4e1f36134649549f29def30873",
+    "src/un_boot6_host.c": "25bd706028a5e2d297cdb7b6c61d57e6f6e69b5f31f7be3249f9ab6f51200071",
     "include/un_voice_core.h": "54b668f4f2e5ec91092144234943ed57c51b70435fab5012696a6529ec2dc208",
     "src/un_voice_core.c": "78adc03031356807ae241d8ed3465a27afcaff6c0f7760e2bfc0aba36e20ac6e"
   },
   "hash_format": "sha256-lf",
-  "source_commit": "33e3a5095e0f9a18d23600cc5c4b928ff7d7b6b7"
+  "source_commit": "9595557c590011ed4d417b46a0161be837bad94d"
 }

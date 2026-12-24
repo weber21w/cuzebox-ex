@@ -173,14 +173,23 @@ int umx_rx(umx_ctx_t *ctx, const uint8_t *wire, uint16_t len, uint32_t now_ms) {
 
     /* Always retire ACKs on authenticated packets, then enforce replay window. */
     umx_retire_acks(ctx, pkt->ack_seq);
-    if (!ur_replay(&ctx->replay, pkt->pkt_seq)) return UMX_RX_DUP;
+    if (!ur_replay(&ctx->replay, pkt->pkt_seq)) {
+        if ((pkt->flags & UMX_FLAG_ACK_REQ) || !(pkt->flags & UMX_FLAG_UNRELIABLE)) {
+            (void)umx_send_ack(ctx, pkt->stream_id, 0u);
+        }
+        return UMX_RX_DUP;
+    }
 
-    /* Advance cumulative contiguous ACK for non-unreliable packets. */
-    if (!(pkt->flags & UMX_FLAG_UNRELIABLE) && pkt->pkt_seq == ctx->rx_contig + 1u) {
-        ctx->rx_contig = pkt->pkt_seq;
-    } else if (pkt->type != UMX_ACK && !(pkt->flags & UMX_FLAG_UNRELIABLE) &&
-               (int32_t)(pkt->pkt_seq - ctx->rx_contig) > 0) {
-        ctx->rx_contig = pkt->pkt_seq;
+    /* Advance cumulative contiguous ACK strictly through received replay bitmap
+     * so missing reliable packets are never silently skipped and retired early. */
+    while ((int32_t)(ctx->replay.high - ctx->rx_contig) > 0) {
+        uint32_t next = ctx->rx_contig + 1u;
+        uint32_t diff = ctx->replay.high - next;
+        if (diff < 64u && (ctx->replay.bits & ((uint64_t)1u << diff))) {
+            ctx->rx_contig = next;
+        } else {
+            break;
+        }
     }
 
     switch (pkt->type) {
@@ -252,7 +261,10 @@ int umx_tick(umx_ctx_t *ctx, uint32_t now_ms) {
         umx_tx_slot_t *q = &ctx->txq[i];
         if (!q->in_use) continue;
         if ((uint32_t)(now_ms - q->last_sent_ms) >= UMX_RETRY_MS) {
-            if (q->retries >= UMX_MAX_RETRIES) return -1;
+            if (q->retries >= UMX_MAX_RETRIES) {
+                q->in_use = 0u;
+                return -1;
+            }
             q->retries++;
             q->last_sent_ms = now_ms;
             if (ctx->send_fn) ctx->send_fn(ctx->user, q->wire, q->wire_len);

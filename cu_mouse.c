@@ -32,6 +32,8 @@ uint8 cu_mouse_enabled;
 sint32 cu_mouse_dx, cu_mouse_dy;
 uint8 cu_mouse_buttons;
 uint8 cu_mouse_scale;
+static boole cu_mouse_hide_host_cursor = TRUE;
+static boole cu_mouse_rom_hint = FALSE;
 static boole cu_mouse_trap_host_cursor;
 static auint cu_mouse_model = CU_MOUSE_MODEL_HYPERKIN;
 static auint cu_mouse_speed;
@@ -150,6 +152,26 @@ void  cu_mouse_get_position(sint32 *mx, sint32 *my){
 void cu_mouse_set_position(sint32 mx, sint32 my){
  cu_mouse_dx = mx;
  cu_mouse_dy = my;
+}
+
+
+boole cu_mouse_get_hide_host_cursor(void){
+ return cu_mouse_hide_host_cursor;
+}
+
+
+void cu_mouse_set_hide_host_cursor(boole val){
+ cu_mouse_hide_host_cursor = val ? TRUE : FALSE;
+}
+
+
+boole cu_mouse_get_rom_hint(void){
+ return cu_mouse_rom_hint;
+}
+
+
+void cu_mouse_set_rom_hint(boole val){
+ cu_mouse_rom_hint = val ? TRUE : FALSE;
 }
 
 
