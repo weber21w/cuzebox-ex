@@ -12,6 +12,7 @@
 #define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
 #define CU_COPROC_ONLINE_HEAP_LIMIT  28672u /* Matches real ESP8266 ~28 KiB free DRAM in PA7 online mode */
 #define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone AT+COPROC */
+#define CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT 51200u /* Matches real ESP8266 ~50 KiB free DRAM with Wi-Fi stopped (mem_mode=2) */
 #define CU_COPROC_CTX_RX_ESP_BYTES   2816u  /* Approximate 32-bit ESP8266 sizeof(ctx)+sizeof(rx) overhead */
 #define CU_COPROC_FLASH_BYTES        (1984u * 1024u) /* Matches 4 MiB ESP8266 [0x200000..0x3F0000) */
 #define CU_COPROC_ESP_MHZ            160u
@@ -25,8 +26,10 @@ static uint8_t       ucp_reply_flags;
 static uint32_t      ucp_saved_baud;
 static int           ucp_pa7_prev = 1;
 static bool          ucp_borrowed_client;
+static bool          ucp_stopped_wifi;
 static size_t        ucp_heap_used;
 static size_t        ucp_heap_limit;  /* 0 = unlimited (standalone), >0 = simulated ESP8266 DRAM cap */
+static uint32_t      ucp_sim_us;
 
 static void *ucp_host_alloc(void *user, size_t n) {
     (void)user;
@@ -396,23 +399,46 @@ static int ucp_host_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
     return cu_uzenet_unmux_bridge_io(cmd, data, data_len, out, out_data, out_cap, out_len);
 }
 
-static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
+static uint32_t ucp_host_us(void *user) {
+    (void)user;
+    /* Deterministic simulated microsecond clock advancing from calibrated ESP cycles */
+    ucp_sim_us += (ucp_last_esp_cycles / CU_COPROC_ESP_MHZ) + 1u;
+    return ucp_sim_us;
+}
+
+static void ucp_host_perf(void *user, void *out_perf, uint8_t reset) {
+    (void)user;
+    (void)reset;
+    coproc_rsp_perf_t *p = (coproc_rsp_perf_t *)out_perf;
+    p->heap_free_8bit  = (ucp_heap_limit > ucp_heap_used)
+                       ? (uint32_t)(ucp_heap_limit - ucp_heap_used) : 262144u;
+    p->heap_free_32bit = p->heap_free_8bit + 7800u; /* ~7.8 KiB free IRAM headroom */
+    p->cpu_mhz         = CU_COPROC_ESP_MHZ;
+    p->wifi_stopped    = ucp_stopped_wifi ? 1u : 0u;
+    p->turbo_160       = (CU_COPROC_ESP_MHZ >= 160u) ? 1u : 0u;
+}
+
+static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     if (ucp_ctx && ucp_rx) return true;
-    /* Enforce realistic ESP8266 DRAM budget in BOTH PA7 online (~28 KiB) and standalone
-     * AT+COPROC (~29 KiB when emulation_model == ESP8266) so ROMs fail in CUzeBoxEX just
-     * like real ESP8266 hardware! ESP32 models (>=2) remain uncapped. */
+    /* Enforce realistic ESP8266 DRAM budget in PA7 online (~28 KiB), standalone
+     * AT+COPROC (~29 KiB), and offline Wi-Fi-stopped mode (mem_mode=2, ~50 KiB)
+     * so ROMs match real ESP8266 hardware! ESP32 models (>=2) remain uncapped. */
     cu_state_esp_t *es_mem = cu_esp_get_state();
     bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
+    ucp_stopped_wifi = (mem_mode == 2u && !un_session.active);
     ucp_heap_used = 0u;
     ucp_heap_limit = un_session.active ? (size_t)CU_COPROC_ONLINE_HEAP_LIMIT
-                   : (is_esp8266 ? (size_t)CU_COPROC_ESP8266_HEAP_LIMIT : 0u);
+                   : (is_esp8266
+                      ? (size_t)(ucp_stopped_wifi ? CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT
+                                                  : CU_COPROC_ESP8266_HEAP_LIMIT)
+                      : 0u);
     if (ucp_heap_limit > 0u) ucp_heap_used += CU_COPROC_CTX_RX_ESP_BYTES;
 
     coproc_ctx_t *ctx = (coproc_ctx_t *)calloc(1, sizeof(*ctx));
     coproc_rx_t  *rx  = (coproc_rx_t *)calloc(1, sizeof(*rx));
     uint8_t *arena = NULL;
     uint8_t owns_arena = 1;
-    if (borrow_net && !un_session.active) {
+    if (mem_mode == 1u && !un_session.active) {
         memset(&un_client, 0, sizeof(un_client));
         arena = (uint8_t *)&un_client;
         arena_bytes = (auint)sizeof(un_client);
@@ -431,6 +457,7 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
         } else {
             ucp_host_free(NULL, arena);
         }
+        ucp_stopped_wifi = false;
         ucp_heap_used = 0u;
         ucp_heap_limit = 0u;
         free(ctx); free(rx);
@@ -448,6 +475,8 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, bool borrow_net) {
     plat.umx_io_fn = ucp_host_umx_io;
     plat.voice_io_fn = ucp_host_voice_io;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
+    plat.us_fn = ucp_host_us;
+    plat.perf_fn = ucp_host_perf;
     coproc_ctx_init(ctx, &plat, arena, arena_bytes);
     ctx->owns_arena = owns_arena;
     ctx->xport_mode = (uint8_t)mode;
@@ -473,6 +502,7 @@ void cu_uzenet_coproc_exit(void) {
     }
     ucp_heap_used = 0u;
     ucp_heap_limit = 0u;
+    ucp_stopped_wifi = false;
     if (ucp_borrowed_client) {
         uc_reset(&un_client);
         ucp_borrowed_client = false;
@@ -488,11 +518,11 @@ void cu_uzenet_coproc_exit(void) {
     }
 }
 
-int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, boole borrow_net) {
+int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, auint mem_mode) {
     if (!cu_uzenet_enabled() || un_session.active || ucp_active) return -1;
     if (mode != COPROC_XPORT_UART && mode != COPROC_XPORT_HBLANK_1B && mode != COPROC_XPORT_HBLANK_3B)
         return -1;
-    if (!ucp_host_ensure(mode, arena_bytes, borrow_net != FALSE)) return -1;
+    if (!ucp_host_ensure(mode, arena_bytes, mem_mode)) return -1;
     if (param > 0 && !ucp_saved_baud) {
         cu_state_esp_t *es = cu_esp_get_state();
         if (es) ucp_saved_baud = (uint32_t)es->baud_rate;
@@ -503,7 +533,7 @@ int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, boole 
 }
 
 int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes) {
-    return cu_uzenet_coproc_enter_ex(mode, param, arena_bytes, FALSE);
+    return cu_uzenet_coproc_enter_ex(mode, param, arena_bytes, 0u);
 }
 
 static bool ucp_host_rx_byte(uint8_t byte) {
@@ -530,7 +560,7 @@ static bool ucp_host_mux_byte(uint8_t byte) {
     }
     if ((byte == COPROC_SYNC_MAGIC || byte == COPROC_SYNC_SHORT) &&
         un_session.rx.count == 0 && !(un_session.rx.flags & 2u)) {
-        if (!ucp_host_ensure(COPROC_XPORT_UART, CU_COPROC_ONLINE_ARENA_BYTES, false)) return false;
+        if (!ucp_host_ensure(COPROC_XPORT_UART, CU_COPROC_ONLINE_ARENA_BYTES, 0u)) return false;
         (void)coproc_rx_feed(ucp_rx, byte);
         return true;
     }

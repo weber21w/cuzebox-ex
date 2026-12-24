@@ -144,6 +144,7 @@ enum {
     COPROC_CMD_PROC_GEN      = 0x19,
     COPROC_CMD_LIGHTMAP      = 0x1A,
     COPROC_CMD_RLE_DECODE    = 0x1B, /* PackBits byte-RLE -> slot, blob (0xFF), or FB (0xFE) */
+    COPROC_CMD_PERF          = 0x1C, /* Hardware cycle/heap/UART/flash-cache telemetry */
     COPROC_CMD_FB_CONFIG     = 0x20,
     COPROC_CMD_FB_DRAW       = 0x21,
     COPROC_CMD_FB_READ_LINES = 0x22,
@@ -173,6 +174,8 @@ enum {
     COPROC_CMD_FLASH_WRITE   = 0x51,
     COPROC_CMD_FLASH_LOAD    = 0x52,
     COPROC_CMD_FLASH_SLOT    = 0x53, /* Firmware-managed flash cache (OPEN/COMMIT/ABORT/LIST/WIPE) */
+    COPROC_CMD_FLASH_KV      = 0x54, /* Persistent 16B-key KV save store in upper flash (GET/PUT/DEL/LIST) */
+    COPROC_CMD_NET_FETCH_FLASH = 0x55, /* Stream HTTP/HTTPS URL directly into upper flash UZFC slot */
     COPROC_CMD_FW_INFO       = 0x56, /* Query running ESP firmware build ID & OTA capability */
     COPROC_CMD_FW_OTA        = 0x57, /* Stream 2/4 MiB inactive-slot OTA (BEGIN/WRITE/FINISH/ABORT) */
     COPROC_CMD_UMX_IO        = 0x60,
@@ -213,6 +216,7 @@ enum {
     COPROC_RSP_PHYS_RESULT   = 0x8E,
     COPROC_RSP_LIGHTMAP      = 0x8F,
     COPROC_RSP_LINE_LIST     = 0x90, /* 2D clipped line list from PORTAL_RENDER */
+    COPROC_RSP_PERF          = 0x91, /* Telemetry from COPROC_CMD_PERF */
     COPROC_RSP_FB_LINES      = 0xA0,
     COPROC_RSP_FB_SAMPLES    = 0xA1,
     COPROC_RSP_VM_RESULT     = 0xB0,
@@ -223,6 +227,8 @@ enum {
     COPROC_RSP_CPU_MEM       = 0xC4,
     COPROC_RSP_FLASH_INFO    = 0xD0,
     COPROC_RSP_FLASH_SLOT    = 0xD1,
+    COPROC_RSP_FLASH_KV      = 0xD2,
+    COPROC_RSP_NET_FETCH     = 0xD3,
     COPROC_RSP_FW_INFO       = 0xD6,
     COPROC_RSP_FW_OTA        = 0xD7,
     COPROC_RSP_UMX_IO        = 0xE0,
@@ -2359,6 +2365,13 @@ typedef struct {
                           coproc_rsp_fw_ota_t *out);
     uint16_t cpu_mhz;      /* >=160 advertises COPROC_CAP_CPU_160MHZ */
     uint16_t plat_reserved;
+    /* Optional monotonic microsecond clock & live HW telemetry (COPROC_CMD_PERF). */
+    uint32_t (*us_fn)(void *user);
+    void     (*perf_fn)(void *user, void *out_perf, uint8_t reset);
+    /* Optional direct HTTP/HTTPS -> upper-flash streamer (COPROC_CMD_NET_FETCH_FLASH). */
+    int      (*net_fetch_fn)(void *user, const void *cmd_fetch, const char *url,
+                             uint32_t flash_off, uint32_t max_bytes,
+                             void *out_fetch);
 } coproc_platform_t;
 
 typedef struct {
@@ -2663,7 +2676,129 @@ typedef struct {
     uint32_t            fslot_byte_len;
     uint32_t            fslot_crc32;
     uint32_t            fslot_page_sz;
+
+    /* Per-command timing telemetry (microseconds, 0 when plat.us_fn == NULL) */
+    uint32_t            perf_last_cmd_us;
+    uint32_t            perf_last_draw_us;
+    uint32_t            perf_last_cpu_us;
+    uint32_t            perf_last_apu_us;
+    uint32_t            perf_max_cmd_us;
 } coproc_ctx_t;
+
+/* =========================================================================
+ * Hardware Telemetry (COPROC_CMD_PERF = 0x1C -> COPROC_RSP_PERF = 0x91)
+ * ========================================================================= */
+#define COPROC_PERF_FLAG_RESET  (1u << 0) /* Reset max_cmd_us and HW counters after read */
+
+typedef struct COPROC_PACKED {
+    uint8_t  flags;        /* COPROC_PERF_FLAG_* (0-byte payload also valid) */
+} coproc_cmd_perf_t;
+
+typedef struct COPROC_PACKED {
+    uint32_t last_cmd_us;      /* Elapsed us of previous dispatched command */
+    uint32_t last_draw_us;     /* Elapsed us of last COPROC_CMD_FB_DRAW */
+    uint32_t last_cpu_us;      /* Elapsed us of last COPROC_CMD_CPU_STEP */
+    uint32_t last_apu_us;      /* Elapsed us of last COPROC_CMD_APU_RENDER */
+    uint32_t max_cmd_us;       /* Peak single-command elapsed us since reset */
+    uint32_t heap_free_8bit;   /* Free 8-bit DRAM bytes (0 on host if unset) */
+    uint32_t heap_free_32bit;  /* Free 32-bit IRAM/DRAM bytes (0 on host if unset) */
+    uint16_t cpu_mhz;          /* Live CPU frequency MHz (80 / 160 / host) */
+    uint16_t uart_rx_hwm;      /* Peak hardware UART0 RX FIFO depth observed */
+    uint16_t uart_rx_ovf;      /* Observed hardware UART0 RX FIFO overflow count */
+    uint16_t flash_hits;       /* RAM flash block-cache hits */
+    uint16_t flash_misses;     /* RAM flash block-cache misses */
+    uint8_t  wifi_stopped;     /* 1 when Wi-Fi radio stopped for offline max-DRAM */
+    uint8_t  turbo_160;        /* 1 when ESP8266 160 MHz turbo is active */
+} coproc_rsp_perf_t;
+
+/* =========================================================================
+ * Persistent 16-Byte-Key KV Save Store (COPROC_CMD_FLASH_KV = 0x54 -> 0xD2)
+ * Stored durably inside the upper-flash UZFC ping-pong directory (pinned
+ * against normal FLASH_SLOT ring eviction until explicitly deleted).
+ * ========================================================================= */
+enum {
+    COPROC_FKV_OP_GET  = 0,
+    COPROC_FKV_OP_PUT  = 1,
+    COPROC_FKV_OP_DEL  = 2,
+    COPROC_FKV_OP_LIST = 3
+};
+
+enum {
+    COPROC_FKV_ST_OK          = 0,
+    COPROC_FKV_ST_NOT_FOUND   = 1,
+    COPROC_FKV_ST_FULL        = 2,
+    COPROC_FKV_ST_TOO_BIG     = 3,
+    COPROC_FKV_ST_UNSUPPORTED = 4,
+    COPROC_FKV_ST_ERR         = 5,
+    COPROC_FKV_ST_UNCHANGED   = 6 /* PUT matched existing bytes+CRC32 (0 flash wear) */
+};
+
+#define COPROC_FKV_MAX_VALUE 1920u
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;           /* COPROC_FKV_OP_* */
+    uint8_t  flags;        /* Reserved (0) */
+    uint16_t value_len;    /* For PUT: byte count following header (0..1920) */
+    uint8_t  key[16];      /* Exact 16-byte NUL-padded key (or prefix for LIST) */
+    /* Followed by uint8_t value[value_len] for PUT */
+} coproc_cmd_flash_kv_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  key[16];
+    uint16_t value_len;
+    uint16_t flags;
+} coproc_fkv_list_ent_t; /* 20 B per entry in LIST response */
+
+typedef struct COPROC_PACKED {
+    uint8_t  status;       /* COPROC_FKV_ST_* */
+    uint8_t  entry_count;  /* Total KV entries (or returned count for LIST) */
+    uint16_t value_len;    /* Payload bytes immediately following this header */
+    uint32_t crc32;        /* IEEE CRC32 of value (GET/PUT/UNCHANGED) */
+} coproc_rsp_flash_kv_t;
+
+/* =========================================================================
+ * Direct HTTP/HTTPS -> Upper Flash Streamer (COPROC_CMD_NET_FETCH_FLASH = 0x55)
+ * Streams ROMs / tilepacks / UZMOD banks directly from URL into a named
+ * UZFC FLASH_SLOT without moving megabytes across the AVR UART.
+ * ========================================================================= */
+enum {
+    COPROC_NFETCH_OP_START  = 0,
+    COPROC_NFETCH_OP_STATUS = 1,
+    COPROC_NFETCH_OP_ABORT  = 2
+};
+
+enum {
+    COPROC_NFETCH_ST_IDLE        = 0,
+    COPROC_NFETCH_ST_RUNNING     = 1,
+    COPROC_NFETCH_ST_DONE        = 2,
+    COPROC_NFETCH_ST_HIT         = 3, /* Already cached in flash with matching CRC32 */
+    COPROC_NFETCH_ST_ERR         = 4,
+    COPROC_NFETCH_ST_UNSUPPORTED = 5
+};
+
+#define COPROC_NFETCH_FLAG_SKIP_IF_HIT (1u << 0) /* Instant HIT if tag+len+crc already in UZFC */
+#define COPROC_NFETCH_MAX_URL          255u
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;             /* COPROC_NFETCH_OP_* */
+    uint8_t  flags;          /* COPROC_NFETCH_FLAG_* */
+    uint16_t url_len;        /* For START: byte length of URL string (1..255) */
+    uint32_t expected_crc32; /* 0 = accept any CRC32; else verify & enable HIT */
+    uint32_t expected_len;   /* 0 = Content-Length; else max/expected bytes */
+    uint8_t  tag[8];         /* Target UZFC 8-byte FLASH_SLOT tag */
+    /* Followed by char url[url_len] for START */
+} coproc_cmd_net_fetch_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  state;          /* COPROC_NFETCH_ST_* */
+    uint8_t  err_code;       /* 0=ok, 1=bad_url, 2=net, 3=http, 4=too_big, 5=crc, 6=flash */
+    uint16_t http_status;    /* HTTP response code (e.g. 200) */
+    uint32_t bytes_done;
+    uint32_t bytes_total;
+    uint32_t flash_offset;   /* Byte offset in upper flash region once DONE/HIT */
+    uint32_t crc32;          /* Computed IEEE CRC32 once DONE/HIT */
+    uint32_t alloc_bytes;    /* Sector-aligned bytes allocated in UZFC */
+} coproc_rsp_net_fetch_t;
 
 /* =========================================================================
  * Generic APU / Synth Engine (0x78..0x7D / 0xF0, VM SYS 0x03)

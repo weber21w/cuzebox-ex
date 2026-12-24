@@ -36,8 +36,8 @@
     "include/un_session.h": "783821f8028c946842e8866fd745d78639c715cc95dcbc5008c5936706e00b6d",
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_wire.h": "8d2f13ebe86b75c601e66936bf613e8f9939c3180036e84176888f3c141a4bea",
-    "include/uzenet_coproc.h": "5347718bc83d9be0aa10369816057e6d5e9611a9221c36b489641d90f00a641f",
-    "src/uzenet_coproc.c": "acf41d80db7b5b4c06b80ce06fa77215bb2e0280d24a137f19cffdf5e8bf731f",
+    "include/uzenet_coproc.h": "799dacc8b61f111046c6fc26690b4f0705af98cca0230d3cfa9f3ac18bdc3ee0",
+    "src/uzenet_coproc.c": "790a6b90c5252fba4b0f44359b3959a30d10c7bd74d8e94fc95ab958fce11852",
     "src/uzenet_coproc_cpu.c": "79cc86a5dfa764595f28869e8f31d58defcb6c24934ee30b2441893a8fb830c8",
     "include/un_room_core.h": "522eedd6a679193fff14d541958bd16ad53f7533b3592f8244b3a41ed98b1d4a",
     "src/un_room_core.c": "83fb5ca3352f1e561329e0a11d111b5a35a26fad0839ccb4bb97f14ee016d602",
@@ -49,5 +49,5 @@
     "src/un_voice_core.c": "78adc03031356807ae241d8ed3465a27afcaff6c0f7760e2bfc0aba36e20ac6e"
   },
   "hash_format": "sha256-lf",
-  "source_commit": "9595557c590011ed4d417b46a0161be837bad94d"
+  "source_commit": "6e69360b23a63f0f79b70db380bdbef4b9301d19"
 }

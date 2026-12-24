@@ -3818,7 +3818,7 @@ static void cu_esp_at_coproc(sint8 *cmd){
 			cu_esp_txp("\r\nOK\r\n");
 			return;
 		}
-		if(cu_uzenet_coproc_enter_ex((auint)mode,(auint)param,(auint)arena,borrow?TRUE:FALSE)==0){
+		if(cu_uzenet_coproc_enter_ex((auint)mode,(auint)param,(auint)arena,(auint)(borrow<0?0:(borrow>2?2:borrow)))==0){
 			if(param>0) (void)cu_esp_set_baud_rate((auint)param);
 			return;
 		}

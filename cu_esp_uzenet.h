@@ -14,7 +14,7 @@ auint cu_uzenet_stock_capacity(void);
 boole cu_uzenet_coproc_active(void);
 boole cu_uzenet_voice_direct_active(void);
 int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes);
-int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, boole borrow_net);
+int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, auint mem_mode);
 void cu_uzenet_coproc_exit(void);
 void cu_uzenet_unroom_reset(void);
 int cu_uzenet_unroom_set(auint mode, auint slot);
@@ -40,7 +40,7 @@ static inline auint cu_uzenet_stock_capacity(void){return 4096;}
 static inline boole cu_uzenet_coproc_active(void){return FALSE;}
 static inline boole cu_uzenet_voice_direct_active(void){return FALSE;}
 static inline int cu_uzenet_coproc_enter(auint mode,auint param,auint arena_bytes){(void)mode;(void)param;(void)arena_bytes;return -1;}
-static inline int cu_uzenet_coproc_enter_ex(auint mode,auint param,auint arena_bytes,boole borrow_net){(void)mode;(void)param;(void)arena_bytes;(void)borrow_net;return -1;}
+static inline int cu_uzenet_coproc_enter_ex(auint mode,auint param,auint arena_bytes,auint mem_mode){(void)mode;(void)param;(void)arena_bytes;(void)mem_mode;return -1;}
 static inline void cu_uzenet_coproc_exit(void){}
 static inline void cu_uzenet_unroom_reset(void){}
 static inline int cu_uzenet_unroom_set(auint mode,auint slot){(void)mode;(void)slot;return -1;}
