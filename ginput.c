@@ -1071,7 +1071,7 @@ void ginput_update_host_cursor(boole gui_open)
    mode = GINPUT_CURSOR_GUN; /* The gun aims with the absolute pointer */
   }else if (mouse && cu_mouse_get_trap_host_cursor()){
    mode = GINPUT_CURSOR_MOUSE_TRAP;
-  }else if (mouse && cu_mouse_get_rom_hint() && cu_mouse_get_hide_host_cursor()){
+  }else if (cu_mouse_get_hide_host_cursor()){
    mode = GINPUT_CURSOR_MOUSE;
   }
  }
@@ -1081,6 +1081,7 @@ void ginput_update_host_cursor(boole gui_open)
  {
   int hide = ((mode == GINPUT_CURSOR_MOUSE) || (mode == GINPUT_CURSOR_MOUSE_TRAP)) ? 1 : 0;
   int crosshair = (mode == GINPUT_CURSOR_GUN) ? 1 : 0;
+  (void)SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE);
   EM_ASM_({
    var c = (typeof Module !== 'undefined' && Module['canvas']) ? Module['canvas'] : document.getElementById('canvas');
    if (c){ c.style.cursor = $0 ? 'none' : ($1 ? 'crosshair' : ''); }

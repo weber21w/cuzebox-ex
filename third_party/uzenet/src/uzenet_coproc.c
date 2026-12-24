@@ -6176,6 +6176,18 @@ btc_done:
             break;
         }
 
+        case COPROC_CMD_CLOCK: {
+            coproc_cmd_clock_t cc; memset(&cc, 0, sizeof(cc));
+            if (hdr->length >= sizeof(cc)) memcpy(&cc, payload, sizeof(cc));
+            else if (hdr->length > 0u) { send_err_len(send_fn, u, hdr); return; }
+            coproc_rsp_clock_t rsp; memset(&rsp, 0, sizeof(rsp));
+            if (!ctx->plat.clock_io_fn || ctx->plat.clock_io_fn(u, &cc, &rsp) != 0) {
+                send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0); return;
+            }
+            send_fn(u, COPROC_RSP_CLOCK, seq, &rsp, (uint16_t)sizeof(rsp));
+            break;
+        }
+
         case COPROC_CMD_FLASH_WRITE: {
             if (hdr->length < sizeof(coproc_cmd_flash_write_t)) {
                 send_err_len(send_fn, u, hdr); return;
@@ -7489,13 +7501,15 @@ static uint8_t apu_enc_adpcm2_fast16_sym(coproc_apu_state_t *a, uint8_t target) 
 }
 
 static uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) {
-    uint8_t best_c = 0, best_ns = 0, best_acc = 0;
+    uint8_t best_c = 0, best_ns = 0, best_acc = a->enc_accum;
     int32_t best_err = 9999;
     for (uint8_t c = 0; c < 16u; c++) {
         uint8_t ns = 0;
         int8_t d = apu_adpcm4_fast16_step(a->enc_state, c, &ns);
-        uint8_t cand = (uint8_t)(a->enc_accum + d);
-        int32_t err = (int32_t)cand - (int32_t)target;
+        int32_t cv = (int32_t)a->enc_accum + (int32_t)d;
+        if (cv < 0 || cv > 255) continue; /* never wrap 8-bit unsigned accumulator! */
+        uint8_t cand = (uint8_t)cv;
+        int32_t err = cv - (int32_t)target;
         if (err < 0) err = -err;
         if (err < best_err) {
             best_err = err;

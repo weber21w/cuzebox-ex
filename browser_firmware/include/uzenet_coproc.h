@@ -178,6 +178,7 @@ enum {
     COPROC_CMD_NET_FETCH_FLASH = 0x55, /* Stream HTTP/HTTPS URL directly into upper flash UZFC slot */
     COPROC_CMD_FW_INFO       = 0x56, /* Query running ESP firmware build ID & OTA capability */
     COPROC_CMD_FW_OTA        = 0x57, /* Stream 2/4 MiB inactive-slot OTA (BEGIN/WRITE/FINISH/ABORT) */
+    COPROC_CMD_CLOCK         = 0x58, /* Firmware NTP/RTC UTC clock + local timezone offset */
     COPROC_CMD_UMX_IO        = 0x60,
     COPROC_CMD_VOICE_OPEN    = 0x70,
     COPROC_CMD_VOICE_CLOSE   = 0x71,
@@ -231,6 +232,7 @@ enum {
     COPROC_RSP_NET_FETCH     = 0xD3,
     COPROC_RSP_FW_INFO       = 0xD6,
     COPROC_RSP_FW_OTA        = 0xD7,
+    COPROC_RSP_CLOCK         = 0xD8,
     COPROC_RSP_UMX_IO        = 0xE0,
     COPROC_RSP_VOICE_STATUS  = 0xE1,
     COPROC_RSP_VOICE_TICK    = 0xE2,
@@ -2232,6 +2234,27 @@ typedef struct COPROC_PACKED {
     uint32_t crc32;       /* Running IEEE CRC32 (finalized: ~state) */
 } coproc_rsp_fw_ota_t;
 
+/* Firmware NTP/RTC wall-clock + timezone offset (0x58 -> 0xD8) */
+#define COPROC_CLK_FLAG_SYNCED  (1u << 0) /* Response: NTP/RTC has valid UTC time */
+#define COPROC_CLK_FLAG_SET_TZ  (1u << 1) /* Request: persist/apply tz_min (-720..+840) */
+#define COPROC_CLK_FLAG_RESYNC  (1u << 2) /* Request: trigger non-blocking UDP NTP poll */
+
+typedef struct COPROC_PACKED {
+    uint8_t  flags;       /* COPROC_CLK_FLAG_SET_TZ / RESYNC (0 = pure query) */
+    uint8_t  reserved;
+    int16_t  tz_min;      /* Signed UTC offset in minutes when SET_TZ is set */
+} coproc_cmd_clock_t;     /* 4 B (0-byte payload also valid as pure query) */
+
+typedef struct COPROC_PACKED {
+    uint32_t unix_utc;    /* Seconds since 1970-01-01 UTC (0 if unsynced) */
+    int16_t  tz_min;      /* Active timezone offset in minutes (e.g. -360 = CST) */
+    uint8_t  hour;        /* Local hour 0..23 (pre-computed on ESP/host) */
+    uint8_t  minute;      /* Local minute 0..59 */
+    uint8_t  second;      /* Local second 0..59 */
+    uint8_t  flags;       /* COPROC_CLK_FLAG_SYNCED */
+    uint16_t uptime_min;  /* ESP uptime in minutes */
+} coproc_rsp_clock_t;     /* 12 B */
+
 /* =========================================================================
  * 9. Voice Chat / UzeNetPhone Coprocessor Service (COPROC_CMD_VOICE_*)
  * ========================================================================= */
@@ -2372,6 +2395,9 @@ typedef struct {
     int      (*net_fetch_fn)(void *user, const void *cmd_fetch, const char *url,
                              uint32_t flash_off, uint32_t max_bytes,
                              void *out_fetch);
+    /* Optional firmware NTP/RTC wall-clock & timezone service. */
+    int      (*clock_io_fn)(void *user, const coproc_cmd_clock_t *cmd,
+                            coproc_rsp_clock_t *out);
 } coproc_platform_t;
 
 typedef struct {
