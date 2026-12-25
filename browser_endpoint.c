@@ -110,10 +110,11 @@ void web_endpoint_byte(uint8_t value){
     unsigned n=un_receive(&rx,value);
     if(n==1 && rx.data[0]==UN_CANCEL){ue_cancel_control(&endpoint,&game,&client,now_ms());}
     else if(n && rx.data[0]==UN_SET_BAUD){
-        if(n==5 || (n==6 && rx.data[5]>=1u && rx.data[5]<=UN_ENCODED_MAX)){
+        if(n==5 || (n==6 && rx.data[5]>=1u && rx.data[5]<=UN_ENCODED_MAX) ||
+           (n==7 && rx.data[5]<=UN_ENCODED_MAX)){
             uint32_t baud=(uint32_t)rx.data[1]|((uint32_t)rx.data[2]<<8)|
                           ((uint32_t)rx.data[3]<<16)|((uint32_t)rx.data[4]<<24);
-            uint8_t cap=(n==6)?rx.data[5]:0u;
+            uint8_t cap=(n>=6)?rx.data[5]:0u;
             if(baud>=9600u && baud<=2000000u){
                 uint8_t batch=(uint8_t)UN_PA7_TX_BATCH_FOR_BAUD(baud);
                 if(cap && cap<batch)batch=cap;
@@ -136,6 +137,8 @@ void web_endpoint_byte(uint8_t value){
         ue_snapshot_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();
     }
     else if(n && rx.data[0]==UN_INPUT_WRITE){ue_input_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+    else if(n && rx.data[0]==UN_INPUT_SLIM_WRITE){ue_input_slim_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+    else if(n && rx.data[0]==UN_JOIN_WRITE){ue_join_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
     else if(n && rx.data[0]==UN_TIMED_WRITE){ue_timed_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
     else if(n && rx.data[0]==UN_VOICE_WRITE){ue_voice_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
     else if(n && rx.data[0]==UN_CHECK_WRITE){ue_check_write(&endpoint,&client,rx.data+1,n-1);web_net_tick();}

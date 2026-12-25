@@ -161,7 +161,10 @@ static void un_flush_reply(void)
 static bool un_full_duplex(void)
 {
  return un_endpoint.snapshot_stream || un_endpoint.input_duplex ||
-        un_endpoint.voice_stream || (un_endpoint.start_opts & (UE_START_OPT_VOICE_STREAM | UE_START_OPT_NAME_PUSH));
+        un_endpoint.voice_stream ||
+        (un_endpoint.start_opts & (UE_START_OPT_VOICE_STREAM | UE_START_OPT_NAME_PUSH |
+                                   UE_START_OPT_INPUT_SLIM | UE_START_OPT_STATUS_PUSH |
+                                   UE_START_OPT_JOIN_STREAM | UE_START_OPT_OOB_PUSH));
 }
 static void un_receive_byte(uint8_t byte)
 {
@@ -174,6 +177,12 @@ static void un_receive_byte(uint8_t byte)
  }
  if(un_session.rx.data[0]==UN_INPUT_WRITE){
   ue_input_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
+ }
+ if(un_session.rx.data[0]==UN_INPUT_SLIM_WRITE){
+  ue_input_slim_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
+ }
+ if(un_session.rx.data[0]==UN_JOIN_WRITE){
+  ue_join_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;
  }
  if(un_session.rx.data[0]==UN_TIMED_WRITE){
   ue_timed_write(&un_endpoint,&un_client,un_session.rx.data+1,n-1,un_now());return;

@@ -18,21 +18,28 @@
 #define UN_ECHO_REPLY 0x88
 #define UN_SET_BAUD 9
 #define UN_SET_BAUD_REPLY 0x89
+#define UN_SET_BAUD_FLAG_LINK_START 0x01u /* optional 7th byte: warm-start saved TLS link during baud settle */
 #define UN_SET_FEATURES 10
 #define UN_SET_FEATURES_REPLY 0x8a
 #define UN_LINK_CTRL 11
 #define UN_LINK_CTRL_REPLY 0x8b
-/* Opt-in full-duplex compact snapshots. Independent of request/reply tags. */
+/* Opt-in full-duplex compact snapshots & zero-RT streaming. Independent of request/reply tags. */
 #define UN_SNAPSHOT_WRITE 0x31
 #define UN_SNAPSHOT_FRAME 0xb2
 #define UN_INPUT_WRITE 0x32
 #define UN_TIMED_WRITE 0x33
 #define UN_VOICE_WRITE 0x34
 #define UN_CHECK_WRITE 0x35
+#define UN_INPUT_SLIM_WRITE 0x36
+#define UN_JOIN_WRITE 0x37
 #define UN_INPUT_FRAME 0xb3
 #define UN_TIMED_FRAME 0xb4
 #define UN_VOICE_FRAME 0xb5
 #define UN_NAME_FRAME 0xb6
+#define UN_INPUT_SLIM_FRAME 0xb7
+#define UN_STATUS_FRAME 0xb8
+#define UN_JOIN_FRAME 0xb9
+#define UN_OOB_FRAME 0xba
 #define UN_FRAME_RUN 0x80
 #define UN_FRAME_OOB 0x40
 #define UN_FRAME_ACTUAL_MASK 0x0f

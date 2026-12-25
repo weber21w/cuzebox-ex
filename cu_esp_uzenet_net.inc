@@ -244,6 +244,8 @@ uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
     if(type==UN_CANCEL && !n){ue_cancel_control(&un_endpoint,&un_game,&un_client,un_now());return 1;}
     if(type==UN_SNAPSHOT_WRITE){ue_snapshot_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type==UN_INPUT_WRITE){ue_input_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
+    if(type==UN_INPUT_SLIM_WRITE){ue_input_slim_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
+    if(type==UN_JOIN_WRITE){ue_join_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type==UN_TIMED_WRITE){ue_timed_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type==UN_VOICE_WRITE){ue_voice_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type==UN_CHECK_WRITE){ue_check_write(&un_endpoint,&un_client,p,n);return 1;}

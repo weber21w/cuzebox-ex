@@ -25,9 +25,14 @@ enum { UE_BURST_REPLAY=1, UE_BURST_INPUT, UE_BURST_LIVE, UE_BURST_SNAPSHOT };
  * Clear for explicit polling/interleaving chat; wire framing is identical. */
 #define UE_DEFER 0x40
 /* Optional 22nd UE_START argument byte (p[21]) collapsing post-start setup: */
-#define UE_START_OPT_INPUT_STREAM 0x01u /* Auto-arm full-duplex UN_INPUT_WRITE/FRAME */
-#define UE_START_OPT_VOICE_STREAM 0x02u /* Auto-open UZENET_SESSION voice + push UN_VOICE_FRAME */
-#define UE_START_OPT_NAME_PUSH    0x04u /* Push each remote peer's display name via UN_NAME_FRAME */
+#define UE_START_OPT_INPUT_STREAM   0x01u /* Auto-arm full-duplex UN_INPUT_WRITE/FRAME */
+#define UE_START_OPT_VOICE_STREAM   0x02u /* Auto-open UZENET_SESSION voice + push UN_VOICE_FRAME */
+#define UE_START_OPT_NAME_PUSH      0x04u /* Push each remote peer's display name via UN_NAME_FRAME */
+#define UE_START_OPT_INPUT_SLIM     0x08u /* Slim 8-bit seq UN_INPUT_SLIM_WRITE/FRAME (implies INPUT_STREAM) */
+#define UE_START_OPT_STATUS_PUSH    0x10u /* Push UN_STATUS_FRAME on phase change + auto-retry UE_NOT_READY */
+#define UE_START_OPT_JOIN_STREAM    0x20u /* Stream drop-in snapshots via UN_JOIN_WRITE/UN_JOIN_FRAME */
+#define UE_START_OPT_OOB_PUSH       0x40u /* Push incoming OOB/chat via UN_OOB_FRAME (auto-ack at EOF) */
+#define UE_START_OPT_UPPERCASE_NAME 0x80u /* Collapse UE_NAME_FORMAT(UE_UPPERCASE, ' ') into UE_START */
 enum { UE_BAD_REQUEST=1, UE_BAD_SEQUENCE, UE_NOT_READY, UE_BACKEND, UE_EXHAUSTED,
        UE_DESYNC, UE_NEGOTIATION, UE_METADATA, UE_ENDED, UE_SYNC_ERROR, UE_SESSION_TIMEOUT };
 enum { UE_ASCII=0, UE_UPPERCASE, UE_CUSTOM_MAP };
@@ -71,6 +76,10 @@ typedef struct {
     uint32_t input_at,input_sent;
     uint8_t start_opts,voice_stream,voice_was_active,names_pushed;
     uint32_t voice_push_at;
+    uint8_t status_pushed,start_retry,join_pushed_hdr,join_pushed_done;
+    uint32_t status_pushed_sig,start_born,start_retry_at;
+    uint8_t oob_push_peer,oob_push_offset;
+    uint32_t oob_push_id;
     uint16_t performance_serial;
     uint8_t performance[6][20];
     uint32_t frame;
@@ -98,6 +107,8 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
  * No reply, tag advance, retry or allocation. Invalid batches commit nothing. */
 void ue_snapshot_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 void ue_input_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
+void ue_input_slim_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
+void ue_join_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 void ue_timed_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 /* Fire-and-forget uplink voice and periodic state checksum writes (zero reply). */
 void ue_voice_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);

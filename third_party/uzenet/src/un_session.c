@@ -112,17 +112,24 @@ uint8_t un_session_dispatch(UnSession *s,uint8_t n) {
         } else {
             reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
         }
-    } else if(type==UN_SET_BAUD && (n==5 || (n==6 && s->rx.data[5]>=1u && s->rx.data[5]<=UN_ENCODED_MAX))) {
+    } else if(type==UN_SET_BAUD && (n==5 || (n==6 && s->rx.data[5]<=UN_ENCODED_MAX) || (n==7 && s->rx.data[5]<=UN_ENCODED_MAX))) {
         uint32_t baud=(uint32_t)s->rx.data[1]|((uint32_t)s->rx.data[2]<<8)|
                       ((uint32_t)s->rx.data[3]<<16)|((uint32_t)s->rx.data[4]<<24);
         uint32_t actual=0;
-        uint8_t req_batch=(n==6)?s->rx.data[5]:0u;
-        if(req_batch && !un_session_set_baud_cap(req_batch)) {
+        uint8_t req_batch=(n>=6)?s->rx.data[5]:0u;
+        uint8_t flags=(n==7)?s->rx.data[6]:0u;
+        if(n==6 && !req_batch) {
+            reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
+        } else if(req_batch && !un_session_set_baud_cap(req_batch)) {
             reply[0]=type;reply[1]=1;un_send(UN_ERROR,reply,2);
         } else if(un_session_set_baud(baud,&actual)) {
             uint8_t batch=UN_PA7_TX_BATCH_FOR_BAUD(actual);
             if(req_batch && req_batch<batch) batch=req_batch;
             (void)un_session_set_baud_cap(req_batch?batch:0u);
+            if(flags & UN_SET_BAUD_FLAG_LINK_START) {
+                uint8_t link_out[8];
+                (void)un_session_link_ctrl(1u,link_out);
+            }
             reply[0]=(uint8_t)actual;reply[1]=(uint8_t)(actual>>8);
             reply[2]=(uint8_t)(actual>>16);reply[3]=(uint8_t)(actual>>24);
             reply[4]=batch;
