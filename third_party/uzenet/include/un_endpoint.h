@@ -73,7 +73,7 @@ typedef struct {
     uint32_t snapshot_at;
     uint32_t snapshot_roster_at,snapshot_roster;
     uint8_t input_duplex,input_error,input_dirty;
-    uint32_t input_at,input_sent;
+    uint32_t input_at,input_sent,direct_rx_at;
     uint8_t start_opts,voice_stream,voice_was_active,names_pushed;
     uint32_t voice_push_at;
     uint8_t status_pushed,start_retry,join_pushed_hdr,join_pushed_done;

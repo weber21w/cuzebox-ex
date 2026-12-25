@@ -143,6 +143,29 @@ void web_endpoint_byte(uint8_t value){
     else if(n && rx.data[0]==UN_VOICE_WRITE){ue_voice_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
     else if(n && rx.data[0]==UN_CHECK_WRITE){ue_check_write(&endpoint,&client,rx.data+1,n-1);web_net_tick();}
 }
+static void web_rtc_mirror(const uint8_t *pkt, int pkt_len){
+    if(client.state!=UC_READY || !client.history.local ||
+       (client.protocol!=UR_PROFILE && client.protocol!=UR_PROFILE_REDUNDANT))return;
+    if(pkt_len<UV3_PACKET_MIN || pkt_len>UV3_PACKET_MAX)return;
+    size_t body=(size_t)pkt_len-UV3_MAC_SIZE,pos=UV3_HEADER_SIZE;
+    while(pos+2u<=body){
+        uint8_t rt=pkt[pos],rl=pkt[pos+1];
+        pos+=2u;
+        if(pos+rl>body)break;
+        if(rt==UV3_REC_INPUT && rl>=14u && rl<=38u){
+            uint8_t d[48];
+            d[0]=0xD3u;memcpy(d+1,client.match,4);d[5]=client.peer;d[6]=1u;
+            memcpy(d+7,pkt+pos,rl);
+            web_packet_send(4,d,(unsigned)(7u+rl));
+        }else if(rt==UV3_REC_VOICE && rl>=UV3_VOICE_HDR_SIZE && rl<=UV3_VOICE_MAX_REC){
+            uint8_t v[UV3_VOICE_MAX_REC+8u];
+            v[0]=0xD3u;memcpy(v+1,client.match,4);v[5]=client.peer;v[6]=2u;v[7]=rl;
+            memcpy(v+8,pkt+pos,rl);
+            web_packet_send(4,v,(unsigned)(8u+rl));
+        }
+        pos+=rl;
+    }
+}
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
     uint32_t now=now_ms();
     if(!connected || endpoint.cancelling)return;
@@ -153,10 +176,16 @@ EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
     }
     uint8_t packet[UV3_PACKET_MAX],destination[6];
     int pkt_len;
-    if((pkt_len=uc_next(&client,now,packet))>0)web_packet_send(2,packet,(unsigned)pkt_len);
+    if((pkt_len=uc_next(&client,now,packet))>0){
+        web_packet_send(2,packet,(unsigned)pkt_len);
+        web_rtc_mirror(packet,pkt_len);
+    }
     if((pkt_len=up_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
     if((pkt_len=uo_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
-    if((pkt_len=uc_voice_next(&client,now,packet,destination))>0)web_packet_send(2,packet,(unsigned)pkt_len);
+    if((pkt_len=uc_voice_next(&client,now,packet,destination))>0){
+        web_packet_send(2,packet,(unsigned)pkt_len);
+        web_rtc_mirror(packet,pkt_len);
+    }
     if(web_uart_output_idle())ue_service(&endpoint,&game,&client,now);
 }
 EMSCRIPTEN_KEEPALIVE uint8_t *web_net_buffer(void){return incoming;}
@@ -177,6 +206,31 @@ EMSCRIPTEN_KEEPALIVE int web_net_receive(unsigned kind,unsigned n){
                 ready_waiting_roster=1;client.state=UC_BINDING;
             }else if(ready_waiting_roster && client.state==UC_BINDING && client.lobby.roster_seq){
                 ready_waiting_roster=0;client.state=UC_READY;
+            }
+        }
+    }else if(kind==4 && n>=8u && n<=UV3_PACKET_MAX){
+        /* Direct browser-to-browser WebRTC DataChannel fast path (DTLS-authenticated). */
+        uint32_t now=now_ms();
+        if(client.state!=UC_READY || (client.protocol!=UR_PROFILE && client.protocol!=UR_PROFILE_REDUNDANT))return 1;
+        if(incoming[0]!=0xD3u || memcmp(incoming+1,client.match,4)!=0)return 1;
+        uint8_t from=incoming[5];
+        if(from>=4u || from==client.peer)return 1;
+        if(incoming[6]==1u && n>=21u && n<=45u){
+            uint32_t frame=ur_get32(incoming+7);
+            uint8_t mask=incoming[11],width=incoming[12];
+            if(!mask || mask>15u || (mask&client.history.local) || (mask&~client.history.all))return 1;
+            if((width&63u)!=client.history.width || ((width>>6) && client.protocol!=UR_PROFILE_REDUNDANT))return 1;
+            unsigned bytes=UR_PAYLOAD(UR_FRAME,width);
+            if(n!=13u+bytes)return 1;
+            if(ur_merge_fields(&client.history,frame,mask,width,incoming+13)){
+                if(frame>=client.relay.next)client.relay.next=frame+1u;
+                endpoint.direct_rx_at=now?now:1u;
+            }
+        }else if(incoming[6]==2u){
+            uint8_t vlen=incoming[7];
+            if(vlen>=UV3_VOICE_HDR_SIZE && vlen<=UV3_VOICE_MAX_REC && n==8u+vlen){
+                incoming[8]=from;
+                if(client.voice.rx_cb)client.voice.rx_cb(client.voice.rx_user,incoming+8,vlen,now);
             }
         }
     }else return 0;

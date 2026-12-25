@@ -56,7 +56,7 @@ int ur_release(UrHistory *h,uint32_t next) {
     h->floor=next;return 1;
 }
 uint8_t ur_samples(const UrHistory *h,uint32_t frame,uint8_t mask,uint8_t pads[32],int redundant) {
-    unsigned count=0,limit=redundant && h->width<=2?UR_SAMPLES:1;
+    unsigned count=0,limit=redundant?(h->width<=2?UR_SAMPLES:2u):1u;
     memset(pads,0,32);
     do{
         const UrFrame *f=&h->frames[frame&(UR_WINDOW-1)];
@@ -109,7 +109,7 @@ static int uv3_legacy_to_rec(uint8_t legacy_type,uint8_t flags,
     case UR_FRAME:
     case UD_INPUT:{
         unsigned bytes=UR_PAYLOAD(legacy_type,width);
-        if(bytes>32 || (width&63)<1 || (width&63)>4 || ((width&63)>2 && (width>>6)))return 0;
+        if(bytes>32 || (width&63)<1 || (width&63)>4 || ((width&63)>2 && (width>>6)>1))return 0;
         *out_type=(legacy_type==UR_FRAME)?UV3_REC_FRAME:
                   (legacy_type==UR_INPUT_DIRECT)?UV3_REC_INPUT_DIRECT:UV3_REC_INPUT;
         ur_put32(out_data,frame);out_data[4]=mask;out_data[5]=width;
@@ -243,7 +243,7 @@ static int uv3_decode_primary(uint8_t rec_type,const uint8_t *d,uint8_t len,
         case UV3_REC_INPUT:{
             if(len<14 || len>38)return 0;
             uint8_t w=d[5];unsigned bytes=UR_PAYLOAD(UD_INPUT,w);
-            if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)) || len!=6u+bytes)return 0;
+            if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)>1) || len!=6u+bytes)return 0;
             out->type=UD_INPUT;out->frame=ur_get32(d);out->mask=d[4];out->width=w;
             if((w>>6) && out->frame<(w>>6))return 0;
             memcpy(out->pads,d+6,bytes);return 1;
@@ -271,7 +271,7 @@ static int uv3_decode_primary(uint8_t rec_type,const uint8_t *d,uint8_t len,
         case UV3_REC_FRAME:{
             if(len<14 || len>38)return 0;
             uint8_t w=d[5];unsigned bytes=UR_PAYLOAD(UR_FRAME,w);
-            if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)) || len!=6u+bytes)return 0;
+            if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)>1) || len!=6u+bytes)return 0;
             out->type=UR_FRAME;out->frame=ur_get32(d);out->mask=d[4];out->width=w;
             if((w>>6) && out->frame<(w>>6))return 0;
             memcpy(out->pads,d+6,bytes);return 1;
@@ -316,7 +316,7 @@ static int uv3_decode_primary(uint8_t rec_type,const uint8_t *d,uint8_t len,
         if(len<14 || len>38)return 0;
         uint8_t w=d[5];uint8_t lt=(rec_type==UV3_REC_INPUT_DIRECT)?UR_INPUT_DIRECT:UR_INPUT;
         unsigned bytes=UR_PAYLOAD(lt,w);
-        if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)) || len!=6u+bytes)return 0;
+        if((w&63)!=room_width || (w&63)<1 || (w&63)>4 || ((w&63)>2 && (w>>6)>1) || len!=6u+bytes)return 0;
         out->type=lt;out->frame=ur_get32(d);out->mask=d[4];out->width=w;
         if((w>>6) && out->frame<(w>>6))return 0;
         memcpy(out->pads,d+6,bytes);return 1;

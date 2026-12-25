@@ -158,8 +158,11 @@ static void ue_input_write_core(UnEndpoint *e,UrClient *c,uint32_t consumed,uint
     }
     if(consumed>e->frame){
         if(!uc_release(c,consumed)){e->input_error=UE_BAD_SEQUENCE;return;}
-        e->frame=consumed;up_advance(c,consumed,now);e->input_dirty=1;
+        e->frame=consumed;
+        if(c->history.local)up_advance(c,consumed,now);
+        e->input_dirty=1;
     }
+    if(!c->history.local)return;
     /* Receipt progress must survive upload backpressure: otherwise a full
      * input window can block the very consumption cursor that frees it. */
     if(first>c->next || (last>c->next && last-c->history.floor>UR_WINDOW)){e->input_dirty|=2;return;}
@@ -176,6 +179,11 @@ void ue_input_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_
     if(e->cancelling || !e->input_duplex)return;
     if(c->state!=UC_READY || !e->running || c->services.failure || c->services.desync || c->services.end_code){e->input_error=UE_BACKEND;return;}
     unsigned stride=__builtin_popcount(c->history.local)*c->history.width;
+    if(!stride){
+        if(n!=9 || p[8]!=0){e->input_error=UE_BAD_REQUEST;return;}
+        ue_input_write_core(e,c,ur_get32(p),ur_get32(p+4),0,p+9,0,now);
+        return;
+    }
     if(n<9 || n>24 || p[8]>8 || n!=9+p[8]*stride){e->input_error=UE_BAD_REQUEST;return;}
     ue_input_write_core(e,c,ur_get32(p),ur_get32(p+4),p[8],p+9,stride,now);
 }
@@ -183,7 +191,14 @@ void ue_input_slim_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,ui
     if(e->cancelling || !e->input_duplex)return;
     if(c->state!=UC_READY || !e->running || c->services.failure || c->services.desync || c->services.end_code){e->input_error=UE_BACKEND;return;}
     unsigned stride=__builtin_popcount(c->history.local)*c->history.width;
-    if(!stride || n<2 || n>24 || ((n-2u)%stride)!=0){e->input_error=UE_BAD_REQUEST;return;}
+    if(!stride){
+        if(n!=2){e->input_error=UE_BAD_REQUEST;return;}
+        int8_t dc=(int8_t)(p[0]-(uint8_t)e->frame);
+        uint32_t consumed=(dc<0)?((e->frame>=(uint32_t)(-(int)dc))?(e->frame-(uint32_t)(-(int)dc)):0u):(e->frame+(uint32_t)dc);
+        ue_input_write_core(e,c,consumed,0,0,p+2,0,now);
+        return;
+    }
+    if(n<2 || n>24 || ((n-2u)%stride)!=0){e->input_error=UE_BAD_REQUEST;return;}
     uint8_t count=(uint8_t)((n-2u)/stride);
     if(count>8u){e->input_error=UE_BAD_REQUEST;return;}
     int8_t dc=(int8_t)(p[0]-(uint8_t)e->frame);
@@ -244,7 +259,12 @@ static uint8_t name_push_service(UnEndpoint *e,UrClient *c){
  * Unknown Room RTT and the current missing frame always remain eligible. */
 static void input_duplex_recover(UnEndpoint *e,UrClient *c){
     if(!e->input_duplex)return;
-    for(unsigned count=0;count<UR_WINDOW && e->frame+count<c->next;count++){
+    if(!c->history.local && e->frame<c->history.floor){
+        e->frame=c->history.floor;
+        if(e->input_sent<e->frame)e->input_sent=e->frame;
+    }
+    uint32_t limit=c->history.local?c->next:c->relay.next;
+    for(unsigned count=0;count<UR_WINDOW && e->frame+count<limit;count++){
         uint32_t frame=e->frame+count;UrFrame *v=ur_frame(&c->history,frame,0);
         if(!v || v->mask!=c->history.all){
             if(!count || !c->relay.samples || count*e->policy[3]<=c->relay.rtt+2UL*c->relay.jitter+5)
@@ -263,9 +283,15 @@ static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
         p[0]=UE_ERROR;p[1]=e->input_error;e->input_duplex=e->input_error=0;
         un_send(slim?UN_INPUT_SLIM_FRAME:UN_INPUT_FRAME,p,2);return 1;
     }
+    if(!c->history.local && e->frame<c->history.floor){
+        e->frame=c->history.floor;
+        if(e->input_sent<e->frame)e->input_sent=e->frame;
+        e->input_dirty=1;
+    }
+    uint32_t limit=c->history.local?c->next:c->relay.next;
     unsigned stride=__builtin_popcount(c->history.all&~c->history.local)*c->history.width;
     if(!stride)return 0;
-    while(count<8 && n+stride<=sizeof p && e->frame+count<c->next){
+    while(count<8 && n+stride<=sizeof p && e->frame+count<limit){
         uint32_t frame=e->frame+count;UrFrame *v=ur_frame(&c->history,frame,0);
         if(!v || v->mask!=c->history.all)break; /* recovery runs independently in ue_tick */
         for(unsigned seat=0;seat<4;seat++)if((c->history.all&~c->history.local)&(1u<<seat)){
@@ -274,11 +300,23 @@ static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
         count++;
     }
     if(!e->input_dirty && e->frame+count<=e->input_sent && now-e->input_at<(count?100u:1000u))return 0;
-    if(e->input_dirty&2)p[0]|=1; /* accepted watermark requests gap/window retry */
+    if(e->input_dirty&2)p[0]|=UN_SLIM_FLAG_RETRY; /* accepted watermark requests gap/window retry */
     if(slim){
-        p[1]=(uint8_t)c->next;p[2]=(uint8_t)e->frame;
+        uint8_t dmask=ud_mask(c,now);
+        unsigned rtt=c->relay.rtt,jitter=c->relay.jitter;
+        for(unsigned seat=0;seat<4;seat++)if((dmask&(1u<<seat)) && c->peers[seat].link.samples){
+            if(!rtt || c->peers[seat].link.rtt<rtt)rtt=c->peers[seat].link.rtt;
+            if(c->peers[seat].link.jitter>jitter)jitter=c->peers[seat].link.jitter;
+        }
+        uint8_t lq=0u;
+        if((e->input_dirty&2) || (!count && e->frame<limit))lq=3u;
+        else if(rtt>=100u || jitter>=35u)lq=2u;
+        else if(rtt>=45u || jitter>=15u)lq=1u;
+        if(dmask || (e->direct_rx_at && (uint32_t)(now-e->direct_rx_at)<=1500u))p[0]|=UN_SLIM_FLAG_DIRECT;
+        p[0]|=(uint8_t)(lq<<UN_SLIM_LQ_SHIFT);
+        p[1]=(uint8_t)limit;p[2]=(uint8_t)e->frame;
     }else{
-        ur_put32(p+1,c->next);ur_put32(p+5,e->frame);p[9]=count;
+        ur_put32(p+1,limit);ur_put32(p+5,e->frame);p[9]=count;
     }
     if(e->frame+count>e->input_sent)e->input_sent=e->frame+count;
     e->input_dirty=0;e->input_at=now;c->metrics.input_events++;
@@ -623,6 +661,7 @@ static uint8_t oob_push_service(UnEndpoint *e,UrClient *c){
 void ue_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     if(e->cancelling)return;
     if(!e->configured || c->state!=UC_READY || (c->protocol==UR_PROFILE_LIVE || un_snapshot_arena(c->config)))return;
+    if(!c->history.local){input_duplex_recover(e,c);return;}
     if(c->protocol==UR_PROFILE_READYSTART && !c->lobby.active)return;
     if(c->protocol==UR_PROFILE_DROPIN && !(c->lobby.active&c->history.local))return;
     if(c->protocol==UR_PROFILE_DROPIN)join_tick(e,c,now);
@@ -645,6 +684,21 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
     if(c->protocol==UR_PROFILE_READYSTART && c->lobby.phase!=2)return;
     if(c->protocol>=UR_PROFILE_LOBBY && !(c->lobby.active&c->history.local))return;
     if(c->protocol==UR_PROFILE_LIVE || un_snapshot_arena(c->config)){e->running=1;goto ready_reply;}
+    if(!c->history.local){
+        if(!e->running){
+            e->delay=0;
+            ug_reset(g);g->active=1;g->base=c->history.floor;
+            e->frame=c->history.floor;e->running=1;
+            if((e->start_opts & (UE_START_OPT_INPUT_STREAM|UE_START_OPT_INPUT_SLIM)) && !e->input_duplex && !e->snapshot_stream && !e->window &&
+               (c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_REDUNDANT)){
+                e->input_stream=1;
+                e->input_duplex=(e->start_opts & UE_START_OPT_INPUT_SLIM)?2u:1u;
+                e->input_dirty=1;e->input_error=0;
+                e->input_sent=e->frame;e->input_at=now;
+            }
+        }
+        goto ready_reply;
+    }
     ue_tick(e,c,now);
     if(ending(e,c,now))return;
     if(c->services.failure){error(e,c->services.failure);return;}
@@ -669,6 +723,8 @@ ready_reply:
     e->reply[1]=UE_OK;e->reply[2]=c->history.local;e->reply[3]=c->protocol>=UR_PROFILE_LOBBY?c->lobby.active:c->history.all;
     e->reply[4]=c->history.width;memcpy(e->reply+5,c->seed,4);e->reply_n=9;
     if(UR_REJOIN_CONFIG(c->config))e->reply[e->reply_n++]=uc_join_host(c);
+    if((e->start_opts & (UE_START_OPT_INPUT_STREAM|UE_START_OPT_INPUT_SLIM)) && (e->policy[0] & US_AUTO_DELAY))
+        e->reply[e->reply_n++]=e->delay;
 }
 /* Display formatting never modifies the stored profile or session name. */
 static uint8_t display_char(const UnEndpoint *e,uint8_t ch){

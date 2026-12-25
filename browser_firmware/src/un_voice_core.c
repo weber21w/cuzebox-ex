@@ -558,6 +558,12 @@ void un_voice_rx_udp(un_voice_ctx_t *v, const uint8_t *pkt, uint16_t len, uint32
         p->peer_id = peer_id;
     }
 
+    /* Deduplicate simultaneous direct+relay or reordered stale voice packets. */
+    if (p->speaking && (int16_t)(seq - p->last_seq) <= 0 &&
+        (uint32_t)(now_ms - p->last_rx_ms) < 500u) {
+        return;
+    }
+
     p->last_seq = seq;
     p->last_rx_ms = now_ms;
     p->speaking = 1u;
@@ -653,11 +659,32 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 }
             }
             if (avail == 0u) {
-                if (p->speaking && (now_ms - p->last_rx_ms) < 80u && p->plc_streak < 3u) {
-                    /* Brief packet-loss concealment: decay last sample smoothly */
+                if (p->speaking && (now_ms - p->last_rx_ms) < 120u && p->plc_streak < 4u) {
+                    /* Pitch-period waveform-extrapolated PLC using recent decoded samples
+                     * already retained behind p->rd in p->pcm[] (zero extra RAM). */
+                    const uint16_t mask = (uint16_t)(UN_VOICE_JITTER_CAP - 1u);
+                    uint16_t best_lag = 32u;
+                    uint32_t best_sad = 0xFFFFFFFFu;
+                    for (uint16_t lag = 12u; lag <= 64u; lag += 2u) {
+                        uint32_t sad = 0u;
+                        for (uint16_t k = 0u; k < 24u; ++k) {
+                            int32_t a = p->pcm[(uint16_t)((p->rd - 1u - k) & mask)];
+                            int32_t b = p->pcm[(uint16_t)((p->rd - 1u - k - lag) & mask)];
+                            int32_t d = a - b;
+                            sad += (uint32_t)(d < 0 ? -d : d);
+                        }
+                        if (sad < best_sad) { best_sad = sad; best_lag = lag; }
+                    }
+                    static const uint8_t plc_g0[4] = { 224u, 176u, 112u, 48u };
+                    static const uint8_t plc_g1[4] = { 176u, 112u,  48u,  0u };
+                    int32_t g0 = (int32_t)plc_g0[p->plc_streak];
+                    int32_t g1 = (int32_t)plc_g1[p->plc_streak];
+                    uint16_t base = (uint16_t)((p->rd - best_lag) & mask);
                     int16_t s = p->last_sample;
                     for (uint16_t i = 0u; i < want_samples; ++i) {
-                        s = (int16_t)((s * 15) >> 4);
+                        int32_t raw = p->pcm[(uint16_t)((base + (i % best_lag)) & mask)];
+                        int32_t g = g0 + (((g1 - g0) * (int32_t)i) / (int32_t)(want_samples ? want_samples : 1u));
+                        s = (int16_t)((raw * g) >> 8);
                         int32_t sp = (pg == 128u) ? (int32_t)s : (((int32_t)s * (int32_t)pg) >> 7);
                         int32_t acc = (int32_t)mix[i] + sp;
                         if (acc > 32767) acc = 32767;

@@ -29,6 +29,7 @@ extern "C" {
 
 #define UNROOM_DEFAULT_PORT      43810u
 #define UNROOM_MAX_SLOT          9u
+#define UR_CORE_SPECTATORS       2u
 
 enum {
     UNROOM_MODE_OFF  = 0, /* Online mode / SoftAP room stopped */
@@ -100,6 +101,7 @@ typedef struct {
     uint64_t   ended_at;
     UrHistory  history;
     UrCorePeer peer[4];
+    UrCorePeer spec[UR_CORE_SPECTATORS];
 } UrRoomCore;
 
 /* Zero/initialize a single room core instance. */

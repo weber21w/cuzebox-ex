@@ -43,6 +43,12 @@
 #define UN_FRAME_RUN 0x80
 #define UN_FRAME_OOB 0x40
 #define UN_FRAME_ACTUAL_MASK 0x0f
+/* UN_INPUT_SLIM_FRAME flags byte (p[0]): zero-cost live link quality & P2P bits. */
+#define UN_SLIM_FLAG_RETRY  0x01u /* accepted watermark requests gap/window retry */
+#define UN_SLIM_FLAG_DIRECT 0x02u /* direct P2P or WebRTC DataChannel route active */
+#define UN_SLIM_LQ_SHIFT    2u
+#define UN_SLIM_LQ_MASK     0x0Cu /* 0=great (<45ms), 1=good (<100ms), 2=fair, 3=recovering */
+#define UN_SLIM_LQ(flags)   (((flags) & UN_SLIM_LQ_MASK) >> UN_SLIM_LQ_SHIFT)
 /* Experimental predecessor INPUT/FETCH/RELEASE opcodes are not supported. */
 enum { UN_CAPS=1, UN_STATUS=2, UN_EXIT=3, UN_PULL=17,
        UN_TICK=20, UN_READ=21, UN_CONFIG=32, UN_NET_STATUS=33,

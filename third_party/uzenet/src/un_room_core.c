@@ -37,26 +37,34 @@ static int core_rand(const UrRoomCorePlatform *plat, uint8_t *out, size_t len) {
     return (plat && plat->random_bytes) ? plat->random_bytes(plat->user, out, len) : 0;
 }
 
-static void core_send(UrRoomCore *r, const UrRoomCorePlatform *plat,
-                      unsigned peer, uint8_t type, uint32_t frame,
-                      uint8_t mask, const uint8_t pads[8],
-                      const ur_core_addr_t *to) {
+static void core_send_peer(UrRoomCore *r, const UrRoomCorePlatform *plat,
+                           UrCorePeer *p, unsigned peer_id, uint8_t type, uint32_t frame,
+                           uint8_t mask, const uint8_t pads[8],
+                           const ur_core_addr_t *to) {
     uint8_t outv3[UV3_PACKET_MAX], samples[32];
     uint8_t width = r->history.width;
-    UrCorePeer *p = &r->peer[peer];
     if (!plat || !plat->send_udp) return;
     if (type == UR_FRAME && p->protocol == UR_PROFILE_REDUNDANT) {
         width = ur_samples(&r->history, frame, mask, samples, 1);
         pads = samples;
     }
     if (p->seq == UINT32_MAX) {
-        r->ended = 1u;
-        r->ended_at = core_now(plat);
+        if (p->mask) {
+            r->ended = 1u;
+            r->ended_at = core_now(plat);
+        }
         return;
     }
-    int out_n = uv3_seal_fields(outv3, p->key, UV3_FLAG_S2C, r->match, (uint8_t)peer, type,
+    int out_n = uv3_seal_fields(outv3, p->key, UV3_FLAG_S2C, r->match, (uint8_t)peer_id, type,
                                 ++p->seq, frame, mask, width, pads, NULL, 0);
     if (out_n > 0) plat->send_udp(plat->user, to, outv3, (size_t)out_n);
+}
+
+static void core_send(UrRoomCore *r, const UrRoomCorePlatform *plat,
+                      unsigned peer, uint8_t type, uint32_t frame,
+                      uint8_t mask, const uint8_t pads[8],
+                      const ur_core_addr_t *to) {
+    core_send_peer(r, plat, &r->peer[peer], peer, type, frame, mask, pads, to);
 }
 
 void ur_core_reset(UrRoomCore *r) {
@@ -70,6 +78,11 @@ void ur_core_end(UrRoomCore *r, const UrRoomCorePlatform *plat) {
     for (unsigned i = 0; i < 4u; i++) {
         if (r->peer[i].used && r->peer[i].bound) {
             core_send(r, plat, i, UR_END, 0u, 0u, NULL, &r->peer[i].addr);
+        }
+    }
+    for (unsigned i = 0; i < UR_CORE_SPECTATORS; i++) {
+        if (r->spec[i].used && r->spec[i].bound) {
+            core_send_peer(r, plat, &r->spec[i], i, UR_END, 0u, 0u, NULL, &r->spec[i].addr);
         }
     }
 }
@@ -219,6 +232,11 @@ void ur_core_tick(UrRoomCore *r, const UrRoomCorePlatform *plat) {
         ur_core_end(r, plat);
         return;
     }
+    for (unsigned s = 0; s < UR_CORE_SPECTATORS; s++) {
+        if (r->spec[s].used && now - r->spec[s].last_seen > UR_CORE_WAIT_TIMEOUT_US) {
+            core_zero(&r->spec[s], sizeof(r->spec[s]));
+        }
+    }
     if (!r->started) {
         for (unsigned j = 0; j < 4u; j++) {
             if (r->peer[j].used && now - r->peer[j].last_seen > UR_CORE_WAIT_TIMEOUT_US) {
@@ -271,8 +289,9 @@ int ur_core_open(UrRoomCore *r, const UrRoomCorePlatform *plat,
     uint8_t width = (uint8_t)(cfg[18] & ~UR_WIDTH_FLAGS);
     if (request[0] != UR_OPEN ||
         request[1] < UR_PROFILE || request[1] > UR_PROFILE_LIVE ||
-        !cfg[16] || cfg[16] > 4u || cfg[17] < 2u || cfg[17] > 4u || cfg[16] > cfg[17] ||
-        width < 1u || width > ((cfg[18] & UR_REDUNDANT) ? 2u : 4u) ||
+        (!cfg[16] && request[1] != UR_PROFILE && request[1] != UR_PROFILE_REDUNDANT) ||
+        cfg[16] > 4u || cfg[17] < 2u || cfg[17] > 4u || cfg[16] > cfg[17] ||
+        width < 1u || width > 4u ||
         request[1] != core_expected_profile(cfg)) {
         return -1;
     }
@@ -287,6 +306,46 @@ int ur_core_open(UrRoomCore *r, const UrRoomCorePlatform *plat,
     uint64_t now = core_now(plat);
     ur_core_tick(r, plat);
 
+    if (!cfg[16]) {
+        /* Read-only spectator: attach to an existing room without claiming a player seat. */
+        if (!r->used || r->ended ||
+            memcmp(r->config, cfg, 16) != 0 || r->config[17] != cfg[17] || r->config[18] != cfg[18]) {
+            reply[5] = 4u;
+            return -1;
+        }
+        int si = -1;
+        for (unsigned i = 0; i < UR_CORE_SPECTATORS; i++) {
+            if (!r->spec[i].used) { si = (int)i; break; }
+        }
+        if (si < 0) { reply[5] = 4u; return -1; }
+        uint8_t skey[32];
+        if (!core_rand(plat, skey, sizeof(skey))) return -1;
+        UrCorePeer *sp = &r->spec[si];
+        core_zero(sp, sizeof(*sp));
+        memcpy(sp->key, skey, sizeof(skey));
+        core_zero(skey, sizeof(skey));
+        sp->used = 1u;
+        sp->mask = 0u;
+        sp->protocol = request[1];
+        sp->last_seen = sp->bucket_time = now;
+        sp->tokens = 32u;
+        memcpy(sp->nonce, request + 21, 4);
+        reply[5] = 0u;
+        memcpy(reply + 10, r->match, 8);
+        memcpy(reply + 18, r->seed, 4);
+        reply[22] = (uint8_t)si;
+        reply[23] = 0u;
+        reply[24] = r->history.all;
+        reply[25] = r->history.width;
+        memcpy(reply + 26, advertise_ip, 4);
+        reply[30] = (uint8_t)(advertise_port & 0xFFu);
+        reply[31] = (uint8_t)(advertise_port >> 8);
+        memcpy(reply + 32, sp->key, 32);
+        uint32_t lease = (uint32_t)((UR_CORE_LIFETIME_US - (now - r->born)) / 1000000ULL);
+        ur_put32(reply + 64, lease ? lease : 1u);
+        return 0;
+    }
+
     if (!r->used) {
         core_zero(r, sizeof(*r));
         if (!core_rand(plat, r->match, 8) || !core_rand(plat, r->seed, 4)) {
@@ -298,7 +357,8 @@ int ur_core_open(UrRoomCore *r, const UrRoomCorePlatform *plat,
         memcpy(r->config, cfg, UR_CONFIG);
         (void)ur_history_init(&r->history, (uint8_t)((1u << cfg[17]) - 1u), 0u, width);
     } else {
-        if (r->ended || memcmp(r->config, cfg, UR_CONFIG) != 0) {
+        if (r->ended || memcmp(r->config, cfg, 16) != 0 ||
+            r->config[17] != cfg[17] || r->config[18] != cfg[18]) {
             reply[5] = 4u; /* busy / config mismatch */
             return -1;
         }
@@ -380,6 +440,14 @@ static void core_voice_fanout(UrRoomCore *r, const UrRoomCorePlatform *plat,
                                         ++to->voice_seq, stamped, vlen);
         if (out_n > 0) plat->send_udp(plat->user, &to->addr, out, (size_t)out_n);
     }
+    for (unsigned s = 0; s < UR_CORE_SPECTATORS; s++) {
+        UrCorePeer *sp = &r->spec[s];
+        if (!sp->used || !sp->bound || sp->voice_seq == UINT32_MAX) continue;
+        uint8_t out[UV3_PACKET_MAX];
+        int out_n = uv3_seal_voice_only(out, sp->key, UV3_FLAG_S2C, r->match, (uint8_t)s,
+                                        ++sp->voice_seq, stamped, vlen);
+        if (out_n > 0) plat->send_udp(plat->user, &sp->addr, out, (size_t)out_n);
+    }
 }
 
 static void core_handle_oob(UrRoomCore *r, const UrRoomCorePlatform *plat,
@@ -432,32 +500,94 @@ int ur_core_receive(UrRoomCore *r, const UrRoomCorePlatform *plat,
     if (memcmp(r->match, packet + 2, 4) != 0) return 1;
 
     unsigned seat = uv3_peer(packet[0]);
-    UrCorePeer *p = &r->peer[seat];
-    if (!p->used) return 1;
-
-    uint32_t old_high = p->replay.high;
     uint8_t flags = (uint8_t)(packet[0] & 0x0Fu);
     if (flags & (UV3_FLAG_S2C | UV3_FLAG_DIRECT)) return 1;
+    UrCorePeer *p = &r->peer[seat];
     UrV3Decoded dec;
     if (flags & UV3_FLAG_VOICE_ONLY) {
-        if (!p->bound || !core_same_addr(src, &p->addr)) return 1;
+        if (!p->used || !p->bound || !core_same_addr(src, &p->addr)) return 1;
         if (!uv3_open(packet, len, p->key, UV3_FLAG_VOICE_ONLY, r->match, r->history.width, &p->voice_replay, &dec)) return 1;
         p->last_seen = now;
         if (dec.has_voice) core_voice_fanout(r, plat, seat, dec.voice, dec.voice_len, 0u, now);
         return 1;
     }
     if (flags & UV3_FLAG_OOB) {
-        if (!p->bound || !core_same_addr(src, &p->addr)) return 1;
+        if (!p->used || !p->bound || !core_same_addr(src, &p->addr)) return 1;
         if (!uv3_open(packet, len, p->key, UV3_FLAG_OOB, r->match, r->history.width, &p->oob_replay, &dec)) return 1;
         if (dec.has_primary) core_handle_oob(r, plat, seat, &dec, now);
         return 1;
     }
     uint8_t rec0 = packet[UV3_HEADER_SIZE];
-    if (rec0 != UV3_REC_HELLO && rec0 != UV3_REC_CONFIRM &&
-        (!p->bound || !core_same_addr(src, &p->addr))) return 1;
-    if (rec0 == UV3_REC_CONFIRM && (!p->challenge_until || !core_same_addr(src, &p->candidate))) return 1;
-    if (!uv3_open(packet, len, p->key, 0u, r->match, r->history.width, &p->replay, &dec)) return 1;
-    if (!dec.has_primary) return 1;
+    int is_spec = 0, opened = 0;
+    uint32_t old_high = 0;
+    if (p->used &&
+        (rec0 == UV3_REC_HELLO || rec0 == UV3_REC_CONFIRM || (p->bound && core_same_addr(src, &p->addr))) &&
+        (rec0 != UV3_REC_CONFIRM || (p->challenge_until && core_same_addr(src, &p->candidate)))) {
+        old_high = p->replay.high;
+        opened = uv3_open(packet, len, p->key, 0u, r->match, r->history.width, &p->replay, &dec);
+    }
+    if (!opened && seat < UR_CORE_SPECTATORS && r->spec[seat].used) {
+        UrCorePeer *sp = &r->spec[seat];
+        if ((rec0 == UV3_REC_HELLO || rec0 == UV3_REC_CONFIRM || (sp->bound && core_same_addr(src, &sp->addr))) &&
+            (rec0 != UV3_REC_CONFIRM || (sp->challenge_until && core_same_addr(src, &sp->candidate)))) {
+            old_high = sp->replay.high;
+            opened = uv3_open(packet, len, sp->key, 0u, r->match, r->history.width, &sp->replay, &dec);
+            if (opened) { p = sp; is_spec = 1; }
+        }
+    }
+    if (!opened || !dec.has_primary) return 1;
+    if (is_spec) {
+        uint64_t add = (now - p->bucket_time) / 4000u;
+        if (add) {
+            uint64_t nt = add + p->tokens;
+            p->tokens = (unsigned)(nt > 32u ? 32u : nt);
+            p->bucket_time = now;
+        }
+        if (!p->tokens) return 1;
+        p->tokens--;
+        if ((dec.width & 63u) != r->history.width || (dec.width >> 6)) return 1;
+        if (r->ended) {
+            if (p->bound && core_same_addr(src, &p->addr))
+                core_send_peer(r, plat, p, seat, UR_END, 0u, 0u, NULL, src);
+            return 1;
+        }
+        if (dec.type == UR_HELLO) {
+            if (dec.seq <= old_high || dec.mask || dec.frame) return 1;
+            if (!core_rand(plat, p->challenge, 8)) return 1;
+            p->candidate = *src;
+            p->challenge_until = now + UR_CORE_CHALLENGE_US;
+            p->last_seen = now;
+            core_send_peer(r, plat, p, seat, UR_CHALLENGE, 0u, 0u, p->challenge, src);
+            return 1;
+        }
+        if (dec.type == UR_CONFIRM) {
+            if (!p->challenge_until || now > p->challenge_until ||
+                !core_same_addr(src, &p->candidate) || dec.mask || dec.frame ||
+                !core_ct_eq(dec.pads, p->challenge, 8)) return 1;
+            p->addr = *src;
+            p->bound = 1u;
+            p->last_seen = now;
+            core_send_peer(r, plat, p, seat, UR_BOUND, 0u, 0u, NULL, src);
+            if (r->started) core_send_peer(r, plat, p, seat, UR_READY, 0u, 0u, NULL, src);
+            return 1;
+        }
+        if (!p->bound || !core_same_addr(src, &p->addr)) return 1;
+        p->last_seen = now;
+        if (dec.type == UR_PING) {
+            core_send_peer(r, plat, p, seat, r->started ? UR_READY : UR_BOUND, 0u, 0u, NULL, src);
+        } else if (dec.type == UR_LEAVE && !dec.mask && !dec.frame) {
+            core_zero(p, sizeof(*p));
+        } else if (dec.type == UR_FETCH && !dec.mask && r->started) {
+            UrFrame *f = ur_frame(&r->history, dec.frame, 1);
+            if (f) {
+                core_send_peer(r, plat, p, seat, UR_FRAME, dec.frame, f->mask, f->pads, src);
+            } else {
+                uint8_t err[8] = { 1u };
+                core_send_peer(r, plat, p, seat, UR_ERROR, dec.frame, 0u, err, src);
+            }
+        }
+        return 1;
+    }
     if ((dec.width >> 6) && p->protocol != UR_PROFILE_REDUNDANT) return 1;
     if (dec.has_voice && p->bound && core_same_addr(src, &p->addr)) {
         uint8_t skip = (dec.type == UR_INPUT_DIRECT) ? (uint8_t)(dec.mask >> 4) : 0u;
@@ -623,6 +753,10 @@ int ur_core_receive(UrRoomCore *r, const UrRoomCorePlatform *plat,
             for (unsigned j = 0; j < 4u; j++) {
                 if (r->peer[j].used) core_send(r, plat, j, UR_READY, 0u, 0u, NULL, &r->peer[j].addr);
             }
+            for (unsigned s = 0; s < UR_CORE_SPECTATORS; s++) {
+                if (r->spec[s].used && r->spec[s].bound)
+                    core_send_peer(r, plat, &r->spec[s], s, UR_READY, 0u, 0u, NULL, &r->spec[s].addr);
+            }
         }
     }
 
@@ -665,6 +799,13 @@ int ur_core_receive(UrRoomCore *r, const UrRoomCorePlatform *plat,
                 core_send(r, plat, j, UR_FRAME, frame,
                           (p->protocol == UR_PROFILE_REDUNDANT) ? p->mask : f->mask,
                           f->pads, &r->peer[j].addr);
+            }
+        }
+        for (unsigned s = 0; s < UR_CORE_SPECTATORS; s++) {
+            if (r->spec[s].used && r->spec[s].bound) {
+                core_send_peer(r, plat, &r->spec[s], s, UR_FRAME, frame,
+                               (r->spec[s].protocol == UR_PROFILE_REDUNDANT) ? p->mask : f->mask,
+                               f->pads, &r->spec[s].addr);
             }
         }
     } else if (dec.type == UR_FETCH && !dec.mask) {

@@ -27,7 +27,7 @@ void uc_set_voice_rx(UrClient *c,void (*fn)(void *user,const uint8_t *rec,uint8_
     c->voice.rx_cb=fn;c->voice.rx_user=user;
 }
 int uc_voice_queue(UrClient *c,const uint8_t *rec,uint8_t len,uint32_t now){
-    if(!c || !rec || len<UV3_VOICE_HDR_SIZE || len>UV3_VOICE_MAX_REC)return 0;
+    if(!c || !rec || !c->history.local || len<UV3_VOICE_HDR_SIZE || len>UV3_VOICE_MAX_REC)return 0;
     if(c->state<UC_WAITING || c->state>UC_READY)return 0;
     memcpy(c->voice.data,rec,len);
     c->voice.data[0]=c->peer;
@@ -96,8 +96,9 @@ void uc_fail(UrClient *c,uint8_t error) {
     c->state=UC_FAILED;c->error=error;
 }
 int uc_begin(UrClient *c,const uint8_t cfg[19],const uint8_t nonce[4],uint32_t now,uint8_t request[25]) {
-    if(c->state!=UC_IDLE || !cfg[16] || cfg[16]>4 || cfg[17]<2 || cfg[17]>4 || cfg[16]>cfg[17] ||
-        ((cfg[18]&~UR_WIDTH_FLAGS)<1 || (cfg[18]&~UR_WIDTH_FLAGS)>((cfg[18]&UR_REDUNDANT)?2:4)) ||
+    if(c->state!=UC_IDLE || (!cfg[16] && (cfg[18]&(UR_LOBBY|UR_DROPIN))) ||
+        cfg[16]>4 || cfg[17]<2 || cfg[17]>4 || cfg[16]>cfg[17] ||
+        ((cfg[18]&~UR_WIDTH_FLAGS)<1 || (cfg[18]&~UR_WIDTH_FLAGS)>4) ||
         (UR_IS_READYSTART(cfg[18]) ? (cfg[16]!=1 || cfg[17]!=4 || (cfg[18]&UR_WIDTH_FLAGS)!=UR_READYSTART) :
         (((cfg[18]&UR_LOBBY) && (cfg[16]!=1 || cfg[17]!=4 || (cfg[18]!=(UR_LOBBY|1) && !UR_IS_LIVE(cfg[18])))) ||
        ((cfg[18]&UR_DROPIN) && !UR_DROPIN_CONFIG(cfg)))))return 0;
@@ -266,7 +267,11 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
             }
             break;
         }
-        if((dec.mask&c->history.local)==c->history.local){
+        if(!c->history.local && ((c->relay.next==0 && frame>=8u) || frame>=c->history.floor+UR_WINDOW)){
+            ur_history_init(&c->history,c->history.all,0u,c->history.width);
+            c->history.floor=c->released=c->acked=frame;
+        }
+        if(c->history.local && (dec.mask&c->history.local)==c->history.local){
             UrFrame *f=ur_frame(&c->history,frame,0);
             if(f && f->pending && f->transmitted==1)uc_rtt(&c->relay,now-f->sent);
         }
@@ -278,7 +283,14 @@ int uc_receive(UrClient *c,const uint8_t *p,size_t n,uint32_t now) {
         }
         break;
     case UR_RELEASED:if(frame<=c->history.floor && frame>c->acked)c->acked=frame;break;
-    case UR_ERROR:if(d[0]==2)uc_fail(c,7);break;
+    case UR_ERROR:
+        if(d[0]==2)uc_fail(c,7);
+        else if(!c->history.local && d[0]==1 && frame==c->history.floor && c->relay.next>frame+1u){
+            uint32_t target=frame+1u;
+            while(target<c->relay.next && !ur_frame(&c->history,target,0))target++;
+            c->history.floor=c->released=c->acked=target;
+        }
+        break;
     case UR_END:uc_fail(c,8);break;
     default:return 0;
     }
@@ -372,6 +384,15 @@ int uc_next(UrClient *c,uint32_t now,uint8_t *p) {
         }
         if(c->protocol==UR_PROFILE_DROPIN && !(c->lobby.active&c->history.local))
             return now-c->last_tx>=250?uc_packet(c,p,UR_PING,0,0,c->history.width,0,now):0;
+        if(!c->history.local){
+            if(c->released>c->history.floor)c->history.floor=c->released;
+            if(c->wanted && now-c->fetch_at>=40u){
+                UrFrame *f=ur_frame(&c->history,c->want_frame,0);
+                c->fetch_at=now;
+                if(f && f->mask!=c->history.all)return uc_packet(c,p,UR_FETCH,c->want_frame,0,c->history.width,0,now);
+            }
+            return now-c->last_tx>=250u?uc_packet(c,p,UR_PING,0,0,c->history.width,0,now):0;
+        }
         /* Released game inputs remain in the outbox until the relay has its
          * recovery copy. ACK loss must never discard an unsent input. */
         while(c->history.floor<c->released){
