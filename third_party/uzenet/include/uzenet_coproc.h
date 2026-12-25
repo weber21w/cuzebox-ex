@@ -913,9 +913,10 @@ enum {
     COPROC_PA7_IRQ_OUT   = 3  /* ESP pulls PA7 low when staged/data ready */
 };
 
-#define COPROC_PA7_FLAG_REPEAT (1u << 0) /* re-arm automatically after burst */
-#define COPROC_PA7_FLAG_RISING (1u << 1) /* trigger on rising edge (else falling) */
-#define COPROC_PA7_FLAG_RAW    (1u << 2) /* omit 0xA5 header on staged burst */
+#define COPROC_PA7_FLAG_REPEAT  (1u << 0) /* re-arm automatically after burst */
+#define COPROC_PA7_FLAG_RISING  (1u << 1) /* trigger on rising edge (else falling) */
+#define COPROC_PA7_FLAG_RAW     (1u << 2) /* omit 0xA5 header on staged burst */
+#define COPROC_PA7_FLAG_TX_GATE (1u << 3) /* gate all coproc UART TX on PA7 LOW (VBlank) */
 
 typedef struct COPROC_PACKED {
     uint8_t  mode;         /* COPROC_PA7_* */

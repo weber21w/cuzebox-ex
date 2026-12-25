@@ -5070,8 +5070,23 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
     uint8_t sl = strip_lines ? strip_lines : 4u;
     if (sl > 16u) sl = 16u;
     if (mode != COPROC_FB_PACK_RAW && mode != COPROC_FB_PACK_RLE &&
-        mode != COPROC_FB_PACK_DIRTY_RLE) {
+        mode != COPROC_FB_PACK_DIRTY_RLE && mode != COPROC_FB_PACK_SPAN_RLE) {
         return COPROC_ERR_UNSUPPORTED;
+    }
+    uint16_t st = fb_stride(ctx->fb_w, ctx->fb_fmt);
+    if (mode == COPROC_FB_PACK_SPAN_RLE && st > 255u) mode = COPROC_FB_PACK_DIRTY_RLE;
+    if (mode == COPROC_FB_PACK_SPAN_RLE) {
+        uint32_t need = (uint32_t)st * ctx->fb_h;
+        if (!ctx->fb_prev || ctx->fb_prev_cap < need) {
+            cp_free(ctx, ctx->fb_prev);
+            ctx->fb_prev = (uint8_t *)cp_alloc(ctx, need);
+            if (ctx->fb_prev) {
+                memset(ctx->fb_prev, 0, need);
+                ctx->fb_prev_cap = need;
+            } else {
+                ctx->fb_prev_cap = 0;
+            }
+        }
     }
     uint16_t total_strips = (uint16_t)((ctx->fb_h + sl - 1u) / sl);
     if (total_strips > 64u) total_strips = 64u;
@@ -5085,7 +5100,6 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
             }
         }
     }
-    uint16_t st = fb_stride(ctx->fb_w, ctx->fb_fmt);
     uint8_t *line_buf = (uint8_t *)cp_alloc(ctx, st ? st : 1u);
     if (!line_buf) return COPROC_ERR_ARENA_OOM;
 
@@ -5112,10 +5126,12 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
         uint16_t savail = (uint16_t)(avail - pos - sizeof(coproc_fb_batch_strip_t));
         uint16_t swr = 0u;
         int fits = 1;
-        uint16_t mbytes = (mode == COPROC_FB_PACK_DIRTY_RLE) ? (uint16_t)((lc + 7u) >> 3) : 0u;
+        uint16_t mbytes = (mode == COPROC_FB_PACK_DIRTY_RLE || mode == COPROC_FB_PACK_SPAN_RLE)
+                        ? (uint16_t)((lc + 7u) >> 3) : 0u;
         if (mbytes > savail) { fits = 0; }
         else if (mbytes) { memset(sbody, 0, mbytes); swr = mbytes; }
 
+        uint8_t span_dirty = 0u;
         for (uint8_t li = 0u; fits && li < lc; li++) {
             uint16_t y = (uint16_t)(y0 + li);
             const uint8_t *row;
@@ -5133,6 +5149,28 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
                 uint16_t enc = rle_encode_line(row, st, sbody + swr, (uint16_t)(savail - swr));
                 if (enc == 0xFFFFu) { fits = 0; break; }
                 swr = (uint16_t)(swr + enc);
+            } else if (mode == COPROC_FB_PACK_SPAN_RLE) {
+                int is_dirty = !(bflags & COPROC_FB_BATCH_AUTO_DIRTY) ||
+                               (y < 256u && (ctx->fb_dirty_rows[y >> 3] & (uint8_t)(1u << (y & 7u))));
+                if (!is_dirty) continue;
+                uint16_t x0 = 0u, x1 = st;
+                if (ctx->fb_prev && (uint32_t)(y + 1u) * st <= ctx->fb_prev_cap) {
+                    const uint8_t *prev = ctx->fb_prev + (uint32_t)y * st;
+                    while (x0 < st && row[x0] == prev[x0]) x0++;
+                    if (x0 == st) continue;
+                    x1 = st;
+                    while (x1 > x0 && row[x1 - 1u] == prev[x1 - 1u]) x1--;
+                }
+                uint16_t span_len = (uint16_t)(x1 - x0);
+                if (swr + 2u > savail) { fits = 0; break; }
+                sbody[swr] = (uint8_t)x0;
+                sbody[swr + 1u] = (uint8_t)span_len;
+                uint16_t enc = rle_encode_line(row + x0, span_len,
+                                               sbody + swr + 2u, (uint16_t)(savail - swr - 2u));
+                if (enc == 0xFFFFu) { fits = 0; break; }
+                sbody[li >> 3] |= (uint8_t)(1u << (li & 7u));
+                swr = (uint16_t)(swr + 2u + enc);
+                span_dirty = 1u;
             } else {
                 int is_dirty = !(bflags & COPROC_FB_BATCH_AUTO_DIRTY) ||
                                (y < 256u && (ctx->fb_dirty_rows[y >> 3] & (uint8_t)(1u << (y & 7u))));
@@ -5147,6 +5185,30 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
             out_meta->next_strip = s;
             more = 1u;
             break;
+        }
+        if (mode == COPROC_FB_PACK_SPAN_RLE && !span_dirty) {
+            for (uint8_t li = 0u; li < lc; li++) {
+                uint16_t y = (uint16_t)(y0 + li);
+                if (y < 256u) ctx->fb_dirty_rows[y >> 3] &= (uint8_t)~(1u << (y & 7u));
+            }
+            out_meta->next_strip = (uint8_t)((s + 1u) % total_strips);
+            continue;
+        }
+        if (mode == COPROC_FB_PACK_SPAN_RLE && ctx->fb_prev) {
+            for (uint8_t li = 0u; li < lc; li++) {
+                uint16_t y = (uint16_t)(y0 + li);
+                if (!(sbody[li >> 3] & (uint8_t)(1u << (li & 7u)))) continue;
+                if ((uint32_t)(y + 1u) * st <= ctx->fb_prev_cap) {
+                    const uint8_t *row;
+                    if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
+                        row = ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride;
+                    } else {
+                        (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
+                        row = line_buf;
+                    }
+                    memcpy(ctx->fb_prev + (uint32_t)y * st, row, st);
+                }
+            }
         }
         coproc_fb_batch_strip_t shdr = { s, lc, swr };
         memcpy(dst + pos, &shdr, sizeof(shdr));

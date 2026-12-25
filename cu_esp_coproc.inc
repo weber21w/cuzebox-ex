@@ -61,7 +61,10 @@ static void ucp_host_free(void *user, void *p) {
 /* Deferred reply queue for rough simulated ESP8266 execution latency */
 static uint8_t       ucp_tx_q[COPROC_MAX_FRAME_BYTES];
 static uint16_t      ucp_tx_q_len;
+static uint16_t      ucp_tx_q_pos;
 static uint32_t      ucp_ready_at_cycle;
+static uint32_t      ucp_tx_pause_start;
+static uint32_t      ucp_async_ready_at_cycle;
 static bool          ucp_tx_pending;
 static uint32_t      ucp_last_cycle;
 static uint32_t      ucp_last_esp_cycles;
@@ -249,25 +252,47 @@ static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
 static void ucp_host_flush_pending(uint32_t now_cycle) {
     if (ucp_tx_pending) {
         if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
-        /* During an active PA7 UzeNet session, never interleave mid-packet with 0x7E frames
-         * and route compact replies through un_tx[] so PA7 tx_batch flow control paces them. */
-        if (un_session.active) {
+        /* Hardware PA7 VBlank flow-pause matching ESP8266 ucp_send_raw():
+         * PA7 LOW (0) = AVR READY; PA7 HIGH (1) = AVR BUSY (active video).
+         * Emit <=8-byte chunks while PA7 is LOW, pausing between chunks if PA7
+         * rises, with a 40 ms safety timeout so legacy callers never hang. */
+        bool pa7_gate = un_session.active ||
+                        (ucp_ctx && ucp_ctx->pa7_mode == COPROC_PA7_FLOW &&
+                         (ucp_ctx->pa7_flags & COPROC_PA7_FLAG_TX_GATE));
+        if (un_session.active && ucp_tx_q_pos == 0u) {
             if (un_ack_low || (un_tx_used > 0u && ucp_tx_q_len > (uint16_t)(sizeof(un_tx) - un_tx_used)))
                 return;
             if (ucp_tx_q_len <= (uint16_t)(sizeof(un_tx) - un_tx_used)) {
                 memcpy(un_tx + un_tx_used, ucp_tx_q, ucp_tx_q_len);
                 un_tx_used = (uint8_t)(un_tx_used + ucp_tx_q_len);
                 ucp_tx_pending = false;
-    ucp_pending_baud = 0u;
-    ucp_probe_pos = 0u;
+                ucp_pending_baud = 0u;
+                ucp_probe_pos = 0u;
                 ucp_tx_q_len = 0;
+                ucp_tx_q_pos = 0;
                 return;
             }
             if (un_tx_used > 0u || !un_output_empty()) return;
         }
-        un_raw_write(ucp_tx_q, ucp_tx_q_len);
+        if (pa7_gate) {
+            if (un_line_high()) {
+                if (ucp_tx_pause_start == 0u) ucp_tx_pause_start = now_cycle ? now_cycle : 1u;
+                if ((uint32_t)(now_cycle - ucp_tx_pause_start) < 1145454u) return;
+            }
+            ucp_tx_pause_start = 0u;
+            if (!un_output_empty()) return;
+            uint16_t rem = (uint16_t)(ucp_tx_q_len - ucp_tx_q_pos);
+            uint16_t chunk = (rem > 8u) ? 8u : rem;
+            un_raw_write(ucp_tx_q + ucp_tx_q_pos, chunk);
+            ucp_tx_q_pos = (uint16_t)(ucp_tx_q_pos + chunk);
+            if (ucp_tx_q_pos < ucp_tx_q_len) return;
+        } else {
+            un_raw_write(ucp_tx_q, ucp_tx_q_len);
+        }
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
+        ucp_tx_q_pos = 0;
+        ucp_tx_pause_start = 0;
     }
     if (ucp_pending_baud && !ucp_tx_pending && un_output_empty()) {
         uint32_t b = ucp_pending_baud;
@@ -286,11 +311,13 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
     if (ucp_tx_pending) {
         /* Pipeline safety: emit the earlier reply only if it won't split an active 0x7E frame */
         if (!un_session.active || (un_tx_used == 0u && !un_ack_low && un_output_empty())) {
-            un_raw_write(ucp_tx_q, ucp_tx_q_len);
+            un_raw_write(ucp_tx_q + ucp_tx_q_pos, (uint16_t)(ucp_tx_q_len - ucp_tx_q_pos));
             if ((int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
         }
         ucp_tx_pending = false;
         ucp_tx_q_len = 0;
+        ucp_tx_q_pos = 0;
+        ucp_tx_pause_start = 0;
     }
     uint16_t frame_n;
     if (ucp_rx && ucp_rx->hdr.magic == COPROC_SYNC_SHORT && len <= 255u) {
@@ -306,7 +333,14 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
                                                (const uint8_t *)data, len);
     ucp_last_esp_cycles = esp_cyc;
     ucp_tx_q_len = frame_n;
+    ucp_tx_q_pos = 0;
+    ucp_tx_pause_start = 0;
     ucp_ready_at_cycle = start_cyc + ucp_esp_to_avr_cycles(esp_cyc);
+    if (ucp_rx && (ucp_rx->hdr.opcode == COPROC_CMD_FRAME_SYNC ||
+                   ucp_rx->hdr.opcode == COPROC_CMD_ASYNC_POLL) &&
+        (int32_t)(ucp_async_ready_at_cycle - ucp_ready_at_cycle) > 0) {
+        ucp_ready_at_cycle = ucp_async_ready_at_cycle;
+    }
     ucp_tx_pending = true;
 }
 
@@ -709,6 +743,19 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     return true;
 }
 
+static void ucp_host_dispatch_rx(void) {
+    ucp_reply_flags = ucp_rx->hdr.flags;
+    coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
+                         ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
+    if ((ucp_rx->hdr.flags & COPROC_FLAG_DEFER_RSP) && ucp_ctx && ucp_ctx->async_ready) {
+        uint32_t esp_cyc = ucp_estimate_esp_cycles(&ucp_rx->hdr, ucp_ctx->async_op,
+                                                   ucp_ctx->async_buf, ucp_ctx->async_len);
+        ucp_last_esp_cycles = esp_cyc;
+        ucp_async_ready_at_cycle = ucp_last_cycle + ucp_esp_to_avr_cycles(esp_cyc);
+    }
+    if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
+}
+
 static bool ucp_host_rx_byte(uint8_t byte) {
     if (!ucp_active || !ucp_ctx || !ucp_rx) {
         if (un_session.active) { ucp_probe_pos = 0u; return false; }
@@ -745,24 +792,14 @@ static bool ucp_host_rx_byte(uint8_t byte) {
         }
         return true;
     }
-    if (coproc_rx_feed(ucp_rx, byte)) {
-        ucp_reply_flags = ucp_rx->hdr.flags;
-        coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
-                             ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
-        if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
-    }
+    if (coproc_rx_feed(ucp_rx, byte)) ucp_host_dispatch_rx();
     return true;
 }
 
 /* Idle-boundary 0x7E/0xA5 mux hook for PA7 UzeNet sessions. */
 static bool ucp_host_mux_byte(uint8_t byte) {
     if (ucp_rx && ucp_rx->pos > 0) {
-        if (coproc_rx_feed(ucp_rx, byte)) {
-            ucp_reply_flags = ucp_rx->hdr.flags;
-            coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
-                                 ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
-            if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
-        }
+        if (coproc_rx_feed(ucp_rx, byte)) ucp_host_dispatch_rx();
         return true;
     }
     if ((byte == COPROC_SYNC_MAGIC || byte == COPROC_SYNC_SHORT) &&
