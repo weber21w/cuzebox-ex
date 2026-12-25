@@ -3900,8 +3900,17 @@ uint32_t coproc_ctx_capabilities(const coproc_ctx_t *ctx);
 uint8_t  coproc_ctx_ext_capabilities(const coproc_ctx_t *ctx);
 int      coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
                                      uint8_t *dst, uint32_t dst_cap);
-
-/* Command dispatch */
+#ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+/* Standalone UZFC upper-flash cache helpers (shared with Bootloader 6 host) */
+int      coproc_uzfc_find(const coproc_platform_t *plat, const uint8_t tag[8],
+                          uint32_t byte_len, uint32_t crc32, uint32_t *out_flash_off);
+int      coproc_uzfc_alloc(const coproc_platform_t *plat, uint32_t byte_len,
+                           uint32_t *out_flash_off, uint16_t *out_start_sec,
+                           uint16_t *out_sec_cnt);
+int      coproc_uzfc_commit(const coproc_platform_t *plat, const uint8_t tag[8],
+                            uint16_t start_sec, uint16_t sec_cnt,
+                            uint32_t byte_len, uint32_t crc32);
+#endif
 void     coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
                               const uint8_t *payload, coproc_send_fn_t send_fn);
 /* Programmable PA7/GPIO0 edge trigger (returns raw bytes sent). */

@@ -4,11 +4,13 @@
  * synced into third_party/uzenet/.
  */
 #include "third_party/uzenet/include/un_boot6_host.h"
+#include <time.h>
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
 #include <curl/curl.h>
 #endif
 
 static UnBoot6Host *boot6_ctx;
+static UnBoot6DeltaCache boot6_delta_cache;
 static uint8_t boot6_probe_pos;
 static uint32_t boot6_pending_baud;
 static bool boot6_release_pending;
@@ -242,10 +244,37 @@ static void cu_boot6_io_set_baud(void *ctx, uint32_t baud)
     boot6_pending_baud = baud;
 }
 
+static bool cu_boot6_io_get_sys_info(void *ctx, bool check_pki, UnBoot6SysInfo *out)
+{
+    (void)ctx;
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->wifi_connected = 1u;
+    out->rssi = -45;
+    out->fw_build = 2026122501u;
+    time_t now = time(NULL);
+    struct tm *lt = localtime(&now);
+    if (lt) {
+        out->time_valid = 1u;
+        out->hour = (uint8_t)lt->tm_hour;
+        out->minute = (uint8_t)lt->tm_min;
+    }
+    snprintf(out->ssid, sizeof(out->ssid), "CUzeBox-EX");
+    if (check_pki) {
+        out->pki_checked = 1u;
+        out->pki_mask = 0x07u;
+    }
+    return true;
+}
+
 static void cu_boot6_io_release(void *ctx, uint8_t reason)
 {
     (void)ctx;
-    (void)reason;
+    if (reason == BL6_RELEASE_BOOT_SD) {
+        memset(&boot6_delta_cache, 0, sizeof(boot6_delta_cache));
+    }
     boot6_release_pending = true;
 }
 
@@ -330,6 +359,8 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
 #endif
             io.load_prefs = cu_boot6_io_load_prefs;
             io.save_prefs = cu_boot6_io_save_prefs;
+            io.get_sys_info = cu_boot6_io_get_sys_info;
+            io.delta_cache = &boot6_delta_cache;
             bool is_esp8266 = (es->emulation_model == 1u);
             boot6_esp8266_timing = is_esp8266;
             uint8_t bcfg = is_esp8266 ? BL6_BAUD_CFG_99K : BL6_BAUD_CFG_1790K;

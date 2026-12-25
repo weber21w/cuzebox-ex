@@ -178,7 +178,11 @@ static void cpu_ext_free(coproc_ctx_t *ctx) {
 void coproc_ctx_reset_arena(coproc_ctx_t *ctx) {
     ctx->arena_used = 0;
     memset(ctx->slots, 0, sizeof(ctx->slots));
+#ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
     coproc_pager_reset(&ctx->pager, COPROC_PAGER_OFF, 0, 0, 0, 0);
+#else
+    memset(&ctx->pager, 0, sizeof(ctx->pager));
+#endif
     if (ctx->beam) ctx->beam->enabled = 0u;
     if (ctx->rl) memset(ctx->rl, 0, sizeof(coproc_raster_layer_t) * 6u + 4u);
     if (ctx->cpu_ext) {
@@ -4577,6 +4581,19 @@ bad_length:
 
 /* Shared native CPU step/IRQ helpers used by both COPROC_CMD_CPU_* and
  * COPROC_VM_SYS_CPU_* so hybrid VM+CPU emulators run with 0 UART round-trips. */
+#ifdef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
+                                  coproc_rsp_cpu_result_t *out_res,
+                                  uint8_t **out_mem, uint16_t *out_msz) {
+    (void)ctx; (void)cycle_budget; (void)out_mem; (void)out_msz;
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    return -1;
+}
+static int coproc_apply_cpu_irq(coproc_ctx_t *ctx, uint8_t irq_type, uint8_t vector) {
+    (void)ctx; (void)irq_type; (void)vector;
+    return -1;
+}
+#else
 static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
                                   coproc_rsp_cpu_result_t *out_res,
                                   uint8_t **out_mem, uint16_t *out_msz) {
@@ -4711,6 +4728,7 @@ static int coproc_apply_cpu_irq(coproc_ctx_t *ctx, uint8_t irq_type, uint8_t vec
     }
     return 0;
 }
+#endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
 
 static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                            uint16_t fuel, uint16_t *out_steps, uint8_t *out_fault,
@@ -6211,6 +6229,23 @@ btc_done:
             break;
         }
 
+#ifdef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+        case COPROC_CMD_CPU_CONFIG:
+        case COPROC_CMD_CPU_PAGER:
+        case COPROC_CMD_CPU_PAGE_LOAD:
+        case COPROC_CMD_CPU_MMIO:
+        case COPROC_CMD_CPU_BANK_MAP:
+        case COPROC_CMD_CPU_MMIO_LOG:
+        case COPROC_CMD_CPU_BEAM:
+        case COPROC_CMD_CPU_STEP:
+        case COPROC_CMD_CPU_IRQ:
+        case COPROC_CMD_CPU_MEM_MAP:
+        case COPROC_CMD_CPU_MEM_IO:
+        case COPROC_CMD_CPU_CTL:
+        case COPROC_CMD_CPU_IO_HOOK:
+            send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, 0);
+            break;
+#else
         case COPROC_CMD_CPU_CONFIG: {
             if (hdr->length < sizeof(coproc_cmd_cpu_config_t)) {
                 send_err_len(send_fn, u, hdr); return;
@@ -6769,6 +6804,7 @@ btc_done:
             if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, COPROC_RSP_ACK, seq, NULL, 0);
             break;
         }
+#endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
 
         case COPROC_CMD_FLASH_INFO: {
             coproc_rsp_flash_info_t info; memset(&info, 0, sizeof(info));
@@ -9203,6 +9239,28 @@ static void cmd_flash_slot(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     rsp.status = COPROC_FSLOT_ST_UNSUPPORTED;
     send_fn(u, COPROC_RSP_FLASH_SLOT, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
 }
+static void cmd_flash_kv(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                         const uint8_t *payload, coproc_send_fn_t send_fn) {
+    void *u = ctx->plat.user;
+    if (hdr->length < sizeof(coproc_cmd_flash_kv_t)) {
+        send_err_len(send_fn, u, hdr); return;
+    }
+    (void)payload;
+    coproc_rsp_flash_kv_t rsp; memset(&rsp, 0, sizeof(rsp));
+    rsp.status = COPROC_FKV_ST_UNSUPPORTED;
+    send_fn(u, COPROC_RSP_FLASH_KV, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
+}
+static void cmd_net_fetch_flash(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                                const uint8_t *payload, coproc_send_fn_t send_fn) {
+    void *u = ctx->plat.user;
+    if (hdr->length < sizeof(coproc_cmd_net_fetch_t)) {
+        send_err_len(send_fn, u, hdr); return;
+    }
+    (void)payload;
+    coproc_rsp_net_fetch_t rsp; memset(&rsp, 0, sizeof(rsp));
+    rsp.state = COPROC_NFETCH_ST_UNSUPPORTED;
+    send_fn(u, COPROC_RSP_NET_FETCH, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
+}
 #else
 typedef struct COPROC_PACKED {
     uint8_t  tag[8];
@@ -9372,6 +9430,151 @@ static int fslot_find_free_span(const fslot_dir_t *dir, uint16_t data_secs,
     }
     (void)fslot_span_hits_kv;
     return 0;
+}
+
+static int fslot_geom_plat(const coproc_platform_t *plat, uint32_t *out_page_sz, uint16_t *out_data_secs) {
+    if (!plat || !plat->flash_info_fn || !plat->flash_read_fn || !plat->flash_write_fn)
+        return 0;
+    coproc_rsp_flash_info_t info; memset(&info, 0, sizeof(info));
+    if (plat->flash_info_fn(plat->user, &info) != 0) return 0;
+    if (!info.writable || info.page_size < sizeof(fslot_dir_t)) return 0;
+    uint32_t total_secs = info.total_bytes / info.page_size;
+    if (total_secs < 3u) return 0;
+    if (total_secs > 65535u) total_secs = 65535u;
+    *out_page_sz = info.page_size;
+    *out_data_secs = (uint16_t)(total_secs - 2u);
+    return 1;
+}
+
+static fslot_dir_t *fslot_load_dir_plat(const coproc_platform_t *plat, uint32_t page_sz,
+                                        uint16_t data_secs, int *out_active_slot) {
+    fslot_dir_t *da = (fslot_dir_t *)malloc(sizeof(fslot_dir_t));
+    fslot_dir_t *db = (fslot_dir_t *)malloc(sizeof(fslot_dir_t));
+    if (!da || !db) { free(da); free(db); return NULL; }
+    uint32_t off_a = (uint32_t)data_secs * page_sz;
+    uint32_t off_b = (uint32_t)(data_secs + 1u) * page_sz;
+    int va = (plat->flash_read_fn(plat->user, off_a, (uint8_t *)da, sizeof(*da)) == 0)
+             && fslot_dir_valid(da, data_secs);
+    int vb = (plat->flash_read_fn(plat->user, off_b, (uint8_t *)db, sizeof(*db)) == 0)
+             && fslot_dir_valid(db, data_secs);
+    if (va && vb) {
+        if ((int32_t)(db->gen - da->gen) > 0) {
+            memcpy(da, db, sizeof(*da));
+            *out_active_slot = 1;
+        } else {
+            *out_active_slot = 0;
+        }
+    } else if (va) {
+        *out_active_slot = 0;
+    } else if (vb) {
+        memcpy(da, db, sizeof(*da));
+        *out_active_slot = 1;
+    } else {
+        memset(da, 0, sizeof(*da));
+        da->magic[0] = 'U'; da->magic[1] = 'Z'; da->magic[2] = 'F'; da->magic[3] = 'C';
+        da->version = 1u;
+        *out_active_slot = -1;
+    }
+    free(db);
+    return da;
+}
+
+int coproc_uzfc_find(const coproc_platform_t *plat, const uint8_t tag[8],
+                     uint32_t byte_len, uint32_t crc32, uint32_t *out_flash_off) {
+    uint32_t page_sz = 0;
+    uint16_t data_secs = 0;
+    if (!fslot_geom_plat(plat, &page_sz, &data_secs) || !tag || !byte_len) return 0;
+    int active_slot = -1;
+    fslot_dir_t *dir = fslot_load_dir_plat(plat, page_sz, data_secs, &active_slot);
+    if (!dir) return 0;
+    int found = 0;
+    for (uint8_t i = 0; i < dir->entry_count; i++) {
+        const fslot_dir_ent_t *e = &dir->entries[i];
+        if (fslot_ent_is_kv(e)) continue;
+        if (memcmp(e->tag, tag, 8u) == 0 && e->byte_len == byte_len && e->crc32 == crc32) {
+            if (out_flash_off) *out_flash_off = (uint32_t)e->start_sec * page_sz;
+            found = 1;
+            break;
+        }
+    }
+    free(dir);
+    return found;
+}
+
+int coproc_uzfc_alloc(const coproc_platform_t *plat, uint32_t byte_len,
+                      uint32_t *out_flash_off, uint16_t *out_start_sec,
+                      uint16_t *out_sec_cnt) {
+    uint32_t page_sz = 0;
+    uint16_t data_secs = 0;
+    if (!fslot_geom_plat(plat, &page_sz, &data_secs) || !byte_len) return 0;
+    uint32_t need = (byte_len + page_sz - 1u) / page_sz;
+    if (need == 0u || need > (uint32_t)data_secs) return 0;
+    int active_slot = -1;
+    fslot_dir_t *dir = fslot_load_dir_plat(plat, page_sz, data_secs, &active_slot);
+    if (!dir) return 0;
+    uint16_t start = 0u;
+    int ok = fslot_find_free_span(dir, data_secs, need, NULL, &start);
+    free(dir);
+    if (!ok) return 0;
+    if (out_flash_off) *out_flash_off = (uint32_t)start * page_sz;
+    if (out_start_sec) *out_start_sec = start;
+    if (out_sec_cnt) *out_sec_cnt = (uint16_t)need;
+    return 1;
+}
+
+int coproc_uzfc_commit(const coproc_platform_t *plat, const uint8_t tag[8],
+                       uint16_t start_sec, uint16_t sec_cnt,
+                       uint32_t byte_len, uint32_t crc32) {
+    uint32_t page_sz = 0;
+    uint16_t data_secs = 0;
+    if (!fslot_geom_plat(plat, &page_sz, &data_secs) || !tag || !sec_cnt || !byte_len) return 0;
+    if ((uint32_t)start_sec + sec_cnt > (uint32_t)data_secs) return 0;
+    int active_slot = -1;
+    fslot_dir_t *dir = fslot_load_dir_plat(plat, page_sz, data_secs, &active_slot);
+    if (!dir) return 0;
+    uint32_t ns0 = start_sec, ns1 = ns0 + sec_cnt;
+    uint8_t wr = 0u;
+    for (uint8_t i = 0; i < dir->entry_count; i++) {
+        const fslot_dir_ent_t *e = &dir->entries[i];
+        uint32_t es0 = e->start_sec, es1 = es0 + e->sec_cnt;
+        int same_tag = (!fslot_ent_is_kv(e) && memcmp(e->tag, tag, 8u) == 0);
+        int overlap = (es0 < ns1 && ns0 < es1);
+        if (!same_tag && !overlap) {
+            if (wr != i) dir->entries[wr] = dir->entries[i];
+            wr++;
+        }
+    }
+    if (wr >= COPROC_FSLOT_MAX_ENTRIES) {
+        uint8_t evict = 0u;
+        for (uint8_t i = 0; i < wr; i++) {
+            if (!fslot_ent_is_kv(&dir->entries[i])) { evict = i; break; }
+        }
+        if (evict + 1u < wr) {
+            memmove(&dir->entries[evict], &dir->entries[evict + 1u],
+                    (size_t)(wr - evict - 1u) * sizeof(fslot_dir_ent_t));
+        }
+        wr--;
+    }
+    fslot_dir_ent_t *ne = &dir->entries[wr++];
+    memset(ne, 0, sizeof(*ne));
+    memcpy(ne->tag, tag, 8u);
+    ne->start_sec = start_sec;
+    ne->sec_cnt = sec_cnt;
+    ne->byte_len = byte_len;
+    ne->crc32 = crc32;
+    dir->entry_count = wr;
+    dir->head_sec = (uint16_t)((ns1 < (uint32_t)data_secs) ? ns1 : 0u);
+    dir->magic[0] = 'U'; dir->magic[1] = 'Z'; dir->magic[2] = 'F'; dir->magic[3] = 'C';
+    dir->version = 1u;
+    dir->gen++;
+    dir->dir_crc32 = fslot_dir_calc_crc(dir);
+    uint32_t target_off = (active_slot == 0)
+                        ? ((uint32_t)(data_secs + 1u) * page_sz)
+                        : ((uint32_t)data_secs * page_sz);
+    int ok = (plat->flash_write_fn(plat->user, target_off,
+                                   (const uint8_t *)dir, (uint16_t)sizeof(*dir)) == 0);
+    free(dir);
+    return ok;
 }
 
 static void cmd_flash_slot(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
@@ -9592,31 +9795,6 @@ static void cmd_flash_slot(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
 
     rsp.status = COPROC_FSLOT_ST_ERR;
     send_fn(u, COPROC_RSP_FLASH_SLOT, seq, &rsp, (uint16_t)sizeof(rsp));
-}
-#endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
-
-/* =========================================================================
- * Hardware Telemetry (COPROC_CMD_PERF = 0x1C -> COPROC_RSP_PERF = 0x91)
- * ========================================================================= */
-static void cmd_perf(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
-                     const uint8_t *payload, coproc_send_fn_t send_fn) {
-    uint8_t flags = (hdr->length >= 1u && payload) ? payload[0] : 0u;
-    coproc_rsp_perf_t rsp;
-    memset(&rsp, 0, sizeof(rsp));
-    rsp.last_cmd_us  = ctx->perf_last_cmd_us;
-    rsp.last_draw_us = ctx->perf_last_draw_us;
-    rsp.last_cpu_us  = ctx->perf_last_cpu_us;
-    rsp.last_apu_us  = ctx->perf_last_apu_us;
-    rsp.max_cmd_us   = ctx->perf_max_cmd_us;
-    rsp.cpu_mhz      = ctx->plat.cpu_mhz;
-    rsp.turbo_160    = (ctx->plat.cpu_mhz >= 160u) ? 1u : 0u;
-    if (ctx->plat.perf_fn) {
-        ctx->plat.perf_fn(ctx->plat.user, &rsp, (flags & COPROC_PERF_FLAG_RESET) ? 1u : 0u);
-    }
-    if (flags & COPROC_PERF_FLAG_RESET) {
-        ctx->perf_max_cmd_us = 0u;
-    }
-    send_fn(ctx->plat.user, COPROC_RSP_PERF, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
 }
 
 /* =========================================================================
@@ -10074,6 +10252,31 @@ static void cmd_net_fetch_flash(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     rsp.flash_offset = flash_off;
     rsp.alloc_bytes = (uint32_t)need_secs * page_sz;
     send_fn(u, COPROC_RSP_NET_FETCH, seq, &rsp, (uint16_t)sizeof(rsp));
+}
+#endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
+
+/* =========================================================================
+ * Hardware Telemetry (COPROC_CMD_PERF = 0x1C -> COPROC_RSP_PERF = 0x91)
+ * ========================================================================= */
+static void cmd_perf(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
+                     const uint8_t *payload, coproc_send_fn_t send_fn) {
+    uint8_t flags = (hdr->length >= 1u && payload) ? payload[0] : 0u;
+    coproc_rsp_perf_t rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.last_cmd_us  = ctx->perf_last_cmd_us;
+    rsp.last_draw_us = ctx->perf_last_draw_us;
+    rsp.last_cpu_us  = ctx->perf_last_cpu_us;
+    rsp.last_apu_us  = ctx->perf_last_apu_us;
+    rsp.max_cmd_us   = ctx->perf_max_cmd_us;
+    rsp.cpu_mhz      = ctx->plat.cpu_mhz;
+    rsp.turbo_160    = (ctx->plat.cpu_mhz >= 160u) ? 1u : 0u;
+    if (ctx->plat.perf_fn) {
+        ctx->plat.perf_fn(ctx->plat.user, &rsp, (flags & COPROC_PERF_FLAG_RESET) ? 1u : 0u);
+    }
+    if (flags & COPROC_PERF_FLAG_RESET) {
+        ctx->perf_max_cmd_us = 0u;
+    }
+    send_fn(ctx->plat.user, COPROC_RSP_PERF, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
 }
 
 static void cmd_apu_config(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,

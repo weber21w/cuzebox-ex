@@ -79,7 +79,8 @@ enum {
     BL6_OP_FLASH_PAGE = 0x06u,
     BL6_OP_EEPROM_RW  = 0x07u,
     BL6_OP_BOOT_SD    = 0x08u,
-    BL6_OP_BOOT_APP   = 0x09u
+    BL6_OP_BOOT_APP   = 0x09u,
+    BL6_OP_SET_BAUD   = 0x0Au
 };
 
 /* AVR TICK flag bits */
@@ -87,6 +88,7 @@ enum {
 #define BL6_FLAG_MOUSE         (1u << 1)
 #define BL6_FLAG_OP_ERR        (1u << 2)
 #define BL6_FLAG_KBD           (1u << 3)
+#define BL6_FLAG_PA7_FLOW      (1u << 4) /* AVR supports open-drain PA7 VBlank flow-pause + OP_SET_BAUD */
 
 /* ui_ctrl[16] offsets & flags */
 #define BL6_CTRL_ICON_Y        0u      /* 0..176, or 200 (BL6_CUR_HIDDEN) */
@@ -281,12 +283,35 @@ enum {
 #define BL6_T5_CHECK_UPDATE    2u
 #define BL6_T5_CHECK_NEWER     3u
 
+/* RUCAT3 record byte 21 (meta): tier + category bits (0 = legacy unpopulated) */
+#define BL6_RUCAT_META_VALID   0x80u
+#define BL6_RUCAT_META_EXP     0x01u   /* 0 = Official, 1 = WIP/Experimental */
+#define BL6_RUCAT_META_CAT_SH  1u
+#define BL6_RUCAT_META_CAT_MSK 0x03u   /* 0 = Games, 1 = Apps, 2 = Emulators */
+
+enum {
+    BL6_TIER_ALL      = 0u,
+    BL6_TIER_OFFICIAL = 1u,
+    BL6_TIER_WIP      = 2u,
+    BL6_TIER_COUNT    = 3u
+};
+
+enum {
+    BL6_CAT_ALL       = 0u,
+    BL6_CAT_GAMES     = 1u,
+    BL6_CAT_APPS      = 2u,
+    BL6_CAT_EMUS      = 3u,
+    BL6_CAT_COUNT     = 4u
+};
+
 enum {
     BL6_VIEW_SD       = 0u,
     BL6_VIEW_ONLINE   = 1u,
     BL6_VIEW_SETTINGS = 2u,
     BL6_VIEW_COLORS   = 3u,
-    BL6_VIEW_LIVE     = 4u
+    BL6_VIEW_LIVE     = 4u,
+    BL6_VIEW_DIAG     = 5u,
+    BL6_VIEW_WIFI     = 6u
 };
 
 enum {
@@ -317,9 +342,40 @@ enum {
     BL6_THEME_COUNT      = 11u
 };
 
-#define BL6_SETTINGS_COUNT     12u
+#define BL6_SETTINGS_COUNT     15u
 #define BL6_SETTINGS_VISIBLE   10u
 #define BL6_LAN_PUSH_PORT      6060u
+
+/* Optional host system telemetry & zero-reboot actions (ESP8266 un_sys_ctl.inc) */
+enum {
+    BL6_SYS_ACT_LINK_TEST   = 1u,
+    BL6_SYS_ACT_CRASH_CLEAR = 2u,
+    BL6_SYS_ACT_ROOM_TOGGLE = 3u,
+    BL6_SYS_ACT_WIFI_JOIN   = 4u
+};
+
+typedef struct {
+    uint8_t  wifi_connected;
+    int8_t   rssi;             /* dBm (e.g. -58), 0 if disconnected */
+    uint32_t ip4;              /* IPv4 in network byte order */
+    uint32_t fw_build;         /* UN_BUILD_ID */
+    uint8_t  time_valid;       /* 1 if NTP/cached clock is valid */
+    uint8_t  hour;             /* 0..23 local time */
+    uint8_t  minute;           /* 0..59 */
+    uint8_t  pki_mask;         /* bit0=CA, bit1=cert, bit2=key valid */
+    uint8_t  pki_checked;      /* 1 if PKI partitions inspected */
+    uint8_t  crash_present;    /* 1 if RTC un_crash record valid */
+    uint8_t  reset_reason;     /* esp_reset_reason() */
+    uint8_t  softap_room;      /* 0=OFF, 1=HOST, 2=AUTO */
+    char     ssid[33];
+    char     crash_summary[28];
+} UnBoot6SysInfo;
+
+/* Persistent delta-flash digest (optional caller-owned across AVR resets) */
+typedef struct {
+    uint8_t  valid_bits[BL6_MAX_FLASH_PAGES / 8u]; /* 30 B: 1 bit per 256B page */
+    uint16_t page_crc[BL6_MAX_FLASH_PAGES];        /* 480 B: CRC16/XMODEM per page */
+} UnBoot6DeltaCache;
 
 /* Persistent user preferences (stored in ESP8266 NVS or CUzeBox-EX prefs file) */
 #define BL6_PREFS_MAGIC        0x364C4255u /* "UBL6" */
@@ -389,6 +445,7 @@ typedef struct {
     uint8_t  source;       /* BL6_NET_SRC_RUCAT3 or BL6_NET_SRC_TUNNEL5 */
     uint8_t  local_idx;    /* Index into roms[] or 0xFF if not installed on SD */
     uint8_t  update_avail; /* 1 if installed on SD but outdated */
+    uint8_t  meta;         /* RUCAT3 r[21]: bit7=valid, bit0=WIP, bits1..2=cat */
     char     id[9];        /* 8-byte Room ROM ID + NUL */
     char     filename[13]; /* 8.3 destination filename + NUL */
     char     title[25];    /* Display title + NUL */
@@ -427,6 +484,20 @@ typedef struct {
     int  (*lan_read)(void *ctx, uint32_t offset, uint8_t *dst, size_t len);
     void (*lan_finish)(void *ctx, bool ok, uint16_t pages_written,
                        uint16_t pages_unchanged, const char *err_msg);
+    /* Optional: enable hardware PA7 VBlank flow-pause gating on UART TX (upgrades 99.4k -> 1.79M) */
+    void (*set_pa7_gate)(void *ctx, bool enabled);
+    /* Optional: live system telemetry & zero-reboot admin actions */
+    bool (*get_sys_info)(void *ctx, bool check_pki, UnBoot6SysInfo *out);
+    bool (*run_sys_action)(void *ctx, uint8_t action, const char *arg1, const char *arg2,
+                           char *out_msg, size_t cap);
+    /* Optional: 2/4 MiB UZFC upper-flash ROM cache for instant [ONLINE] relaunch */
+    bool (*cache_lookup)(void *ctx, const uint8_t tag[8], uint32_t crc32, uint32_t size);
+    int  (*cache_read)(void *ctx, uint32_t offset, uint8_t *dst, size_t len);
+    bool (*cache_begin)(void *ctx, const uint8_t tag[8], uint32_t size);
+    bool (*cache_write)(void *ctx, uint32_t offset, const uint8_t *src, size_t len);
+    bool (*cache_commit)(void *ctx, uint32_t crc32);
+    /* Optional: persistent delta-flash page CRC16 cache (survives AVR resets) */
+    UnBoot6DeltaCache *delta_cache;
     void *ctx;
 } UnBoot6Io;
 
@@ -435,6 +506,7 @@ typedef struct {
     UnBoot6State state;
     UnBoot6Phase phase;
     uint8_t      baud_cfg;
+    uint8_t      pa7_flow_active; /* 1 after OP_SET_BAUD upgraded link to 1.79M w/ PA7 gate */
     uint8_t      wifi_bars;     /* 0..3 for status bar */
 
     /* Handshake / RX parser */
@@ -529,6 +601,11 @@ typedef struct {
     uint8_t            online_scroll_top;
     uint8_t            online_source;     /* BL6_NET_SRC_* */
     uint8_t            online_synced;
+    uint8_t            online_has_meta;   /* 1 if RUCAT3 r[21] tier/category metadata present */
+    uint8_t            online_tier_filter;/* BL6_TIER_* */
+    uint8_t            online_cat_filter; /* BL6_CAT_* */
+    uint8_t            net_dl_from_cache; /* 1 when streaming [ONLINE] ROM from UZFC cache */
+    uint8_t            net_dl_cache_wr;   /* 1 when mirroring HTTP ROM into UZFC cache */
     uint8_t            view_mode;         /* BL6_VIEW_* */
 
     /* Live UzeNet players & active rooms (RULIV1 via HTTP "live.bin") */
@@ -654,6 +731,15 @@ typedef struct {
     uint8_t      kb_up;
     uint8_t      kb_ext;
     uint8_t      kb_pause;
+    uint8_t      kb_shift;
+    /* Live system telemetry + Wi-Fi quick-join OSK state */
+    UnBoot6SysInfo sys_info;
+    uint8_t      sys_info_valid;
+    uint8_t      sys_poll_ticks;
+    uint8_t      wifi_field;         /* 0=SSID, 1=PASS, 2=CONNECT */
+    uint8_t      wifi_char_idx;      /* OSK joypad character cursor */
+    char         wifi_ssid[33];
+    char         wifi_pass[33];
     /* Return-to-ROM (AT+UNRETURN), Presence Privacy, AT+UNBOOT & U:/ UNOSFS state */
     uint8_t      lan_push;
     uint8_t      hide_presence;      /* 0 = SHOW (default), 1 = HIDE */

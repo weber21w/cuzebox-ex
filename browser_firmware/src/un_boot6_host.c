@@ -497,8 +497,32 @@ static void enter_blank_prog_frame(UnBoot6Host *h)
     send_end_frame(h);
 }
 
+static void delta_cache_clear(UnBoot6Host *h)
+{
+    if (h->io.delta_cache) {
+        memset(h->io.delta_cache, 0, sizeof(*h->io.delta_cache));
+    }
+}
+
+static bool delta_page_matches(const UnBoot6Host *h, uint16_t page, uint16_t crc)
+{
+    const UnBoot6DeltaCache *dc = h->io.delta_cache;
+    if (!dc || page >= BL6_MAX_FLASH_PAGES) return false;
+    return ((dc->valid_bits[page >> 3] & (uint8_t)(1u << (page & 7u))) != 0u) &&
+           dc->page_crc[page] == crc;
+}
+
+static void delta_page_record(UnBoot6Host *h, uint16_t page, uint16_t crc)
+{
+    UnBoot6DeltaCache *dc = h->io.delta_cache;
+    if (!dc || page >= BL6_MAX_FLASH_PAGES) return;
+    dc->valid_bits[page >> 3] |= (uint8_t)(1u << (page & 7u));
+    dc->page_crc[page] = crc;
+}
+
 static void send_boot_sd(UnBoot6Host *h, uint32_t cluster)
 {
+    delta_cache_clear(h);
     bool slow_link = (un_boot6_baud_rate(h->baud_cfg) < 220000u);
     if (!slow_link && h->theme_sent && !h->font_dirty) {
         const char *title = "SD CARD ROM";
@@ -853,6 +877,111 @@ static uint8_t sd_visible_pos_of(const UnBoot6Host *h, uint8_t rom_idx)
     return 0u;
 }
 
+static bool online_matches_filter(const UnBoot6Host *h, uint8_t idx)
+{
+    if (!h->online || idx >= h->online_count) return false;
+    if (!h->online_has_meta) return true;
+    uint8_t m = h->online[idx].meta;
+    if (!(m & BL6_RUCAT_META_VALID)) {
+        return h->online_tier_filter != BL6_TIER_WIP && h->online_cat_filter == BL6_CAT_ALL;
+    }
+    bool is_wip = (m & BL6_RUCAT_META_EXP) != 0u;
+    if (h->online_tier_filter == BL6_TIER_OFFICIAL && is_wip) return false;
+    if (h->online_tier_filter == BL6_TIER_WIP && !is_wip) return false;
+    if (h->online_cat_filter != BL6_CAT_ALL) {
+        uint8_t cat = (uint8_t)(((m >> BL6_RUCAT_META_CAT_SH) & BL6_RUCAT_META_CAT_MSK) + 1u);
+        if (cat != h->online_cat_filter) return false;
+    }
+    return true;
+}
+
+static uint8_t online_visible_count(const UnBoot6Host *h)
+{
+    uint8_t c = 0u;
+    for (uint8_t i = 0u; i < h->online_count; ++i) {
+        if (online_matches_filter(h, i)) c++;
+    }
+    return c;
+}
+
+static uint8_t online_nth_visible(const UnBoot6Host *h, uint8_t n)
+{
+    uint8_t seen = 0u;
+    for (uint8_t i = 0u; i < h->online_count; ++i) {
+        if (online_matches_filter(h, i)) {
+            if (seen == n) return i;
+            seen++;
+        }
+    }
+    return 0xFFu;
+}
+
+static uint8_t online_visible_pos_of(const UnBoot6Host *h, uint8_t idx)
+{
+    uint8_t pos = 0u;
+    for (uint8_t i = 0u; i < h->online_count; ++i) {
+        if (online_matches_filter(h, i)) {
+            if (i == idx) return pos;
+            pos++;
+        }
+    }
+    return 0u;
+}
+
+static void online_ensure_valid_sel(UnBoot6Host *h)
+{
+    if (h->online_count == 0u) {
+        h->online_sel_idx = 0u;
+        h->online_scroll_top = 0u;
+        return;
+    }
+    if (!online_matches_filter(h, h->online_sel_idx)) {
+        uint8_t first = online_nth_visible(h, 0u);
+        h->online_sel_idx = (first != 0xFFu) ? first : 0u;
+        h->online_scroll_top = 0u;
+    }
+}
+
+static void online_step_selection(UnBoot6Host *h, int delta)
+{
+    uint8_t vcnt = online_visible_count(h);
+    if (vcnt == 0u) return;
+    uint8_t pos = online_visible_pos_of(h, h->online_sel_idx);
+    int npos = ((int)pos + delta) % (int)vcnt;
+    if (npos < 0) npos += (int)vcnt;
+    uint8_t next_idx = online_nth_visible(h, (uint8_t)npos);
+    if (next_idx != 0xFFu) {
+        h->online_sel_idx = next_idx;
+        h->status_msg[0] = '\0';
+    }
+}
+
+static void refresh_sys_info(UnBoot6Host *h, bool check_pki)
+{
+    if (!h->io.get_sys_info) return;
+    if (h->io.get_sys_info(h->io.ctx, check_pki, &h->sys_info)) {
+        h->sys_info_valid = 1u;
+        if (!h->sys_info.wifi_connected) {
+            h->wifi_bars = 0u;
+        } else if (h->sys_info.rssi >= -62) {
+            h->wifi_bars = 3u;
+        } else if (h->sys_info.rssi >= -75) {
+            h->wifi_bars = 2u;
+        } else {
+            h->wifi_bars = 1u;
+        }
+        if (h->sys_info.ip4 != 0u) {
+            uint32_t a = h->sys_info.ip4;
+            snprintf(h->lan_ip, sizeof(h->lan_ip), "%u.%u.%u.%u",
+                     (unsigned)(a & 0xFFu), (unsigned)((a >> 8) & 0xFFu),
+                     (unsigned)((a >> 16) & 0xFFu), (unsigned)((a >> 24) & 0xFFu));
+        }
+    }
+}
+
+static const char k_wifi_osk_chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- .!@#$%&*+/:?";
+
 static void sd_ensure_valid_sel(UnBoot6Host *h)
 {
     uint8_t vcnt = sd_visible_count(h);
@@ -1041,12 +1170,20 @@ static void ui_render(UnBoot6Host *h)
     memset(h->vram, 0, sizeof(h->vram));
 
     /* Row 0: Header bar with clickable [SD] [NET] [LIVE] [SET] tabs (38 cols: 0..37) */
-    ui_puts(h, 0, 0, "UZENET BL6", 10);
+    if (h->sys_info_valid && h->sys_info.time_valid) {
+        char clk[12];
+        snprintf(clk, sizeof(clk), "BL6 %02u:%02u",
+                 (unsigned)(h->sys_info.hour % 24u), (unsigned)(h->sys_info.minute % 60u));
+        ui_puts(h, 0, 0, clk, 10);
+    } else {
+        ui_puts(h, 0, 0, "UZENET BL6", 10);
+    }
     ui_puts(h, 0, 11, (h->view_mode == BL6_VIEW_SD) ? "[SD]" : " SD ", 4);
     ui_puts(h, 0, 15, (h->view_mode == BL6_VIEW_ONLINE) ? "[NET]" : " NET ", 5);
     ui_puts(h, 0, 20, (h->view_mode == BL6_VIEW_LIVE) ? "[LIVE]" : " LIVE ", 6);
     ui_puts(h, 0, 26,
-            (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS) ? "[SET]" : " SET ", 5);
+            (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS ||
+             h->view_mode == BL6_VIEW_DIAG || h->view_mode == BL6_VIEW_WIFI) ? "[SET]" : " SET ", 5);
     ui_put_glyph(h, 0, 32, h->sd_ok ? BL6_GLYPH_SD_ICON : (uint8_t)('-' - 32));
     if (h->wifi_bars > 0) {
         uint8_t wg = (uint8_t)(BL6_GLYPH_WIFI_1 + (h->wifi_bars > 3 ? 2 : h->wifi_bars - 1));
@@ -1061,7 +1198,64 @@ static void ui_render(UnBoot6Host *h)
         ui_put_glyph(h, 1, c, BL6_GLYPH_BOX_H);
     }
 
-    if (h->view_mode == BL6_VIEW_COLORS) {
+    if (h->view_mode == BL6_VIEW_DIAG) {
+        ui_draw_box(h, " SYSTEM INFO ", 12u, false);
+        char line[36];
+        const UnBoot6SysInfo *si = &h->sys_info;
+        snprintf(line, sizeof(line), "FW:%lu RST:%u %s",
+                 (unsigned long)si->fw_build, (unsigned)si->reset_reason,
+                 h->pa7_flow_active ? "1.79M" : "99K");
+        ui_puts(h, 4, 4, line, 30);
+        snprintf(line, sizeof(line), "SSID: %.24s",
+                 si->ssid[0] ? si->ssid : (si->wifi_connected ? "(CONNECTED)" : "DISCONNECTED"));
+        ui_puts(h, 5, 4, line, 30);
+        snprintf(line, sizeof(line), "IP:%.15s %ddBm",
+                 h->lan_ip[0] ? h->lan_ip : "0.0.0.0", (int)si->rssi);
+        ui_puts(h, 6, 4, line, 30);
+        if (si->time_valid) {
+            snprintf(line, sizeof(line), "CLK : %02u:%02u (NTP)", (unsigned)si->hour, (unsigned)si->minute);
+        } else {
+            snprintf(line, sizeof(line), "CLK : NOT SYNCED");
+        }
+        ui_puts(h, 7, 4, line, 30);
+        snprintf(line, sizeof(line), "PKI : CA:%s CRT:%s KEY:%s",
+                 (si->pki_mask & 1u) ? "OK" : "--",
+                 (si->pki_mask & 2u) ? "OK" : "--",
+                 (si->pki_mask & 4u) ? "OK" : "--");
+        ui_puts(h, 8, 4, line, 30);
+        snprintf(line, sizeof(line), "ROOM: %s",
+                 si->softap_room == 0u ? "OFF" : (si->softap_room == 1u ? "HOST" : "AUTO"));
+        ui_puts(h, 9, 4, line, 30);
+        snprintf(line, sizeof(line), "CRSH: %.24s",
+                 si->crash_present ? si->crash_summary : "NONE");
+        ui_puts(h, 10, 4, line, 30);
+        ui_puts(h, 12, 4, "[A] LINK TEST  [X] CLR CRASH", 30);
+        ui_puts(h, 13, 4, "[Y] WIFI SETUP [B] BACK", 30);
+    } else if (h->view_mode == BL6_VIEW_WIFI) {
+        ui_draw_box(h, " WI-FI SETUP ", 12u, false);
+        char line[36];
+        if (h->wifi_field == 0u) ui_put_glyph(h, 5, 3, BL6_GLYPH_ARROW_R);
+        snprintf(line, sizeof(line), "SSID: %.22s_", h->wifi_ssid);
+        ui_puts(h, 5, 5, line, 29);
+        if (h->wifi_field == 1u) ui_put_glyph(h, 7, 3, BL6_GLYPH_ARROW_R);
+        snprintf(line, sizeof(line), "PASS: %.22s_", h->wifi_pass);
+        ui_puts(h, 7, 5, line, 29);
+        if (h->wifi_field == 2u) ui_put_glyph(h, 9, 3, BL6_GLYPH_ARROW_R);
+        ui_puts(h, 9, 5, "[ CONNECT & SAVE TO FLASH ]", 29);
+        size_t clen = sizeof(k_wifi_osk_chars) - 1u;
+        char strip[28];
+        for (int k = -4; k <= 4; ++k) {
+            int ci = ((int)h->wifi_char_idx + k + (int)clen) % (int)clen;
+            strip[(k + 4) * 2] = (k == 0) ? '[' : ' ';
+            strip[(k + 4) * 2 + 1] = k_wifi_osk_chars[ci];
+        }
+        strip[18] = ']';
+        strip[19] = '\0';
+        snprintf(line, sizeof(line), "CHR: %s", strip);
+        ui_puts(h, 11, 5, line, 29);
+        ui_puts(h, 13, 4, "KB:TYPE  PAD:U/D=CHR R=ADD", 30);
+        ui_puts(h, 14, 4, "L=DEL SEL:FIELD A:NEXT/JOIN", 30);
+    } else if (h->view_mode == BL6_VIEW_COLORS) {
         /* Centered RGB332 Color Tweaker modal window (rows 3..15, cols 2..35) */
         ui_draw_box(h, " CUSTOM COLORS ", 11u, false);
         const char *clabels[9] = {
@@ -1126,7 +1320,10 @@ static void ui_render(UnBoot6Host *h)
             "SD CRC",
             "Online Sync",
             "Boot Shell",
-            "Presence"
+            "Presence",
+            "LAN Room",
+            "System Info",
+            "Wi-Fi Setup"
         };
         const char *vals[BL6_SETTINGS_COUNT];
         vals[0] = (h->boot_pref_val == 1u || h->boot_pref_val == 0xFFu) ? "LAST GAME" : "MENU";
@@ -1142,6 +1339,10 @@ static void ui_render(UnBoot6Host *h)
         vals[10] = (h->return_sticky && strcasecmp_ascii(h->return_rom, "UNOS.UZE") == 0)
                    ? "UNOS.UZE" : "BL6 MENU";
         vals[11] = h->hide_presence ? "HIDE" : "SHOW";
+        vals[12] = (h->sys_info.softap_room == 0u) ? "OFF"
+                   : (h->sys_info.softap_room == 1u ? "HOST" : "AUTO");
+        vals[13] = "DIAGNOSTICS";
+        vals[14] = "JOIN SSID";
 
         if (h->settings_sel < h->settings_scroll) {
             h->settings_scroll = h->settings_sel;
@@ -1225,23 +1426,25 @@ static void ui_render(UnBoot6Host *h)
             }
         }
     } else if (h->view_mode == BL6_VIEW_ONLINE) {
-        /* Rows 2..16: Online Catalog (RUCAT3 HTTP / Room Tunnel 5) */
-        if (h->online_count == 0) {
+        /* Rows 2..16: Online Catalog (RUCAT3 HTTP / Room Tunnel 5) with Tier/Category filter */
+        online_ensure_valid_sel(h);
+        uint8_t ovcnt = online_visible_count(h);
+        if (h->online_count == 0u) {
             const char *msg = h->t5_catalog_active ? "SYNCING UZENET CATALOG..."
                                                    : "NO ONLINE CATALOG (Y:SYNC)";
             ui_puts(h, 8, 5, msg, 30);
+        } else if (ovcnt == 0u) {
+            ui_puts(h, 8, 4, "NO ROMS IN FILTER (L/R SHLDR)", 32);
         } else {
-            if (h->online_sel_idx >= h->online_count) {
-                h->online_sel_idx = (uint8_t)(h->online_count - 1u);
-            }
-            if (h->online_sel_idx < h->online_scroll_top) {
-                h->online_scroll_top = h->online_sel_idx;
-            } else if (h->online_sel_idx >= h->online_scroll_top + BL6_LIST_VISIBLE_ROWS) {
-                h->online_scroll_top = (uint8_t)(h->online_sel_idx - BL6_LIST_VISIBLE_ROWS + 1u);
+            uint8_t opos = online_visible_pos_of(h, h->online_sel_idx);
+            if (opos < h->online_scroll_top) {
+                h->online_scroll_top = opos;
+            } else if (opos >= h->online_scroll_top + BL6_LIST_VISIBLE_ROWS) {
+                h->online_scroll_top = (uint8_t)(opos - BL6_LIST_VISIBLE_ROWS + 1u);
             }
             for (uint8_t row = 0; row < BL6_LIST_VISIBLE_ROWS; ++row) {
-                uint8_t idx = (uint8_t)(h->online_scroll_top + row);
-                if (idx >= h->online_count) {
+                uint8_t idx = online_nth_visible(h, (uint8_t)(h->online_scroll_top + row));
+                if (idx == 0xFFu) {
                     break;
                 }
                 uint8_t vrow = (uint8_t)(2u + row);
@@ -1327,7 +1530,13 @@ static void ui_render(UnBoot6Host *h)
     }
 
     /* Rows 18..21: Details panel + BL5 2-line .UZE description (cols 4..37 beside 16x16 icon!) */
-    if (h->view_mode == BL6_VIEW_COLORS) {
+    if (h->view_mode == BL6_VIEW_DIAG) {
+        ui_puts(h, 18, 1, "UZENET HARDWARE & LINK DIAGNOSTICS", 36);
+        ui_puts(h, 19, 1, "ZERO-REBOOT TLS TEST, PKI & CRASH", 36);
+    } else if (h->view_mode == BL6_VIEW_WIFI) {
+        ui_puts(h, 18, 1, "QUICK WI-FI CREDENTIAL SETUP", 36);
+        ui_puts(h, 19, 1, "SAVES TO ESP8266 FLASH & CONNECTS", 36);
+    } else if (h->view_mode == BL6_VIEW_COLORS) {
         ui_puts(h, 18, 1, "CUSTOM RGB332 PALETTE EDITOR", 36);
         ui_puts(h, 19, 1, "LIVE PREVIEW - SAVED AUTOMATICALLY", 36);
     } else if (h->view_mode == BL6_VIEW_SETTINGS) {
@@ -1356,11 +1565,14 @@ static void ui_render(UnBoot6Host *h)
             }
             ui_puts(h, 19, 1, meta, 36);
             if (le->rom_id[0]) {
+                bool is_full = (le->slots > 0u && le->players >= le->slots);
                 uint8_t oi = find_online_by_rom_id(h, le->rom_id);
-                const char *act = (oi != 0xFFu && h->online[oi].local_idx != 0xFFu)
-                                  ? "PRESS A TO LAUNCH LOCAL ROM & JOIN"
-                                  : (oi != 0xFFu ? "PRESS A TO STREAM ROM & JOIN GAME"
-                                                 : "PRESS A TO LAUNCH MATCHING SD ROM");
+                const char *act = is_full
+                                  ? "ROOM FULL - PRESS A TO SPECTATE"
+                                  : ((oi != 0xFFu && h->online[oi].local_idx != 0xFFu)
+                                         ? "PRESS A TO LAUNCH LOCAL ROM & JOIN"
+                                         : (oi != 0xFFu ? "PRESS A TO STREAM ROM & JOIN GAME"
+                                                        : "PRESS A TO LAUNCH MATCHING SD ROM"));
                 ui_puts(h, 20, 1, act, 36);
             } else {
                 ui_puts(h, 20, 1, "PLAYER NOT IN A JOINABLE GAME", 36);
@@ -1423,14 +1635,22 @@ static void ui_render(UnBoot6Host *h)
     }
 
     /* Row 22: Controls hint */
-    if (h->view_mode == BL6_VIEW_COLORS) {
+    if (h->view_mode == BL6_VIEW_DIAG) {
+        ui_puts(h, 22, 1, "A:TEST  X:CLR CRASH  Y:WIFI  B:BACK", 36);
+    } else if (h->view_mode == BL6_VIEW_WIFI) {
+        ui_puts(h, 22, 1, "A:NEXT/JOIN  SEL:FIELD  B/ESC:BACK", 36);
+    } else if (h->view_mode == BL6_VIEW_COLORS) {
         ui_puts(h, 22, 1, "U/D:CHAN  L/R:ADJUST  B/A:BACK", 36);
     } else if (h->view_mode == BL6_VIEW_SETTINGS) {
         ui_puts(h, 22, 1, "U/D:ITEM  L/R/A:CHANGE  B/SEL:BACK", 36);
     } else if (h->view_mode == BL6_VIEW_LIVE) {
-        ui_puts(h, 22, 1, "A:JOIN Y:REFRESH L/R:TAB SEL:SET", 36);
+        bool is_full = (h->live_count > 0u && h->live_sel_idx < h->live_count &&
+                        h->live[h->live_sel_idx].slots > 0u &&
+                        h->live[h->live_sel_idx].players >= h->live[h->live_sel_idx].slots);
+        ui_puts(h, 22, 1, is_full ? "A:WATCH Y:REFRESH L/R:TAB SEL:SET"
+                                  : "A:JOIN Y:REFRESH L/R:TAB SEL:SET", 36);
     } else if (h->view_mode == BL6_VIEW_ONLINE) {
-        ui_puts(h, 22, 1, "A:PLAY X:SAVE L/R:TAB Y:SYNC SEL:SET", 36);
+        ui_puts(h, 22, 1, "A:PLAY X:SAVE Y:SYNC L1/R1:FILT", 36);
     } else {
         ui_puts(h, 22, 1, "A:RUN X:FAV Y:FILT L/R:TAB SEL:SET", 36);
     }
@@ -1442,10 +1662,22 @@ static void ui_render(UnBoot6Host *h)
         snprintf(info, sizeof(info), "%s  %u/%u  ONLINE:%u",
                  BL6_VERSION_STR, cur, (unsigned)h->live_count, (unsigned)h->live_total);
     } else if (h->view_mode == BL6_VIEW_ONLINE) {
-        unsigned cur = h->online_count ? (unsigned)(h->online_sel_idx + 1u) : 0u;
-        snprintf(info, sizeof(info), "%s  %u/%u  ONLINE",
-                 BL6_VERSION_STR, cur, (unsigned)h->online_count);
-    } else if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS) {
+        uint8_t ovcnt = online_visible_count(h);
+        unsigned cur = ovcnt ? (unsigned)(online_visible_pos_of(h, h->online_sel_idx) + 1u) : 0u;
+        if (h->online_has_meta) {
+            const char *tstr = (h->online_tier_filter == BL6_TIER_OFFICIAL) ? "OFF"
+                               : (h->online_tier_filter == BL6_TIER_WIP ? "WIP" : "ALL");
+            const char *cstr = (h->online_cat_filter == BL6_CAT_GAMES) ? "GAM"
+                               : (h->online_cat_filter == BL6_CAT_APPS ? "APP"
+                               : (h->online_cat_filter == BL6_CAT_EMUS ? "EMU" : "ALL"));
+            snprintf(info, sizeof(info), "%s %u/%u [%s][%s]",
+                     BL6_VERSION_STR, cur, (unsigned)ovcnt, tstr, cstr);
+        } else {
+            snprintf(info, sizeof(info), "%s  %u/%u  ONLINE",
+                     BL6_VERSION_STR, cur, (unsigned)ovcnt);
+        }
+    } else if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS ||
+               h->view_mode == BL6_VIEW_DIAG || h->view_mode == BL6_VIEW_WIFI) {
         snprintf(info, sizeof(info), "%s  %s", BL6_VERSION_STR, theme_preset_name(h));
     } else {
         uint8_t vcnt = sd_visible_count(h);
@@ -1465,12 +1697,19 @@ static void ui_render(UnBoot6Host *h)
 
     /* Update ui_ctrl highlight & icon placement (200 = BL6_CUR_HIDDEN) */
     uint8_t hl_col = ui_hl_color(h);
-    if (h->view_mode == BL6_VIEW_COLORS) {
+    if (h->view_mode == BL6_VIEW_DIAG) {
+        h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;
+        h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
+    } else if (h->view_mode == BL6_VIEW_WIFI) {
+        h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((5u + h->wifi_field * 2u) * 8u);
+        h->ui_ctrl[BL6_CTRL_HL_COLOR] = hl_col;
+        h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
+    } else if (h->view_mode == BL6_VIEW_COLORS) {
         h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((4u + h->color_sel) * 8u);
         h->ui_ctrl[BL6_CTRL_HL_COLOR] = hl_col;
         h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
     } else if (h->view_mode == BL6_VIEW_SETTINGS) {
-        h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((5u + h->settings_sel) * 8u);
+        h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((5u + (h->settings_sel - h->settings_scroll)) * 8u);
         h->ui_ctrl[BL6_CTRL_HL_COLOR] = hl_col;
         h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
     } else if (h->view_mode == BL6_VIEW_LIVE && h->live_count > 0u) {
@@ -1478,8 +1717,9 @@ static void ui_render(UnBoot6Host *h)
         h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((2u + vis_row) * 8u);
         h->ui_ctrl[BL6_CTRL_HL_COLOR] = hl_col;
         h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
-    } else if (h->view_mode == BL6_VIEW_ONLINE && h->online_count > 0) {
-        uint8_t vis_row = (uint8_t)(h->online_sel_idx - h->online_scroll_top);
+    } else if (h->view_mode == BL6_VIEW_ONLINE && online_visible_count(h) > 0u) {
+        uint8_t opos = online_visible_pos_of(h, h->online_sel_idx);
+        uint8_t vis_row = (uint8_t)(opos - h->online_scroll_top);
         h->ui_ctrl[BL6_CTRL_HL_LINE] = (uint8_t)((2u + vis_row) * 8u);
         h->ui_ctrl[BL6_CTRL_HL_COLOR] = hl_col;
         h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
@@ -2359,6 +2599,26 @@ static void reconcile_online_catalog(UnBoot6Host *h)
     }
 }
 
+static void parse_rucat3_rec(UnBoot6Host *h, const uint8_t *r)
+{
+    UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
+    memset(oe, 0, sizeof(*oe));
+    memcpy(oe->id, r, 8u);
+    oe->id[8] = '\0';
+    oe->build = rd_le32(r + 8u);
+    oe->crc32 = rd_le32(r + 12u);
+    oe->size = rd_le32(r + 16u);
+    oe->flags = r[20];
+    oe->meta = r[21];
+    if (oe->meta & BL6_RUCAT_META_VALID) {
+        h->online_has_meta = 1u;
+    }
+    trim_copy(oe->filename, sizeof(oe->filename), r + 22u, 12u);
+    trim_copy(oe->title, sizeof(oe->title), r + 35u, 28u);
+    oe->source = BL6_NET_SRC_RUCAT3;
+    oe->local_idx = 0xFFu;
+}
+
 int un_boot6_parse_rucat3(UnBoot6Host *h, const uint8_t *buf, size_t len)
 {
     if (!h || !buf || len < BL6_RUCAT3_HEADER_LEN ||
@@ -2370,24 +2630,16 @@ int un_boot6_parse_rucat3(UnBoot6Host *h, const uint8_t *buf, size_t len)
         return -1;
     }
     h->online_count = 0u;
+    h->online_has_meta = 0u;
     for (uint16_t i = 0u; h->online && i < count && h->online_count < h->max_online; ++i) {
-        const uint8_t *r = buf + BL6_RUCAT3_HEADER_LEN + (size_t)i * BL6_RUCAT3_RECORD_LEN;
-        UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
-        memset(oe, 0, sizeof(*oe));
-        memcpy(oe->id, r, 8u);
-        oe->id[8] = '\0';
-        oe->build = rd_le32(r + 8u);
-        oe->crc32 = rd_le32(r + 12u);
-        oe->size = rd_le32(r + 16u);
-        oe->flags = r[20];
-        trim_copy(oe->filename, sizeof(oe->filename), r + 22u, 12u);
-        trim_copy(oe->title, sizeof(oe->title), r + 35u, 28u);
-        oe->source = BL6_NET_SRC_RUCAT3;
-        oe->local_idx = 0xFFu;
+        parse_rucat3_rec(h, buf + BL6_RUCAT3_HEADER_LEN + (size_t)i * BL6_RUCAT3_RECORD_LEN);
     }
     h->online_source = BL6_NET_SRC_RUCAT3;
     h->online_synced = 1u;
-    h->wifi_bars = 3u;
+    if (!h->sys_info_valid) {
+        h->wifi_bars = 3u;
+    }
+    online_ensure_valid_sel(h);
     reconcile_online_catalog(h);
     return (int)h->online_count;
 }
@@ -2434,6 +2686,7 @@ static bool sync_online_rucat3_http(UnBoot6Host *h)
         return false;
     }
     h->online_count = 0u;
+    h->online_has_meta = 0u;
     uint16_t lim = count < h->max_online ? count : (uint16_t)h->max_online;
     uint16_t parsed = 0u;
     while (parsed < lim) {
@@ -2448,25 +2701,16 @@ static bool sync_online_rucat3_http(UnBoot6Host *h)
             return false;
         }
         for (uint16_t i = 0u; i < batch; ++i) {
-            const uint8_t *r = h->sec_u.net_dl_buf + (size_t)i * BL6_RUCAT3_RECORD_LEN;
-            UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
-            memset(oe, 0, sizeof(*oe));
-            memcpy(oe->id, r, 8u);
-            oe->id[8] = '\0';
-            oe->build = rd_le32(r + 8u);
-            oe->crc32 = rd_le32(r + 12u);
-            oe->size = rd_le32(r + 16u);
-            oe->flags = r[20];
-            trim_copy(oe->filename, sizeof(oe->filename), r + 22u, 12u);
-            trim_copy(oe->title, sizeof(oe->title), r + 35u, 28u);
-            oe->source = BL6_NET_SRC_RUCAT3;
-            oe->local_idx = 0xFFu;
+            parse_rucat3_rec(h, h->sec_u.net_dl_buf + (size_t)i * BL6_RUCAT3_RECORD_LEN);
         }
         parsed = (uint16_t)(parsed + batch);
     }
     h->online_source = BL6_NET_SRC_RUCAT3;
     h->online_synced = 1u;
-    h->wifi_bars = 3u;
+    if (!h->sys_info_valid) {
+        h->wifi_bars = 3u;
+    }
+    online_ensure_valid_sel(h);
     reconcile_online_catalog(h);
     snprintf(h->status_msg, sizeof(h->status_msg), "HTTPS CATALOG: %u ROMS", (unsigned)h->online_count);
     return true;
@@ -2496,7 +2740,12 @@ static bool poll_tunnel5_catalog(UnBoot6Host *h)
                 h->online && h->online_count < h->max_online) {
                 UnBoot6OnlineEntry *oe = &h->online[h->online_count++];
                 memset(oe, 0, sizeof(*oe));
-                oe->flags = msg[3];
+                oe->flags = (uint8_t)(msg[3] & 0x07u);
+                if (msg[3] & 0x80u) {
+                    oe->meta = (uint8_t)(BL6_RUCAT_META_VALID |
+                        ((msg[3] & 0x10u) ? BL6_RUCAT_META_EXP : 0u) |
+                        (((msg[3] >> 5) & BL6_RUCAT_META_CAT_MSK) << BL6_RUCAT_META_CAT_SH));
+                }
                 memcpy(oe->id, msg + 4u, 8u);
                 oe->id[8] = '\0';
                 oe->build = rd_le32(msg + 12u);
@@ -2549,6 +2798,16 @@ bool un_boot6_sync_online(UnBoot6Host *h)
     return sync_online_rucat3_http(h);
 }
 
+static void parse_ruliv1_rec(UnBoot6LiveEntry *le, const uint8_t *r)
+{
+    memset(le, 0, sizeof(*le));
+    trim_copy(le->name, sizeof(le->name), r, 15u);
+    trim_copy(le->rom_id, sizeof(le->rom_id), r + 16u, 8u);
+    le->state = r[24];
+    le->players = r[25];
+    le->slots = r[26];
+}
+
 int un_boot6_parse_ruliv1(UnBoot6Host *h, const uint8_t *buf, size_t len)
 {
     if (!h || !buf || len < BL6_RULIV1_HEADER_LEN ||
@@ -2567,14 +2826,8 @@ int un_boot6_parse_ruliv1(UnBoot6Host *h, const uint8_t *buf, size_t len)
     }
     h->live_count = 0u;
     for (uint8_t i = 0u; i < lim; ++i) {
-        const uint8_t *r = buf + BL6_RULIV1_HEADER_LEN + (size_t)i * BL6_RULIV1_RECORD_LEN;
-        UnBoot6LiveEntry *le = &h->live[h->live_count++];
-        memset(le, 0, sizeof(*le));
-        trim_copy(le->name, sizeof(le->name), r, 15u);
-        trim_copy(le->rom_id, sizeof(le->rom_id), r + 16u, 8u);
-        le->state = r[24];
-        le->players = r[25];
-        le->slots = r[26];
+        parse_ruliv1_rec(&h->live[h->live_count++],
+                         buf + BL6_RULIV1_HEADER_LEN + (size_t)i * BL6_RULIV1_RECORD_LEN);
     }
     h->live_total = total;
     h->live_synced = 1u;
@@ -2613,14 +2866,8 @@ static bool sync_live_http(UnBoot6Host *h, bool quiet)
             return false;
         }
         for (uint8_t i = 0u; i < batch; ++i) {
-            const uint8_t *r = h->sec_u.net_dl_buf + (size_t)i * BL6_RULIV1_RECORD_LEN;
-            UnBoot6LiveEntry *le = &h->live[parsed + i];
-            memset(le, 0, sizeof(*le));
-            trim_copy(le->name, sizeof(le->name), r, 15u);
-            trim_copy(le->rom_id, sizeof(le->rom_id), r + 16u, 8u);
-            le->state = r[24];
-            le->players = r[25];
-            le->slots = r[26];
+            parse_ruliv1_rec(&h->live[parsed + i],
+                             h->sec_u.net_dl_buf + (size_t)i * BL6_RULIV1_RECORD_LEN);
         }
         parsed = (uint8_t)(parsed + batch);
     }
@@ -2628,7 +2875,9 @@ static bool sync_live_http(UnBoot6Host *h, bool quiet)
     h->live_count = parsed;
     h->live_synced = 1u;
     h->live_refresh_ticks = 0u;
-    h->wifi_bars = 3u;
+    if (!h->sys_info_valid) {
+        h->wifi_bars = 3u;
+    }
     if (h->live_count == 0u || h->live_sel_idx >= h->live_count) {
         h->live_sel_idx = 0u;
         h->live_scroll_top = 0u;
@@ -2656,6 +2905,11 @@ static int net_dl_fetch_block(UnBoot6Host *h)
     size_t want = rem < 512u ? (size_t)rem : 512u;
     memset(h->sec_u.net_dl_buf, 0xFFu, sizeof(h->sec_u.net_dl_buf));
 
+    if (h->net_dl_from_cache && h->io.cache_read) {
+        int n = h->io.cache_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
+        return (n == (int)want) ? n : -1;
+    }
+
     if (h->lan_dl_active) {
         if (!h->io.lan_read) {
             return -1;
@@ -2665,6 +2919,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
     }
 
     const UnBoot6OnlineEntry *oe = &h->online[h->net_dl_idx];
+    int got_net = -1;
 
     if (oe->source == BL6_NET_SRC_TUNNEL5 && h->io.tunnel5_send && h->io.tunnel5_recv) {
         size_t got = 0u;
@@ -2706,15 +2961,18 @@ static int net_dl_fetch_block(UnBoot6Host *h)
                 return -1;
             }
         }
-        return (got == want) ? (int)got : -1;
-    }
-
-    if (h->io.http_get_range) {
+        got_net = (got == want) ? (int)got : -1;
+    } else if (h->io.http_get_range) {
         int n = h->io.http_get_range(h->io.ctx, oe->filename, h->net_dl_offset,
                                      h->sec_u.net_dl_buf, want, NULL);
-        return (n == (int)want) ? n : -1;
+        got_net = (n == (int)want) ? n : -1;
     }
-    return -1;
+    if (got_net > 0 && h->net_dl_cache_wr && h->io.cache_write) {
+        if (!h->io.cache_write(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, (size_t)got_net)) {
+            h->net_dl_cache_wr = 0u;
+        }
+    }
+    return got_net;
 }
 
 static void net_dl_abort(UnBoot6Host *h, const char *reason)
@@ -2725,6 +2983,8 @@ static void net_dl_abort(UnBoot6Host *h, const char *reason)
             h->io.lan_finish(h->io.ctx, false, h->flash_written, h->flash_unchanged, reason);
         }
     }
+    h->net_dl_from_cache = 0u;
+    h->net_dl_cache_wr = 0u;
     h->net_dl_err = 1u;
     h->net_dl_ok = 0u;
     h->net_t5_win_active = 0u;
@@ -2739,67 +2999,92 @@ static void net_dl_abort(UnBoot6Host *h, const char *reason)
     send_end_frame(h);
 }
 
-static void net_flash_send_half(UnBoot6Host *h)
+static void net_flash_step_block(UnBoot6Host *h);
+
+static void net_flash_finish(UnBoot6Host *h)
 {
-    uint32_t block_start = h->net_dl_offset - (uint32_t)h->net_dl_buf_fill;
-    uint16_t page = (uint16_t)((block_start - 512u) / 256u) + (uint16_t)h->net_dl_page_half;
-    const uint8_t *page_ptr = h->sec_u.net_dl_buf + (size_t)h->net_dl_page_half * 256u;
-    if (page >= BL6_MAX_FLASH_PAGES || (uint32_t)page * 256u >= h->net_dl_prog_size) {
-        /* Remaining bytes in padded transfer are 0xFF padding; continue CRC32 check */
-        h->net_dl_page_half = 0u;
-        while (h->net_dl_offset < h->net_dl_total) {
-            int got = net_dl_fetch_block(h);
-            if (got <= 0) {
-                net_dl_abort(h, "NET DOWNLOAD FAILED");
-                return;
-            }
-            h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
-            h->net_dl_offset += (uint32_t)got;
-        }
-        uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
-        uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
-        if (expect_crc != 0u && final_crc != expect_crc) {
-            net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
-            return;
-        }
-        if (h->lan_dl_active) {
-            h->lan_dl_active = 0u;
-            if (h->io.lan_finish) {
-                h->io.lan_finish(h->io.ctx, true, h->flash_written, h->flash_unchanged, NULL);
-            }
-        }
-        h->net_dl_ok = 1u;
-        if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
-            update_flash_bar_vram(h, 64u);
-        }
-        h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 228u;
-        send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX),
-                       &h->ui_ctrl[BL6_CTRL_PROGRESS_PX], 1u);
-        send_boot_app(h);
+    uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
+    uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
+    if (expect_crc != 0u && final_crc != expect_crc) {
+        net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
         return;
     }
-
-    uint16_t crc = un_boot6_crc16(0u, page_ptr, 256u);
-    uint8_t hdr[2] = { BL6_OP_FLASH_PAGE, (uint8_t)page };
-    uint8_t crc_le[2];
-    wr_le16(crc_le, crc);
-    uint32_t total_pages = (h->net_dl_prog_size + 255u) / 256u;
-    uint8_t px = (uint8_t)(((uint32_t)page * 228u) / total_pages);
-    if (px != h->ui_ctrl[BL6_CTRL_PROGRESS_PX]) {
-        h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = px;
-        send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX), &px, 1u);
+    if (h->net_dl_cache_wr && h->io.cache_commit) {
+        (void)h->io.cache_commit(h->io.ctx, final_crc);
     }
+    h->net_dl_cache_wr = 0u;
+    h->net_dl_from_cache = 0u;
+    if (h->lan_dl_active) {
+        h->lan_dl_active = 0u;
+        if (h->io.lan_finish) {
+            h->io.lan_finish(h->io.ctx, true, h->flash_written, h->flash_unchanged, NULL);
+        }
+    }
+    h->net_dl_ok = 1u;
     if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
-        uint8_t f64 = (uint8_t)(((uint32_t)page * 64u) / total_pages);
-        update_flash_bar_vram(h, f64);
+        update_flash_bar_vram(h, 64u);
     }
+    h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 228u;
+    send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX),
+                   &h->ui_ctrl[BL6_CTRL_PROGRESS_PX], 1u);
+    send_boot_app(h);
+}
 
-    tx_bytes(h, hdr, sizeof(hdr));
-    tx_bytes(h, page_ptr, 256u);
-    tx_bytes(h, crc_le, sizeof(crc_le));
-    h->state = BL6_STATE_WAIT_FLASH_PAGE;
-    h->rx_len = 0;
-    h->rx_need = 2u;
+static void net_flash_send_half(UnBoot6Host *h)
+{
+    for (;;) {
+        uint32_t block_start = h->net_dl_offset - (uint32_t)h->net_dl_buf_fill;
+        uint16_t page = (uint16_t)((block_start - 512u) / 256u) + (uint16_t)h->net_dl_page_half;
+        const uint8_t *page_ptr = h->sec_u.net_dl_buf + (size_t)h->net_dl_page_half * 256u;
+        if (page >= BL6_MAX_FLASH_PAGES || (uint32_t)page * 256u >= h->net_dl_prog_size) {
+            h->net_dl_page_half = 0u;
+            while (h->net_dl_offset < h->net_dl_total) {
+                int got = net_dl_fetch_block(h);
+                if (got <= 0) {
+                    net_dl_abort(h, "NET DOWNLOAD FAILED");
+                    return;
+                }
+                h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
+                h->net_dl_offset += (uint32_t)got;
+            }
+            net_flash_finish(h);
+            return;
+        }
+
+        uint16_t crc = un_boot6_crc16(0u, page_ptr, 256u);
+        uint32_t total_pages = (h->net_dl_prog_size + 255u) / 256u;
+        uint8_t px = (uint8_t)(((uint32_t)page * 228u) / total_pages);
+        if (px != h->ui_ctrl[BL6_CTRL_PROGRESS_PX]) {
+            h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = px;
+            send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX), &px, 1u);
+        }
+        if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
+            uint8_t f64 = (uint8_t)(((uint32_t)page * 64u) / total_pages);
+            update_flash_bar_vram(h, f64);
+        }
+
+        /* Delta LAN/Net Push: skip transmitting 256 B page over UART if identical to last flash */
+        if (delta_page_matches(h, page, crc)) {
+            h->flash_unchanged++;
+            if (h->net_dl_page_half == 0u) {
+                h->net_dl_page_half = 1u;
+                continue;
+            }
+            net_flash_step_block(h);
+            return;
+        }
+
+        uint8_t hdr[2] = { BL6_OP_FLASH_PAGE, (uint8_t)page };
+        uint8_t crc_le[2];
+        wr_le16(crc_le, crc);
+        tx_bytes(h, hdr, sizeof(hdr));
+        tx_bytes(h, page_ptr, 256u);
+        tx_bytes(h, crc_le, sizeof(crc_le));
+        h->state = BL6_STATE_WAIT_FLASH_PAGE;
+        h->rx_len = 0;
+        h->rx_need = 2u;
+        return;
+    }
 }
 
 static void net_flash_step_block(UnBoot6Host *h)
@@ -2827,22 +3112,7 @@ static void net_flash_step_block(UnBoot6Host *h)
     }
 
     if (h->net_dl_offset >= h->net_dl_total) {
-        uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
-        uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
-        if (expect_crc != 0u && final_crc != expect_crc) {
-            net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
-            return;
-        }
-        if (h->lan_dl_active) {
-            h->lan_dl_active = 0u;
-            if (h->io.lan_finish) {
-                h->io.lan_finish(h->io.ctx, true, h->flash_written, h->flash_unchanged, NULL);
-            }
-        }
-        h->net_dl_ok = 1u;
-        h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 228u;
-        send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, sizeof(h->ui_ctrl));
-        send_boot_app(h);
+        net_flash_finish(h);
         return;
     }
 
@@ -3152,6 +3422,17 @@ static void net_sd_init_writer_state(UnBoot6Host *h, uint8_t existing_rom_idx)
     }
 }
 
+static void build_rom_cache_tag(const UnBoot6OnlineEntry *oe, uint8_t tag[8])
+{
+    memset(tag, 0, 8u);
+    tag[0] = 'R';
+    tag[1] = 'M';
+    const char *src = oe->id[0] ? oe->id : oe->filename;
+    for (uint8_t i = 0u; i < 6u && src[i] != '\0'; ++i) {
+        tag[2u + i] = (uint8_t)src[i];
+    }
+}
+
 bool un_boot6_start_online_download(UnBoot6Host *h, uint8_t online_idx,
                                     bool to_sd, bool auto_boot)
 {
@@ -3175,6 +3456,8 @@ bool un_boot6_start_online_download(UnBoot6Host *h, uint8_t online_idx,
     h->net_dl_page_half = 0u;
     h->net_dl_ok = 0u;
     h->net_dl_err = 0u;
+    h->net_dl_from_cache = 0u;
+    h->net_dl_cache_wr = 0u;
     h->net_t5_win_active = 0u;
     h->net_t5_win_end = 0u;
     h->flash_written = 0u;
@@ -3182,6 +3465,16 @@ bool un_boot6_start_online_download(UnBoot6Host *h, uint8_t online_idx,
     h->flash_retries = 0u;
 
     if (!to_sd) {
+        if (oe->crc32 != 0u && h->io.cache_lookup && h->io.cache_read) {
+            uint8_t tag[8];
+            build_rom_cache_tag(oe, tag);
+            if (h->io.cache_lookup(h->io.ctx, tag, oe->crc32, oe->size)) {
+                h->net_dl_from_cache = 1u;
+            } else if (h->io.cache_begin && h->io.cache_write && h->io.cache_commit &&
+                       h->io.cache_begin(h->io.ctx, tag, oe->size)) {
+                h->net_dl_cache_wr = 1u;
+            }
+        }
         h->phase = BL6_PHASE_NET_FLASH;
     } else {
         net_sd_init_writer_state(h, oe->local_idx);
@@ -3421,16 +3714,19 @@ static bool start_pending_boot_target(UnBoot6Host *h, const char *target)
 
 static void open_settings(UnBoot6Host *h)
 {
-    if (h->view_mode != BL6_VIEW_SETTINGS && h->view_mode != BL6_VIEW_COLORS) {
+    if (h->view_mode != BL6_VIEW_SETTINGS && h->view_mode != BL6_VIEW_COLORS &&
+        h->view_mode != BL6_VIEW_DIAG && h->view_mode != BL6_VIEW_WIFI) {
         h->prev_view_mode = h->view_mode;
         h->view_mode = BL6_VIEW_SETTINGS;
+        refresh_sys_info(h, false);
         un_boot6_play_sfx(h, BL6_SFX_MOVE);
     }
 }
 
 static void close_settings(UnBoot6Host *h)
 {
-    if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS) {
+    if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS ||
+        h->view_mode == BL6_VIEW_DIAG || h->view_mode == BL6_VIEW_WIFI) {
         h->view_mode = h->prev_view_mode;
         un_boot6_play_sfx(h, BL6_SFX_MOVE);
     }
@@ -3644,12 +3940,39 @@ static bool activate_setting(UnBoot6Host *h, int dir)
         return false;
 
     case 11u: /* Online Presence Visibility (default SHOW) */
-    default:
         h->hide_presence = h->hide_presence ? 0u : 1u;
         prefs_save(h);
         un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
         snprintf(h->status_msg, sizeof(h->status_msg), "PRESENCE: %s",
                  h->hide_presence ? "HIDDEN" : "VISIBLE");
+        return false;
+
+    case 12u: /* SoftAP LAN Room toggle (OFF / AUTO / HOST) */
+        if (h->io.run_sys_action) {
+            (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_ROOM_TOGGLE, NULL, NULL,
+                                       h->status_msg, sizeof(h->status_msg));
+            refresh_sys_info(h, false);
+        } else {
+            snprintf(h->status_msg, sizeof(h->status_msg), "LAN ROOM: ESP8266 ONLY");
+        }
+        un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+        return false;
+
+    case 13u: /* System / Net Diagnostics & Link Test */
+        refresh_sys_info(h, true);
+        h->view_mode = BL6_VIEW_DIAG;
+        un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+        return false;
+
+    case 14u: /* Quick Wi-Fi Join OSK */
+    default:
+        refresh_sys_info(h, false);
+        if (!h->wifi_ssid[0] && h->sys_info.ssid[0]) {
+            snprintf(h->wifi_ssid, sizeof(h->wifi_ssid), "%.32s", h->sys_info.ssid);
+        }
+        h->wifi_field = 0u;
+        h->view_mode = BL6_VIEW_WIFI;
+        un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
         return false;
     }
 }
@@ -3672,6 +3995,89 @@ static char ps2_scan_to_alnum(uint8_t scan)
     case 0x46u: return '9';
     default:    return 0;
     }
+}
+
+static char ps2_scan_to_text(uint8_t scan, bool shift)
+{
+    char c = ps2_scan_to_alnum(scan);
+    if (c >= 'A' && c <= 'Z') {
+        return shift ? c : (char)(c + 32);
+    }
+    if (c >= '0' && c <= '9') {
+        if (!shift) return c;
+        static const char k_sh_num[10] = { ')', '!', '@', '#', '$', '%', '^', '&', '*', '(' };
+        return k_sh_num[c - '0'];
+    }
+    switch (scan) {
+    case 0x29u: return ' ';
+    case 0x4Eu: return shift ? '_' : '-';
+    case 0x55u: return shift ? '+' : '=';
+    case 0x49u: return shift ? '>' : '.';
+    case 0x41u: return shift ? '<' : ',';
+    case 0x4Au: return shift ? '?' : '/';
+    case 0x4Cu: return shift ? ':' : ';';
+    case 0x52u: return shift ? '"' : '\'';
+    case 0x54u: return shift ? '{' : '[';
+    case 0x5Bu: return shift ? '}' : ']';
+    case 0x5Du: return shift ? '|' : '\\';
+    default:    return 0;
+    }
+}
+
+static bool handle_wifi_kb_scan(UnBoot6Host *h, uint8_t scan)
+{
+    if (scan == 0x00u || scan == 0xFFu) return false;
+    if (h->kb_pause > 0u) { h->kb_pause--; return false; }
+    if (scan == 0xE1u) { h->kb_pause = 7u; return false; }
+    if (scan == 0xE0u) { h->kb_ext = 1u; return false; }
+    if (scan == 0xF0u) { h->kb_up = 1u; return false; }
+    uint8_t up = h->kb_up;
+    uint8_t ext = h->kb_ext;
+    h->kb_up = 0u;
+    h->kb_ext = 0u;
+    if (!ext && (scan == 0x12u || scan == 0x59u)) {
+        h->kb_shift = up ? 0u : 1u;
+        return false;
+    }
+    if (up) return false;
+    if (!ext && scan == 0x76u) { /* Esc */
+        h->view_mode = BL6_VIEW_SETTINGS;
+        un_boot6_play_sfx(h, BL6_SFX_MOVE);
+        return true;
+    }
+    if (!ext && scan == 0x0Du) { /* Tab */
+        h->wifi_field = (uint8_t)((h->wifi_field + 1u) % 3u);
+        un_boot6_play_sfx(h, BL6_SFX_MOVE);
+        return true;
+    }
+    if (scan == 0x5Au) { /* Enter */
+        if (h->wifi_field < 2u) {
+            h->wifi_field++;
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+        } else if (h->io.run_sys_action) {
+            (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_WIFI_JOIN,
+                                       h->wifi_ssid, h->wifi_pass,
+                                       h->status_msg, sizeof(h->status_msg));
+            un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+        }
+        return true;
+    }
+    if (h->wifi_field < 2u && !ext) {
+        char *buf = (h->wifi_field == 0u) ? h->wifi_ssid : h->wifi_pass;
+        size_t cur = strlen(buf);
+        if (scan == 0x66u) { /* Backspace */
+            if (cur > 0u) { buf[cur - 1u] = '\0'; un_boot6_play_sfx(h, BL6_SFX_MOVE); return true; }
+            return false;
+        }
+        char ch = ps2_scan_to_text(scan, h->kb_shift != 0u);
+        if (ch != 0 && cur < 32u) {
+            buf[cur] = ch;
+            buf[cur + 1u] = '\0';
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void decode_ps2_keyboard(UnBoot6Host *h, uint8_t scan,
@@ -3830,6 +4236,7 @@ static bool live_join_selected(UnBoot6Host *h)
         snprintf(h->status_msg, sizeof(h->status_msg), "PLAYER NOT IN A GAME");
         return false;
     }
+    bool is_full = (le->slots > 0u && le->players >= le->slots);
     uint8_t oi = find_online_by_rom_id(h, le->rom_id);
     if (oi != 0xFFu) {
         const UnBoot6OnlineEntry *oe = &h->online[oi];
@@ -3848,10 +4255,10 @@ static bool live_join_selected(UnBoot6Host *h)
             return true;
         }
         if (un_boot6_start_online_download(h, oi, false, true)) {
-            render_flash_modal(h, " JOINING GAME ",
+            render_flash_modal(h, is_full ? " SPECTATING GAME " : " JOINING GAME ",
                                oe->title[0] ? oe->title : oe->filename,
-                               "STREAMING TO AVR FLASH", 0u, false,
-                               BL6_VFLAG_BLANK_PROG);
+                               h->net_dl_from_cache ? "CACHED IN UPPER FLASH" : "STREAMING TO AVR FLASH",
+                               0u, false, BL6_VFLAG_BLANK_PROG);
             net_flash_step_block(h);
             return true;
         }
@@ -3880,8 +4287,29 @@ static void handle_ui_input(UnBoot6Host *h)
     int kb_home_end = 0;
     bool dirty = false;
 
-    decode_ps2_keyboard(h, h->kb_scan, &kb_btns, &kb_jump, &kb_home_end);
+    if (h->view_mode == BL6_VIEW_WIFI) {
+        if (handle_wifi_kb_scan(h, h->kb_scan)) {
+            dirty = true;
+        }
+    } else {
+        decode_ps2_keyboard(h, h->kb_scan, &kb_btns, &kb_jump, &kb_home_end);
+    }
     h->kb_scan = 0u;
+
+    /* Periodic live telemetry refresh (clock & RSSI bars every ~2s) */
+    if (h->io.get_sys_info) {
+        if (!h->sys_info_valid || ++h->sys_poll_ticks >= 120u) {
+            uint8_t prev_min = h->sys_info.minute;
+            uint8_t prev_bars = h->wifi_bars;
+            uint8_t prev_tv = h->sys_info.time_valid;
+            h->sys_poll_ticks = 0u;
+            refresh_sys_info(h, false);
+            if (h->sys_info.minute != prev_min || h->wifi_bars != prev_bars ||
+                h->sys_info.time_valid != prev_tv) {
+                dirty = true;
+            }
+        }
+    }
 
     /* D-pad hold-to-repeat (~300 ms initial delay, ~66 ms repeat) for standard joypad */
     if (!(h->joy_cur & BL6_MOUSE_SIG_BIT)) {
@@ -3988,7 +4416,8 @@ static void handle_ui_input(UnBoot6Host *h)
             if (row == 0u) {
                 /* Click header bar tabs: [SD] (11..14), [NET] (15..19), [LIVE] (20..25), [SET] (26..30) */
                 if (col >= 26u && col <= 30u) {
-                    if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS) {
+                    if (h->view_mode == BL6_VIEW_SETTINGS || h->view_mode == BL6_VIEW_COLORS ||
+                        h->view_mode == BL6_VIEW_DIAG || h->view_mode == BL6_VIEW_WIFI) {
                         close_settings(h);
                     } else {
                         open_settings(h);
@@ -4067,8 +4496,8 @@ static void handle_ui_input(UnBoot6Host *h)
                         }
                     }
                 } else if (h->view_mode == BL6_VIEW_ONLINE) {
-                    uint8_t idx = (uint8_t)(h->online_scroll_top + (row - 2u));
-                    if (idx < h->online_count) {
+                    uint8_t idx = online_nth_visible(h, (uint8_t)(h->online_scroll_top + (row - 2u)));
+                    if (idx != 0xFFu) {
                         if (idx == h->online_sel_idx) {
                             if (un_boot6_start_online_download(h, idx, false, true)) {
                                 enter_blank_prog_frame(h);
@@ -4131,6 +4560,16 @@ static void handle_ui_input(UnBoot6Host *h)
                     un_boot6_play_sfx(h, BL6_SFX_MOVE);
                     dirty = true;
                 }
+            } else if (row == 23u && h->view_mode == BL6_VIEW_ONLINE && h->online_has_meta) {
+                if (col >= 13u && col <= 20u) {
+                    h->online_tier_filter = (uint8_t)((h->online_tier_filter + 1u) % BL6_TIER_COUNT);
+                } else if (col >= 21u && col <= 28u) {
+                    h->online_cat_filter = (uint8_t)((h->online_cat_filter + 1u) % BL6_CAT_COUNT);
+                }
+                h->online_scroll_top = 0u;
+                online_ensure_valid_sel(h);
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+                dirty = true;
             } else if (row == 23u && h->view_mode == BL6_VIEW_SD && col >= 14u && col <= 24u) {
                 /* Click [ALL]/[FAV]/[UPD] pill in footer */
                 h->sd_filter = (uint8_t)((h->sd_filter + 1u) % BL6_FILTER_COUNT);
@@ -4141,7 +4580,8 @@ static void handle_ui_input(UnBoot6Host *h)
             }
         }
         if (pressed & BL6_MOUSE_BTN_R) {
-            if (h->view_mode == BL6_VIEW_COLORS) {
+            if (h->view_mode == BL6_VIEW_COLORS || h->view_mode == BL6_VIEW_DIAG ||
+                h->view_mode == BL6_VIEW_WIFI) {
                 h->view_mode = BL6_VIEW_SETTINGS;
                 un_boot6_play_sfx(h, BL6_SFX_MOVE);
                 dirty = true;
@@ -4166,7 +4606,96 @@ static void handle_ui_input(UnBoot6Host *h)
         pressed |= kb_btns;
     }
 
-    if (pressed != 0u && h->view_mode == BL6_VIEW_COLORS) {
+    if (pressed != 0u && h->view_mode == BL6_VIEW_DIAG) {
+        if (pressed & (BL6_BTN_A | BL6_BTN_START)) {
+            if (h->io.run_sys_action) {
+                (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_LINK_TEST, NULL, NULL,
+                                           h->status_msg, sizeof(h->status_msg));
+            } else {
+                snprintf(h->status_msg, sizeof(h->status_msg), "LINK TEST: ESP8266 ONLY");
+            }
+            un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+            dirty = true;
+        } else if (pressed & BL6_BTN_X) {
+            if (h->io.run_sys_action) {
+                (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_CRASH_CLEAR, NULL, NULL,
+                                           h->status_msg, sizeof(h->status_msg));
+                refresh_sys_info(h, false);
+            }
+            un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+            dirty = true;
+        } else if (pressed & BL6_BTN_Y) {
+            if (!h->wifi_ssid[0] && h->sys_info.ssid[0]) {
+                snprintf(h->wifi_ssid, sizeof(h->wifi_ssid), "%.32s", h->sys_info.ssid);
+            }
+            h->wifi_field = 0u;
+            h->view_mode = BL6_VIEW_WIFI;
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        } else if (pressed & (BL6_BTN_B | BL6_BTN_SELECT)) {
+            h->view_mode = BL6_VIEW_SETTINGS;
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        }
+    } else if (pressed != 0u && h->view_mode == BL6_VIEW_WIFI) {
+        size_t clen = sizeof(k_wifi_osk_chars) - 1u;
+        if (pressed & BL6_BTN_SELECT) {
+            h->wifi_field = (uint8_t)((h->wifi_field + 1u) % 3u);
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        } else if (pressed & BL6_BTN_B) {
+            h->view_mode = BL6_VIEW_SETTINGS;
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        } else if (pressed & (BL6_BTN_A | BL6_BTN_START)) {
+            if (h->wifi_field < 2u) {
+                h->wifi_field++;
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            } else if (h->io.run_sys_action) {
+                (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_WIFI_JOIN,
+                                           h->wifi_ssid, h->wifi_pass,
+                                           h->status_msg, sizeof(h->status_msg));
+                un_boot6_play_sfx(h, BL6_SFX_CONFIRM);
+            } else {
+                snprintf(h->status_msg, sizeof(h->status_msg), "WIFI JOIN: ESP8266 ONLY");
+            }
+            dirty = true;
+        } else if (pressed & BL6_BTN_UP) {
+            if (h->wifi_field == 2u) {
+                h->wifi_field = 1u;
+            } else {
+                h->wifi_char_idx = (h->wifi_char_idx == 0u) ? (uint8_t)(clen - 1u)
+                                                            : (uint8_t)(h->wifi_char_idx - 1u);
+            }
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        } else if (pressed & BL6_BTN_DOWN) {
+            if (h->wifi_field == 2u) {
+                h->wifi_field = 0u;
+            } else {
+                h->wifi_char_idx = (uint8_t)((h->wifi_char_idx + 1u) % clen);
+            }
+            un_boot6_play_sfx(h, BL6_SFX_MOVE);
+            dirty = true;
+        } else if (h->wifi_field < 2u && (pressed & BL6_BTN_RIGHT)) {
+            char *buf = (h->wifi_field == 0u) ? h->wifi_ssid : h->wifi_pass;
+            size_t cur = strlen(buf);
+            if (cur < 32u) {
+                buf[cur] = k_wifi_osk_chars[h->wifi_char_idx];
+                buf[cur + 1u] = '\0';
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+                dirty = true;
+            }
+        } else if (h->wifi_field < 2u && (pressed & BL6_BTN_LEFT)) {
+            char *buf = (h->wifi_field == 0u) ? h->wifi_ssid : h->wifi_pass;
+            size_t cur = strlen(buf);
+            if (cur > 0u) {
+                buf[cur - 1u] = '\0';
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+                dirty = true;
+            }
+        }
+    } else if (pressed != 0u && h->view_mode == BL6_VIEW_COLORS) {
         /* RGB332 Color Tweaker joypad input */
         if (pressed & BL6_BTN_DOWN) {
             h->color_sel = (uint8_t)((h->color_sel + 1u) % 10u);
@@ -4275,26 +4804,38 @@ static void handle_ui_input(UnBoot6Host *h)
                 dirty = true;
             }
         } else if (h->view_mode == BL6_VIEW_ONLINE) {
-            if ((pressed & BL6_BTN_DOWN) && h->online_count > 0) {
-                h->online_sel_idx = (uint8_t)((h->online_sel_idx + 1u) % h->online_count);
-                h->status_msg[0] = '\0';
+            uint8_t ovcnt = online_visible_count(h);
+            if ((pressed & BL6_BTN_DOWN) && ovcnt > 0u) {
+                online_step_selection(h, 1);
                 un_boot6_play_sfx(h, BL6_SFX_MOVE);
                 dirty = true;
             }
-            if ((pressed & BL6_BTN_UP) && h->online_count > 0) {
-                h->online_sel_idx = (h->online_sel_idx == 0u) ? (uint8_t)(h->online_count - 1u)
-                                                              : (uint8_t)(h->online_sel_idx - 1u);
-                h->status_msg[0] = '\0';
+            if ((pressed & BL6_BTN_UP) && ovcnt > 0u) {
+                online_step_selection(h, -1);
                 un_boot6_play_sfx(h, BL6_SFX_MOVE);
                 dirty = true;
             }
-            if ((pressed & (BL6_BTN_START | BL6_BTN_A)) && h->online_count > 0) {
+            if ((pressed & BL6_BTN_SL) && h->online_has_meta) {
+                h->online_tier_filter = (uint8_t)((h->online_tier_filter + 1u) % BL6_TIER_COUNT);
+                h->online_scroll_top = 0u;
+                online_ensure_valid_sel(h);
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+                dirty = true;
+            }
+            if ((pressed & BL6_BTN_SR) && h->online_has_meta) {
+                h->online_cat_filter = (uint8_t)((h->online_cat_filter + 1u) % BL6_CAT_COUNT);
+                h->online_scroll_top = 0u;
+                online_ensure_valid_sel(h);
+                un_boot6_play_sfx(h, BL6_SFX_MOVE);
+                dirty = true;
+            }
+            if ((pressed & (BL6_BTN_START | BL6_BTN_A)) && ovcnt > 0u) {
                 if (un_boot6_start_online_download(h, h->online_sel_idx, false, true)) {
                     enter_blank_prog_frame(h);
                     return;
                 }
             }
-            if ((pressed & BL6_BTN_X) && h->online_count > 0) {
+            if ((pressed & BL6_BTN_X) && ovcnt > 0u) {
                 if (un_boot6_start_online_download(h, h->online_sel_idx, true, false)) {
                     enter_blank_prog_frame(h);
                     return;
@@ -4436,6 +4977,23 @@ static void on_tick_received(UnBoot6Host *h)
     h->ext_cur = rd_le16(h->rx_buf + 4);
     h->audio_rd_pair = h->rx_buf[6];
     h->kb_scan = h->rx_buf[7];
+
+    /* Dynamic PA7 VBlank flow-pause upgrade: if host started at safe 99.4k and
+     * AVR advertises BL6_FLAG_PA7_FLOW, switch to 1.79 Mbps + PA7 gating now! */
+    if (!h->pa7_flow_active && h->io.set_pa7_gate &&
+        (h->avr_flags & BL6_FLAG_PA7_FLOW) &&
+        h->baud_cfg != BL6_BAUD_CFG_1790K) {
+        uint8_t cmd[2] = { BL6_OP_SET_BAUD, BL6_BAUD_CFG_1790K };
+        tx_bytes(h, cmd, sizeof(cmd));
+        if (h->io.set_baud) {
+            h->io.set_baud(h->io.ctx, un_boot6_baud_rate(BL6_BAUD_CFG_1790K));
+        }
+        h->baud_cfg = BL6_BAUD_CFG_1790K;
+        h->pa7_flow_active = 1u;
+        h->io.set_pa7_gate(h->io.ctx, true);
+        send_end_frame(h);
+        return;
+    }
 
     /* Pending online direct-flash or SD-install request (GPIOR0.7 is now 1 if blanked) */
     if (h->phase == BL6_PHASE_NET_FLASH) {
@@ -5063,12 +5621,17 @@ static bool on_reply_complete(UnBoot6Host *h)
     case BL6_STATE_WAIT_FLASH_PAGE: {
         uint8_t rc = h->rx_buf[1];
         if (h->phase == BL6_PHASE_NET_FLASH) {
-            if (rc == 1u) {
+            if (rc == 1u || rc == 3u) {
+                uint32_t block_start = h->net_dl_offset - (uint32_t)h->net_dl_buf_fill;
+                uint16_t page = (uint16_t)((block_start - 512u) / 256u) + (uint16_t)h->net_dl_page_half;
+                const uint8_t *page_ptr = h->sec_u.net_dl_buf + (size_t)h->net_dl_page_half * 256u;
+                delta_page_record(h, page, un_boot6_crc16(0u, page_ptr, 256u));
                 h->flash_retries = 0u;
-                h->flash_written++;
-            } else if (rc == 3u) {
-                h->flash_retries = 0u;
-                h->flash_unchanged++;
+                if (rc == 1u) {
+                    h->flash_written++;
+                } else {
+                    h->flash_unchanged++;
+                }
             } else if (h->flash_retries < 3u) {
                 h->flash_retries++;
                 net_flash_send_half(h);
@@ -5371,6 +5934,7 @@ void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
     h->mouse_x = 114;
     h->mouse_y = 96;
     h->auto_flash_single = 1u; /* BL5 parity: single-ROM auto-flash enabled by default */
+    h->online_tier_filter = BL6_TIER_OFFICIAL; /* Default Official when RUCAT3 r[21] meta present */
     prefs_load(h);
     apply_theme(h, h->theme_preset);
 }

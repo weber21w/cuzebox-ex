@@ -1,8 +1,13 @@
 #if defined(__XTENSA__) && !defined(__clang__)
 #pragma GCC optimize ("Os,no-inline-small-functions,no-inline-functions-called-once")
 #endif
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 #include "uzenet_coproc.h"
 #include <string.h>
+
+#ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
 
 /* =========================================================================
  * 4 KiB Banked / Demand-Paged Memory Layer (flat or FLASH / HOST backing)
@@ -3541,4 +3546,5 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
     }
     return used;
 }
+#endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
 
