@@ -7,6 +7,9 @@
  * cycle timing model calibrated from real Xtensa LX106 -Os compilation so
  * guest ROMs cannot rely on instantaneous 0-cycle coprocessor replies. */
 #include "third_party/uzenet/include/uzenet_coproc.h"
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
+#include <curl/curl.h>
+#endif
 
 #define CU_COPROC_ARENA_BYTES        65536u
 #define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
@@ -516,7 +519,7 @@ static int ucp_host_fw_info(void *user, coproc_rsp_fw_info_t *out) {
     memset(out, 0, sizeof(*out));
     uint32 bld = 0;
     if (cu_esp_at_build_id(&bld)) out->build_id = (uint32_t)bld;
-    else out->build_id = 2026122403UL;
+    else out->build_id = 2026122501UL;
     out->ota_capable = 1u;
     return 0;
 }
@@ -527,12 +530,333 @@ static int ucp_host_diag_page(void *user, uint8_t page, uint8_t out[24], uint8_t
     if (page != 0u) return -1;
     memset(out, 0, 24);
     uint32 bld = 0;
-    if (!cu_esp_at_build_id(&bld)) bld = 2026122403UL;
+    if (!cu_esp_at_build_id(&bld)) bld = 2026122501UL;
     out[0] = (uint8_t)(bld);
     out[1] = (uint8_t)(bld >> 8);
     out[2] = (uint8_t)(bld >> 16);
     out[3] = (uint8_t)(bld >> 24);
     return 0;
+}
+
+static coproc_sys_bl6_info_t ucp_host_bl6 = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0}, {0} };
+
+static void ucp_parse_mac_str(const char *s, uint8_t out[6]) {
+    memset(out, 0, 6);
+    if (!s || !s[0]) return;
+    unsigned v[6] = {0, 0, 0, 0, 0, 0};
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+        for (int i = 0; i < 6; i++) out[i] = (uint8_t)(v[i] & 0xFFu);
+    }
+}
+
+static uint32_t ucp_parse_ipv4_be(const char *s, uint32_t fallback_be) {
+    if (!s || !s[0]) return fallback_be;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+        a <= 255u && b <= 255u && c <= 255u && d <= 255u) {
+        return htonl((a << 24) | (b << 16) | (c << 8) | d);
+    }
+    return fallback_be;
+}
+
+static int ucp_host_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
+                            const uint8_t *data, uint16_t data_len,
+                            uint8_t *out_status, uint8_t *out_buf,
+                            uint16_t out_cap, uint16_t *out_len) {
+    (void)user;
+    if (!cmd || !out_status || !out_len) return -1;
+    *out_len = 0u;
+    *out_status = COPROC_SYS_ST_UNSUPPORTED;
+    cu_state_esp_t *es = cu_esp_get_state();
+    switch (cmd->op) {
+        case COPROC_SYS_LINK_STATUS: {
+            if (out_cap < sizeof(coproc_sys_link_status_t)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            coproc_sys_link_status_t st;
+            memset(&st, 0, sizeof(st));
+            if (es) {
+                st.saved = es->uzenet_link_enabled ? 1u : 0u;
+                st.state = es->translink_state;
+                st.kind  = es->uzenet_link_kind;
+                st.port  = es->uzenet_link_port;
+                st.keepalive = es->uzenet_link_keepalive;
+                size_t hl = strlen((const char *)es->uzenet_link_host);
+                if (hl >= sizeof(st.host)) hl = sizeof(st.host) - 1u;
+                memcpy(st.host, es->uzenet_link_host, hl);
+            }
+            memcpy(out_buf, &st, sizeof(st));
+            *out_len = (uint16_t)sizeof(st);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_LINK_START:
+            *out_status = cu_esp_unlink_start() ? COPROC_SYS_ST_OK : COPROC_SYS_ST_FAILED;
+            return 0;
+        case COPROC_SYS_LINK_SAVE: {
+            if (!es || data_len < sizeof(coproc_sys_link_save_t) + 1u) {
+                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
+            }
+            coproc_sys_link_save_t ls;
+            memcpy(&ls, data, sizeof(ls));
+            size_t hl = (size_t)(data_len - sizeof(ls));
+            while (hl > 0u && data[sizeof(ls) + hl - 1u] == 0u) hl--;
+            if ((ls.kind != 1u && ls.kind != 2u) || ls.port == 0u || hl == 0u || hl >= sizeof(es->uzenet_link_host)) {
+                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
+            }
+            es->uzenet_link_enabled = 1u;
+            es->uzenet_link_kind = ls.kind;
+            es->uzenet_link_port = ls.port;
+            es->uzenet_link_keepalive = ls.keepalive;
+            es->uzenet_link_reconnect = ls.reconnect ? ls.reconnect : 10u;
+            es->uzenet_link_auth = ls.auth;
+            es->uzenet_link_pki = ls.pki;
+            es->uzenet_link_ca = ls.ca;
+            memcpy(es->uzenet_link_host, data + sizeof(ls), hl);
+            es->uzenet_link_host[hl] = '\0';
+            if (es->translink_state == 0u || es->translink_state == 3u) es->translink_state = 1u;
+            cu_esp_save_config();
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_LINK_DEL:
+            if (es) {
+                es->uzenet_link_enabled = 0u;
+                es->uzenet_link_kind = 0u;
+                es->uzenet_link_port = 0u;
+                es->uzenet_link_keepalive = 0u;
+                es->uzenet_link_reconnect = 0u;
+                es->uzenet_link_auth = 0u;
+                es->uzenet_link_pki = 0u;
+                es->uzenet_link_ca = 0u;
+                es->uzenet_link_host[0] = '\0';
+                if (es->translink_state == 1u || es->translink_state == 3u) es->translink_state = 0u;
+                cu_esp_save_config();
+            }
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_CRASH_GET: {
+            if (out_cap < sizeof(coproc_sys_crash_t)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            memset(out_buf, 0, sizeof(coproc_sys_crash_t));
+            *out_len = (uint16_t)sizeof(coproc_sys_crash_t);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_CRASH_CLEAR:
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_SSL_INFO: {
+            if (out_cap < sizeof(coproc_sys_ssl_info_t)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            memset(out_buf, 0, sizeof(coproc_sys_ssl_info_t));
+            *out_len = (uint16_t)sizeof(coproc_sys_ssl_info_t);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_BL6_GET:
+            if (out_cap < sizeof(ucp_host_bl6)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            memcpy(out_buf, &ucp_host_bl6, sizeof(ucp_host_bl6));
+            *out_len = (uint16_t)sizeof(ucp_host_bl6);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_BL6_SET_RETURN: {
+            ucp_host_bl6.return_sticky = (cmd->flags & 1u) ? 1u : 0u;
+            size_t n = data_len;
+            if (n >= sizeof(ucp_host_bl6.return_rom)) n = sizeof(ucp_host_bl6.return_rom) - 1u;
+            memset(ucp_host_bl6.return_rom, 0, sizeof(ucp_host_bl6.return_rom));
+            if (n) memcpy(ucp_host_bl6.return_rom, data, n);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_BL6_SET_BOOT: {
+            size_t n = data_len;
+            if (n >= sizeof(ucp_host_bl6.boot_target)) n = sizeof(ucp_host_bl6.boot_target) - 1u;
+            memset(ucp_host_bl6.boot_target, 0, sizeof(ucp_host_bl6.boot_target));
+            if (n) memcpy(ucp_host_bl6.boot_target, data, n);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_BL6_SET_PRESENCE:
+            ucp_host_bl6.presence = (cmd->flags & 1u) ? 1u : 0u;
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_BL6_SET_THEME:
+            ucp_host_bl6.theme_preset = cmd->flags;
+            if (data_len >= 3u) {
+                ucp_host_bl6.custom_fg = data[0];
+                ucp_host_bl6.custom_bg = data[1];
+                ucp_host_bl6.custom_accent = data[2];
+            }
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_BL6_SET_PUSH:
+            ucp_host_bl6.lan_push = (cmd->flags & 1u) ? 1u : 0u;
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        case COPROC_SYS_PKI_INFO: {
+            if (out_cap < sizeof(coproc_sys_pki_info_t)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            coproc_sys_pki_info_t pi;
+            memset(&pi, 0, sizeof(pi));
+            pi.slot = cmd->flags;
+            const char *path = NULL;
+            if (es) {
+                if (cmd->flags == 0u) path = (const char *)es->ssl_ca_path[1];
+                else if (cmd->flags == 1u) path = (const char *)es->ssl_pki_cert_path[0];
+                else if (cmd->flags == 2u) path = (const char *)es->ssl_pki_key_path[0];
+            }
+            if (path && path[0]) {
+                FILE *f = fopen(path, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    fclose(f);
+                    if (sz > 0) {
+                        pi.present = 1u;
+                        pi.valid_hdr = 1u;
+                        pi.valid_pem = 1u;
+                        pi.item_count = 1u;
+                        pi.image_bytes = (uint16_t)(sz > 65535L ? 65535u : (uint16_t)sz);
+                    }
+                }
+            }
+            memcpy(out_buf, &pi, sizeof(pi));
+            *out_len = (uint16_t)sizeof(pi);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_WIFI_INFO: {
+            if (out_cap < sizeof(coproc_sys_wifi_info_t)) {
+                *out_status = COPROC_SYS_ST_FAILED; return 0;
+            }
+            coproc_sys_wifi_info_t wi;
+            memset(&wi, 0, sizeof(wi));
+            if (es) {
+                wi.connected = (!ucp_stopped_wifi && (es->state & ESP_AP_CONNECTED)) ? 1u : 0u;
+                wi.rssi = wi.connected ? (es->wifi_rssi ? (int8_t)es->wifi_rssi : (int8_t)-45) : (int8_t)0;
+                wi.channel = es->wifi_channel ? es->wifi_channel : 6u;
+                wi.ntp_synced = 1u;
+                wi.ip4 = ucp_parse_ipv4_be((const char *)es->station_ip, htonl(0x7F000001u));
+                wi.gw4 = ucp_parse_ipv4_be((const char *)es->station_gateway, htonl(0x7F000001u));
+                ucp_parse_mac_str((const char *)es->station_mac, wi.mac);
+                size_t sl = strlen((const char *)es->wifi_name);
+                if (sl > sizeof(wi.ssid)) sl = sizeof(wi.ssid);
+                wi.ssid_len = (uint8_t)sl;
+                if (sl) memcpy(wi.ssid, es->wifi_name, sl);
+            }
+            memcpy(out_buf, &wi, sizeof(wi));
+            *out_len = (uint16_t)sizeof(wi);
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        case COPROC_SYS_WIFI_JOIN: {
+            if (!es || data_len < 2u) { *out_status = COPROC_SYS_ST_BAD_ARG; return 0; }
+            uint8_t sl = data[0], pl = data[1];
+            if ((uint16_t)(2u + sl + pl) > data_len || sl == 0u || sl >= sizeof(es->wifi_name) || pl >= sizeof(es->wifi_pass)) {
+                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
+            }
+            memcpy(es->wifi_name, data + 2u, sl);
+            es->wifi_name[sl] = '\0';
+            if (pl) memcpy(es->wifi_pass, data + 2u + sl, pl);
+            es->wifi_pass[pl] = '\0';
+            es->state |= ESP_AP_CONNECTED;
+            if (cmd->flags & 1u) cu_esp_save_config();
+            *out_status = COPROC_SYS_ST_OK;
+            return 0;
+        }
+        default:
+            return 0;
+    }
+}
+
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
+typedef struct {
+    uint32_t flash_off;
+    uint32_t max_bytes;
+    uint32_t done;
+    int      err;
+} ucp_curl_fetch_t;
+
+static size_t ucp_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    ucp_curl_fetch_t *st = (ucp_curl_fetch_t *)userdata;
+    size_t n = size * nmemb;
+    if (n == 0u) return 0u;
+    if (st->done + n > st->max_bytes) { st->err = 4; return 0u; }
+    size_t pos = 0u;
+    while (pos < n) {
+        uint16_t chunk = (uint16_t)((n - pos > 4096u) ? 4096u : (n - pos));
+        if (ucp_host_flash_write(NULL, st->flash_off + st->done, (const uint8_t *)ptr + pos, chunk) != 0) {
+            st->err = 6;
+            return 0u;
+        }
+        st->done += chunk;
+        pos += chunk;
+    }
+    return n;
+}
+#endif
+
+static int ucp_host_net_fetch(void *user, const void *cmd_fetch, const char *url,
+                              uint32_t flash_off, uint32_t max_bytes, void *out_fetch) {
+    (void)user;
+    const coproc_cmd_net_fetch_t *cmd = (const coproc_cmd_net_fetch_t *)cmd_fetch;
+    coproc_rsp_net_fetch_t *rsp = (coproc_rsp_net_fetch_t *)out_fetch;
+    if (cmd->op == COPROC_NFETCH_OP_STATUS || cmd->op == COPROC_NFETCH_OP_ABORT) {
+        rsp->state = COPROC_NFETCH_ST_IDLE;
+        return 0;
+    }
+    if (ucp_stopped_wifi || !url || !url[0] || max_bytes == 0u ||
+        (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
+        rsp->state = COPROC_NFETCH_ST_ERR;
+        rsp->err_code = 2u;
+        return -1;
+    }
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        rsp->state = COPROC_NFETCH_ST_ERR;
+        rsp->err_code = 2u;
+        return -1;
+    }
+    ucp_curl_fetch_t st = { flash_off, max_bytes, 0u, 0 };
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ucp_curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &st);
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    rsp->http_status = (uint16_t)(code > 0 ? code : 0);
+    rsp->bytes_done = st.done;
+    rsp->bytes_total = st.done ? st.done : cmd->expected_len;
+    if (code != 200L) {
+        rsp->state = COPROC_NFETCH_ST_ERR;
+        rsp->err_code = 3u;
+        return -1;
+    }
+    if (res != CURLE_OK || st.err != 0 || st.done == 0u) {
+        rsp->state = COPROC_NFETCH_ST_ERR;
+        rsp->err_code = (uint8_t)(st.err ? st.err : 2u);
+        return -1;
+    }
+    rsp->state = COPROC_NFETCH_ST_DONE;
+    return 0;
+#else
+    (void)flash_off;
+    rsp->state = COPROC_NFETCH_ST_ERR;
+    rsp->err_code = 1u;
+    return -1;
+#endif
 }
 
 static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
@@ -594,9 +918,11 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.clock_io_fn = ucp_host_clock_io;
     plat.fw_info_fn = ucp_host_fw_info;
     plat.diag_page_fn = ucp_host_diag_page;
+    plat.sys_ctl_fn = ucp_host_sys_ctl;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
     plat.us_fn = ucp_host_us;
     plat.perf_fn = ucp_host_perf;
+    plat.net_fetch_fn = ucp_host_net_fetch;
     coproc_ctx_init(ctx, &plat, arena, arena_bytes);
     ctx->owns_arena = owns_arena;
     ctx->xport_mode = (uint8_t)mode;
