@@ -12171,7 +12171,7 @@ static void cmd_state_snap(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
         uint8_t *slot_dst = NULL;
         if (!to_flash) {
             coproc_arena_slot_t *ds = &ctx->slots[cmd.dst_slot];
-            if (ds->size > 0u) {
+            if (ds->allocated && ds->size > 0u) {
                 if (total_bytes > ds->size) {
                     rsp.status = COPROC_SNAP_ERR_OOM;
                     rsp.raw_bytes = raw_bytes;
@@ -12184,18 +12184,26 @@ static void cmd_state_snap(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
             } else {
                 uint32_t avail_arena = (ctx->arena && ctx->arena_cap > ctx->arena_used)
                                      ? (ctx->arena_cap - ctx->arena_used) : 0u;
-                if (total_bytes > avail_arena || total_bytes > 0xFFFFu) {
+                uint32_t alloc_bytes = total_bytes;
+                if (cmd.max_bytes > alloc_bytes && cmd.max_bytes <= 0xFFFFu &&
+                    ((cmd.max_bytes + 3u) & ~3u) <= avail_arena) {
+                    alloc_bytes = cmd.max_bytes;
+                }
+                if (alloc_bytes > 0xFFFFu) {
                     rsp.status = COPROC_SNAP_ERR_OOM;
                     rsp.raw_bytes = raw_bytes;
                     rsp.comp_bytes = total_bytes;
                     fn(ctx->plat.user, COPROC_RSP_STATE_SNAP, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
                     return;
                 }
-                ds->offset = ctx->arena_used;
-                ds->size = (uint16_t)total_bytes;
-                ds->buf_type = COPROC_BUF_RAW;
-                ctx->arena_used += total_bytes;
-                slot_dst = ctx->arena + ds->offset;
+                slot_dst = slot_alloc(ctx, cmd.dst_slot, COPROC_BUF_RAW, (uint16_t)alloc_bytes);
+                if (!slot_dst) {
+                    rsp.status = COPROC_SNAP_ERR_OOM;
+                    rsp.raw_bytes = raw_bytes;
+                    rsp.comp_bytes = total_bytes;
+                    fn(ctx->plat.user, COPROC_RSP_STATE_SNAP, hdr->seq, &rsp, (uint16_t)sizeof(rsp));
+                    return;
+                }
                 if (!limit || limit > ds->size) limit = ds->size;
             }
         }
