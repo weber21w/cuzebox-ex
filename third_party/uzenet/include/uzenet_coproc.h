@@ -1782,7 +1782,18 @@ enum {
     COPROC_VM_SYS_MATH        = 0x05, /* r1=op(0=sin,1=cos,2=isqrt,3=hypot,4=atan2), r2/r3=args -> r1 */
     COPROC_VM_SYS_MEMOP       = 0x06, /* r1=op(0=memcpy,1=memset,2=memcmp,3=slot_copy), r2=dst, r3=src/val, r4=len */
     COPROC_VM_SYS_CPU_STEP    = 0x07, /* r1=cycle_budget, r2=flags -> r1=cycles_run, r2=status|(fault_page<<16) */
-    COPROC_VM_SYS_CPU_IRQ     = 0x08  /* r1=irq_type(COPROC_CPU_IRQ_*), r2=vector -> r1=0/err */
+    COPROC_VM_SYS_CPU_IRQ     = 0x08, /* r1=irq_type(COPROC_CPU_IRQ_*), r2=vector -> r1=0/err */
+    /* 0x09 reserved for COPROC_VM_SYS_FLASH_READ */
+    COPROC_VM_SYS_NET         = 0x0A  /* r1=op(COPROC_VM_NET_*), r2..r4=args -> r1=res/err (-38=ENOSYS) */
+};
+
+enum {
+    COPROC_VM_NET_OPEN_TCP    = 0, /* r2=ipv4_le (in_addr), r3=port, r4=tmo_ms -> 0 or -err */
+    COPROC_VM_NET_SEND        = 1, /* r2=vm_data_off, r3=len, r4=flags -> bytes_sent or -err */
+    COPROC_VM_NET_RECV        = 2, /* r2=vm_data_off, r3=cap, r4=flags (bit0=nonblock) -> bytes or -err */
+    COPROC_VM_NET_CLOSE       = 3, /* close active VM socket -> 0 */
+    COPROC_VM_NET_MY_IP       = 4, /* -> STA IPv4 in_addr (a0|a1<<8|a2<<16|a3<<24) or 0 */
+    COPROC_VM_NET_OPEN_UDP    = 5  /* r2=ipv4_le (in_addr), r3=port, r4=tmo_ms -> 0 or -err */
 };
 
 enum {
@@ -2827,6 +2838,9 @@ typedef struct {
     int      (*net_fetch_fn)(void *user, const void *cmd_fetch, const char *url,
                              uint32_t flash_off, uint32_t max_bytes,
                              void *out_fetch);
+    /* Optional universal raw LAN TCP/UDP socket backend for VM apps (COPROC_VM_SYS_NET). */
+    int32_t  (*vm_net_fn)(void *user, uint8_t op, uint32_t a, uint32_t b, uint32_t c,
+                          uint8_t *buf, uint32_t buf_len);
 } coproc_platform_t;
 
 typedef struct {

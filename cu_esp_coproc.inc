@@ -10,6 +10,28 @@
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
 #include <curl/curl.h>
 #endif
+#if !defined(__EMSCRIPTEN__)
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET ucp_sock_t;
+#define UCP_INVALID_SOCK INVALID_SOCKET
+#define ucp_sock_close(s) closesocket(s)
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+typedef int ucp_sock_t;
+#define UCP_INVALID_SOCK (-1)
+#define ucp_sock_close(s) close(s)
+#endif
+#endif
 
 #define CU_COPROC_ARENA_BYTES        65536u
 #define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
@@ -859,6 +881,121 @@ static int ucp_host_net_fetch(void *user, const void *cmd_fetch, const char *url
 #endif
 }
 
+#if !defined(__EMSCRIPTEN__)
+static ucp_sock_t ucp_host_vm_sock = UCP_INVALID_SOCK;
+
+static void ucp_host_vm_net_close(void) {
+    if (ucp_host_vm_sock != UCP_INVALID_SOCK) {
+        ucp_sock_close(ucp_host_vm_sock);
+        ucp_host_vm_sock = UCP_INVALID_SOCK;
+    }
+}
+
+static int32_t ucp_host_vm_net(void *user, uint8_t op, uint32_t a, uint32_t b, uint32_t c,
+                               uint8_t *buf, uint32_t buf_len) {
+    (void)user;
+    if (op == COPROC_VM_NET_CLOSE) { ucp_host_vm_net_close(); return 0; }
+    if (ucp_stopped_wifi) return -1;
+    if (op == COPROC_VM_NET_MY_IP) {
+        ucp_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd == UCP_INVALID_SOCK) return (int32_t)htonl(0x7F000001u);
+        struct sockaddr_in dst, loc;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(53);
+        dst.sin_addr.s_addr = htonl(0x01010101u);
+        uint32_t ip = htonl(0x7F000001u);
+        if (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
+            socklen_t sl = sizeof(loc);
+            if (getsockname(fd, (struct sockaddr *)&loc, &sl) == 0 && loc.sin_addr.s_addr != 0u) {
+                ip = loc.sin_addr.s_addr;
+            }
+        }
+        ucp_sock_close(fd);
+        return (int32_t)ip;
+    }
+    if (op == COPROC_VM_NET_OPEN_TCP || op == COPROC_VM_NET_OPEN_UDP) {
+        ucp_host_vm_net_close();
+        if (!a || !b || b > 65535u) return -22;
+        ucp_sock_t fd = socket(AF_INET, op == COPROC_VM_NET_OPEN_UDP ? SOCK_DGRAM : SOCK_STREAM, 0);
+        if (fd == UCP_INVALID_SOCK) return -1;
+        uint32_t ms = (c >= 200u && c <= 5000u) ? c : 2000u;
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons((uint16_t)b);
+        dst.sin_addr.s_addr = a;
+        int ok = 0;
+        if (op == COPROC_VM_NET_OPEN_TCP) {
+#ifdef _WIN32
+            u_long nb = 1;
+            ioctlsocket(fd, FIONBIO, &nb);
+            int cr = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+            if (cr == 0) {
+                ok = 1;
+            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                fd_set wf; FD_ZERO(&wf); FD_SET(fd, &wf);
+                struct timeval tv; tv.tv_sec = (long)(ms / 1000u); tv.tv_usec = (long)((ms % 1000u) * 1000u);
+                int so_err = 0; int sl = (int)sizeof(so_err);
+                if (select(0, NULL, &wf, NULL, &tv) > 0 &&
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &sl) == 0 && so_err == 0)
+                    ok = 1;
+            }
+            nb = 0;
+            if (ok) ioctlsocket(fd, FIONBIO, &nb);
+#else
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            int cr = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+            if (cr == 0) {
+                ok = 1;
+            } else if (errno == EINPROGRESS) {
+                fd_set wf; FD_ZERO(&wf); FD_SET(fd, &wf);
+                struct timeval tv; tv.tv_sec = (time_t)(ms / 1000u); tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+                int so_err = 0; socklen_t sl = sizeof(so_err);
+                if (select(fd + 1, NULL, &wf, NULL, &tv) > 0 &&
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0)
+                    ok = 1;
+            }
+            if (ok && fl >= 0) (void)fcntl(fd, F_SETFL, fl);
+#endif
+        } else {
+            ok = (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+        }
+        if (!ok) { ucp_sock_close(fd); return -110; }
+#ifdef _WIN32
+        DWORD wms = (DWORD)ms;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wms, sizeof(wms));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&wms, sizeof(wms));
+#else
+        struct timeval tv; tv.tv_sec = (time_t)(ms / 1000u); tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        ucp_host_vm_sock = fd;
+        return 0;
+    }
+    if (ucp_host_vm_sock == UCP_INVALID_SOCK) return -9;
+    if (op == COPROC_VM_NET_SEND) {
+        int r = (int)send(ucp_host_vm_sock, (const char *)buf, (int)buf_len, 0);
+        return (r >= 0) ? (int32_t)r : -5;
+    }
+    if (op == COPROC_VM_NET_RECV) {
+#ifdef _WIN32
+        if (c & 1u) { u_long nb = 1; ioctlsocket(ucp_host_vm_sock, FIONBIO, &nb); }
+        int r = (int)recv(ucp_host_vm_sock, (char *)buf, (int)buf_len, 0);
+        int e = (r < 0) ? WSAGetLastError() : 0;
+        if (c & 1u) { u_long nb = 0; ioctlsocket(ucp_host_vm_sock, FIONBIO, &nb); }
+        return (r >= 0) ? (int32_t)r : ((e == WSAEWOULDBLOCK) ? -11 : -5);
+#else
+        int r = (int)recv(ucp_host_vm_sock, buf, buf_len, (c & 1u) ? MSG_DONTWAIT : 0);
+        return (r >= 0) ? (int32_t)r : ((errno == EAGAIN || errno == EWOULDBLOCK) ? -11 : -5);
+#endif
+    }
+    return -38;
+}
+#endif
+
 static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     if (ucp_ctx && ucp_rx) return true;
     /* Enforce realistic ESP8266 DRAM budget in PA7 online (~28 KiB), standalone
@@ -923,6 +1060,9 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.us_fn = ucp_host_us;
     plat.perf_fn = ucp_host_perf;
     plat.net_fetch_fn = ucp_host_net_fetch;
+#if !defined(__EMSCRIPTEN__)
+    plat.vm_net_fn = ucp_host_vm_net;
+#endif
     coproc_ctx_init(ctx, &plat, arena, arena_bytes);
     ctx->owns_arena = owns_arena;
     ctx->xport_mode = (uint8_t)mode;
@@ -937,6 +1077,9 @@ boole cu_uzenet_coproc_active(void) {
 }
 
 void cu_uzenet_coproc_exit(void) {
+#if !defined(__EMSCRIPTEN__)
+    ucp_host_vm_net_close();
+#endif
     ucp_tx_pending = false;
     ucp_tx_q_len = 0;
     ucp_probe_pos = 0u;

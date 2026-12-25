@@ -4851,6 +4851,25 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                         }
                     } else if (imm8 == COPROC_VM_SYS_CPU_IRQ) {
                         vm->r[1] = coproc_apply_cpu_irq(ctx, (uint8_t)vm->r[1], (uint8_t)vm->r[2]);
+                    } else if (imm8 == COPROC_VM_SYS_NET) {
+                        if (!ctx->plat.vm_net_fn) {
+                            vm->r[1] = -38;
+                        } else {
+                            uint8_t nop = (uint8_t)((uint32_t)vm->r[1] & 0xFFu);
+                            uint32_t a = (uint32_t)vm->r[2];
+                            uint32_t b = (uint32_t)vm->r[3];
+                            uint32_t c = (uint32_t)vm->r[4];
+                            uint8_t *nbuf = NULL;
+                            uint32_t nlen = 0u;
+                            if (nop == COPROC_VM_NET_SEND || nop == COPROC_VM_NET_RECV) {
+                                if (a > dsz || (uint32_t)(dsz - a) < b) {
+                                    status = COPROC_VM_STATUS_FAULT; *out_fault = 4; goto done;
+                                }
+                                nbuf = data + a;
+                                nlen = b;
+                            }
+                            vm->r[1] = ctx->plat.vm_net_fn(plat_u, nop, a, b, c, nbuf, nlen);
+                        }
                     }
                 }
                 break;
@@ -6105,6 +6124,9 @@ btc_done:
                 switch_engine(ctx, COPROC_ENGINE_VM);
             }
             memset(&ctx->vm, 0, sizeof(ctx->vm));
+            if (ctx->plat.vm_net_fn) {
+                (void)ctx->plat.vm_net_fn(ctx->plat.user, COPROC_VM_NET_CLOSE, 0u, 0u, 0u, NULL, 0u);
+            }
             ctx->vm.code_slot = cfg.code_slot;
             ctx->vm.data_slot = cfg.data_slot;
             ctx->vm.entry_pc  = cfg.entry_pc;
