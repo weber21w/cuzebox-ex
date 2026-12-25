@@ -185,6 +185,7 @@ enum {
     COPROC_CMD_FW_OTA        = 0x57, /* Stream 2/4 MiB inactive-slot OTA (BEGIN/WRITE/FINISH/ABORT) */
     COPROC_CMD_CLOCK         = 0x58, /* Firmware NTP/RTC UTC clock + local timezone offset */
     COPROC_CMD_DIAG          = 0x59, /* Binary diagnostics page query (replaces AT+UNDIAG?) */
+    COPROC_CMD_SYS_CTL       = 0x5A, /* Binary system/admin control (replaces all AT+UN*) */
     COPROC_CMD_UMX_IO        = 0x60,
     COPROC_CMD_VOICE_OPEN    = 0x70,
     COPROC_CMD_VOICE_CLOSE   = 0x71,
@@ -244,6 +245,7 @@ enum {
     COPROC_RSP_FW_OTA        = 0xD7,
     COPROC_RSP_CLOCK         = 0xD8,
     COPROC_RSP_DIAG          = 0xD9,
+    COPROC_RSP_SYS_CTL       = 0xDA,
     COPROC_RSP_UMX_IO        = 0xE0,
     COPROC_RSP_VOICE_STATUS  = 0xE1,
     COPROC_RSP_VOICE_TICK    = 0xE2,
@@ -279,6 +281,7 @@ typedef struct COPROC_PACKED {
 #define COPROC_OPEN_FLAG_ARENA_RANGE (1u << 1) /* arena_bytes = (min_kb) | (max_kb<<8) */
 #define COPROC_OPEN_FLAG_AUTO_BORROW (1u << 2) /* Fall back to borrow_net if heap fails */
 #define COPROC_OPEN_FLAG_SHORT_ACK   (1u << 3) /* Reply 3B [0xA6,0x81,0x00] / 4B [0xA6,0xFE,0x01,err] */
+#define COPROC_OPEN_FLAG_OFFLINE_MAX_DRAM (1u << 4) /* Stop Wi-Fi radio on ESP8266 for up to 48 KiB offline arena */
 #define COPROC_OPEN_ARENA_RANGE(min_kb, max_kb) \
     ((uint16_t)(((uint16_t)(min_kb) & 0xFFu) | (((uint16_t)(max_kb) & 0xFFu) << 8)))
 
@@ -913,9 +916,10 @@ enum {
     COPROC_PA7_IRQ_OUT   = 3  /* ESP pulls PA7 low when staged/data ready */
 };
 
-#define COPROC_PA7_FLAG_REPEAT (1u << 0) /* re-arm automatically after burst */
-#define COPROC_PA7_FLAG_RISING (1u << 1) /* trigger on rising edge (else falling) */
-#define COPROC_PA7_FLAG_RAW    (1u << 2) /* omit 0xA5 header on staged burst */
+#define COPROC_PA7_FLAG_REPEAT  (1u << 0) /* re-arm automatically after burst */
+#define COPROC_PA7_FLAG_RISING  (1u << 1) /* trigger on rising edge (else falling) */
+#define COPROC_PA7_FLAG_RAW     (1u << 2) /* omit 0xA5 header on staged burst */
+#define COPROC_PA7_FLAG_TX_GATE (1u << 3) /* PA7_FLOW: pause UART TX while PA7 is HIGH */
 
 typedef struct COPROC_PACKED {
     uint8_t  mode;         /* COPROC_PA7_* */
@@ -2494,6 +2498,184 @@ typedef struct COPROC_PACKED {
     uint8_t  data[24];
 } coproc_rsp_diag_t;      /* 28 B */
 
+/* Binary System / Admin Control (0x5A -> 0xDA): replaces all AT+UN* commands */
+enum {
+    COPROC_SYS_LINK_STATUS      = 0,  /* Query saved UzeNet link state & host/port/kind/keepalive */
+    COPROC_SYS_LINK_START       = 1,  /* Exit coproc & start held UzeNet link (-> "\r\n>" passthrough) */
+    COPROC_SYS_LINK_SAVE        = 2,  /* Save UzeNet link to NVS */
+    COPROC_SYS_LINK_DEL         = 3,  /* Delete saved UzeNet link from NVS */
+    COPROC_SYS_CRASH_GET        = 4,  /* Read RTC crash record */
+    COPROC_SYS_CRASH_CLEAR      = 5,  /* Clear RTC crash record */
+    COPROC_SYS_SSL_INFO         = 6,  /* Read SSL startup timings + latest TLS failure detail */
+    COPROC_SYS_BL6_GET          = 7,  /* Read BL6 prefs (presence, lan_push, theme, return, boot) */
+    COPROC_SYS_BL6_SET_RETURN   = 8,  /* Set return_rom (flags=sticky 0|1, trailing ASCII name) */
+    COPROC_SYS_BL6_SET_BOOT     = 9,  /* Set RAM-only one-shot boot_target (trailing ASCII) */
+    COPROC_SYS_BL6_SET_PRESENCE = 10, /* Set presence visibility (flags=0 hide, 1 show) */
+    COPROC_SYS_BL6_SET_THEME    = 11, /* Set custom BL6 theme (3 bytes: fg, bg, accent RGB332) */
+    COPROC_SYS_BL6_SET_PUSH     = 12, /* Set LAN Dev Push :6060 enable (flags=0|1) */
+    COPROC_SYS_LAN_START        = 13, /* Exit coproc & start LAN UART terminal (uint16 port) */
+    COPROC_SYS_ROOM_CTL         = 14, /* Query (flags=0xFF) or set SoftAP LAN room (flags=mode, data[0]=slot) */
+    COPROC_SYS_FAULT_SET        = 15, /* Configure UDP fault injection when compiled in */
+    COPROC_SYS_PKI_INFO         = 16, /* Validate PKI partition (flags=0:ca,1:cert,2:key): hdr+mbedTLS+CRC32 */
+    COPROC_SYS_PKI_WRITE        = 17, /* Framed binary PKI write (flags=(slot&3)|(sub<<4): 0=BEGIN,1=CHUNK,2=COMMIT) */
+    COPROC_SYS_LINK_TEST        = 18, /* Zero-reboot mutual-TLS + Room proof test (optional trailing host) */
+    COPROC_SYS_ENROLL           = 19, /* Autonomous on-ESP TLS enrollment (:34568/:34569) -> direct PKI flash */
+    COPROC_SYS_WIFI_INFO        = 20, /* Binary Wi-Fi STA status (connected, RSSI, ch, IPv4, GW, MAC, SSID, NTP) */
+    COPROC_SYS_WIFI_JOIN        = 21  /* Binary Wi-Fi STA join (flags bit0=persist; payload: ssid_len,pass_len,ssid,pass) */
+};
+
+enum {
+    COPROC_SYS_ST_OK          = 0,
+    COPROC_SYS_ST_UNSUPPORTED = 1,
+    COPROC_SYS_ST_BAD_ARG     = 2,
+    COPROC_SYS_ST_BUSY        = 3,
+    COPROC_SYS_ST_FAILED      = 4
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_SYS_* */
+    uint8_t  flags;       /* Op-specific flag / mode byte */
+    /* Followed by op-specific payload */
+} coproc_cmd_sys_ctl_t;   /* 2 B header */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* Echoes request op */
+    uint8_t  status;      /* COPROC_SYS_ST_* */
+    /* Followed by op-specific response when status == COPROC_SYS_ST_OK */
+} coproc_rsp_sys_ctl_t;   /* 2 B header */
+
+typedef struct COPROC_PACKED {
+    uint8_t  saved;       /* 1 if saved UzeNet link exists */
+    uint8_t  state;       /* un_saved_link.h state (0..5) */
+    uint8_t  kind;        /* 0=none, 1=SSL, 2=SSLv6 */
+    uint8_t  reserved;
+    uint16_t port;
+    uint16_t keepalive;
+    char     host[64];
+} coproc_sys_link_status_t; /* 72 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  kind;        /* 1=SSL, 2=SSLv6 */
+    uint8_t  auth;        /* 0..3 (default 3) */
+    uint8_t  pki;         /* 0..15 (default 0) */
+    uint8_t  ca;          /* 0..15 (default 1) */
+    uint16_t port;        /* 1..65535 */
+    uint16_t keepalive;   /* 0..7200 */
+    uint16_t reconnect;   /* 1..6000 (0 -> default 10) */
+    /* Followed by ASCII host (1..63 bytes, optional NUL) */
+} coproc_sys_link_save_t; /* 10 B + host */
+
+typedef struct COPROC_PACKED {
+    uint8_t  reset_reason;
+    uint8_t  kind;        /* 0=none, 1=exception, 2=wdt, 3=esp_restart */
+    uint8_t  exccause;
+    uint8_t  valid;
+    uint32_t pc;
+    uint32_t excvaddr;
+} coproc_sys_crash_t;     /* 12 B */
+
+typedef struct COPROC_PACKED {
+    uint32_t ip_ms;
+    uint32_t start_ms;
+    uint32_t dns_ms;
+    uint32_t tcp_ms;
+    uint32_t done_ms;
+    uint16_t attempts;
+    uint16_t failures;
+    uint8_t  stage;
+    int8_t   result;
+    uint8_t  err_count;
+    uint8_t  last_conn_state;
+    uint8_t  last_hs_state;
+    uint8_t  reserved;
+    int16_t  last_esp_err;
+    int16_t  last_tls_err;
+    int16_t  last_cert_flags;
+    int16_t  last_sys_err;
+    uint32_t last_min_heap8;
+} coproc_sys_ssl_info_t;  /* 42 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  presence;      /* 1=show, 0=hide */
+    uint8_t  lan_push;      /* 1=enabled, 0=disabled */
+    uint8_t  return_sticky; /* 1=sticky NVS, 0=1x/none */
+    uint8_t  theme_preset;
+    uint8_t  custom_fg;
+    uint8_t  custom_bg;
+    uint8_t  custom_accent;
+    uint8_t  reserved;
+    char     return_rom[24];
+    char     boot_target[24];
+} coproc_sys_bl6_info_t;  /* 56 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  mode;
+    uint8_t  slot;
+    uint8_t  seats;
+    uint8_t  reserved;
+    uint16_t port;
+} coproc_sys_room_info_t; /* 6 B */
+
+typedef struct COPROC_PACKED {
+    uint32_t seed;
+    uint16_t every;
+    uint8_t  mask;
+    uint8_t  reserved;
+    uint16_t delay_ms;
+} coproc_sys_fault_t;     /* 10 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  slot;        /* 0=client_ca, 1=client_cert, 2=client_key */
+    uint8_t  present;     /* 1=partition found */
+    uint8_t  valid_hdr;   /* 1=valid 0xF1F1 ESP-AT PKI header */
+    uint8_t  valid_pem;   /* 1=mbedTLS parsed cert/key cleanly */
+    uint16_t image_bytes; /* Total 0xF1F1 image length (0 if invalid) */
+    uint16_t item_count;  /* Number of PKI items */
+    uint32_t crc32;       /* IEEE CRC32 of image_bytes */
+} coproc_sys_pki_info_t;  /* 12 B */
+
+enum {
+    COPROC_LINK_TEST_OK        = 0,
+    COPROC_LINK_TEST_NO_WIFI   = 1,
+    COPROC_LINK_TEST_BAD_PKI   = 2,
+    COPROC_LINK_TEST_TLS_FAIL  = 3,
+    COPROC_LINK_TEST_PING_FAIL = 4,
+    COPROC_LINK_TEST_RSVP_FAIL = 5
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  stage;       /* COPROC_LINK_TEST_* */
+    uint8_t  reserved;
+    int16_t  tls_err;     /* mbedTLS error if stage==TLS_FAIL */
+    int16_t  cert_flags;  /* mbedTLS cert verify flags */
+    uint16_t elapsed_ms;  /* Handshake + proof duration */
+    uint32_t min_heap;    /* Free heap observed */
+} coproc_sys_link_test_t; /* 12 B */
+
+/* COPROC_SYS_ENROLL (op=19):
+ * Request flags: bit0=rotation_port_first (0=:34568 then :34569 fallback, 1=:34569 only)
+ * Request payload: { uint8_t host_len, uint8_t req_len, char host[host_len], char req_line[req_len] }
+ * Response payload: coproc_sys_enroll_rsp_t followed by name[name_len] + recovery[recovery_len] */
+typedef struct COPROC_PACKED {
+    uint8_t  server_status; /* UZE2 server_status (0=OK, 1..6=server error, 0xFE=TLS fail, 0xFF=PKI flash fail) */
+    uint8_t  pki_verified;  /* 1 if client_cert & client_key written, read back & mbedTLS-verified */
+    uint8_t  name_len;      /* Account name (status=0) or server error text (status!=0) */
+    uint8_t  recovery_len;  /* Recovery code length (status=0) */
+} coproc_sys_enroll_rsp_t;  /* 4 B + trailing ASCII */
+
+typedef struct COPROC_PACKED {
+    uint8_t  connected;   /* 1=STA has IPv4 */
+    int8_t   rssi;        /* dBm (0 if disconnected) */
+    uint8_t  channel;     /* Wi-Fi channel 1..14 */
+    uint8_t  ntp_synced;  /* 1=valid UTC clock */
+    uint32_t ip4;         /* IPv4 address (network byte order) */
+    uint32_t gw4;         /* Gateway IPv4 (network byte order) */
+    uint8_t  mac[6];      /* STA MAC */
+    uint8_t  ssid_len;
+    uint8_t  reserved;
+    char     ssid[32];    /* Connected or configured SSID */
+} coproc_sys_wifi_info_t; /* 52 B */
+
 /* =========================================================================
  * 9. Voice Chat / UzeNetPhone Coprocessor Service (COPROC_CMD_VOICE_*)
  * ========================================================================= */
@@ -2627,6 +2809,17 @@ typedef struct {
                           coproc_rsp_fw_ota_t *out);
     uint16_t cpu_mhz;      /* >=160 advertises COPROC_CAP_CPU_160MHZ */
     uint16_t plat_reserved;
+    /* Optional firmware NTP/RTC wall-clock & timezone service. */
+    int      (*clock_io_fn)(void *user, const coproc_cmd_clock_t *cmd,
+                            coproc_rsp_clock_t *out);
+    /* Optional binary diagnostics page reader (replaces AT+UNDIAG?). */
+    int      (*diag_page_fn)(void *user, uint8_t page, uint8_t out[24],
+                             uint8_t *total_pages);
+    /* Optional binary system/admin control backend (replaces all AT+UN*). */
+    int      (*sys_ctl_fn)(void *user, const coproc_cmd_sys_ctl_t *cmd,
+                           const uint8_t *data, uint16_t data_len,
+                           uint8_t *out_status, uint8_t *out_buf,
+                           uint16_t out_cap, uint16_t *out_len);
     /* Optional monotonic microsecond clock & live HW telemetry (COPROC_CMD_PERF). */
     uint32_t (*us_fn)(void *user);
     void     (*perf_fn)(void *user, void *out_perf, uint8_t reset);
@@ -2634,12 +2827,6 @@ typedef struct {
     int      (*net_fetch_fn)(void *user, const void *cmd_fetch, const char *url,
                              uint32_t flash_off, uint32_t max_bytes,
                              void *out_fetch);
-    /* Optional firmware NTP/RTC wall-clock & timezone service. */
-    int      (*clock_io_fn)(void *user, const coproc_cmd_clock_t *cmd,
-                            coproc_rsp_clock_t *out);
-    /* Optional binary diagnostics page reader (replaces AT+UNDIAG?). */
-    int      (*diag_page_fn)(void *user, uint8_t page, uint8_t out[24],
-                             uint8_t *total_pages);
 } coproc_platform_t;
 
 typedef struct {

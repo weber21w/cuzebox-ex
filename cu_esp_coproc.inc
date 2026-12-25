@@ -673,6 +673,8 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     bool borrow_net  = (oflags & COPROC_OPEN_FLAG_BORROW_NET) != 0u;
     bool auto_borrow = (oflags & COPROC_OPEN_FLAG_AUTO_BORROW) != 0u;
     bool short_ack   = (oflags & COPROC_OPEN_FLAG_SHORT_ACK) != 0u;
+    bool offline_max = (oflags & COPROC_OPEN_FLAG_OFFLINE_MAX_DRAM) != 0u;
+    auint mem_req    = offline_max ? 2u : (borrow_net ? 1u : 0u);
     bool ok = false;
 
     if (oflags & COPROC_OPEN_FLAG_ARENA_RANGE) {
@@ -680,14 +682,15 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         auint max_b = (auint)((raw_arena >> 8) & 0xFFu) * 1024u;
         if (min_b < 1024u) min_b = 1024u;
         if (max_b < min_b) max_b = min_b;
-        if (borrow_net) {
+        if (borrow_net && !offline_max) {
             ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
         } else {
             cu_state_esp_t *es_mem = cu_esp_get_state();
             bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
-            auint try_b = (is_esp8266 && max_b > 30720u) ? 30720u : (max_b > 65536u ? 65536u : max_b);
+            auint esp8266_cap = offline_max ? 49152u : 30720u;
+            auint try_b = (is_esp8266 && max_b > esp8266_cap) ? esp8266_cap : (max_b > 65536u ? 65536u : max_b);
             for (;;) {
-                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, 0u)) { ok = true; break; }
+                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, offline_max ? 2u : 0u)) { ok = true; break; }
                 if (try_b <= min_b) break;
                 try_b = (try_b > min_b + 2048u) ? (try_b - 2048u) : min_b;
             }
@@ -697,8 +700,8 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         }
     } else {
         auint arena_bytes = (raw_arena == 0xFFFFu) ? 65536u : (auint)raw_arena;
-        ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, borrow_net ? 1u : 0u);
-        if (!ok && !borrow_net && auto_borrow) {
+        ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, mem_req);
+        if (!ok && !borrow_net && !offline_max && auto_borrow) {
             ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, 1u);
         }
     }
