@@ -4,6 +4,9 @@
 #include <string.h>
 __attribute__((weak)) uint8_t ue_start(const uint8_t config[19],uint32_t now){(void)config;(void)now;return UE_NOT_READY;}
 __attribute__((weak)) uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]){(void)p;(void)n;(void)now;(void)out;return 0;}
+__attribute__((weak)) uint8_t ue_voice_open_auto(UrClient *c,uint32_t now){(void)c;(void)now;return 0;}
+__attribute__((weak)) void ue_voice_write_cb(UrClient *c,const uint8_t *p,uint8_t n,uint32_t now){(void)c;(void)p;(void)n;(void)now;}
+__attribute__((weak)) uint8_t ue_voice_poll_push(UrClient *c,uint8_t out[24],uint32_t now){(void)c;(void)out;(void)now;return 0;}
 void ue_reset(UnEndpoint *e){memset(e,0,sizeof(*e));e->read_peer=4;e->policy[3]=17;e->name_fallback='?';}
 __attribute__((weak)) uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){(void)now;if(begin)uc_restart(c);return 1;}
 void ue_cancel_control(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
@@ -173,6 +176,52 @@ void ue_input_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_
         e->input_dirty=1;
     }
 }
+void ue_voice_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now){
+    if(e->cancelling || !e->voice_stream || !n || n>UN_PAYLOAD_MAX)return;
+    if(c->state<UC_BINDING || c->state>UC_READY)return;
+    ue_voice_write_cb(c,p,n,now);
+}
+void ue_check_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n){
+    if(e->cancelling || !e->running || c->state!=UC_READY || n!=8)return;
+    uint32_t frame=ur_get32(p);
+    if(frame>=c->next)return;
+    (void)us_check(c,frame,ur_get32(p+4));
+}
+static uint8_t voice_stream_service(UnEndpoint *e,UrClient *c,uint32_t now){
+    if((e->start_opts & UE_START_OPT_VOICE_STREAM) && !e->voice_stream &&
+       c->state>=UC_BINDING && c->state<=UC_READY){
+        if(ue_voice_open_auto(c,now)){e->voice_stream=1;e->voice_push_at=now;}
+    }
+    if(!e->voice_stream || c->state<UC_BINDING || c->state>UC_READY)return 0;
+    if((uint32_t)(now-e->voice_push_at)<16u)return 0;
+    e->voice_push_at=now;
+    uint8_t out[24];
+    uint8_t n=ue_voice_poll_push(c,out,now);
+    if(n<2u || n>sizeof out)return 0;
+    uint8_t active=(out[0]&0x09u)!=0; /* UN_VOICE_ST_RX_ACTIVE | UN_VOICE_ST_DUCK_GAME */
+    if(!active && !e->voice_was_active)return 0; /* 0 Hz idle polling when silent */
+    e->voice_was_active=active;
+    un_send(UN_VOICE_FRAME,out,active?n:2u);
+    return 1;
+}
+static uint8_t display_char(const UnEndpoint *e,uint8_t ch);
+static uint8_t name_push_service(UnEndpoint *e,UrClient *c){
+    if(!(e->start_opts & UE_START_OPT_NAME_PUSH) || c->state!=UC_READY || !c->services.active)return 0;
+    uint8_t want=(uint8_t)(c->services.known & ~c->history.local & ~e->names_pushed & c->history.all);
+    if(!want)return 0;
+    for(unsigned seat=0;seat<4u;seat++){
+        if(!(want&(1u<<seat)))continue;
+        unsigned count=c->services.length[seat];
+        if(count>20u)count=20u;
+        uint8_t out[22];
+        out[0]=(uint8_t)seat;out[1]=(uint8_t)count;
+        for(unsigned i=0;i<count;i++)out[2u+i]=display_char(e,c->services.names[seat][i]);
+        e->names_pushed|=(uint8_t)(1u<<seat);
+        un_send(UN_NAME_FRAME,out,(uint8_t)(2u+count));
+        return 1;
+    }
+    return 0;
+}
 /* Network service owns stream recovery even while the UART reply is held.
  * Estimate the useful prefix from the game's configured tick, not observed
  * progress: stalls must not lengthen this horizon and postpone recovery.
@@ -189,7 +238,7 @@ static void input_duplex_recover(UnEndpoint *e,UrClient *c){
     }
 }
 static uint8_t input_duplex_service(UnEndpoint *e,UrClient *c,uint32_t now){
-    if(!e->input_duplex)return 0;
+    if(!e->input_duplex || c->services.barrier_wait)return 0;
     uint8_t p[24]={UE_OK};unsigned n=10,count=0;
     if(c->state!=UC_READY || !e->running || c->services.failure || c->services.desync || c->services.end_code)
         e->input_error=UE_BACKEND;
@@ -490,6 +539,12 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
         e->frame=c->released;e->running=1;
         uint8_t neutral[UR_PAD_MAX]={0};
         if(!c->join.reset)for(unsigned i=0;i<e->delay;i++)if(!uc_submit(c,e->frame+i,neutral)){error(e,UE_BACKEND);return;}
+        if((e->start_opts & UE_START_OPT_INPUT_STREAM) && !e->input_duplex && !e->snapshot_stream && !e->window &&
+           (c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_REDUNDANT || c->protocol==UR_PROFILE_READYSTART) &&
+           c->history.all!=c->history.local){
+            e->input_stream=e->input_duplex=e->input_dirty=1;e->input_error=0;
+            e->input_sent=e->frame;e->input_at=now;
+        }
     }
 ready_reply:
     e->reply[1]=UE_OK;e->reply[2]=c->history.local;e->reply[3]=c->protocol>=UR_PROFILE_LOBBY?c->lobby.active:c->history.all;
@@ -1068,7 +1123,7 @@ static void fence(UnEndpoint *e,UrClient *c,uint8_t op,const uint8_t *p,uint8_t 
         }
         return;
     }
-    if(op!=UE_BARRIER || n!=1 || e->input_stream){error(e,UE_BAD_REQUEST);return;}
+    if(op!=UE_BARRIER || n!=1 || (e->input_stream && !e->input_duplex)){error(e,UE_BAD_REQUEST);return;}
     if(c->protocol==UR_PROFILE_DROPIN && c->lobby.phase==1 && p[0]==1){e->reply[1]=UE_OK;return;}
     if(ending(e,c,now))return;
     if(c->services.failure || c->services.desync){error(e,c->services.failure?c->services.failure:UE_DESYNC);return;}
@@ -1090,7 +1145,9 @@ uint8_t ue_service(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
     ue_tick(e,c,now);
     if(!e->awaiting){
         if(input_duplex_service(e,c,now))return 1;
-        return snapshot_stream_service(e,c,now);
+        if(snapshot_stream_service(e,c,now))return 1;
+        if(voice_stream_service(e,c,now))return 1;
+        return name_push_service(e,c);
     }
     e->reply[0]=e->tag;e->reply[1]=0;e->reply_n=2;
     if(e->request[1]==UE_EXCHANGE)
@@ -1118,12 +1175,14 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
     memcpy(e->request,p,n);e->request_n=n;e->valid=1;e->tag=p[0];
     e->reply[0]=e->tag;e->reply[1]=0;e->reply_n=2;
     uint8_t op=p[1];p+=2;n-=2;
-    if(op==UE_START && n==21 && (p[19]&0x7f)<=8 && p[20]<=8 &&
-       (!(p[19]&0x80) || e->policy[1]<=(p[19]&0x7f)) && !e->configured){
+    if(op==UE_START && (n==21 || n==22) && (p[19]&0x7f)<=8 && p[20]<=8 &&
+       (!(p[19]&0x80) || e->policy[1]<=(p[19]&0x7f)) && !e->configured &&
+       (n==21 || (!(p[21]&~(UE_START_OPT_INPUT_STREAM|UE_START_OPT_VOICE_STREAM|UE_START_OPT_NAME_PUSH)) &&
+                  (!(p[21]&UE_START_OPT_INPUT_STREAM) || !p[20])))){
         uint8_t config[19];memcpy(config,p,sizeof config);config[18]&=(uint8_t)~UE_DEFER;
         uint8_t result=ue_start(config,now);
         if(result)error(e,result);else{
-            e->defer=!!(p[18]&UE_DEFER);e->configured=1;e->read_peer=4;e->delay=p[19]&0x7f;e->window=p[20];
+            e->defer=!!(p[18]&UE_DEFER);e->start_opts=(n==22)?p[21]:0;e->configured=1;e->read_peer=4;e->delay=p[19]&0x7f;e->window=p[20];
             e->policy[0]=(p[19]&0x80)?US_AUTO_DELAY:0;e->policy[2]=e->delay;ready(e,g,c,now);
         }
     }else if(op==UE_POLL && !n && e->configured)ready(e,g,c,now);
@@ -1203,9 +1262,11 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
     else if(op==UE_INPUT_STREAM && n<=1){
         if(!n){e->reply[1]=UE_OK;e->reply[2]=1;e->reply[3]=8;e->reply[4]=24;e->reply_n=5;}
         else if(!p[0]){e->input_duplex=e->input_error=0;e->reply[1]=UE_OK;}
-        else if(p[0]!=1 || e->snapshot_stream || e->delay || e->window || e->granted || e->sampled ||
-                (c->protocol!=UR_PROFILE && c->protocol!=UR_PROFILE_REDUNDANT) || c->history.all==c->history.local)error(e,UE_BAD_REQUEST);
-        else if(!e->running || c->state!=UC_READY || c->services.barrier_wait)error(e,UE_NOT_READY);
+        else if(p[0]!=1 || e->snapshot_stream || e->window || e->granted || e->sampled ||
+                (c->protocol!=UR_PROFILE && c->protocol!=UR_PROFILE_REDUNDANT && c->protocol!=UR_PROFILE_READYSTART) ||
+                c->history.all==c->history.local)error(e,UE_BAD_REQUEST);
+        else if(!e->running || c->state!=UC_READY || c->services.barrier_wait ||
+                (c->protocol==UR_PROFILE_READYSTART && c->lobby.phase!=2))error(e,UE_NOT_READY);
         else{
             if(!e->input_duplex){e->input_stream=e->input_duplex=e->input_dirty=1;e->input_error=0;
                 e->input_sent=e->frame;e->input_at=now;}

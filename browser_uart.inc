@@ -130,7 +130,37 @@ static void web_voice_fill_status(coproc_rsp_voice_status_t *st,uint8_t err){
         st->sample_div=web_voice_ctx->sample_div;
     }
 }
+#include "un_endpoint.h"
 static int web_ucp_flash_read(void *user,uint32_t off,uint8_t *d,uint16_t n);
+uint8_t ue_voice_open_auto(UrClient *c,uint32_t now){
+    (void)c;(void)now;
+    web_voice_reset();
+    web_voice_ctx=(un_voice_ctx_t*)calloc(1,sizeof(*web_voice_ctx));
+    if(!web_voice_ctx)return 0u;
+    {
+        un_voice_plat_t pl={NULL,web_voice_send_udp,web_ucp_flash_read};
+        un_voice_init(web_voice_ctx,&pl);
+    }
+    web_endpoint_voice_set_rx(web_voice_on_rx,NULL);
+    un_voice_open(web_voice_ctx,UN_VOICE_MODE_UZENET_SESSION,
+                  UN_VOICE_CODEC_ADPCM4,UN_VOICE_CODEC_ADPCM4,
+                  4u,(uint8_t)(UN_VOICE_CFG_FULL_DUPLEX|UN_VOICE_CFG_MIX_MULTI|UN_VOICE_CFG_TX_VAD),
+                  web_endpoint_voice_room_id(),web_endpoint_voice_peer(),0u,0u);
+    return 1u;
+}
+void ue_voice_write_cb(UrClient *c,const uint8_t *p,uint8_t n,uint32_t now){
+    (void)c;
+    if(!web_voice_ctx || !web_voice_ctx->active || !p || !n)return;
+    (void)un_voice_tick(web_voice_ctx,p[0],0u,p+1u,(uint8_t)(n-1u),NULL,NULL,NULL,0u,now);
+}
+uint8_t ue_voice_poll_push(UrClient *c,uint8_t out[24],uint32_t now){
+    (void)c;
+    if(!web_voice_ctx || !web_voice_ctx->active)return 0u;
+    uint8_t st=0u,talkers=0u;
+    uint8_t rx_n=un_voice_tick(web_voice_ctx,0u,22u,NULL,0u,&st,&talkers,out+2u,22u,now);
+    out[0]=st;out[1]=talkers;
+    return (uint8_t)(2u+rx_n);
+}
 static int web_ucp_voice_io(void *user,uint8_t opcode,
                             const uint8_t *payload,uint16_t len,
                             uint8_t *out_opcode,

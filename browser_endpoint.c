@@ -137,6 +137,8 @@ void web_endpoint_byte(uint8_t value){
     }
     else if(n && rx.data[0]==UN_INPUT_WRITE){ue_input_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
     else if(n && rx.data[0]==UN_TIMED_WRITE){ue_timed_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+    else if(n && rx.data[0]==UN_VOICE_WRITE){ue_voice_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
+    else if(n && rx.data[0]==UN_CHECK_WRITE){ue_check_write(&endpoint,&client,rx.data+1,n-1);web_net_tick();}
 }
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
     uint32_t now=now_ms();

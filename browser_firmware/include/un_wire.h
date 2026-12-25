@@ -27,8 +27,12 @@
 #define UN_SNAPSHOT_FRAME 0xb2
 #define UN_INPUT_WRITE 0x32
 #define UN_TIMED_WRITE 0x33
+#define UN_VOICE_WRITE 0x34
+#define UN_CHECK_WRITE 0x35
 #define UN_INPUT_FRAME 0xb3
 #define UN_TIMED_FRAME 0xb4
+#define UN_VOICE_FRAME 0xb5
+#define UN_NAME_FRAME 0xb6
 #define UN_FRAME_RUN 0x80
 #define UN_FRAME_OOB 0x40
 #define UN_FRAME_ACTUAL_MASK 0x0f

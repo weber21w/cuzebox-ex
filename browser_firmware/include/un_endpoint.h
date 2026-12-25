@@ -24,6 +24,10 @@ enum { UE_BURST_REPLAY=1, UE_BURST_INPUT, UE_BURST_LIVE, UE_BURST_SNAPSHOT };
 /* START width option: keep WAIT inside the ESP until a useful reply exists.
  * Clear for explicit polling/interleaving chat; wire framing is identical. */
 #define UE_DEFER 0x40
+/* Optional 22nd UE_START argument byte (p[21]) collapsing post-start setup: */
+#define UE_START_OPT_INPUT_STREAM 0x01u /* Auto-arm full-duplex UN_INPUT_WRITE/FRAME */
+#define UE_START_OPT_VOICE_STREAM 0x02u /* Auto-open UZENET_SESSION voice + push UN_VOICE_FRAME */
+#define UE_START_OPT_NAME_PUSH    0x04u /* Push each remote peer's display name via UN_NAME_FRAME */
 enum { UE_BAD_REQUEST=1, UE_BAD_SEQUENCE, UE_NOT_READY, UE_BACKEND, UE_EXHAUSTED,
        UE_DESYNC, UE_NEGOTIATION, UE_METADATA, UE_ENDED, UE_SYNC_ERROR, UE_SESSION_TIMEOUT };
 enum { UE_ASCII=0, UE_UPPERCASE, UE_CUSTOM_MAP };
@@ -65,6 +69,8 @@ typedef struct {
     uint32_t snapshot_roster_at,snapshot_roster;
     uint8_t input_duplex,input_error,input_dirty;
     uint32_t input_at,input_sent;
+    uint8_t start_opts,voice_stream,voice_was_active,names_pushed;
+    uint32_t voice_push_at;
     uint16_t performance_serial;
     uint8_t performance[6][20];
     uint32_t frame;
@@ -93,6 +99,13 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
 void ue_snapshot_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 void ue_input_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 void ue_timed_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
+/* Fire-and-forget uplink voice and periodic state checksum writes (zero reply). */
+void ue_voice_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
+void ue_check_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n);
+/* Optional platform voice hooks (weak defaults in un_endpoint.c). */
+uint8_t ue_voice_open_auto(UrClient *c,uint32_t now);
+void ue_voice_write_cb(UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
+uint8_t ue_voice_poll_push(UrClient *c,uint8_t out[24],uint32_t now);
 /* Call only when the UART reply slot is free. Returns 1 if a reply was sent. */
 uint8_t ue_service(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now);
 /* Network-worker service, including while UART is paused or a reply is held. */
