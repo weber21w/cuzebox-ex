@@ -147,6 +147,8 @@ enum {
     COPROC_CMD_RLE_DECODE    = 0x1B, /* PackBits byte-RLE -> slot, blob (0xFF), or FB (0xFE) */
     COPROC_CMD_PERF          = 0x1C, /* Hardware cycle/heap/UART/flash-cache telemetry */
     COPROC_CMD_ASYNC_POLL    = 0x1D, /* Collect deferred reply cached via COPROC_FLAG_DEFER_RSP */
+    COPROC_CMD_FRAME_SYNC    = 0x1E, /* VBLANK combo: async reply + APU audio + dirty FB strips */
+    COPROC_CMD_STATE_SNAP    = 0x1F, /* Universal compressed save-state snapshot (slot or flash) */
     COPROC_CMD_FB_CONFIG     = 0x20,
     COPROC_CMD_FB_DRAW       = 0x21,
     COPROC_CMD_FB_READ_LINES = 0x22,
@@ -223,6 +225,8 @@ enum {
     COPROC_RSP_LINE_LIST     = 0x90, /* 2D clipped line list from PORTAL_RENDER */
     COPROC_RSP_PERF          = 0x91, /* Telemetry from COPROC_CMD_PERF */
     COPROC_RSP_ASYNC_STATUS  = 0x92, /* Deferred-execution poll status / envelope */
+    COPROC_RSP_FRAME_SYNC    = 0x93, /* Single-packet VBLANK combo (async + audio + FB batch) */
+    COPROC_RSP_STATE_SNAP    = 0x94, /* Save-state snapshot save/restore status & CRC32 */
     COPROC_RSP_FB_LINES      = 0xA0,
     COPROC_RSP_FB_SAMPLES    = 0xA1,
     COPROC_RSP_FB_BATCH      = 0xA2, /* Multi-strip dirty batch reply */
@@ -315,6 +319,85 @@ typedef struct COPROC_PACKED {
     uint8_t  reserved;
     /* Followed by cached response payload when ready==1 and ENVELOPE mode */
 } coproc_rsp_async_status_t;
+
+/* Single-packet VBLANK combo (COPROC_CMD_FRAME_SYNC = 0x1E / RSP = 0x93).
+ * Merges ASYNC_POLL + APU_RENDER + FB_READ_DIRTY_BATCH into ONE UART round-trip:
+ * reply body is [async_payload][audio_payload][dirty strip records...]. */
+#define COPROC_FSYNC_AUTO_DIRTY    (1u << 0) /* OR in firmware fb_dirty_rows[] */
+#define COPROC_FSYNC_INCLUDE_ASYNC (1u << 1) /* Attach cached DEFER_RSP reply */
+#define COPROC_FSYNC_INCLUDE_AUDIO (1u << 2) /* Render & attach APU audio frame */
+#define COPROC_FSYNC_PEEK_ASYNC    (1u << 3) /* Keep async_ready valid after sync */
+#define COPROC_FSYNC_AUDIO_DECIM2  (1u << 4) /* Pass COPROC_APU_RENDER_DECIM2 */
+
+#define COPROC_FSYNC_RSP_MORE_DIRTY (1u << 0) /* Additional dirty strips remain */
+
+typedef struct COPROC_PACKED {
+    uint16_t audio_samples; /* 0 => out_rate/60 default */
+    uint8_t  audio_fmt;     /* 0xFF => APU default out_fmt */
+    uint8_t  strip_lines;   /* 0 => 4, clamped 1..16 */
+    uint8_t  pack_mode;     /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE */
+    uint8_t  start_strip;   /* round-robin start strip */
+    uint16_t max_bytes;     /* 0 => COPROC_MAX_PAYLOAD */
+    uint8_t  flags;         /* COPROC_FSYNC_* */
+    uint8_t  reserved;
+    uint8_t  dirty_mask[8]; /* optional host-supplied 64-strip bitmask */
+} coproc_cmd_frame_sync_t; /* 18 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  async_ready;       /* 1 if deferred reply attached */
+    uint8_t  async_op;          /* deferred response opcode */
+    uint8_t  async_seq;         /* deferred response seq */
+    uint8_t  audio_fmt;         /* rendered audio format (COPROC_APU_OUT_NONE if skipped) */
+    uint16_t async_bytes;       /* byte length of attached async payload */
+    uint16_t audio_samples;     /* number of rendered audio samples */
+    uint16_t audio_bytes;       /* byte length of attached audio payload */
+    uint8_t  audio_active_mask; /* APU active voice bitmask */
+    uint8_t  strip_lines;       /* lines per strip */
+    uint8_t  pack_mode;         /* RAW / RLE / DIRTY_RLE */
+    uint8_t  strips_sent;       /* count of strip records following audio */
+    uint8_t  next_strip;        /* next round-robin strip index */
+    uint8_t  flags;             /* COPROC_FSYNC_RSP_* */
+    uint8_t  sent_mask[8];      /* bitmask of strips included */
+    /* Followed by:
+     *   uint8_t async_payload[async_bytes]
+     *   uint8_t audio_payload[audio_bytes]
+     *   strips_sent * { coproc_fb_batch_strip_t hdr; uint8_t data[hdr.data_bytes]; } */
+} coproc_rsp_frame_sync_t; /* 24 B */
+
+/* Universal Compressed Save-State Snapshot (COPROC_CMD_STATE_SNAP = 0x1F / RSP = 0x94).
+ * Packs CPU + VM + MMIO + APU + selected arena slots into a CRC32-verified PackBits
+ * "UZSS" container stored in an arena slot or ESP8266 Flash offset. */
+enum {
+    COPROC_SNAP_OP_SAVE_SLOT     = 0, /* Serialize & RLE-pack into arena dst_slot */
+    COPROC_SNAP_OP_RESTORE_SLOT  = 1, /* Verify CRC32 & restore from arena dst_slot */
+    COPROC_SNAP_OP_SAVE_FLASH    = 2, /* Serialize & RLE-pack to flash_off via flash_write_fn */
+    COPROC_SNAP_OP_RESTORE_FLASH = 3  /* Verify CRC32 & restore from flash_off via flash_read_fn */
+};
+
+enum {
+    COPROC_SNAP_OK          = 0,
+    COPROC_SNAP_ERR_BAD_HDR = 1, /* Missing "UZSS" magic or unsupported version */
+    COPROC_SNAP_ERR_BAD_CRC = 2, /* IEEE CRC32 mismatch */
+    COPROC_SNAP_ERR_OOM     = 3, /* Destination slot/max_bytes/heap too small */
+    COPROC_SNAP_ERR_IO      = 4  /* Flash callback missing or returned error */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_SNAP_OP_* */
+    uint8_t  dst_slot;    /* Arena slot for SAVE_SLOT / RESTORE_SLOT (excluded from slot_mask) */
+    uint16_t slot_mask;   /* Bitmask of arena slots 0..15 to snapshot (0 => all active != dst_slot) */
+    uint32_t flash_off;   /* Flash byte offset for SAVE_FLASH / RESTORE_FLASH */
+    uint32_t max_bytes;   /* Max compressed bytes allowed (0 => auto/slot capacity) */
+} coproc_cmd_state_snap_t; /* 12 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  status;      /* COPROC_SNAP_* */
+    uint8_t  op;          /* echoed COPROC_SNAP_OP_* */
+    uint16_t slots_mask;  /* actual bitmask of arena slots saved/restored */
+    uint32_t raw_bytes;   /* uncompressed snapshot payload bytes */
+    uint32_t comp_bytes;  /* total stored bytes (incl. 20 B UZSS header) */
+    uint32_t crc32;       /* IEEE CRC32 of compressed payload */
+} coproc_rsp_state_snap_t; /* 16 B */
 
 /* EXEC_CHAIN sub-command header */
 typedef struct COPROC_PACKED {
@@ -898,9 +981,31 @@ enum {
     COPROC_FB_OP_TEXT_GRID      = 0x20, /* Arena-backed cols x rows text/attribute grid */
     COPROC_FB_OP_TILEMAP_4BPP   = 0x21, /* Packed 4bpp multi-layer parallax 8x8 tilemap */
     COPROC_FB_OP_UI_BOX         = 0x22, /* Composite 3D beveled GUI panel/button/window box */
-    COPROC_FB_OP_BITMAP_SCALE   = 0x23, /* Nearest-neighbor scaled 1/2/4bpp VRAM -> FB blit */
-    COPROC_FB_OP_TILE_BLIT      = 0x24  /* Display-list wrapper for planar 1/2/4bpp tile+OAM blit */
+    COPROC_FB_OP_BITMAP_SCALE   = 0x23, /* Nearest-neighbor/AA2X scaled 1/2/4bpp VRAM -> FB blit */
+    COPROC_FB_OP_TILE_BLIT      = 0x24, /* Display-list wrapper for planar 1/2/4bpp tile+OAM blit */
+    COPROC_FB_OP_SCANLINE_CTL   = 0x25  /* Bind per-scanline scroll/palette raster-split table */
 };
+
+#define COPROC_SCANLINE_OVERRIDE_X   (1u << 0) /* Replace scroll_x / src X offset on line y */
+#define COPROC_SCANLINE_OVERRIDE_Y   (1u << 1) /* Replace scroll_y / src Y row on line y */
+#define COPROC_SCANLINE_PAL_SHIFT    (1u << 2) /* Add pal_shift to bg/bitmap palette index */
+#define COPROC_SCANLINE_BLANK        (1u << 3) /* Blank scanline y with pal[0] */
+
+typedef struct COPROC_PACKED {
+    int16_t  scroll_x;
+    int16_t  scroll_y;
+    uint8_t  pal_shift;
+    uint8_t  flags;      /* COPROC_SCANLINE_* */
+} coproc_scanline_entry_t; /* 6 B/line */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;         /* COPROC_FB_OP_SCANLINE_CTL (0x25) */
+    uint8_t  slot;       /* Arena slot holding coproc_scanline_entry_t[], or 0xFF = disable */
+    uint16_t off;        /* Byte offset in slot */
+    uint16_t count;      /* Number of scanline entries indexed by screen y */
+    uint8_t  flags;      /* Reserved (0) */
+    uint8_t  reserved;
+} coproc_fb_op_scanline_ctl_t; /* 8 B */
 
 #define COPROC_BMSCALE_FMT_1BPP        0u /* 1bpp linear (8 px/byte) */
 #define COPROC_BMSCALE_FMT_2BPP_CHUNKY 1u /* 2bpp linear (4 px/byte) */
@@ -910,6 +1015,7 @@ enum {
 #define COPROC_BMSCALE_FLAG_TRANSP0    (1u << 0) /* Skip source color index 0 */
 #define COPROC_BMSCALE_FLAG_LSB_FIRST  (1u << 1) /* Pixel 0 in LSB (default MSB-first) */
 #define COPROC_BMSCALE_FLAG_DIRTY_MASK (1u << 2) /* Skip source rows whose dirty_lo/hi bit == 0 */
+#define COPROC_BMSCALE_FLAG_AA2X       (1u << 3) /* 2x1 horizontal AA/subpixel downsample (1/2bpp -> pal[0..3]) */
 
 typedef struct COPROC_PACKED {
     uint8_t  op;           /* COPROC_FB_OP_BITMAP_SCALE (0x23); src_w==0||src_h==0 => probe no-op */
@@ -2781,6 +2887,10 @@ typedef struct {
     uint8_t             blend_tint;
     uint8_t             light_slot;    /* COPROC_FB_OP_LIGHT_TABLE (0xFF = off) */
     uint8_t             light_count;
+    uint8_t             scanline_slot; /* COPROC_FB_OP_SCANLINE_CTL (0xFF = off) */
+    uint8_t             scanline_flags;
+    uint16_t            scanline_off;
+    uint16_t            scanline_count;
     int16_t            *col_clip;      /* fb_w x {top, bottom}, lazily allocated */
     uint8_t             ham_base[4];
     uint8_t             ham_r[4];
@@ -3070,6 +3180,18 @@ enum {
 #define COPROC_APU_MMIO_SWALLOW    (1u << 1)
 #define COPROC_APU_MMIO_RULE_TRIG  (1u << 0) /* trigger key-on/reset */
 #define COPROC_APU_MMIO_RULE_OFF_V (1u << 1) /* voice += (addr - lo) */
+/* Stateful sound-chip decoder modes in coproc_apu_mmio_rule_t.flags bits 2..4 */
+#define COPROC_APU_MMIO_MODE_SHIFT   2u
+#define COPROC_APU_MMIO_MODE_MASK    (0x07u << 2)
+#define COPROC_APU_MMIO_MODE_DIRECT  (0u << 2) /* Direct linear param write (legacy) */
+#define COPROC_APU_MMIO_MODE_SN76489 (1u << 2) /* Latch-nibble 3-tone+noise PSG (SMS/Coleco/BBC) */
+#define COPROC_APU_MMIO_MODE_AY8910  (2u << 2) /* Index(lo)/Data(hi) 3-tone+noise PSG (AY/YM) */
+#define COPROC_APU_MMIO_MODE_LO_HI   (3u << 2) /* 2-byte period lo(lo)/hi(hi) -> voice pitch */
+/* Clock presets in coproc_apu_mmio_rule_t.reg for stateful decoder modes */
+#define COPROC_APU_MMIO_CLK_NTSC     0u /* 3.579545 MHz (SN76489) / 1.789772 MHz (AY/LO_HI) */
+#define COPROC_APU_MMIO_CLK_PAL      1u /* 3.546893 MHz (SN76489) / 1.773447 MHz (AY/LO_HI) */
+#define COPROC_APU_MMIO_CLK_4MHZ     2u /* 4.000000 MHz (SN76489) / 2.000000 MHz (AY/LO_HI) */
+#define COPROC_APU_MMIO_CLK_1MHZ     3u /* 1.000000 MHz (BBC/C64/PET/Atari) */
 
 enum {
     COPROC_APU_W_TRIGGER = 0x01,
