@@ -173,7 +173,7 @@ int main(void)
 	CHECK(!find_text("SURE?") && mainui_get_audio_master_volume() == 55U,"reset question expires");
 	/* Every page can be reset, and says it is at its defaults after. */
 	mainui_set_filter_scale_mode(FILTER_SCALE_HQ2X); mainui_set_emulation_speed_pct(50U); mainui_set_mouse_scale(3U);
-	mainui_set_spiram_pages_mode(3U); mainui_set_sd_allow_new_files(TRUE); mainui_set_save_path("elsewhere");
+	mainui_set_spiram_pages_mode(3U); mainui_set_resident_bootloader_version(CU_BOOTLOADER_VERSION_V5); mainui_set_sd_allow_new_files(TRUE); mainui_set_save_path("elsewhere");
 	mainui_set_gui_theme_file("other.cfg");
 	main_cfg_capture_gui_runtime();         /* skipped while headless */
 	main_cfg_apply_runtime_pending();
@@ -185,6 +185,7 @@ int main(void)
 		CHECK(!mainui_config_page_changed((auint)p),"page back at its defaults");
 	}
 	CHECK(!mainui_get_mouse_enable() && strcmp(mainui_get_save_path(),"savestates") == 0,"values restored");
+	CHECK(mainui_get_resident_bootloader_version() == CU_BOOTLOADER_VERSION_V6,"bootloader back at its default");
 
 	/* Keyboard: Tab walks the controls in order, showing their help. */
 	mui_close_all_windows(); draw(2);

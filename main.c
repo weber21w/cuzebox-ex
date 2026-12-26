@@ -5325,6 +5325,7 @@ static main_setting_t const main_settings[] = {
 	MAIN_SETTING(2U, "SD TIMING", sd_timing_preset),
 	MAIN_SETTING(2U, "ESP AP", esp_softap_mode),
 	MAIN_SETTING(2U, "RESIDENT BOOTLOADER", resident_bootloader_enable),
+	MAIN_SETTING(2U, "BOOTLOADER", resident_bootloader_version),
 	MAIN_SETTING(2U, "FAST FLASH", fast_flash),
 	MAIN_SETTING(2U, "ALLOW NEW SD FILES", sd_allow_new_files),
 	MAIN_SETTING(2U, "SD SUBFOLDERS", sd_subfolders),
