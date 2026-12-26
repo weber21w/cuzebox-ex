@@ -25,6 +25,7 @@ int cu_esp_unlink_start(void){stub_unlink_calls++;if(es.translink_state==1u){es.
 int cu_esp_un_f_set(uint16 mask){if(mask&~0x3fffu)return 0;es.un_rx_mask=mask;return 1;}
 int cu_esp_at_build_id(uint32 *build){if(build)*build=stub_build_id;return 1;}
 auint cu_esp_set_baud_rate(auint baud){es.baud_rate=baud;return 0U;}
+void cu_esp_save_config(void){}
 sint32 cu_esp_net_send(uint32 sock,sint8 *p,sint32 n,sint32 flags)
 {
  (void)sock;(void)flags;

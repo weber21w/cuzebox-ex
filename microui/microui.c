@@ -1293,7 +1293,7 @@ void mu_end_treenode(mu_Context *ctx) {
 
 static int scroll_button(mu_Context *ctx, mu_Id id, mu_Rect r, const char *label) {
   int res = 0;
-  mu_update_control(ctx, id, r, 0);
+  update_control(ctx, id, r, 0);
   if (ctx->focus == id &&
       (ctx->mouse_pressed == MU_MOUSE_LEFT || ctx->mouse_down == MU_MOUSE_LEFT)) {
     res = 1;
