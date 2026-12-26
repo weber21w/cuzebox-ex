@@ -1482,7 +1482,12 @@ static void  cu_avr_write_io(auint port, auint val)
      }
      if (video_interlace_enabled){
       auint sync_pulse=video_interlace_sync(&video_fields,t0,t1,(uint32_t)cpu_state.cycle);
-      if(sync_pulse!=0U) video_pulsectr=sync_pulse;
+      if(sync_pulse!=0U){
+       if(sync_pulse==252U && video_fields.active && video_fields.short_entry){
+        video_frame.rowcdif--;
+       }
+       video_pulsectr=sync_pulse;
+      }
      }
 
      if ( (video_pulsectr < 252U) ||
@@ -1530,7 +1535,14 @@ static void  cu_avr_write_io(auint port, auint val)
 
      if ( (video_pulsectr < 252U) ||
           (video_pulsectr == 270U) ){ /* 0 - 251 & 270 are normal falls 1684 cycles after the rise */
-      video_frame.pulse[video_pulsectr].fall = t0 - 1684U;
+      if (video_interlace_enabled && video_fields.active &&
+          (video_fields.current != 0U) && (video_pulsectr == 251U) &&
+          (video_frame.rowcdif == 0U)){
+       /* T254 lower field ends with a half-line (774 cy) before pre-EQ */
+       video_frame.pulse[video_pulsectr].fall = t0 - 774U;
+      }else{
+       video_frame.pulse[video_pulsectr].fall = t0 - 1684U;
+      }
       video_rowflag = TRUE;      /* Trigger new row */
       video_cycle   = VIDEO_CY_MAX; /* Also flags new row */
 #if defined(ENABLE_DEBUGGER) && defined(ENABLE_API_SERVER)
@@ -1564,8 +1576,13 @@ static void  cu_avr_write_io(auint port, auint val)
        case 266U:
        case 267U:
        case 268U:
-       case 269U:                /* 264 - 269 come 842 cycles after the rise */
-        video_frame.pulse[video_pulsectr].fall = t0 - 842U;
+       case 269U:                /* 264 - 269 come 842 cycles after the rise (1752 on T254 exit) */
+        if (video_interlace_enabled && video_fields.active &&
+            video_fields.short_entry && (video_pulsectr == 269U)){
+         video_frame.pulse[video_pulsectr].fall = t0 - 1752U;
+        }else{
+         video_frame.pulse[video_pulsectr].fall = t0 - 842U;
+        }
         break;
        default:                  /* Out of sync */
         break;
@@ -2570,7 +2587,18 @@ auint cu_avr_run(void)
   if (audio_rp == audio_wp){ audio_rp = (audio_rp - 1U) & 0x3U; }
   video_row.sample = audio_samples[audio_rp];
 
-  video_row.pno = video_pulsectr;
+  /* In 525i interlace, the 254-HSync (parity 1) field starts its first HSync
+  ** half a line earlier after VSync (6.0H vs 6.5H on parity 0), so its pulse
+  ** counter runs one ahead of parity 0 for the same physical CRT vertical
+  ** height. Shift parity 1 active rows back by one pulse so (pno, parity 0)
+  ** and (pno, parity 1) weave at their true +0.5H CRT spacing. */
+  if (video_interlace_enabled && video_fields.active &&
+      (video_fields.current != 0U) &&
+      (video_pulsectr > 0U) && (video_pulsectr < 252U)){
+   video_row.pno = video_pulsectr - 1U;
+  }else{
+   video_row.pno = video_pulsectr;
+  }
 
   if (video_pulsectr == 270U){ /* Frame completed, can return it */
 
