@@ -356,26 +356,48 @@ static int uart_timer_test(void (*step)(void))
  };
  unsigned i;
  for(i=0U;i<sizeof(cases)/sizeof(cases[0]);++i){
+  auint start_delay = (cases[i].ubrr + 1U) + 1U;
+  auint end_cyc = cases[i].clocks + start_delay;
   uart_setup(cases[i].a,cases[i].b,cases[i].c,cases[i].ubrr);
   CHECK((cu_avr_read_io(CU_IO_UCSR0A)&0x60U)==0x20U,"reset UART is empty without a completed transmission");
   cu_avr_write_io(CU_IO_UDR0,0x55U);
-  CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==cases[i].clocks,"UART schedules configured frame, independently of peer");
-  CHECK(cycle_next_event<=cases[i].clocks,"UART completion is a hardware deadline");
-  cpu_state.cycle=cases[i].clocks-1U;cu_avr_hwexec();
+  CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==end_cyc,"UART schedules configured frame plus baud start phase, independently of peer");
+  CHECK(cycle_next_event<=end_cyc,"UART completion is a hardware deadline");
+  cpu_state.cycle=end_cyc-1U;cu_avr_hwexec();
   CHECK(!(cu_avr_read_io(CU_IO_UCSR0A)&0x40U),"UART completion is not early");
   cpu_state.cycle++;cu_avr_hwexec();
   CHECK(!cpu_state.usr0_tran && (cu_avr_read_io(CU_IO_UCSR0A)&0x40U),"UART completion latches without polling");
  }
+
+ /* ATmega644 §19.3.1 baud down-counter reload phase (used by RLE scanline modes):
+  * sts UBRR0L=8 (at cy 3) followed 2 cycles later by sts UDR0=8 (at cy 5) in 7N1
+  * normal mode yields 1296 + (9 - 2) + 1 = 1304 cycles to TXC0. Writing UDR0 one
+  * cycle later still aligns to the same baud-generator tick; without rewriting
+  * UBRR0L across a 1820-cycle scanline, phase drifts modulo (UBRR+1)=9. */
+ uart_setup(0U,0x48U,4U,8U);
+ cpu_state.cycle=3U; cu_avr_write_io(CU_IO_UBRR0L,8U);
+ cpu_state.cycle=5U; cu_avr_write_io(CU_IO_UDR0,8U);
+ CHECK(cpu_state.usr0_end==5U+1304U,"sts UBRR0L=8; sts UDR0=8 @ 7N1 completes at exact 1304 cycles");
+ cpu_state.cycle=cpu_state.usr0_end; cu_avr_hwexec();
+ CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x40U,"RLE scanline UART TXC latches at exact 1304 cycles");
+ cu_avr_write_io(CU_IO_UCSR0A,0x40U);
+ cpu_state.cycle=3U; cu_avr_write_io(CU_IO_UBRR0L,8U);
+ cpu_state.cycle=6U; cu_avr_write_io(CU_IO_UDR0,8U);
+ CHECK(cpu_state.usr0_end==5U+1304U,"UDR0 write within same UBRR period aligns to the same baud tick");
+ cpu_state.cycle=cpu_state.usr0_end; cu_avr_hwexec();
+ cu_avr_write_io(CU_IO_UCSR0A,0x40U);
+ cpu_state.cycle=5U+1820U; cu_avr_write_io(CU_IO_UDR0,8U);
+ CHECK(cpu_state.usr0_end==(5U+1820U)+1296U+((9U-((2U+1820U)%9U))+1U),"free-running baud prescaler drifts modulo UBRR+1 when UBRR0L is not rewritten");
 
  uart_setup(0U,8U,6U,0U);
  cu_avr_write_io(CU_IO_UDR0,0x11U);
  cpu_state.cycle=1U;cu_avr_write_io(CU_IO_UDR0,0x22U);
  CHECK(!(cu_avr_read_io(CU_IO_UCSR0A)&0x20U),"second byte occupies UART holding register");
  cpu_state.cycle=2U;cu_avr_write_io(CU_IO_UDR0,0x33U);
- CHECK(cpu_state.usr0_end==160U,"full UART ignores another write without restarting shift register");
- cpu_state.cycle=160U;cu_avr_hwexec();
- CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==320U && (cu_avr_read_io(CU_IO_UCSR0A)&0x60U)==0x20U,"buffered UART continues without intermediate TXC");
- cpu_state.cycle=320U;cu_avr_hwexec();
+ CHECK(cpu_state.usr0_end==162U,"full UART ignores another write without restarting shift register");
+ cpu_state.cycle=162U;cu_avr_hwexec();
+ CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==322U && (cu_avr_read_io(CU_IO_UCSR0A)&0x60U)==0x20U,"buffered UART continues back-to-back without extra start phase or intermediate TXC");
+ cpu_state.cycle=322U;cu_avr_hwexec();
  CHECK((cu_avr_read_io(CU_IO_UCSR0A)&0x60U)==0x60U,"TXC waits for both UART registers to empty");
  cu_avr_write_io(CU_IO_UCSR0A,0U);
  CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x40U,"writing zero preserves TXC");
@@ -387,8 +409,8 @@ static int uart_timer_test(void (*step)(void))
  uart_setup(0U,8U,6U,0U);
  cpu_state.cycle=0xFFFFFFF0U;cycle_next_event=0xFFFFFFF8U;
  cu_avr_write_io(CU_IO_UDR0,0U);
- CHECK(cpu_state.usr0_end==144U,"UART deadline wraps with CPU cycle counter");
- cpu_state.cycle=144U;cu_avr_hwexec();
+ CHECK(cpu_state.usr0_end==146U,"UART deadline wraps with CPU cycle counter");
+ cpu_state.cycle=146U;cu_avr_hwexec();
  CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x40U,"UART completion survives cycle wrap");
  cpu_state.iors[CU_IO_SREG]=SREG_IM;event_it_enter=FALSE;cu_avr_itcheck();
  CHECK(!event_it_enter,"TXC alone cannot interrupt polling-only software");
@@ -402,7 +424,7 @@ static int uart_timer_test(void (*step)(void))
 
  uart_setup(0U,0x48U,6U,0U);
  cu_avr_write_io(CU_IO_UDR0,0x55U);
- cpu_state.cycle=160U;cu_avr_hwexec();
+ cpu_state.cycle=162U;cu_avr_hwexec();
  event_it_enter=FALSE;cu_avr_itcheck();
  CHECK(!event_it_enter && (cu_avr_read_io(CU_IO_UCSR0A)&0x40U),"global mask defers UART ISR without losing completion");
  cu_avr_write_io(CU_IO_SREG,SREG_IM);
@@ -414,9 +436,9 @@ static int uart_timer_test(void (*step)(void))
  cu_avr_write_io(CU_IO_UDR0,0x11U);
  cpu_state.cycle=1U;cu_avr_write_io(CU_IO_UDR0,0x22U);
  cu_avr_io_update(); /* Same scheduler reconstruction used after state restore. */
- cpu_state.cycle=160U;cu_avr_hwexec();
- CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==320U,"I/O state restoration retains buffered UART deadline");
- cpu_state.cycle=320U;cu_avr_hwexec();
+ cpu_state.cycle=162U;cu_avr_hwexec();
+ CHECK(cpu_state.usr0_tran && cpu_state.usr0_end==322U,"I/O state restoration retains buffered UART deadline");
+ cpu_state.cycle=322U;cu_avr_hwexec();
  CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x40U,"restored UART completes normally");
 
  uart_setup(0U,0U,6U,0U);
@@ -425,7 +447,7 @@ static int uart_timer_test(void (*step)(void))
  uart_setup(0U,8U,6U,0U);
  cu_avr_write_io(CU_IO_UDR0,0x55U);
  cu_avr_write_io(CU_IO_UCSR0B,0U);
- cpu_state.cycle=160U;cu_avr_hwexec();
+ cpu_state.cycle=162U;cu_avr_hwexec();
  CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x40U,"clearing TXEN allows in-flight transmission to finish");
  uart_setup(0U,8U,6U,0U);
  cu_avr_write_io(CU_IO_UDR0,0x55U);
@@ -439,7 +461,7 @@ static int uart_timer_test(void (*step)(void))
  cpu_state.iors[CU_IO_SREG]=SREG_IM;
  cu_avr_write_io(CU_IO_UDR0,0x55U);
  for(i=0U;i<100U && cpu_state.pc!=VECT_USART0_TX;++i) step();
- CHECK(cpu_state.pc==VECT_USART0_TX && cpu_state.cycle>=160U && cpu_state.cycle<=168U,"UART interrupts a non-polling loop through production decoder");
+ CHECK(cpu_state.pc==VECT_USART0_TX && cpu_state.cycle>=162U && cpu_state.cycle<=170U,"UART interrupts a non-polling loop through production decoder");
  CHECK(!(cu_avr_read_io(CU_IO_UCSR0A)&0x40U),"actual UART ISR entry clears TXC");
 #if defined(ENABLE_ESP)
  /* Check the real MCU and endpoint together, not just their separate models.
@@ -451,14 +473,14 @@ static int uart_timer_test(void (*step)(void))
  cu_avr_write_io(CU_IO_UDR0,0x11U);
  cpu_state.cycle=1U;cu_avr_write_io(CU_IO_UDR0,0x22U);
  cpu_state.cycle=2U;cu_avr_write_io(CU_IO_UDR0,0x33U);
- cpu_state.cycle=29760U;cu_avr_hwexec();
+ cpu_state.cycle=cpu_state.usr0_end;cu_avr_hwexec();
  (void)cu_avr_read_io(CU_IO_UCSR0A);
- cpu_state.cycle=59520U;cu_avr_hwexec();
+ cpu_state.cycle=cpu_state.usr0_end;cu_avr_hwexec();
  CHECK(cu_avr_read_io(CU_IO_UCSR0A)&0x80U,"real loopback receives first buffered frame");
  CHECK(cu_avr_read_io(CU_IO_UDR0)==0x11U,"first UART byte survives CPU scheduler integration");
  cu_avr_write_io(CU_IO_UCSR0A,0x40U);
  cu_avr_write_io(CU_IO_UCSR0B,0x58U); /* Change interrupt mask, not RX/TX config. */
- cpu_state.cycle=89280U;cu_avr_hwexec();
+ cpu_state.cycle+=29760U;cu_avr_hwexec();
  CHECK((cu_avr_read_io(CU_IO_UCSR0A)&0xC0U)==0x80U,"RX polling does not recreate acknowledged TXC");
  CHECK(cu_avr_read_io(CU_IO_UDR0)==0x22U,"UART holding register preserves second byte");
  CHECK(!(cu_avr_read_io(CU_IO_UCSR0A)&0x80U),"full UART did not send third byte");

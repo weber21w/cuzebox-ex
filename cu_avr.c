@@ -841,7 +841,13 @@ static FLASH_RD_COLD boole cu_avr_spm_allowed(void)
 /* AVR TX timing belongs to the MCU, not its optional ESP/serial peer. Keep
 ** the shift deadline in the existing saved CPU state; UDRE distinguishes an
 ** empty holding register from a queued second byte. No host polling is needed
-** to complete a frame or request the interrupt used by RLE scanline modes. */
+** to complete a frame or request the interrupt used by RLE scanline modes.
+**
+** ATmega644 §19.3.1: the baud-rate down-counter runs at f_osc with period
+** (UBRR0 + 1) and reloads immediately whenever UBRR0L is written. Keep its
+** phase anchor host-side so cu_state_cpu_t's savestate layout is unchanged. */
+static auint uart_baud_origin;
+
 static auint cu_avr_uart_frame_cycles(void)
 {
  auint a = cpu_state.iors[CU_IO_UCSR0A];
@@ -855,6 +861,17 @@ static auint cu_avr_uart_frame_cycles(void)
  auint scale = mode ? 2U : ((a & 2U) ? 8U : 16U);
  if (mode == 3U){ bits = 8U; } /* MSPIM has no start/parity/stop bits. */
  return (ubrr + 1U) * scale * bits;
+}
+
+/* From idle, the transmitter waits for the next baud-generator tick to load
+** UDR0 into the shift register, plus 1 clock for TXC/IRQ sampling (matching
+** real ATmega644 hardware: sts UBRR0L=8; sts UDR0=8 @ 7N1 -> 1296 + 8 = 1304). */
+static auint cu_avr_uart_start_delay(void)
+{
+ auint ubrr = cpu_state.iors[CU_IO_UBRR0L] | ((cpu_state.iors[CU_IO_UBRR0H] & 15U) << 8);
+ auint period = ubrr + 1U;
+ auint elapsed = WRAP32(cpu_state.cycle - uart_baud_origin);
+ return (period - (elapsed % period)) + 1U;
 }
 
 
@@ -1722,7 +1739,7 @@ static void  cu_avr_write_io(auint port, auint val)
      cpu_state.iors[CU_IO_UCSR0A] &= ~(1U << UDRE0);
     }else{
      cpu_state.usr0_tran = TRUE;
-     cpu_state.usr0_end = WRAP32(cpu_state.cycle + cu_avr_uart_frame_cycles());
+     cpu_state.usr0_end = WRAP32(cpu_state.cycle + cu_avr_uart_frame_cycles() + cu_avr_uart_start_delay());
      if (WRAP32(cycle_next_event - cpu_state.cycle) >
          WRAP32(cpu_state.usr0_end - cpu_state.cycle)){
       cycle_next_event = cpu_state.usr0_end;
@@ -1744,8 +1761,12 @@ static void  cu_avr_write_io(auint port, auint val)
    event_it = TRUE;
    break;
 
+  case CU_IO_UBRR0L: /* Baud bits 0-7: writing UBRR0L reloads the baud down-counter */
+   uart_baud_origin = cpu_state.cycle;
+   cu_esp_uzebox_modify(port, cval, cpu_state.cycle);
+   break;
+
   case CU_IO_UCSR0C: /* UART frame settings(ie 8N1) */
-  case CU_IO_UBRR0L: /* Baud bits 0-7 */
   case CU_IO_UBRR0H: /* Baud bits 8-11 */
    cu_esp_uzebox_modify(port, cval, cpu_state.cycle);
    break;
@@ -3358,6 +3379,7 @@ void  cu_avr_io_update(void)
  timer2_base  = cpu_state.cycle; /* Timer2 goes on from TCNT2 */
  timer2_tick0 = cpu_state.iors[CU_IO_TCNT2];
  timer2_ovf   = 0U;
+ uart_baud_origin = cpu_state.cycle;
 
  cycle_next_event = WRAP32(cpu_state.cycle + 1U); /* Request HW processing */
  event_it         = TRUE; /* Request interrupt processing */
