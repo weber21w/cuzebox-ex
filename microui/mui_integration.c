@@ -6304,10 +6304,9 @@ static void mui_build_config_page_window(mu_Context* ctx)
 					mainui_set_mouse_hide_cursor(state ? TRUE : FALSE);
 				}
 				mu_tooltip(ctx, "Hides the host mouse cursor inside the window/canvas unless the menu/GUI is open.");
-				state = cu_mouse_get_trap_host_cursor() ? 1 : 0;
+				state = mainui_get_mouse_trap_cursor() ? 1 : 0;
 				if (mu_checkbox(ctx, "TRAP CURSOR FOR SNES MOUSE", &state)){
-					cu_mouse_set_trap_host_cursor(state ? TRUE : FALSE);
-					mainui_touch_config();
+					mainui_set_mouse_trap_cursor(state ? TRUE : FALSE);
 				}
 				mu_tooltip(ctx, "While an SNES mouse is in use and the menu is closed, keeps the pointer captured in the window.");
 				state = (cu_mouse_get_model() == CU_MOUSE_MODEL_NINTENDO) ? 1 : 0;

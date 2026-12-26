@@ -52,6 +52,7 @@ static int roundtrip(void)
 	expected.audio_master_volume = 137U;
 	expected.mouse_enable = !expected.mouse_enable;
 	expected.mouse_scale = 3U;
+	expected.mouse_hide_cursor = FALSE;
 	expected.mouse_trap_cursor = TRUE;
 	expected.filter_pre_mode = FILTER_PRE_BLACK_WHITE;
 	expected.filter_scale_mode = FILTER_SCALE_XBR2X;
@@ -169,6 +170,7 @@ static int roundtrip(void)
 	CHECK(memcmp(&expected.audio_master_volume, &loaded.audio_master_volume, sizeof(expected.audio_master_volume)) == 0, "audio_master_volume round trip");
 	CHECK(memcmp(&expected.mouse_enable, &loaded.mouse_enable, sizeof(expected.mouse_enable)) == 0, "mouse_enable round trip");
 	CHECK(memcmp(&expected.mouse_scale, &loaded.mouse_scale, sizeof(expected.mouse_scale)) == 0, "mouse_scale round trip");
+	CHECK(expected.mouse_hide_cursor == loaded.mouse_hide_cursor, "mouse_hide_cursor round trip");
 	CHECK(expected.mouse_trap_cursor == loaded.mouse_trap_cursor, "mouse_trap_cursor round trip");
 	CHECK(memcmp(&expected.filter_pre_mode, &loaded.filter_pre_mode, sizeof(expected.filter_pre_mode)) == 0, "filter_pre_mode round trip");
 	CHECK(memcmp(&expected.filter_scale_mode, &loaded.filter_scale_mode, sizeof(expected.filter_scale_mode)) == 0, "filter_scale_mode round trip");

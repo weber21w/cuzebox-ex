@@ -3116,6 +3116,11 @@ boole mainui_get_mouse_hide_cursor(void)
 	return cu_mouse_get_hide_host_cursor();
 }
 
+boole mainui_get_mouse_trap_cursor(void)
+{
+	return cu_mouse_get_trap_host_cursor();
+}
+
 auint mainui_get_render_path(void)
 {
 	return main_cfg_get_effective_render_path();
@@ -4821,6 +4826,15 @@ void mainui_set_mouse_hide_cursor(boole enable)
 	main_cfg_mark_dirty();
 }
 
+void mainui_set_mouse_trap_cursor(boole enable)
+{
+	enable = enable ? TRUE : FALSE;
+	if ((main_cfg.mouse_trap_cursor == enable) && (cu_mouse_get_trap_host_cursor() == enable)){ return; }
+	main_cfg.mouse_trap_cursor = enable;
+	cu_mouse_set_trap_host_cursor(enable);
+	main_cfg_mark_dirty();
+}
+
 void mainui_set_filter_pre_mode(auint mode)
 {
 	if (mode > (auint)FILTER_PRE_BLACK_WHITE){ mode = (auint)FILTER_PRE_NONE; }
@@ -5319,6 +5333,7 @@ static main_setting_t const main_settings[] = {
 	MAIN_SETTING(1U, "SPLIT GAMEPADS P1/P2", input_player2alloc),
 	MAIN_SETTING(1U, "SNES MOUSE OVERRIDE P1", mouse_enable),
 	MAIN_SETTING(1U, NULL, mouse_scale), /* 0 while the override is off */
+	MAIN_SETTING(1U, "HIDE HOST CURSOR", mouse_hide_cursor),
 	MAIN_SETTING(1U, "TRAP CURSOR FOR SNES MOUSE", mouse_trap_cursor),
 	MAIN_SETTING(1U, "NINTENDO MOUSE SPEED CYCLING", snes_mouse_model),
 	MAIN_SETTING(2U, "SPI RAM", spiram_pages_mode),
