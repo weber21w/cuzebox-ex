@@ -99,6 +99,13 @@ static bool un_output_empty(void)
  cu_state_esp_t *es=cu_esp_get_state();
  return es->read_buf_pos_in==es->read_buf_pos_out;
 }
+static unsigned un_output_used(void)
+{
+ cu_state_esp_t *es=cu_esp_get_state();
+ if(es->read_buf_pos_in>=es->read_buf_pos_out)
+  return (unsigned)(es->read_buf_pos_in-es->read_buf_pos_out);
+ return (unsigned)(sizeof(es->read_buf)-es->read_buf_pos_out+es->read_buf_pos_in);
+}
 static void un_raw_write(const uint8_t *bytes,unsigned n)
 {
  un_raw_output=true;

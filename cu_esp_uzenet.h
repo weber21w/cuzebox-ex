@@ -12,6 +12,7 @@ boole cu_uzenet_uart_write(uint8 byte, auint cycle);
 boole cu_uzenet_stock_write(const char *bytes, auint length);
 auint cu_uzenet_stock_capacity(void);
 boole cu_uzenet_coproc_active(void);
+boole cu_uzenet_coproc_tx_active(void);
 boole cu_uzenet_voice_direct_active(void);
 int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes);
 int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, auint mem_mode);
@@ -38,6 +39,7 @@ static inline boole cu_uzenet_uart_write(uint8 byte,auint cycle){(void)byte;(voi
 static inline boole cu_uzenet_stock_write(const char *bytes,auint length){(void)bytes;(void)length;return FALSE;}
 static inline auint cu_uzenet_stock_capacity(void){return 4096;}
 static inline boole cu_uzenet_coproc_active(void){return FALSE;}
+static inline boole cu_uzenet_coproc_tx_active(void){return FALSE;}
 static inline boole cu_uzenet_voice_direct_active(void){return FALSE;}
 static inline int cu_uzenet_coproc_enter(auint mode,auint param,auint arena_bytes){(void)mode;(void)param;(void)arena_bytes;return -1;}
 static inline int cu_uzenet_coproc_enter_ex(auint mode,auint param,auint arena_bytes,auint mem_mode){(void)mode;(void)param;(void)arena_bytes;(void)mem_mode;return -1;}

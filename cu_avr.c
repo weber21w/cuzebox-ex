@@ -1227,7 +1227,9 @@ static void cu_avr_hwexec(void)
  /* Service the custom firmware even while the AVR is busy or UART is paused. */
  if (cu_uzenet_enabled()){
   cu_uzenet_tick(cpu_state.cycle);
-  if (cu_uzenet_voice_direct_active()){
+  if (cu_uzenet_coproc_tx_active()){
+   if (nextev > 480U){ nextev = 480U; }
+  }else if (cu_uzenet_voice_direct_active()){
    if (nextev > 1820U){ nextev = 1820U; }
   }else if (nextev > 28636U){ nextev = 28636U; }
  }

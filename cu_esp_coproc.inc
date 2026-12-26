@@ -250,6 +250,10 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             /* ~45 ESP8266 cycles/sample for ADPCM decode + multi-peer mix + encode */
             cyc += 600u + (uint32_t)(req->length + rsp_len) * 90u;
             break;
+        case COPROC_CMD_VOICE_APU_TICK:
+            /* Combined VOICE_TICK + optional VM_TICK + APU_RENDER */
+            cyc += 1400u + (uint32_t)(req->length + rsp_len) * 90u;
+            break;
         case COPROC_CMD_VOICE_OPEN:
         case COPROC_CMD_VOICE_CLOSE:
         case COPROC_CMD_VOICE_CTRL:
@@ -314,7 +318,9 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
                 if ((uint32_t)(now_cycle - ucp_tx_pause_start) < 1145454u) return;
             }
             ucp_tx_pause_start = 0u;
-            if (!un_output_empty()) return;
+            /* Match real ESP8266 un_esp.inc: refill <=8 B once TX FIFO drops to <=4 B
+             * so wire stays continuous while PA7 is LOW and <=12 B in-flight on PA7 rise. */
+            if (un_output_used() > 4u) return;
             uint16_t rem = (uint16_t)(ucp_tx_q_len - ucp_tx_q_pos);
             uint16_t chunk = (rem > 8u) ? 8u : rem;
             un_raw_write(ucp_tx_q + ucp_tx_q_pos, chunk);
@@ -338,9 +344,31 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
     }
 }
 
+static bool ucp_trace_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = (getenv("CU_COPROC_TRACE") != NULL) ? 1 : 0;
+    return cached != 0;
+}
+
+boole cu_uzenet_coproc_tx_active(void) {
+    return (boole)(ucp_tx_pending && !un_line_high());
+}
+
 static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
                           const void *data, uint16_t len) {
     (void)user;
+    if (ucp_trace_enabled() && opcode == COPROC_RSP_ERROR) {
+        const uint8_t *p = (const uint8_t *)data;
+        fprintf(stderr, "[COPROC_TRACE] ERR req_op=0x%02X err=0x%02X cmd=0x%02X len=%u arena=%u/%u heap=%zu/%zu\n",
+                ucp_rx ? ucp_rx->hdr.opcode : 0u,
+                (len >= 1u && p) ? p[0] : 0u,
+                (len >= 2u && p) ? p[1] : 0u,
+                (unsigned)len,
+                ucp_ctx ? (unsigned)ucp_ctx->arena_used : 0u,
+                ucp_ctx ? (unsigned)ucp_ctx->arena_cap : 0u,
+                ucp_heap_used, ucp_heap_limit);
+        fflush(stderr);
+    }
     uint32_t start_cyc = ucp_last_cycle;
     if (ucp_tx_pending) {
         /* Pipeline safety: emit the earlier reply only if it won't split an active 0x7E frame */
@@ -385,7 +413,7 @@ static void ucp_host_pa7_poll(void) {
     if (cur != ucp_pa7_prev) {
         int rising = cur;
         ucp_pa7_prev = cur;
-        (void)coproc_pa7_edge(ucp_ctx, rising, ucp_host_raw_cb);
+        (void)coproc_pa7_edge_exec(ucp_ctx, rising, ucp_host_raw_cb, ucp_host_send);
     }
 }
 
@@ -1293,6 +1321,11 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     }
 
     if (!ok) {
+        if (ucp_trace_enabled()) {
+            fprintf(stderr, "[COPROC_TRACE] OPEN_FAIL baud=%u raw_arena=0x%04X flags=0x%02X\n",
+                    (unsigned)target_baud, (unsigned)raw_arena, (unsigned)oflags);
+            fflush(stderr);
+        }
         if (short_ack) {
             uint8_t sh[4] = { COPROC_SYNC_SHORT, COPROC_RSP_ERROR, 1u, (uint8_t)COPROC_ERR_ARENA_OOM };
             un_raw_write(sh, sizeof(sh));
@@ -1317,6 +1350,14 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         ucp_pending_baud = target_baud;
     }
     ucp_active = true;
+    if (ucp_trace_enabled()) {
+        fprintf(stderr, "[COPROC_TRACE] OPEN_OK baud=%u arena_cap=%u mem_req=%u flags=0x%02X heap=%zu/%zu\n",
+                (unsigned)target_baud,
+                ucp_ctx ? (unsigned)ucp_ctx->arena_cap : 0u,
+                (unsigned)mem_req, (unsigned)oflags,
+                ucp_heap_used, ucp_heap_limit);
+        fflush(stderr);
+    }
     if (short_ack) {
         uint8_t sh[3] = { COPROC_SYNC_SHORT, COPROC_RSP_PONG, 0u };
         un_raw_write(sh, sizeof(sh));
