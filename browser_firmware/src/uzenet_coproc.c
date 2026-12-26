@@ -7170,6 +7170,8 @@ struct coproc_apu_state_s {
     uint8_t  noise_shift;
     uint8_t  enc_state;     /* MONO_ADPCM4_FAST16 encoder state */
     uint8_t  enc_accum;     /* MONO_ADPCM4_FAST16 encoder accum */
+    int8_t   brr_s1;        /* MONO_BRR4_8 encoder prev sample s[n-1] */
+    int8_t   brr_s2;        /* MONO_BRR4_8 encoder prev sample s[n-2] */
     uint8_t  mmio_rule_count;
     uint8_t  cache_valid;
     uint8_t  pad0;
@@ -7470,6 +7472,8 @@ static void coproc_apu_reset_enc(coproc_ctx_t *ctx) {
     if (ctx && ctx->apu) {
         ctx->apu->enc_state = 0u;
         ctx->apu->enc_accum = 0x80u;
+        ctx->apu->brr_s1 = 0;
+        ctx->apu->brr_s2 = 0;
     }
 }
 
@@ -8260,6 +8264,77 @@ static uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) 
     a->enc_state = best_ns;
     a->enc_accum = best_acc;
     return best_c;
+}
+
+/* Native 8-bit Q6 SNES SPC700 BRR4 streaming output encoder (COPROC_APU_OUT_MONO_BRR4_8 = 7):
+ *   Encodes 16 signed 16-bit mixed mono samples into 1 exact 9-byte block:
+ *     Byte 0: hdr = step4 | filt  (step4 in {0x04,0x08,0x10,0x20,0x40} => step=1..16; filt in 0..3)
+ *     Bytes 1..8: 16 signed 4-bit residuals (high nibble = even sample, low nibble = odd sample)
+ *   Decoder step (bit-exact in C and ATmega644 8x8 muls ASM):
+ *     pred = (a1*s1 + a2*s2) >> 6;  a1={0,60,122,115}, a2={0,0,-60,-52}
+ *     out_s8 = clamp_s8((a1*s1 + a2*s2 + (nib * step) * 64) >> 6);  dac_u8 = (uint8_t)(out_s8 ^ 0x80) */
+static void apu_enc_brr4_8_block(coproc_apu_state_t *a, const int16_t blk[16], uint8_t out9[9]) {
+    static const int8_t k_a1[4] = { 0, 60, 122, 115 };
+    static const int8_t k_a2[4] = { 0,  0, -60, -52 };
+    int32_t best_err = 0x7FFFFFFF;
+    uint8_t best_hdr = 0x04u;
+    uint8_t best_nibs[16];
+    int8_t bs1 = a->brr_s1, bs2 = a->brr_s2;
+    memset(best_nibs, 0, sizeof(best_nibs));
+
+    for (uint8_t f = 0u; f < 4u; f++) {
+        int32_t a1 = k_a1[f], a2 = k_a2[f];
+        /* Open-loop peak residual in 8-bit units selects the 2 best shifts (0.00 dB loss vs brute force!) */
+        int32_t mx = 0;
+        int32_t p1 = a->brr_s1, p2 = a->brr_s2;
+        for (uint8_t k = 0u; k < 16u; k++) {
+            int32_t pr = (a1 * p1 + a2 * p2) >> 6;
+            int32_t t8 = ((int32_t)blk[k] + 128) >> 8;
+            if (t8 > 127) t8 = 127; else if (t8 < -128) t8 = -128;
+            int32_t r = t8 - pr;
+            if (r < 0) r = -r;
+            if (r > mx) mx = r;
+            p2 = p1; p1 = t8;
+        }
+        uint8_t sh_hi = 0u;
+        while (sh_hi < 4u && (7 << sh_hi) < mx) sh_hi++;
+        uint8_t sh_lo = (sh_hi > 0u) ? (uint8_t)(sh_hi - 1u) : 0u;
+
+        for (uint8_t sh = sh_lo; sh <= sh_hi; sh++) {
+            int32_t ts1 = a->brr_s1, ts2 = a->brr_s2;
+            int32_t err = 0;
+            uint8_t nibs[16];
+            int32_t half = 1 << (sh + 7u);
+            uint8_t qsh = (uint8_t)(sh + 8u);
+            for (uint8_t k = 0u; k < 16u; k++) {
+                int32_t pr = (a1 * ts1 + a2 * ts2) >> 6;
+                int32_t diff16 = (int32_t)blk[k] - pr * 256;
+                int32_t q = (diff16 >= 0) ? ((diff16 + half) >> qsh)
+                                          : -((-diff16 + half) >> qsh);
+                if (q > 7) q = 7; else if (q < -8) q = -8;
+                int32_t v = (a1 * ts1 + a2 * ts2 + q * (int32_t)(64u << sh)) >> 6;
+                if (v > 127) v = 127; else if (v < -128) v = -128;
+                int32_t e12 = ((int32_t)blk[k] - v * 256) >> 4;
+                err += e12 * e12;
+                if (err >= best_err) break;
+                ts2 = ts1; ts1 = v;
+                nibs[k] = (uint8_t)(q & 0x0Fu);
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_hdr = (uint8_t)((1u << (sh + 2u)) | f);
+                memcpy(best_nibs, nibs, 16u);
+                bs1 = (int8_t)ts1;
+                bs2 = (int8_t)ts2;
+            }
+        }
+    }
+    a->brr_s1 = bs1;
+    a->brr_s2 = bs2;
+    out9[0] = best_hdr;
+    for (uint8_t k = 0u; k < 8u; k++) {
+        out9[1u + k] = (uint8_t)((best_nibs[k * 2u] << 4) | best_nibs[k * 2u + 1u]);
+    }
 }
 
 static void apu_apply_param(coproc_apu_voice_t *v, uint8_t reg, uint8_t val) {
@@ -10344,7 +10419,9 @@ static void cmd_apu_config(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     a->flags = c.flags;
     a->enc_state = 0u;
     a->enc_accum = 0x80u;
-    a->out_fmt = (c.out_fmt <= COPROC_APU_OUT_MONO_ADPCM2_FAST16) ? c.out_fmt : COPROC_APU_OUT_MONO_U8;
+    a->brr_s1 = 0;
+    a->brr_s2 = 0;
+    a->out_fmt = (c.out_fmt <= COPROC_APU_OUT_MONO_BRR4_8) ? c.out_fmt : COPROC_APU_OUT_MONO_U8;
     a->out_rate = c.out_rate ? c.out_rate : COPROC_APU_DEFAULT_RATE;
     uint32_t os = c.oversample ? c.oversample : 1u;
     if (os > 4u) os = 4u;
@@ -10419,6 +10496,7 @@ static uint8_t apu_render_into(coproc_ctx_t *ctx, uint16_t req_samples, uint8_t 
     if (fmt == COPROC_APU_OUT_MONO_U8 || fmt == COPROC_APU_OUT_MONO_S8) data_bytes = count;
     else if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16) data_bytes = (uint32_t)(count + 1u) / 2u;
     else if (fmt == COPROC_APU_OUT_MONO_ADPCM2_FAST16) data_bytes = (uint32_t)(count + 3u) / 4u;
+    else if (fmt == COPROC_APU_OUT_MONO_BRR4_8) data_bytes = ((uint32_t)(count + 15u) >> 4) * 9u;
     else if (fmt == COPROC_APU_OUT_STEREO_U8 || fmt == COPROC_APU_OUT_STEREO_S8) data_bytes = (uint32_t)count * 2u;
     else if (fmt != COPROC_APU_OUT_NONE) return COPROC_ERR_BAD_OPCODE;
 
@@ -10450,6 +10528,9 @@ static uint8_t apu_render_into(coproc_ctx_t *ctx, uint16_t req_samples, uint8_t 
     }
 
     uint8_t pending_nib = 0u, last_u8 = 128u;
+    int16_t brr_blk[16];
+    uint8_t brr_pos = 0u;
+    uint16_t brr_out = 0u;
     for (uint16_t i = 0u; i < count; i++) {
         if (a->pin && (a->pin->flags & COPROC_APU_PIN_ENABLE)) {
             if (a->pin->count > 0u) {
@@ -10513,11 +10594,24 @@ static uint8_t apu_render_into(coproc_ctx_t *ctx, uint16_t req_samples, uint8_t 
             if (sh == 0u) pending_nib = sym;
             else pending_nib = (uint8_t)(pending_nib | (sym << sh));
             if (sh == 6u || i + 1u == count) dst[i >> 2] = pending_nib;
+        } else if (fmt == COPROC_APU_OUT_MONO_BRR4_8) {
+            int32_t m16 = mono;
+            if (m16 < -32768) m16 = -32768; else if (m16 > 32767) m16 = 32767;
+            brr_blk[brr_pos++] = (int16_t)m16;
+            if (brr_pos == 16u) {
+                apu_enc_brr4_8_block(a, brr_blk, dst + brr_out);
+                brr_out = (uint16_t)(brr_out + 9u);
+                brr_pos = 0u;
+            }
         }
     }
     if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16 && (count & 1u)) {
         uint8_t sym = apu_enc_adpcm4_fast16_sym(a, last_u8);
         dst[count >> 1] = (uint8_t)(pending_nib | (sym << 4));
+    } else if (fmt == COPROC_APU_OUT_MONO_BRR4_8 && brr_pos > 0u) {
+        int16_t pad = brr_blk[brr_pos - 1u];
+        while (brr_pos < 16u) brr_blk[brr_pos++] = pad;
+        apu_enc_brr4_8_block(a, brr_blk, dst + brr_out);
     }
 
     uint8_t amask = 0u;

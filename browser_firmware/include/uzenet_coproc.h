@@ -3343,7 +3343,8 @@ enum {
     COPROC_APU_OUT_STEREO_U8          = 3, /* interleaved L,R */
     COPROC_APU_OUT_STEREO_S8          = 4,
     COPROC_APU_OUT_NONE               = 5, /* internal render only */
-    COPROC_APU_OUT_MONO_ADPCM2_FAST16 = 6  /* 4:1 UART savings (66B/frame @ 15.7kHz) */
+    COPROC_APU_OUT_MONO_ADPCM2_FAST16 = 6, /* 4:1 UART savings (66B/frame @ 15.7kHz) */
+    COPROC_APU_OUT_MONO_BRR4_8        = 7  /* 9B/16-sample 8-bit Q6 SPC700 BRR4 stream (4.5 bits/sample) */
 };
 
 /* coproc_cmd_apu_render_t.flags bits */

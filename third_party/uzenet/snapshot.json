@@ -1,6 +1,6 @@
 {
   "source": "uzenet custom-firmware UART v4",
-  "snapshot_date": "2026-12-25",
+  "snapshot_date": "2026-12-26",
   "files": {
     "src/un_boot_pace.c": "beeea2ff9f64f78a8085f7991a265c81ccb587f065179c805f6f3fb9e03d465e",
     "src/un_boot_stream.c": "32810a42caddd189a0f020b2eeccba78e3d29346d85013dd02f219bb8b3bd7e1",
@@ -36,8 +36,8 @@
     "include/un_session.h": "783821f8028c946842e8866fd745d78639c715cc95dcbc5008c5936706e00b6d",
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_wire.h": "3a42ecc6a0e1ab0b2b3b530348afc84bafb8ab816765b7a45105244b67f19a99",
-    "include/uzenet_coproc.h": "64f4e6b637f7c703a8689c0a3cad1deb18226014b4be3a8369fcd1fec0f84cab",
-    "src/uzenet_coproc.c": "dcc57c817a5f9323ac23a2d675e66871d7e615f1847c27bb36e27421f3de2ba2",
+    "include/uzenet_coproc.h": "882fc2ab40e83a04d80f5296792fce765e631c63fbf4e66cc01ea5836f0ffd9f",
+    "src/uzenet_coproc.c": "314316935e05d5a4cd951cc7a5cec46f35998b19ab05b03cae3d909725897e1f",
     "src/uzenet_coproc_cpu.c": "3871fb254201596534879948f87ed351b1b39891f9925fe75311f1a1a338de14",
     "include/un_room_core.h": "fde9c6b7177d6b235f25ce636c6abccdc0f322f039713d9401792585294a3e42",
     "src/un_room_core.c": "1ea9b1872005ee85c4732995048b84a625bc77216b8362e692a4cd2ea0bd82b8",
@@ -49,5 +49,5 @@
     "src/un_voice_core.c": "731c1fd08a01e4d3b38f9907f0936d6c35df6b1656e69e1eac15ec932d09960f"
   },
   "hash_format": "sha256-lf",
-  "source_commit": "9595557c590011ed4d417b46a0161be837bad94d"
+  "source_commit": "a36a77898ba32386b93daeb46037443da34659bc"
 }
