@@ -45,8 +45,8 @@
     "src/un_mux_core.c": "f3773ed750e893ef0210fe4ac5b148059f903a870f4fb08068fa4ae43b25c5dc",
     "include/un_boot6_host.h": "eb69ccfb8218c6cff498e234c8b7fb05f7f04bd8049da847a59f361859909ba4",
     "src/un_boot6_host.c": "a482757c449a76e8f0e5a395aa116d5bf97cf63658dc4665b68ae4e0f0f84c31",
-    "include/un_voice_core.h": "54b668f4f2e5ec91092144234943ed57c51b70435fab5012696a6529ec2dc208",
-    "src/un_voice_core.c": "731c1fd08a01e4d3b38f9907f0936d6c35df6b1656e69e1eac15ec932d09960f"
+    "include/un_voice_core.h": "7a8ca50723f2cfc2f4afc4b959e40252aca0ef3a8559efdb71e2ba6455b268e4",
+    "src/un_voice_core.c": "be21499de0d186434ec481c8c84eea0b81f123f23c8b18a285f632193466f188"
   },
   "hash_format": "sha256-lf",
   "source_commit": "23f36f5440916bc928d80f41439bd48076cea370"

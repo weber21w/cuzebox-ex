@@ -1,3 +1,6 @@
+#ifdef ESP_PLATFORM
+#pragma GCC optimize ("Os,no-inline-small-functions,no-inline-functions-called-once")
+#endif
 /*
  *  Portable UzeNet Voice Coprocessor Core (ESP8266 / ESP32-C3 / CUzeboxEX)
  *

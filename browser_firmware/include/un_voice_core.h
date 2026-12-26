@@ -18,6 +18,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,7 +28,7 @@ extern "C" {
 
 #define UN_VOICE_MAX_PEERS      4u     /* Simultaneous remote speakers mixed on ESP */
 #ifndef UN_VOICE_JITTER_CAP
-# if defined(ESP8266)
+# if defined(ESP8266) || (defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP8266))
 #  define UN_VOICE_JITTER_CAP   512u   /* 4.6 KiB total ctx on ESP8266 (~130 ms @ 3933 Hz) */
 # else
 #  define UN_VOICE_JITTER_CAP   1024u  /* Per-peer PCM ring (power of 2, ~130 ms @ 7867 Hz) */
