@@ -243,6 +243,9 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_FW_OTA:
             cyc += 1200u + (uint32_t)req->length * 16u;
             break;
+        case COPROC_CMD_APU_RENDER:
+            cyc += 400u + (uint32_t)rsp_len * 32u;
+            break;
         case COPROC_CMD_VOICE_TICK:
             /* ~45 ESP8266 cycles/sample for ADPCM decode + multi-peer mix + encode */
             cyc += 600u + (uint32_t)(req->length + rsp_len) * 90u;

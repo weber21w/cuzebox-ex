@@ -151,6 +151,10 @@ static void umx_h_event(void *user, const umx_pkt_t *pkt) {
             umx_h_s1_push(pkt->payload, pkt->payload_len);
             return;
         }
+        if (pkt->type == UMX_DATA && ucp_ctx && pkt->payload && pkt->payload_len > 0u &&
+            coproc_apu_umx_ingest(ucp_ctx, pkt->stream_id, pkt->payload, pkt->payload_len)) {
+            return;
+        }
         umx_h_evq_push(pkt);
         return;
     }
