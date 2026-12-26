@@ -237,6 +237,12 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_FLASH_SLOT:
             cyc += 60000u + (uint32_t)req->length * 16u;
             break;
+        case COPROC_CMD_FW_INFO:
+            cyc += 400u;
+            break;
+        case COPROC_CMD_FW_OTA:
+            cyc += 1200u + (uint32_t)req->length * 16u;
+            break;
         case COPROC_CMD_VOICE_TICK:
             /* ~45 ESP8266 cycles/sample for ADPCM decode + multi-peer mix + encode */
             cyc += 600u + (uint32_t)(req->length + rsp_len) * 90u;
@@ -536,13 +542,121 @@ static int ucp_host_clock_io(void *user, const coproc_cmd_clock_t *cmd,
     return 0;
 }
 
+/* Simulated ESP8266 firmware identity & dual-slot 4 MiB OTA state */
+static uint32_t ucp_fw_build_id    = 2026122501u;
+static uint8_t  ucp_fw_ota_applied = 0u;
+static uint32_t ucp_fw_flash_bytes = 4u * 1024u * 1024u;
+static uint8_t  ucp_fw_ota_capable = 1u;
+static uint8_t  ucp_fw_ota_slot    = 0u;
+static uint8_t  ucp_fw_ota_active  = 0u;
+static uint32_t ucp_fw_ota_exp_bld = 0u;
+static uint32_t ucp_fw_ota_total   = 0u;
+static uint32_t ucp_fw_ota_written = 0u;
+static uint32_t ucp_fw_ota_crc     = 0xFFFFFFFFu;
+
+static uint32_t ucp_crc32_update(uint32_t crc, const uint8_t *p, uint16_t n) {
+    while (n--) {
+        crc ^= (uint32_t)(*p++);
+        for (uint8_t b = 0; b < 8u; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+
+static uint32_t ucp_fw_current_build_id(void) {
+    if (ucp_fw_ota_applied) return ucp_fw_build_id;
+    uint32 bld = 0u;
+    return cu_esp_at_build_id(&bld) ? (uint32_t)bld : ucp_fw_build_id;
+}
+
 static int ucp_host_fw_info(void *user, coproc_rsp_fw_info_t *out) {
     (void)user;
     memset(out, 0, sizeof(*out));
-    uint32 bld = 0;
-    if (cu_esp_at_build_id(&bld)) out->build_id = (uint32_t)bld;
-    else out->build_id = 2026122501UL;
-    out->ota_capable = 1u;
+    out->build_id    = ucp_fw_current_build_id();
+    out->flash_bytes = ucp_fw_flash_bytes;
+    out->ota_capable = ucp_fw_ota_capable;
+    out->ota_active  = ucp_fw_ota_active;
+    out->ota_slot    = ucp_fw_ota_slot;
+    out->reserved    = 0u;
+    return 0;
+}
+
+static int ucp_host_fw_ota(void *user, const coproc_cmd_fw_ota_t *cmd,
+                           const uint8_t *data, uint16_t data_len,
+                           coproc_rsp_fw_ota_t *out) {
+    (void)user;
+    out->written = ucp_fw_ota_written;
+    out->crc32   = ~ucp_fw_ota_crc;
+    if (!ucp_fw_ota_capable) {
+        out->status = COPROC_OTA_ST_UNSUPPORTED;
+        return 0;
+    }
+    if (cmd->op == COPROC_OTA_OP_BEGIN) {
+        if (cmd->arg1 == 0u || cmd->arg1 > 0xE0000u) {
+            out->status = COPROC_OTA_ST_BAD_SIZE;
+            return 0;
+        }
+        ucp_fw_ota_active  = 1u;
+        ucp_fw_ota_exp_bld = cmd->arg0;
+        ucp_fw_ota_total   = cmd->arg1;
+        ucp_fw_ota_written = 0u;
+        ucp_fw_ota_crc     = 0xFFFFFFFFu;
+        out->status  = COPROC_OTA_ST_OK;
+        out->written = 0u;
+        out->crc32   = 0u;
+        return 0;
+    }
+    if (cmd->op == COPROC_OTA_OP_ABORT) {
+        ucp_fw_ota_active = 0u;
+        ucp_fw_ota_written = 0u;
+        out->status = COPROC_OTA_ST_OK;
+        return 0;
+    }
+    if (!ucp_fw_ota_active) {
+        out->status = COPROC_OTA_ST_BAD_STATE;
+        return 0;
+    }
+    if (cmd->op == COPROC_OTA_OP_WRITE) {
+        if (cmd->arg0 != ucp_fw_ota_written ||
+            (uint32_t)data_len > ucp_fw_ota_total - ucp_fw_ota_written) {
+            out->status = COPROC_OTA_ST_BAD_OFFSET;
+            return 0;
+        }
+        if (ucp_fw_ota_written == 0u && data_len > 0u && data[0] != 0xE9u) {
+            out->status = COPROC_OTA_ST_BAD_MAGIC;
+            return 0;
+        }
+        ucp_fw_ota_crc = ucp_crc32_update(ucp_fw_ota_crc, data, data_len);
+        ucp_fw_ota_written += data_len;
+        out->status  = COPROC_OTA_ST_OK;
+        out->written = ucp_fw_ota_written;
+        out->crc32   = ~ucp_fw_ota_crc;
+        return 0;
+    }
+    if (cmd->op == COPROC_OTA_OP_FINISH) {
+        uint32_t final_crc = ~ucp_fw_ota_crc;
+        if (ucp_fw_ota_written != ucp_fw_ota_total) {
+            out->status = COPROC_OTA_ST_BAD_SIZE;
+            return 0;
+        }
+        if (cmd->arg0 != 0u && final_crc != cmd->arg0) {
+            out->status = COPROC_OTA_ST_CRC_MISMATCH;
+            ucp_fw_ota_active = 0u;
+            return 0;
+        }
+        ucp_fw_ota_active = 0u;
+        ucp_fw_ota_slot ^= 1u;
+        if (ucp_fw_ota_exp_bld) {
+            ucp_fw_build_id = ucp_fw_ota_exp_bld;
+            ucp_fw_ota_applied = 1u;
+        }
+        out->status  = COPROC_OTA_ST_OK;
+        out->written = ucp_fw_ota_written;
+        out->crc32   = final_crc;
+        return 0;
+    }
+    out->status = COPROC_OTA_ST_BAD_STATE;
     return 0;
 }
 
@@ -551,8 +665,7 @@ static int ucp_host_diag_page(void *user, uint8_t page, uint8_t out[24], uint8_t
     if (total_pages) *total_pages = 1u;
     if (page != 0u) return -1;
     memset(out, 0, 24);
-    uint32 bld = 0;
-    if (!cu_esp_at_build_id(&bld)) bld = 2026122501UL;
+    uint32_t bld = ucp_fw_current_build_id();
     out[0] = (uint8_t)(bld);
     out[1] = (uint8_t)(bld >> 8);
     out[2] = (uint8_t)(bld >> 16);
@@ -1054,6 +1167,7 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.voice_io_fn = ucp_host_voice_io;
     plat.clock_io_fn = ucp_host_clock_io;
     plat.fw_info_fn = ucp_host_fw_info;
+    plat.fw_ota_fn = ucp_host_fw_ota;
     plat.diag_page_fn = ucp_host_diag_page;
     plat.sys_ctl_fn = ucp_host_sys_ctl;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
