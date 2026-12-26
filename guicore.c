@@ -29,6 +29,7 @@
 
 #include "guicore.h"
 #include "cu_ufile.h"
+#include "cu_mouse.h"
 #include "ginput.h"
 #ifdef ENABLE_DISPLAY_FILTERS
 #include "filters.h"
@@ -2020,7 +2021,7 @@ void guicore_update(boole drop)
  int     pitch;
 
 #ifdef ENABLE_MICROUI
- ginput_update_host_cursor(mui_wants_mouse());
+ ginput_update_host_cursor((cu_mouse_get_trap_host_cursor() && (cu_mouse_get_enabled() != 0U)) ? mui_is_open() : mui_wants_mouse());
 #else
  ginput_update_host_cursor(FALSE);
 #endif
