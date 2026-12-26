@@ -64,6 +64,7 @@ auint cu_uart_get_frame_bits(void){ return 10u; }
 auint cu_uart_get_frame_cycles(void){ return 10u; }
 void cu_uart_debug_logic_capture_set(boole tx_enable, boole rx_enable){ (void)tx_enable; (void)rx_enable; }
 void cu_uart_debug_logic_capture_get(boole* tx_enable, boole* rx_enable){ if(tx_enable)*tx_enable=FALSE; if(rx_enable)*rx_enable=FALSE; }
+void cu_uart_esp_rx_kick(auint cycle){ (void)cycle; }
 
 #ifdef TARGET_EMSCRIPTEN
 #include "browser_uart.inc"
@@ -142,6 +143,25 @@ typedef struct{
 
 static cu_uart_poll_cache_t cu_uart_poll_cache;
 static cu_uart_timing_cache_t cu_uart_timing_cache;
+
+/* ATmega644 hardware UART RX 2-byte FIFO + 1-byte shift register (datasheet §18.7.2).
+ * Driven continuously by wire frame_cycles in ESP module mode so overruns (DOR0)
+ * and dropped bytes during active video / long stalls match real silicon. */
+typedef struct{
+	uint8 bytes[2];
+	uint8 count;
+	uint8 shift_valid;
+	uint8 shift_byte;
+	uint8 dor_pending;
+	boole last_cycle_valid;
+	auint last_cycle;
+} cu_uart_esp_rx_fifo_t;
+static cu_uart_esp_rx_fifo_t cu_uart_esp_rx_fifo;
+
+static void cu_uart_esp_rx_fifo_reset(void)
+{
+	memset(&cu_uart_esp_rx_fifo, 0, sizeof(cu_uart_esp_rx_fifo));
+}
 /* The serial trace already has one disabled fast-path test per byte. Fold the
  * logic waveform capture into that same gate so normal UART traffic gains no
  * second disabled trace call/check. */
@@ -438,9 +458,16 @@ static auint cu_uart_poll_next_cycle(auint cycle)
 	 * that frame-complete cycle. Use wrap-safe deltas because the AVR cycle
 	 * counter naturally wraps during long emulator sessions. */
 	if(esp_state.read_ready_cycle != 0u){
-		auint ready_delta = WRAP32(esp_state.read_ready_cycle - cycle);
+		auint target = esp_state.read_ready_cycle;
+		if(cu_uart_esp_rx_fifo.shift_valid && cu_uart_route_uses_esp_rules()){
+			auint fc = cu_uart_get_esp_rx_frame_cycles();
+			auint bc = fc / 10u; if(bc == 0u) bc = 1u;
+			auint ov = WRAP32(esp_state.read_ready_cycle - fc + bc);
+			if(WRAP32(ov - cycle) < 0x80000000u) target = ov;
+		}
+		auint ready_delta = WRAP32(target - cycle);
 		if(ready_delta < 0x80000000u && ready_delta < poll_delta){
-			next = esp_state.read_ready_cycle;poll_delta=ready_delta;
+			next = target;poll_delta=ready_delta;
 		}
 	}
 	/* A queued AT reply has a device deadline even before its first UART
@@ -490,6 +517,140 @@ static void cu_uart_poll_cache_refresh_passthrough(auint cycle)
 	cu_uart_poll_cache.valid = TRUE;
 }
 
+static boole cu_uart_esp_next_is_delayed(auint cycle, auint buf_next)
+{
+	if(esp_state.read_buf_pos_out == buf_next || esp_state.read_buf_pos_out == esp_state.read_buf_pos_in)
+		return TRUE;
+	for(auint i = 0u; i < sizeof(esp_state.delay_len) / sizeof(esp_state.delay_len[0]); i++){
+		if(esp_state.delay_len[i] && esp_state.delay_pos[i] == esp_state.read_buf_pos_out &&
+		   WRAP32(esp_state.last_cycle_tick + esp_state.delay_len[i] - cycle) < 0x80000000u)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static void cu_uart_esp_rx_pump(auint cycle, auint buf_next)
+{
+	auint frame_cycles;
+	auint bit_cycles;
+
+	if(!cu_uart_route_uses_esp_rules() || !esp_state.emulation_model)
+		return;
+
+	/* Detect test-harness memset(&esp_state, 0) where cycle jumps backwards */
+	if(cu_uart_esp_rx_fifo.last_cycle_valid &&
+	   WRAP32(cycle - cu_uart_esp_rx_fifo.last_cycle) >= 0x80000000u){
+		cu_uart_esp_rx_fifo_reset();
+	}
+	cu_uart_esp_rx_fifo.last_cycle = cycle;
+	cu_uart_esp_rx_fifo.last_cycle_valid = TRUE;
+
+	if(!esp_state.uart_rx_enabled){
+		/* Bytes transmitted while RXEN is clear cannot be received later. */
+		cu_uart_esp_rx_fifo.count = 0u;
+		cu_uart_esp_rx_fifo.shift_valid = 0u;
+		cu_uart_esp_rx_fifo.dor_pending = 0u;
+		esp_state.uart_overrun = 0u;
+		esp_state.read_buf_pos_out = buf_next;
+		esp_state.read_ready_cycle = 0u;
+		return;
+	}
+
+	frame_cycles = cu_uart_get_esp_rx_frame_cycles();
+	if(frame_cycles == 0u) frame_cycles = 1u;
+	bit_cycles = frame_cycles / 10u;
+	if(bit_cycles == 0u) bit_cycles = 1u;
+
+	if(esp_state.read_ready_cycle == 0u){
+		if(!cu_uart_esp_next_is_delayed(cycle, buf_next)){
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+			for(auint i = 0u; i < sizeof(esp_state.delay_len) / sizeof(esp_state.delay_len[0]); i++){
+				auint pos = esp_state.delay_pos[i];
+				if(esp_state.delay_len[i] && (pos & CU_ESP_CAPTURE_RELATIVE) &&
+				   ((pos >> CU_ESP_CAPTURE_BASE_SHIFT) & CU_ESP_CAPTURE_POS_MASK) == esp_state.read_buf_pos_out)
+					esp_state.delay_pos[i] = pos & CU_ESP_CAPTURE_POS_MASK;
+			}
+#endif
+			esp_state.read_ready_cycle = WRAP32(cycle + frame_cycles);
+		}
+		return;
+	}
+
+	/* If a 3rd byte sits stalled in the RX shift register and the next wire byte's
+	 * start bit arrives (~1 bit time after previous stop bit), ATmega644 §18.7.2
+	 * latches DOR0 and discards the shift register byte. */
+	if(cu_uart_esp_rx_fifo.shift_valid && !cu_uart_esp_next_is_delayed(cycle, buf_next)){
+		auint prev_stop = WRAP32(esp_state.read_ready_cycle - frame_cycles);
+		if(WRAP32(cycle - prev_stop) >= bit_cycles && WRAP32(cycle - prev_stop) < 0x80000000u){
+			if(!cu_uart_esp_rx_fifo.dor_pending)
+				DIAGNOSTIC(DIAG_UART_OVERRUN, cu_uart_esp_rx_fifo.shift_byte);
+			cu_uart_esp_rx_fifo.dor_pending = 1u;
+			esp_state.uart_overrun = 1u;
+			cu_uart_esp_rx_fifo.shift_valid = 0u;
+		}
+	}
+
+	while(esp_state.read_ready_cycle != 0u &&
+	      WRAP32(cycle - esp_state.read_ready_cycle) < 0x80000000u){
+		uint8 b;
+		if(esp_state.read_buf_pos_out == esp_state.read_buf_pos_in){
+			esp_state.read_ready_cycle = 0u;
+			break;
+		}
+		b = (uint8)esp_state.read_buf[esp_state.read_buf_pos_out++];
+		if(esp_state.read_buf_pos_out >= sizeof(esp_state.read_buf))
+			esp_state.read_buf_pos_out = 0UL;
+		if(esp_state.read_buf_pos_in == esp_state.read_buf_pos_out){
+			esp_state.read_buf_pos_in = 0UL;
+			esp_state.read_buf_pos_out = 0UL;
+			buf_next = 0UL;
+		}
+
+		if(cu_uart_esp_rx_fifo.count < 2u){
+			cu_uart_esp_rx_fifo.bytes[cu_uart_esp_rx_fifo.count++] = b;
+		}else if(!cu_uart_esp_rx_fifo.shift_valid){
+			cu_uart_esp_rx_fifo.shift_valid = 1u;
+			cu_uart_esp_rx_fifo.shift_byte = b;
+		}else{
+			if(!cu_uart_esp_rx_fifo.dor_pending)
+				DIAGNOSTIC(DIAG_UART_OVERRUN, cu_uart_esp_rx_fifo.shift_byte);
+			cu_uart_esp_rx_fifo.dor_pending = 1u;
+			esp_state.uart_overrun = 1u;
+			cu_uart_esp_rx_fifo.shift_byte = b;
+		}
+
+		if(cu_uart_esp_next_is_delayed(cycle, buf_next)){
+			esp_state.read_ready_cycle = 0u;
+			break;
+		}
+		esp_state.read_ready_cycle = WRAP32(esp_state.read_ready_cycle + frame_cycles);
+		if(cu_uart_esp_rx_fifo.shift_valid){
+			auint prev_stop = WRAP32(esp_state.read_ready_cycle - frame_cycles);
+			if(WRAP32(cycle - prev_stop) >= bit_cycles && WRAP32(cycle - prev_stop) < 0x80000000u){
+				if(!cu_uart_esp_rx_fifo.dor_pending)
+					DIAGNOSTIC(DIAG_UART_OVERRUN, cu_uart_esp_rx_fifo.shift_byte);
+				cu_uart_esp_rx_fifo.dor_pending = 1u;
+				esp_state.uart_overrun = 1u;
+				cu_uart_esp_rx_fifo.shift_valid = 0u;
+			}
+		}
+	}
+}
+
+void cu_uart_esp_rx_kick(auint cycle)
+{
+	if(!cu_uart_route_uses_esp_rules() || !esp_state.emulation_model || !esp_state.uart_rx_enabled)
+		return;
+	if(esp_state.read_buf_pos_in == esp_state.read_buf_pos_out)
+		return;
+	if(esp_state.read_ready_cycle == 0u){
+		auint frame_cycles = cu_uart_get_esp_rx_frame_cycles();
+		if(frame_cycles == 0u) frame_cycles = 1u;
+		esp_state.read_ready_cycle = WRAP32(cycle + frame_cycles);
+		cu_uart_poll_cache_invalidate();
+	}
+}
+
 static void cu_uart_poll_cache_refresh_esp(auint cycle)
 {
 	auint buf_next = esp_state.read_buf_pos_in;
@@ -504,41 +665,23 @@ static void cu_uart_poll_cache_refresh_esp(auint cycle)
 		cu_uart_host_service_mark(cycle);
 	}
 
-	if(cycle >= esp_state.read_ready_cycle){
+	if(esp_state.read_ready_cycle == 0u || WRAP32(cycle - esp_state.read_ready_cycle) < 0x80000000u ||
+	   cu_uart_esp_rx_fifo.shift_valid){
 		buf_next = cu_esp_update_timer_counts(cycle);
-		if(!esp_state.uart_rx_enabled){
-			/* Bytes transmitted while RXEN is clear cannot be received later.
-			 * In particular, do not feed the ESP boot banner into Tank Fu's
-			 * packet discard loop before it initializes the AVR UART. */
-			esp_state.read_buf_pos_out = buf_next;
-			esp_state.read_ready_cycle = 0u;
-		}else if(esp_state.read_buf_pos_in != esp_state.read_buf_pos_out){
-			if(buf_next != esp_state.read_buf_pos_out){
-				if(esp_state.read_ready_cycle == 0u){
-					auint frame_cycles = cu_uart_get_esp_rx_frame_cycles();
-#ifdef CU_ESP_AT_CAPTURE_PROFILE
-					for(auint i=0;i<sizeof(esp_state.delay_len)/sizeof(esp_state.delay_len[0]);i++){
-						auint pos=esp_state.delay_pos[i];
-						if(esp_state.delay_len[i] && (pos&CU_ESP_CAPTURE_RELATIVE) &&
-						   ((pos>>CU_ESP_CAPTURE_BASE_SHIFT)&CU_ESP_CAPTURE_POS_MASK)==esp_state.read_buf_pos_out)
-							esp_state.delay_pos[i]=pos&CU_ESP_CAPTURE_POS_MASK;
-					}
-#endif
-					esp_state.read_ready_cycle = WRAP32(cycle + frame_cycles);
-				}else{
-					rx_ready = 1u;
-				}
-			}
-		}else if(host_due && ((esp_state.state & ESP_INTERNET_ACCESS) ||
-		         (esp_state.soft_ap_enabled &&
-		          (esp_state.wifi_mode == ESP_WIFI_MODE_SOFTAP ||
-		           esp_state.wifi_mode == ESP_WIFI_MODE_SOFTAP_STATION)))){
+		cu_uart_esp_rx_pump(cycle, buf_next);
+		if(esp_state.uart_rx_enabled && esp_state.read_buf_pos_in == esp_state.read_buf_pos_out &&
+		   cu_uart_esp_rx_fifo.count == 0u && host_due &&
+		   ((esp_state.state & ESP_INTERNET_ACCESS) ||
+		    (esp_state.soft_ap_enabled &&
+		     (esp_state.wifi_mode == ESP_WIFI_MODE_SOFTAP ||
+		      esp_state.wifi_mode == ESP_WIFI_MODE_SOFTAP_STATION)))){
 			if(cu_esp_process_ipd() > 0){
 				auint frame_cycles = cu_uart_get_esp_rx_frame_cycles();
 				esp_state.read_ready_cycle = WRAP32(cycle + frame_cycles);
 			}
 		}
 	}
+	rx_ready = (esp_state.uart_rx_enabled && cu_uart_esp_rx_fifo.count > 0u) ? 1u : 0u;
 
 	cu_uart_poll_cache.rx_ready = rx_ready;
 	cu_uart_poll_cache.buf_next = buf_next;
@@ -622,11 +765,11 @@ static uint8 cu_uart_current_rx_error_flags(void)
 {
 	uint8 flags = 0u;
 
-	if(!cu_uart_profile_has_rich_flags())
-		return 0u;
-
 	if(esp_state.uart_overrun)
 		flags |= (1u << DOR0);
+	if(!cu_uart_profile_has_rich_flags())
+		return flags;
+
 	if(esp_state.uart_scramble){
 		flags |= (1u << FE0);
 		if(esp_state.uart_parity != 0u)
@@ -1377,7 +1520,8 @@ static auint cu_uart_rx_status(auint cycle)
 		}
 	}else if(!cu_uart_runtime_is_inert()){
 		cu_uart_poll_cache_refresh(cycle);
-		if((cycle >= esp_state.read_ready_cycle) && (cu_uart_poll_cache.rx_ready != 0u)){
+		if(cu_uart_esp_rx_fifo.count > 0u && esp_state.uart_rx_enabled){
+			if(cu_uart_esp_rx_fifo.dor_pending) esp_state.uart_overrun = 1u;
 			esp_state.uart_rx_error_flags = cu_uart_current_rx_error_flags();
 			flags |= (1u << RXC0);
 			flags |= esp_state.uart_rx_error_flags;
@@ -1477,15 +1621,22 @@ auint cu_esp_uzebox_read(auint cycle)
 		return (auint)esp_state.last_read_byte;
 
 	cu_uart_poll_cache_invalidate();
+	cu_uart_esp_rx_pump(cycle, cu_esp_update_timer_counts(cycle));
 
-	if(esp_state.read_buf_pos_out == esp_state.read_buf_pos_in){
+	if(cu_uart_esp_rx_fifo.count == 0u){
 		print_message("ESP UART: Uzebox read, but no data is buffered\n");
 		return (auint)esp_state.last_read_byte;
 	}
 
-	val = (auint)(uint8)esp_state.read_buf[esp_state.read_buf_pos_out++];
-	if(esp_state.read_buf_pos_out >= sizeof(esp_state.read_buf))
-		esp_state.read_buf_pos_out = 0UL;
+	val = (auint)cu_uart_esp_rx_fifo.bytes[0];
+	if(cu_uart_esp_rx_fifo.count == 2u)
+		cu_uart_esp_rx_fifo.bytes[0] = cu_uart_esp_rx_fifo.bytes[1];
+	cu_uart_esp_rx_fifo.count--;
+	if(cu_uart_esp_rx_fifo.shift_valid && cu_uart_esp_rx_fifo.count < 2u){
+		cu_uart_esp_rx_fifo.bytes[cu_uart_esp_rx_fifo.count++] = cu_uart_esp_rx_fifo.shift_byte;
+		cu_uart_esp_rx_fifo.shift_valid = 0u;
+	}
+	cu_uart_esp_rx_fifo.dor_pending = 0u;
 
 	if(esp_state.uart_scramble)
 		val = (auint)cu_uart_scramble_byte((uint8)val, cycle, 0x29u);
@@ -1500,34 +1651,10 @@ auint cu_esp_uzebox_read(auint cycle)
 		}
 	}
 
-	{
-		boole rx_empty = FALSE;
-		if(esp_state.read_buf_pos_in == esp_state.read_buf_pos_out){
-			esp_state.read_buf_pos_in = 0UL;
-			esp_state.read_buf_pos_out = 0UL;
-			rx_empty = TRUE;
-		}
-
-		esp_state.last_read_byte = (sint8)val;
-		cu_esp_serial_trace_push(CU_ESP_SERIAL_TRACE_EVT_RX, (uint8)val, 0u, cycle);
-		esp_state.uart_rx_error_flags = 0u;
-		esp_state.uart_overrun = 0u;
-		/* A delayed chunk has not started shifting yet. Reusing the next
-		 * byte deadline here would expose it at readiness rather than one
-		 * complete UART frame later (notably between echo and reply). */
-		if(!rx_empty && cu_uart_route_uses_esp_rules()){
-			for(auint i=0;i<sizeof(esp_state.delay_len)/sizeof(esp_state.delay_len[0]);i++){
-				if(esp_state.delay_len[i] && esp_state.delay_pos[i]==esp_state.read_buf_pos_out &&
-				   WRAP32(esp_state.last_cycle_tick+esp_state.delay_len[i]-cycle)<0x80000000u){
-					rx_empty=TRUE;break;
-				}
-			}
-		}
-		if(rx_empty)
-			esp_state.read_ready_cycle = 0UL;
-		else
-			cu_uart_schedule_rx_ready(cycle);
-	}
+	esp_state.last_read_byte = (sint8)val;
+	cu_esp_serial_trace_push(CU_ESP_SERIAL_TRACE_EVT_RX, (uint8)val, 0u, cycle);
+	esp_state.uart_rx_error_flags = 0u;
+	esp_state.uart_overrun = 0u;
 
 	if(esp_state.uart_rx_enabled)
 		return val;
@@ -1619,6 +1746,7 @@ void cu_esp_uzebox_modify(auint port, auint val, auint cycle)
 	}
 
 	cu_uart_update_module_baud();
+	cu_uart_esp_rx_fifo_reset();
 	esp_state.uart_scramble = 0u;
 	esp_state.uart_overrun = 0u;
 	esp_state.uart_rx_error_flags = 0u;
@@ -1684,6 +1812,7 @@ void cu_esp_reset_uart(void)
 
 	cu_uart_poll_cache_invalidate();
 	cu_uart_timing_cache_invalidate();
+	cu_uart_esp_rx_fifo_reset();
 	esp_state.uart_baud_bits_module = esp_state.uart_baud_bits_module_default;
 	if(esp_state.uart_baud_rate_default){
 		esp_state.baud_rate = esp_state.uart_baud_rate_default;

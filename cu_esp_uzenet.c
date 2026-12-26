@@ -6,6 +6,7 @@
 #include "cu_esp_uzenet.h"
 #ifdef ENABLE_UZENET
 #include "cu_esp.h"
+#include "cu_uart.h"
 #include "cu_avr.h"
 #include "cu_types.h"
 #include "configfile.h"
@@ -37,7 +38,7 @@ static unsigned un_rx_head, un_rx_count;
 static bool un_exiting, un_ack_low, un_io_failed, un_raw_output;
 static bool un_clock_valid, un_servicing, un_entry_pending;
 static uint32_t un_entry_at;
-static uint32_t un_cycle, un_ms, un_remainder;
+static uint32_t un_cycle, un_now_cycle, un_ms, un_remainder;
 static uint32_t un_ack_at, un_last_rx, un_sample_at, un_service_at;
 static uint32_t un_saved_baud, un_pending_baud;
 static uint16_t un_saved_features;
@@ -103,6 +104,7 @@ static void un_raw_write(const uint8_t *bytes,unsigned n)
  un_raw_output=true;
  cu_esp_txl((const char *)bytes,n);
  un_raw_output=false;
+ cu_uart_esp_rx_kick((auint)un_now_cycle);
 }
 void un_put(uint8_t byte)
 {
@@ -143,7 +145,7 @@ void cu_uzenet_reset(void)
  un_peer_query_at=un_direct_at=un_open_sent_at=0;
  un_tx_used=un_tx_pos=un_rx_pending_n=0;un_rx_head=un_rx_count=0;
  un_exiting=un_ack_low=un_io_failed=un_raw_output=false;
- un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_ms=un_remainder=0;
+ un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_now_cycle=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
  un_saved_baud=un_pending_baud=0;
  un_saved_features=0;un_saved_features_valid=un_exit_mode=un_pending_batch=0;
@@ -230,6 +232,7 @@ void cu_uzenet_tick(auint cycle)
 {
  if(!cu_uzenet_enabled() || un_servicing)return;
  un_servicing=true;
+ un_now_cycle=(uint32_t)cycle;
  ucp_last_cycle=(uint32_t)cycle;
  ucp_host_flush_pending((uint32_t)cycle);
  ucp_host_pa7_poll();

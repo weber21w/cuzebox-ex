@@ -218,6 +218,35 @@ static int test_escape_packet_boundary(void){
     return 0;
 }
 
+static int test_esp_rx_fifo_overrun(void){
+    const auint frame = 640u; /* 447,443 bps @ 28.636 MHz */
+    const auint base = 300000u;
+    auint st;
+    int rc;
+
+    init_esp_uart();
+    test_state.baud_rate = 447443u;
+    test_state.uart_baud_bits = 3u;
+    test_state.uart_baud_bits_module = 3u;
+    test_state.uart_double_speed = 0u;
+    test_state.read_buf[0] = 0x11;
+    test_state.read_buf[1] = 0x22;
+    test_state.read_buf[2] = 0x33;
+    test_state.read_buf[3] = 0x44;
+    test_state.read_buf_pos_out = 0u;
+    test_state.read_buf_pos_in = 4u;
+
+    /* Start wire shift at base; 2 bytes fit in FIFO, 3rd in shift reg, 4th start bit triggers DOR0 */
+    (void)cu_esp_uzebox_status(base);
+    st = cu_esp_uzebox_status(base + frame * 3u);
+    if((rc=req((st & (1u << RXC0)) != 0u && (st & (1u << DOR0)) == 0u, 90, "3 bytes triggered premature DOR0"))) return rc;
+    st = cu_esp_uzebox_status(base + frame * 3u + 64u);
+    if((rc=req((st & (1u << RXC0)) != 0u && (st & (1u << DOR0)) != 0u, 91, "4th byte start bit did not assert ATmega644 DOR0"))) return rc;
+    if((rc=req((uint8)cu_esp_uzebox_read(base + frame * 3u + 64u) == 0x11u, 92, "FIFO byte 0 corrupted on overrun"))) return rc;
+    if((rc=req((uint8)cu_esp_uzebox_read(base + frame * 3u + 66u) == 0x22u, 93, "FIFO byte 1 corrupted on overrun"))) return rc;
+    return 0;
+}
+
 int main(void){
     int rc;
 #ifdef CU_ESP_AT_CAPTURE_PROFILE
@@ -278,6 +307,7 @@ int main(void){
     (void)cu_esp_uzebox_status(29760u);
     if((rc=req(!test_state.write_buf_pos_in && !at_calls, 53, "bad-baud probe polluted AT parser"))) return rc;
     rc = test_rx_first_frame(); if(rc) return rc;
+    rc = test_esp_rx_fifo_overrun(); if(rc) return rc;
     rc = test_fast_poll_budget(); if(rc) return rc;
     puts("ESP UART hot path OK: buffered TX, frame-timed RX, decoupled host polling, TX-only status");
     return 0;
