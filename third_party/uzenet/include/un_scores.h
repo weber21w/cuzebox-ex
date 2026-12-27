@@ -7,6 +7,7 @@
 #define USCORE_JOBS 4
 #define USCORE_CONTROL 0x78
 #define USCORE_REQUEST_BYTES 19
+#define USCORE_WAIT 0x20 /* OR onto SUBMIT/TOP: endpoint holds reply until finished */
 #define USCORE_OPEN_PART 0x40 /* [40|offset][up to 3 ROM bytes], offsets 0,3,6 */
 #define USCORE_SUBMIT24 0x80 /* [80|board 0..127][score LE24] */
 enum { USCORE_OPEN=1,USCORE_SUBMIT,USCORE_TOP,USCORE_READ,USCORE_STATUS };

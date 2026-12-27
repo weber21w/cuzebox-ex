@@ -1224,7 +1224,9 @@ static void ui_render(UnBoot6Host *h)
                  (si->pki_mask & 4u) ? "OK" : "--");
         ui_puts(h, 8, 4, line, 30);
         snprintf(line, sizeof(line), "ROOM: %s",
-                 si->softap_room == 0u ? "OFF" : (si->softap_room == 1u ? "HOST" : "AUTO"));
+                 si->softap_room == 0u ? "OFF"
+                 : (si->softap_room == 1u ? "HOST"
+                 : (si->softap_room == 2u ? "JOIN" : "AUTO")));
         ui_puts(h, 9, 4, line, 30);
         snprintf(line, sizeof(line), "CRSH: %.24s",
                  si->crash_present ? si->crash_summary : "NONE");
@@ -1340,7 +1342,8 @@ static void ui_render(UnBoot6Host *h)
                    ? "UNOS.UZE" : "BL6 MENU";
         vals[11] = h->hide_presence ? "HIDE" : "SHOW";
         vals[12] = (h->sys_info.softap_room == 0u) ? "OFF"
-                   : (h->sys_info.softap_room == 1u ? "HOST" : "AUTO");
+                   : (h->sys_info.softap_room == 1u ? "HOST"
+                   : (h->sys_info.softap_room == 2u ? "JOIN" : "AUTO"));
         vals[13] = "DIAGNOSTICS";
         vals[14] = "JOIN SSID";
 

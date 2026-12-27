@@ -134,6 +134,21 @@ void ur_core_derive_ssid(const uint8_t cfg[UR_CONFIG], uint8_t slot, char out[16
 void ur_core_derive_psk(const uint8_t cfg[UR_CONFIG], uint8_t slot, char out[17]);
 size_t ur_core_format_scan_line(uint8_t slot, int8_t rssi, char out[24]);
 
+/* Same-router STA LAN UDP discovery helpers (port UNROOM_DEFAULT_PORT).
+ * Byte 0 ('U' = 0x55) has (b & 0xC0) != 0xC0 so it never collides with UV3. */
+#define UR_LAN_PROBE_BYTES  24u /* "UNLP" + slot(1) + cfg(19) */
+#define UR_LAN_BEACON_BYTES 30u /* "UNLB" + slot(1) + cfg(19) + ip(4) + port_le(2) */
+size_t ur_core_lan_probe(const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                         uint8_t out[UR_LAN_PROBE_BYTES]);
+int ur_core_lan_match_probe(const uint8_t *pkt, size_t len,
+                            const uint8_t cfg[UR_CONFIG], uint8_t slot);
+size_t ur_core_lan_beacon(const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                          const uint8_t ip[4], uint16_t port,
+                          uint8_t out[UR_LAN_BEACON_BYTES]);
+int ur_core_lan_parse_beacon(const uint8_t *pkt, size_t len,
+                             const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                             uint8_t ip_out[4], uint16_t *port_out);
+
 #ifdef __cplusplus
 }
 #endif

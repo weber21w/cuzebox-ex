@@ -20,6 +20,11 @@ void uscores_disconnect(UnScores *s){
     for(unsigned i=0;i<USCORE_JOBS;i++)if(s->job[i].id && s->job[i].state==USCORE_PENDING)finish(s,&s->job[i],USCORE_ERROR);
     s->state=USCORE_ERROR;s->count=0;
 }
+static int bind_rom(UnScores *s,const uint8_t rom[8]){
+    for(unsigned i=0;i<8;i++)if(rom[i]<33 || rom[i]>126)return 0;
+    if(!s->bound || memcmp(s->rom,rom,8)){s->snapshot=0;s->count=0;s->state=USCORE_EMPTY;}
+    memcpy(s->rom,rom,8);s->bound=1;return 1;
+}
 uint8_t uscores_command(UnScores *s,const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]){
     uscores_tick(s,now);out[0]=USCORE_INVALID;
     if(!n){out[0]=USCORE_VERSION;out[1]=USCORE_ROWS;out[2]=USCORE_NAME;out[3]=USCORE_JOBS;return 4;}
@@ -29,31 +34,38 @@ uint8_t uscores_command(UnScores *s,const uint8_t *p,uint8_t n,uint32_t now,uint
         for(unsigned i=1;i<n;i++)if(p[i]<33 || p[i]>126)return 1;
         if(!at)s->staged=0;
         memcpy(s->staging+at,p+1,bytes);s->staged=(uint8_t)(at+bytes);
-        if(s->staged==8){uint8_t full[9]={USCORE_OPEN};memcpy(full+1,s->staging,8);return uscores_command(s,full,9,now,out);}
+        if(s->staged==8 && !bind_rom(s,s->staging))return 1;
         out[0]=USCORE_OK;return 1;
     }
     if((p[0]&USCORE_SUBMIT24) && n==4){
         uint8_t full[6]={USCORE_SUBMIT,p[0]&127,p[1],p[2],p[3],0};
         return uscores_command(s,full,6,now,out);
     }
-    if(p[0]==USCORE_OPEN && n==9){
-        for(unsigned i=1;i<9;i++)if(p[i]<33 || p[i]>126)return 1;
-        if(!s->bound || memcmp(s->rom,p+1,8)){s->snapshot=0;s->count=0;s->state=USCORE_EMPTY;}
-        memcpy(s->rom,p+1,8);s->bound=1;out[0]=USCORE_OK;return 1;
+    uint8_t op=p[0];
+    if(op==(USCORE_WAIT|USCORE_SUBMIT) || op==(USCORE_WAIT|USCORE_TOP))op&=(uint8_t)~USCORE_WAIT;
+    if(op==USCORE_OPEN && n==9){
+        if(!bind_rom(s,p+1))return 1;
+        out[0]=USCORE_OK;return 1;
     }
-    if(p[0]==USCORE_STATUS && n==5){
-        UnScoreJob *j=find(s,le32(p+1));if(!j){out[0]=USCORE_EMPTY;return 1;}
+    if(op==USCORE_STATUS && (n==1 || n==5)){
+        uint32_t id=(n==5)?le32(p+1):0u;
+        UnScoreJob *j=find(s,id?id:s->serial);if(!j){out[0]=USCORE_EMPTY;return 1;}
         out[0]=j->state;out[1]=j->board;put32(out+2,j->value);out[6]=(uint8_t)j->rank;out[7]=(uint8_t)(j->rank>>8);return 8;
     }
-    if(p[0]==USCORE_READ && n==6){
-        if(!s->snapshot || le32(p+1)!=s->snapshot){out[0]=USCORE_EMPTY;return 1;}
+    if(op==USCORE_READ && (n==2 || n==6)){
+        uint32_t id=(n==6)?le32(p+1):0u;
+        uint8_t idx=p[n-1];
+        if(!s->snapshot || (id && id!=s->snapshot)){out[0]=USCORE_EMPTY;return 1;}
         out[0]=s->state;if(s->state!=USCORE_OK)return 1;
-        out[1]=s->count;out[2]=p[5];if(p[5]>=s->count){out[0]=USCORE_EMPTY;return 3;}
-        UnScoreRow *r=&s->row[p[5]];out[3]=r->rank;put32(out+4,r->score);out[8]=r->length;
+        out[1]=s->count;out[2]=idx;if(idx>=s->count){out[0]=USCORE_EMPTY;return 3;}
+        UnScoreRow *r=&s->row[idx];out[3]=r->rank;put32(out+4,r->score);out[8]=r->length;
         memcpy(out+9,r->name,r->length);return (uint8_t)(9+r->length);
     }
-    unsigned kind=p[0]==USCORE_SUBMIT?1:p[0]==USCORE_TOP?2:0;
-    if(!kind || !s->bound || (kind==1?n!=6:n!=3) || (kind==2 && (!p[2] || p[2]>USCORE_ROWS)))return 1;
+    unsigned kind=op==USCORE_SUBMIT?1:op==USCORE_TOP?2:0;
+    unsigned base=kind==1?6u:3u;
+    if(!kind || (n!=base && n!=base+8u) || (kind==2 && (!p[2] || p[2]>USCORE_ROWS)))return 1;
+    if(n==base+8u && !bind_rom(s,p+base))return 1;
+    if(!s->bound)return 1;
     uint32_t value=kind==1?le32(p+2):p[2];UnScoreJob *slot=0;
     for(unsigned i=0;i<USCORE_JOBS;i++){
         UnScoreJob *j=&s->job[i];

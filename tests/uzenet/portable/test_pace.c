@@ -69,19 +69,20 @@ static void units(void){
     puts("PASS: RUN/WAIT grants, immutable retry, READ isolation, progress validation, midpoint/echo, retransmit exclusion, soft/hard waits and missing-peer failure");
 }
 static void wire_security(void){
-    UrClient a,b;uint8_t packet[48],bad[48],dest[6],src[6]={127,0,0,0,1,0};
+    UrClient a,b;uint8_t packet[UV3_PACKET_MAX],bad[UV3_PACKET_MAX],dest[6],src[6]={127,0,0,0,1,0};
+    int n;
     init(&a,0,2,1000);init(&b,1,2,1000);
-    assert(up_next(&a,1000,packet,dest) && packet[4]==UD_PACE);
-    for(unsigned i=0;i<48;i++){
-        memcpy(bad,packet,48);bad[i]^=1;
-        assert(!ud_receive(&b,bad,48,src,1005) && !b.pace.peer[0].mask);
+    assert((n=up_next(&a,1000,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE);
+    for(int i=0;i<n;i++){
+        memcpy(bad,packet,(size_t)n);bad[i]^=1;
+        assert(!ud_receive(&b,bad,(size_t)n,src,1005) && !b.pace.peer[0].mask);
     }
-    src[4]=99;assert(!ud_receive(&b,packet,48,src,1005));src[4]=1;
-    assert(ud_receive(&b,packet,48,src,1005));assert(!ud_receive(&b,packet,48,src,1005));
-    assert(up_next(&b,1010,packet,dest) && packet[4]==UD_PACE_REPLY);
-    src[4]=2;assert(ud_receive(&a,packet,48,src,1015));
+    src[4]=99;assert(!ud_receive(&b,packet,(size_t)n,src,1005));src[4]=1;
+    assert(ud_receive(&b,packet,(size_t)n,src,1005));assert(!ud_receive(&b,packet,(size_t)n,src,1005));
+    assert((n=up_next(&b,1010,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE_REPLY);
+    src[4]=2;assert(ud_receive(&a,packet,(size_t)n,src,1015));
     assert(a.pace.peer[1].samples==1 && !a.pace.peer[1].token);
-    assert(!ud_receive(&a,packet,48,src,1016));
+    assert(!ud_receive(&a,packet,(size_t)n,src,1016));
     puts("PASS: pacing HMAC tamper, replay, unproven endpoint and response-token protection");
 }
 static void health_pair(UrClient *a,UrClient *b,uint32_t now){
@@ -90,18 +91,20 @@ static void health_pair(UrClient *a,UrClient *b,uint32_t now){
     memcpy(a->peers[1].candidate,a->peers[1].address,6);
     memcpy(b->peers[0].candidate,b->peers[0].address,6);
 }
-static void health_request(UrClient *a,uint32_t now,int direct,uint8_t request[48]){
-    uint8_t dest[6];a->peers[1].active=direct;
-    assert(up_next(a,now,request,dest));
-    assert(request[4]==(direct?UD_PACE:UR_PACE));
+static void health_request(UrClient *a,uint32_t now,int direct,uint8_t request[UV3_PACKET_MAX]){
+    uint8_t dest[6];int n;a->peers[1].active=direct;
+    assert((n=up_next(a,now,request,dest))>0);
+    assert(request[UV3_HEADER_SIZE]==UV3_REC_PACE && (!!(request[0]&UV3_FLAG_DIRECT))==!!direct);
     a->peers[1].active=1;
 }
-static int health_reply(UrClient *a,const uint8_t request[48],uint32_t now,int direct,uint32_t seq){
-    uint8_t packet[48],payload[8];ur_put32(payload,ur_get32(request+24));
-    ur_put32(payload+4,ur_get32(request+18));
-    assert(ur_seal(packet,direct?a->peers[1].key:a->key,direct?3:1,a->match,
-        direct?1:0,direct?UD_PACE_REPLY:UR_PACE_REPLY_FROM,seq,0,direct?2:0x12,2,payload));
-    return direct?ud_receive(a,packet,48,a->peers[1].address,now):uc_receive(a,packet,48,now);
+static int health_reply(UrClient *a,const uint8_t request[UV3_PACKET_MAX],uint32_t now,int direct,uint32_t seq){
+    uint8_t packet[UV3_PACKET_MAX],payload[8];
+    ur_put32(payload,ur_get32(request+UV3_HEADER_SIZE+7));
+    ur_put32(payload+4,ur_get32(request+UV3_HEADER_SIZE+2));
+    int n=uv3_seal_fields(packet,direct?a->peers[1].key:a->key,direct?UV3_FLAG_DIRECT:UV3_FLAG_S2C,a->match,
+        direct?1:0,direct?UD_PACE_REPLY:UR_PACE_REPLY_FROM,seq,0,direct?2:0x12,2,payload,NULL,0);
+    assert(n>0);
+    return direct?ud_receive(a,packet,(size_t)n,a->peers[1].address,now):uc_receive(a,packet,(size_t)n,now);
 }
 static void route_health(void){
     /* Test wire behavior, including a direct reply to a relayed challenge.
@@ -111,10 +114,10 @@ static void route_health(void){
     for(unsigned o=0;o<2;o++)for(unsigned initial=0;initial<2;initial++)
     for(int retry=-1;retry<2;retry++)for(unsigned direct=0;direct<2;direct++)
     for(unsigned k=0;k<sizeof(ages)/sizeof(*ages);k++){
-        uint32_t now=origins[o];UrClient a,b;uint8_t request[48];
+        uint32_t now=origins[o];UrClient a,b;uint8_t request[UV3_PACKET_MAX];
         health_pair(&a,&b,now);health_request(&a,now,initial,request);
-        uint32_t nonce=ur_get32(request+24);
-        if(retry>=0){health_request(&a,now+100,retry,request);assert(ur_get32(request+24)==nonce);}
+        uint32_t nonce=ur_get32(request+UV3_HEADER_SIZE+7);
+        if(retry>=0){health_request(&a,now+100,retry,request);assert(ur_get32(request+UV3_HEADER_SIZE+7)==nonce);}
         int accepted=health_reply(&a,request,now+ages[k],direct,1);
         assert(accepted==(ages[k]<=UP_STALE_MS));
         int proof=accepted && initial && retry!=0 && direct && ages[k]<300;
@@ -127,26 +130,28 @@ static void route_health(void){
     }
     /* Incorrect echoes/nonces, authentication, source and inbound-only
      * traffic cannot keep a broken outbound path alive. */
-    UrClient a,b;uint8_t request[48],packet[48],payload[8]={0},dest[6],source[6];
+    UrClient a,b;uint8_t request[UV3_PACKET_MAX],packet[UV3_PACKET_MAX],payload[8]={0},dest[6],source[6];
+    int n;
     health_pair(&a,&b,1000);health_request(&a,1000,1,request);
     for(unsigned bad=0;bad<6;bad++){
-        ur_put32(payload,ur_get32(request+24)+(bad==0));
-        ur_put32(payload+4,ur_get32(request+18)+(bad==1));
-        assert(ur_seal(packet,a.peers[1].key,3,a.match,1,UD_PACE_REPLY,bad+1,
-            bad==2?0xffffffc0UL:0,bad==3?1:2,2,payload));
+        ur_put32(payload,ur_get32(request+UV3_HEADER_SIZE+7)+(bad==0));
+        ur_put32(payload+4,ur_get32(request+UV3_HEADER_SIZE+2)+(bad==1));
+        n=uv3_seal_fields(packet,a.peers[1].key,UV3_FLAG_DIRECT,a.match,1,UD_PACE_REPLY,bad+1,
+            bad==2?0xffffffc0UL:0,bad==3?1:2,2,payload,NULL,0);
+        assert(n>0);
         memcpy(source,a.peers[1].address,6);
-        if(bad==4)packet[32]^=1;
+        if(bad==4)packet[n-1]^=1;
         if(bad==5)source[4]++;
-        assert(!ud_receive(&a,packet,48,source,1100+bad) && a.peers[1].last_ok==1000);
+        assert(!ud_receive(&a,packet,(size_t)n,source,1100+bad) && a.peers[1].last_ok==1000);
     }
     assert(health_reply(&a,request,1120,1,7));assert(a.peers[1].last_ok==1120);
     for(unsigned t=1200;t<=1500;t+=100){
         ur_put32(payload,t);ur_put32(payload+4,0);
-        assert(ur_seal(packet,a.peers[1].key,3,a.match,1,UD_PACE,t,0,2,2,payload));
-        assert(ud_receive(&a,packet,48,a.peers[1].address,t));
+        n=uv3_seal_fields(packet,a.peers[1].key,UV3_FLAG_DIRECT,a.match,1,UD_PACE,t,0,2,2,payload,NULL,0);
+        assert(n>0 && ud_receive(&a,packet,(size_t)n,a.peers[1].address,t));
         memset(payload,0,8);
-        assert(ur_seal(packet,a.peers[1].key,3,a.match,1,UD_INPUT,t+1,0,2,2,payload));
-        assert(ud_receive(&a,packet,48,a.peers[1].address,t));
+        n=uv3_seal_fields(packet,a.peers[1].key,UV3_FLAG_DIRECT,a.match,1,UD_INPUT,t+1,0,2,2,payload,NULL,0);
+        assert(n>0 && ud_receive(&a,packet,(size_t)n,a.peers[1].address,t));
     }
     assert(a.peers[1].last_ok==1120 && !ud_mask(&a,1500));
     /* A fresh direct-only proof can finish just after an older proof expires. */
@@ -157,8 +162,8 @@ static void route_health(void){
      * New challenges after it completes may establish health normally. */
     health_pair(&a,&b,1000);health_request(&a,1000,1,request);
     a.peers[1].candidate[4]=9;a.peers[1].token=77;a.peers[1].probe_at=1050;
-    assert(ur_seal(packet,a.peers[1].key,3,a.match,1,UD_PONG,1,77,0,2,0));
-    assert(ud_receive(&a,packet,48,a.peers[1].candidate,1060));
+    n=uv3_seal_fields(packet,a.peers[1].key,UV3_FLAG_DIRECT,a.match,1,UD_PONG,1,77,0,2,0,NULL,0);
+    assert(n>0 && ud_receive(&a,packet,(size_t)n,a.peers[1].candidate,1060));
     assert(health_reply(&a,request,1080,1,2) && a.peers[1].last_ok==1060);
     health_request(&a,1100,1,request);
     assert(health_reply(&a,request,1120,1,3) && a.peers[1].last_ok==1120);
@@ -166,7 +171,7 @@ static void route_health(void){
      * authenticated peer session is unchanged. Never reuse a live nonce. */
     health_pair(&a,&b,1000);health_request(&a,1000,1,request);
     up_begin(&a,0,1010);a.pace.peer[1].mask=2;
-    uint8_t fresh[48];health_request(&a,1010,1,fresh);
+    uint8_t fresh[UV3_PACKET_MAX];health_request(&a,1010,1,fresh);
     assert(!health_reply(&a,request,1020,1,1) && a.peers[1].last_ok==1000);
     assert(health_reply(&a,fresh,1025,1,2) && a.peers[1].last_ok==1025);
     a.pace.serial=UINT32_MAX;up_begin(&a,0,1030);a.pace.peer[1].mask=2;
@@ -176,20 +181,20 @@ static void route_health(void){
     for(unsigned o=0;o<2;o++){
         uint32_t now=origins[o];health_pair(&a,&b,now);
         for(unsigned elapsed=0;elapsed<5000;elapsed+=100){
-            assert(up_next(&a,now+elapsed,packet,dest) && packet[4]==UD_PACE);
-            assert(ud_receive(&b,packet,48,b.peers[0].address,now+elapsed+5));
-            assert(up_next(&b,now+elapsed+10,packet,dest) && packet[4]==UD_PACE_REPLY);
-            assert(ud_receive(&a,packet,48,a.peers[1].address,now+elapsed+15));
-            assert(up_next(&b,now+elapsed+20,packet,dest) && packet[4]==UD_PACE);
-            assert(ud_receive(&a,packet,48,a.peers[1].address,now+elapsed+25));
-            assert(up_next(&a,now+elapsed+30,packet,dest) && packet[4]==UD_PACE_REPLY);
-            assert(ud_receive(&b,packet,48,b.peers[0].address,now+elapsed+35));
+            assert((n=up_next(&a,now+elapsed,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE);
+            assert(ud_receive(&b,packet,(size_t)n,b.peers[0].address,now+elapsed+5));
+            assert((n=up_next(&b,now+elapsed+10,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE_REPLY);
+            assert(ud_receive(&a,packet,(size_t)n,a.peers[1].address,now+elapsed+15));
+            assert((n=up_next(&b,now+elapsed+20,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE);
+            assert(ud_receive(&a,packet,(size_t)n,a.peers[1].address,now+elapsed+25));
+            assert((n=up_next(&a,now+elapsed+30,packet,dest))>0 && (packet[0]&UV3_FLAG_DIRECT) && packet[UV3_HEADER_SIZE]==UV3_REC_PACE_REPLY);
+            assert(ud_receive(&b,packet,(size_t)n,b.peers[0].address,now+elapsed+35));
             assert(ud_mask(&a,now+elapsed+50)==2 && ud_mask(&b,now+elapsed+50)==1);
         }
     }
     printf("PASS: direct pacing route proofs, relay/mixed retries, age/replay/token/source/endpoint guards, inbound-only expiry, timer wrap; UpPeer=%zu UrClient=%zu bytes\n",sizeof(UpPeer),sizeof(UrClient));
 }
-typedef struct {uint32_t due;unsigned source,target;int direct;uint8_t data[48];} Delivery;
+typedef struct {uint32_t due;unsigned source,target;int direct;size_t len;uint8_t data[UV3_PACKET_MAX];} Delivery;
 static Delivery pending[1024];static unsigned pending_count;static uint32_t rng=7;
 static unsigned random_value(void){rng=rng*1664525u+1013904223u;return rng;}
 static void simulation(const char *name,unsigned count,int jitter,int loss,int relay,int stall,uint32_t origin){
@@ -205,8 +210,8 @@ static void simulation(const char *name,unsigned count,int jitter,int loss,int r
         for(unsigned k=0;k<pending_count;){
             Delivery d=pending[k];if(d.due>t){k++;continue;}
             pending[k]=pending[--pending_count];
-            if(d.direct){uint8_t address[6]={127,0,0,0,d.source+1,0};(void)ud_receive(&c[d.target],d.data,48,address,now);}
-            else (void)uc_receive(&c[d.target],d.data,48,now);
+            if(d.direct){uint8_t address[6]={127,0,0,0,d.source+1,0};(void)ud_receive(&c[d.target],d.data,d.len,address,now);}
+            else (void)uc_receive(&c[d.target],d.data,d.len,now);
         }
         for(unsigned i=0;i<count;i++){
             for(unsigned j=0;j<count;j++)c[i].peers[j].last_ok=now;
@@ -219,22 +224,26 @@ static void simulation(const char *name,unsigned count,int jitter,int loss,int r
             }
             if(relay || (t>=100000 && t<102000))for(unsigned j=0;j<count;j++)c[i].peers[j].active=0;
             else for(unsigned j=0;j<count;j++)if(j!=i)c[i].peers[j].active=1;
-            uint8_t packet[48],address[6];if(!up_next(&c[i],now,packet,address))continue;
-            unsigned target;int direct=packet[4]==UD_PACE || packet[4]==UD_PACE_REPLY;
+            uint8_t packet[UV3_PACKET_MAX],address[6];int n=up_next(&c[i],now,packet,address);
+            if(n<=0)continue;
+            unsigned target;int direct=(packet[0]&UV3_FLAG_DIRECT)!=0;
             if(direct)target=address[4]-1;
             else{
-                target=(unsigned)__builtin_ctz(packet[22]);
-                assert(ur_open(packet,48,c[i].key,0,c[i].match,&server_rx[i]));
+                UrV3Decoded dec;
+                assert(uv3_open(packet,(size_t)n,c[i].key,0u,c[i].match,c[i].history.width,&server_rx[i],&dec));
+                target=(unsigned)__builtin_ctz(dec.mask);
                 if(target>=count)continue;
-                uint8_t forwarded[48];assert(ur_seal(forwarded,c[target].key,1,c[target].match,target,
-                    packet[4]==UR_PACE?UR_PACE_FROM:UR_PACE_REPLY_FROM,++server_seq[target],
-                    ur_get32(packet+18),(i<<4)|c[i].history.local,c[i].history.width,packet+24));
-                memcpy(packet,forwarded,48);
+                uint8_t forwarded[UV3_PACKET_MAX];
+                n=uv3_seal_fields(forwarded,c[target].key,UV3_FLAG_S2C,c[target].match,target,
+                    dec.type==UR_PACE?UR_PACE_FROM:UR_PACE_REPLY_FROM,++server_seq[target],
+                    dec.frame,(uint8_t)((i<<4)|c[i].history.local),c[i].history.width,dec.pads,NULL,0);
+                assert(n>0);
+                memcpy(packet,forwarded,(size_t)n);
             }
             if(target>=count || (loss && random_value()%17==0))continue;
             assert(pending_count<1024);Delivery *d=&pending[pending_count++];
-            d->source=i;d->target=target;d->direct=direct;
-            d->due=t+(relay?20:5)+(jitter?random_value()%31:0);memcpy(d->data,packet,48);
+            d->source=i;d->target=target;d->direct=direct;d->len=(size_t)n;
+            d->due=t+(relay?20:5)+(jitter?random_value()%31:0);memcpy(d->data,packet,(size_t)n);
         }
         uint32_t lo=completed[0],hi=lo;
         for(unsigned i=1;i<count;i++){if(completed[i]<lo)lo=completed[i];if(completed[i]>hi)hi=completed[i];}

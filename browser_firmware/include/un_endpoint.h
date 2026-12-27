@@ -50,6 +50,7 @@ enum { UE_ICON_1BPP=0, UE_ICON_2BPP=1, UE_ICON_4BPP=2 };
 #define UE_TXT_WAIT_TEAMMATE 0x02u
 #define UE_TXT_SHOW_CODE     0x04u /* append EX XX even when friendly text exists */
 #define UE_TXT_PREFER_NAME   0x08u /* use known peer name when waiting/left */
+#define UE_TXT_BY_ROW        0x10u /* offset selects wrapped row (0..lines-1); reply[4]=row_count */
 /* UE_STATUS_TEXT meta byte: (severity & 0x0F) | ((action & 0x0F) << 4). */
 enum { UE_SEV_IDLE=0, UE_SEV_WAIT, UE_SEV_INFO, UE_SEV_RECOVERING,
        UE_SEV_PEER_LEFT, UE_SEV_FATAL };
@@ -76,8 +77,10 @@ typedef struct {
     uint32_t input_at,input_sent,direct_rx_at;
     uint8_t start_opts,voice_stream,voice_was_active,names_pushed;
     uint32_t voice_push_at;
-    uint8_t status_pushed,start_retry,join_pushed_hdr,join_pushed_done;
+    uint8_t status_pushed,start_retry,start_error,join_pushed_hdr,join_pushed_done;
     uint32_t status_pushed_sig,start_born,start_retry_at;
+    uint8_t score_wait_op;
+    uint32_t score_wait_qid;
     uint8_t oob_push_peer,oob_push_offset;
     uint32_t oob_push_id;
     uint16_t performance_serial;
@@ -117,6 +120,8 @@ void ue_check_write(UnEndpoint *e,UrClient *c,const uint8_t *p,uint8_t n);
 uint8_t ue_voice_open_auto(UrClient *c,uint32_t now);
 void ue_voice_write_cb(UrClient *c,const uint8_t *p,uint8_t n,uint32_t now);
 uint8_t ue_voice_poll_push(UrClient *c,uint8_t out[24],uint32_t now);
+/* Optional LAN room status text override (weak default returns NULL). */
+const char *ue_lan_status_text(uint8_t *icon,uint8_t *meta);
 /* Call only when the UART reply slot is free. Returns 1 if a reply was sent. */
 uint8_t ue_service(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now);
 /* Network-worker service, including while UART is paused or a reply is held. */

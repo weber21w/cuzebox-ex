@@ -899,3 +899,49 @@ size_t ur_core_format_scan_line(uint8_t slot, int8_t rssi, char out[24]) {
     out[pos] = '\0';
     return pos;
 }
+
+size_t ur_core_lan_probe(const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                         uint8_t out[UR_LAN_PROBE_BYTES]) {
+    if (slot > UNROOM_MAX_SLOT) slot = 0u;
+    out[0] = 'U'; out[1] = 'N'; out[2] = 'L'; out[3] = 'P';
+    out[4] = slot;
+    memcpy(out + 5u, cfg, UR_CONFIG);
+    return UR_LAN_PROBE_BYTES;
+}
+
+int ur_core_lan_match_probe(const uint8_t *pkt, size_t len,
+                            const uint8_t cfg[UR_CONFIG], uint8_t slot) {
+    if (slot > UNROOM_MAX_SLOT) slot = 0u;
+    if (!pkt || len != UR_LAN_PROBE_BYTES) return 0;
+    if (pkt[0] != 'U' || pkt[1] != 'N' || pkt[2] != 'L' || pkt[3] != 'P') return 0;
+    if (pkt[4] != slot) return 0;
+    return memcmp(pkt + 5u, cfg, UR_CONFIG) == 0;
+}
+
+size_t ur_core_lan_beacon(const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                          const uint8_t ip[4], uint16_t port,
+                          uint8_t out[UR_LAN_BEACON_BYTES]) {
+    if (slot > UNROOM_MAX_SLOT) slot = 0u;
+    out[0] = 'U'; out[1] = 'N'; out[2] = 'L'; out[3] = 'B';
+    out[4] = slot;
+    memcpy(out + 5u, cfg, UR_CONFIG);
+    memcpy(out + 24u, ip, 4u);
+    out[28] = (uint8_t)(port & 0xFFu);
+    out[29] = (uint8_t)(port >> 8);
+    return UR_LAN_BEACON_BYTES;
+}
+
+int ur_core_lan_parse_beacon(const uint8_t *pkt, size_t len,
+                             const uint8_t cfg[UR_CONFIG], uint8_t slot,
+                             uint8_t ip_out[4], uint16_t *port_out) {
+    if (slot > UNROOM_MAX_SLOT) slot = 0u;
+    if (!pkt || len != UR_LAN_BEACON_BYTES) return 0;
+    if (pkt[0] != 'U' || pkt[1] != 'N' || pkt[2] != 'L' || pkt[3] != 'B') return 0;
+    if (pkt[4] != slot || memcmp(pkt + 5u, cfg, UR_CONFIG) != 0) return 0;
+    uint16_t port = (uint16_t)pkt[28] | ((uint16_t)pkt[29] << 8);
+    if (!port || (pkt[24] == 0u && pkt[25] == 0u && pkt[26] == 0u && pkt[27] == 0u))
+        return 0;
+    if (ip_out) memcpy(ip_out, pkt + 24u, 4u);
+    if (port_out) *port_out = port;
+    return 1;
+}
