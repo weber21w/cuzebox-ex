@@ -57,7 +57,8 @@ def main():
         cases = [('boot_pace', ['un_boot_pace'], False),
                  ('boot_stream', ['un_boot_stream'], False),
                  ('direct', relay, True), ('pace', gameplay, True),
-                 ('endpoint', gameplay + ['un_endpoint', 'un_services'], True)]
+                 ('uv3', relay + ['un_room_core', 'un_voice_core'], True),
+                 ('endpoint', gameplay + ['un_endpoint', 'un_services', 'un_scores'], True)]
         for name, modules, crypto in cases:
             exe = work/('portable-'+name)
             command = common + [str(fixtures/('test_'+name+'.c'))]

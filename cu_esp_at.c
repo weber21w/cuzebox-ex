@@ -751,6 +751,8 @@ auint cu_esp_atoi(char *str){
 /* ------------------------------------------------------------------------- */
 /* Reset pin & UART BREAK soft-reset                                           */
 /* ------------------------------------------------------------------------- */
+auint cu_esp_set_baud_rate(auint baud);
+
 void cu_esp_uart_break(auint cycle){
 	(void)cycle;
 	if(!cu_esp_config_live_ready())

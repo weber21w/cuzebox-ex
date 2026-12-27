@@ -1,12 +1,14 @@
 #include "un_endpoint.h"
 #include "un_snapshot.h"
 #include "un_recovery.h"
+#include "un_scores.h"
 #include <string.h>
 __attribute__((weak)) uint8_t ue_start(const uint8_t config[19],uint32_t now){(void)config;(void)now;return UE_NOT_READY;}
 __attribute__((weak)) uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]){(void)p;(void)n;(void)now;(void)out;return 0;}
 __attribute__((weak)) uint8_t ue_voice_open_auto(UrClient *c,uint32_t now){(void)c;(void)now;return 0;}
 __attribute__((weak)) void ue_voice_write_cb(UrClient *c,const uint8_t *p,uint8_t n,uint32_t now){(void)c;(void)p;(void)n;(void)now;}
 __attribute__((weak)) uint8_t ue_voice_poll_push(UrClient *c,uint8_t out[24],uint32_t now){(void)c;(void)out;(void)now;return 0;}
+__attribute__((weak)) const char *ue_lan_status_text(uint8_t *icon,uint8_t *meta){(void)icon;(void)meta;return NULL;}
 void ue_reset(UnEndpoint *e){memset(e,0,sizeof(*e));e->read_peer=4;e->oob_push_peer=4;e->policy[3]=17;e->name_fallback='?';}
 __attribute__((weak)) uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){(void)now;if(begin)uc_restart(c);return 1;}
 void ue_cancel_control(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
@@ -658,8 +660,24 @@ static uint8_t oob_push_service(UnEndpoint *e,UrClient *c){
     un_send(UN_OOB_FRAME,out,(uint8_t)(4u+chunk));
     return 1;
 }
+static uint8_t start_retry_step(UnEndpoint *e,UrClient *c,uint32_t now){
+    if(!e->start_retry)return 0;
+    if((uint32_t)(now-e->start_retry_at)<250u)return 0;
+    e->start_retry_at=now;
+    uint8_t config[19];memcpy(config,c->config,sizeof config);
+    uint8_t res=ue_start(config,now);
+    if(!res){e->start_retry=0;return 0;}
+    if(res!=UE_NOT_READY || (uint32_t)(now-e->start_born)>=30000u){
+        e->start_retry=0;return res;
+    }
+    return 0;
+}
 void ue_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     if(e->cancelling)return;
+    if(e->start_retry && !e->awaiting){
+        uint8_t res=start_retry_step(e,c,now);
+        if(res){e->start_error=res;uc_fail(c,res==UE_NOT_READY?13:5);}
+    }
     if(!e->configured || c->state!=UC_READY || (c->protocol==UR_PROFILE_LIVE || un_snapshot_arena(c->config)))return;
     if(!c->history.local){input_duplex_recover(e,c);return;}
     if(c->protocol==UR_PROFILE_READYSTART && !c->lobby.active)return;
@@ -673,6 +691,29 @@ void ue_tick(UnEndpoint *e,UrClient *c,uint32_t now){
     }
     us_tick(c,now);input_duplex_recover(e,c);
     if(c->protocol==UR_PROFILE_LOBBY)snapshot_tick(c,now);
+}
+static int start_running(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
+    ue_tick(e,c,now);
+    if(ending(e,c,now))return -1;
+    if(c->services.failure){error(e,c->services.failure);return -1;}
+    if(!c->services.ready)return 0;
+    if(!e->running){
+        if(c->protocol==UR_PROFILE_READYSTART)up_begin(c,c->released,now);
+        e->delay=c->services.delay;
+        ug_reset(g);g->active=1;g->base=c->released;
+        e->frame=c->released;e->running=1;
+        uint8_t neutral[UR_PAD_MAX]={0};
+        if(!c->join.reset)for(unsigned i=0;i<e->delay;i++)if(!uc_submit(c,e->frame+i,neutral)){error(e,UE_BACKEND);return -1;}
+        if((e->start_opts & (UE_START_OPT_INPUT_STREAM|UE_START_OPT_INPUT_SLIM)) && !e->input_duplex && !e->snapshot_stream && !e->window &&
+           (c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_REDUNDANT || c->protocol==UR_PROFILE_READYSTART) &&
+           c->history.all!=c->history.local){
+            e->input_stream=1;
+            e->input_duplex=(e->start_opts & UE_START_OPT_INPUT_SLIM)?2u:1u;
+            e->input_dirty=1;e->input_error=0;
+            e->input_sent=e->frame;e->input_at=now;
+        }
+    }
+    return 1;
 }
 static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
     if(c->state==UC_FAILED){error(e,UE_BACKEND);return;}
@@ -699,26 +740,7 @@ static void ready(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
         }
         goto ready_reply;
     }
-    ue_tick(e,c,now);
-    if(ending(e,c,now))return;
-    if(c->services.failure){error(e,c->services.failure);return;}
-    if(!c->services.ready)return;
-    if(!e->running){
-        if(c->protocol==UR_PROFILE_READYSTART)up_begin(c,c->released,now);
-        e->delay=c->services.delay;
-        ug_reset(g);g->active=1;g->base=c->released;
-        e->frame=c->released;e->running=1;
-        uint8_t neutral[UR_PAD_MAX]={0};
-        if(!c->join.reset)for(unsigned i=0;i<e->delay;i++)if(!uc_submit(c,e->frame+i,neutral)){error(e,UE_BACKEND);return;}
-        if((e->start_opts & (UE_START_OPT_INPUT_STREAM|UE_START_OPT_INPUT_SLIM)) && !e->input_duplex && !e->snapshot_stream && !e->window &&
-           (c->protocol==UR_PROFILE || c->protocol==UR_PROFILE_REDUNDANT || c->protocol==UR_PROFILE_READYSTART) &&
-           c->history.all!=c->history.local){
-            e->input_stream=1;
-            e->input_duplex=(e->start_opts & UE_START_OPT_INPUT_SLIM)?2u:1u;
-            e->input_dirty=1;e->input_error=0;
-            e->input_sent=e->frame;e->input_at=now;
-        }
-    }
+    if(start_running(e,g,c,now)<=0)return;
 ready_reply:
     e->reply[1]=UE_OK;e->reply[2]=c->history.local;e->reply[3]=c->protocol>=UR_PROFILE_LOBBY?c->lobby.active:c->history.all;
     e->reply[4]=c->history.width;memcpy(e->reply+5,c->seed,4);e->reply_n=9;
@@ -740,7 +762,7 @@ static void compact_status(UnEndpoint *e,UrClient *c){
     else if(s->failure){phase=UE_STATUS_FAILED;source=2;reason=s->failure;}
     else if(s->desync){phase=UE_STATUS_FAILED;source=3;reason=UE_DESYNC;}
     else if(s->end_code){phase=UE_STATUS_ENDING;source=4;reason=s->end_result?s->end_result:s->end_code;}
-    else if(c->state==UC_TICKET)phase=UE_STATUS_CONNECTING;
+    else if(e->start_retry || c->state==UC_TICKET)phase=UE_STATUS_CONNECTING;
     else if(c->state==UC_BINDING)phase=e->running?UE_STATUS_RECONNECTING:UE_STATUS_BINDING;
     else if(c->state==UC_WAITING)phase=UE_STATUS_WAIT_PLAYERS;
     else if(c->state==UC_READY){
@@ -981,9 +1003,14 @@ static void ue_status_text(UnEndpoint *e,UrClient *c,uint8_t cols,uint8_t lines,
             msg="SYNC ERROR";
         }
     }else if(c->state==UC_IDLE){
-        icon=UE_ICON_NONE;meta=UE_META(UE_SEV_IDLE,UE_ACT_NONE);msg="OFFLINE";
+        msg=ue_lan_status_text(&icon,&meta);
+        if(!msg){
+            if(e->start_retry){icon=UE_ICON_CONNECT;meta=UE_META(UE_SEV_WAIT,UE_ACT_WAIT);msg="CONNECTING...";}
+            else{icon=UE_ICON_NONE;meta=UE_META(UE_SEV_IDLE,UE_ACT_NONE);msg="OFFLINE";}
+        }
     }else if(c->state==UC_TICKET){
-        icon=UE_ICON_CONNECT;meta=UE_META(UE_SEV_WAIT,UE_ACT_WAIT);msg="CONNECTING...";
+        msg=ue_lan_status_text(&icon,&meta);
+        if(!msg){icon=UE_ICON_CONNECT;meta=UE_META(UE_SEV_WAIT,UE_ACT_WAIT);msg="CONNECTING...";}
     }else if(c->state==UC_BINDING){
         if(e->running){icon=UE_ICON_LAG;meta=UE_META(UE_SEV_RECOVERING,UE_ACT_WAIT);msg="RECONNECTING...";}
         else{icon=UE_ICON_CONNECT;meta=UE_META(UE_SEV_WAIT,UE_ACT_WAIT);msg="JOINING ROOM...";}
@@ -1019,11 +1046,21 @@ static void ue_status_text(UnEndpoint *e,UrClient *c,uint8_t cols,uint8_t lines,
             raw[rn++]=hex[(code_val>>4)&15];raw[rn++]=hex[code_val&15];
         }
     }
+    if((flags&UE_TXT_BY_ROW) && cols>18u)cols=18u;
     wn=ue_wrap_push(e,wrapped,sizeof wrapped,&col,&line,cols,lines,raw,rn);
-    if(offset>wn){error(e,UE_BAD_REQUEST);return;}
-    unsigned chunk=wn-offset;if(chunk>18u)chunk=18u;
-    e->reply[1]=UE_OK;e->reply[2]=icon;e->reply[3]=meta;e->reply[4]=(uint8_t)wn;e->reply[5]=offset;
-    if(chunk)memcpy(e->reply+6,wrapped+offset,chunk);
+    unsigned start=offset,chunk=0,total=wn;
+    if(flags&UE_TXT_BY_ROW){
+        if(offset>=lines){error(e,UE_BAD_REQUEST);return;}
+        total=wn?(line+1u):0u;
+        start=0;
+        for(unsigned r=0;r<offset && start<wn;start++)if(wrapped[start]=='\n')r++;
+        while(start+chunk<wn && wrapped[start+chunk]!='\n' && chunk<18u)chunk++;
+    }else{
+        if(offset>wn){error(e,UE_BAD_REQUEST);return;}
+        chunk=wn-offset;if(chunk>18u)chunk=18u;
+    }
+    e->reply[1]=UE_OK;e->reply[2]=icon;e->reply[3]=meta;e->reply[4]=(uint8_t)total;e->reply[5]=offset;
+    if(chunk)memcpy(e->reply+6,wrapped+start,chunk);
     e->reply_n=(uint8_t)(6u+chunk);
 }
 static void pads_at(UrClient *c,uint32_t f,uint8_t pads[UR_PAD_MAX]){
@@ -1351,6 +1388,15 @@ static void fence(UnEndpoint *e,UrClient *c,uint8_t op,const uint8_t *p,uint8_t 
     if(!result)error(e,UE_BAD_REQUEST);
     else if(result==2){c->services.barrier_wait=0;e->reply[1]=UE_OK;}
 }
+static void scores_finish(UnEndpoint *e,uint8_t count,uint8_t format_read){
+    if(!count || count>22u){error(e,UE_BAD_REQUEST);return;}
+    e->reply[1]=UE_OK;e->reply_n=(uint8_t)(2u+count);
+    if(format_read && count>=9u && !e->reply[2]){
+        unsigned length=e->reply[10];
+        if(length>13u || count!=9u+length)error(e,UE_BACKEND);
+        else for(unsigned i=0;i<length;i++)e->reply[11+i]=display_char(e,e->reply[11+i]);
+    }
+}
 uint8_t ue_service(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
     if(e->cancelling)return 0;
     ue_tick(e,c,now);
@@ -1364,16 +1410,31 @@ uint8_t ue_service(UnEndpoint *e,UrGame *g,UrClient *c,uint32_t now){
         return status_push_service(e,c);
     }
     e->reply[0]=e->tag;e->reply[1]=0;e->reply_n=2;
-    if(e->request[1]==UE_START && e->start_retry){
-        if((uint32_t)(now-e->start_retry_at)>=250u){
+    if(e->request[1]==UE_SCORES){
+        uint8_t count,is_top=(e->score_wait_op==USCORE_TOP);
+        if(!e->score_wait_qid){
+            if((uint32_t)(now-e->start_retry_at)<250u)return status_push_service(e,c);
             e->start_retry_at=now;
-            uint8_t config[19];memcpy(config,e->request+2,sizeof config);config[18]&=(uint8_t)~UE_DEFER;
-            uint8_t res=ue_start(config,now);
-            if(!res){e->start_retry=0;ready(e,g,c,now);}
-            else if(res!=UE_NOT_READY || (uint32_t)(now-e->start_born)>=15000u){
-                e->start_retry=0;error(e,res);
+            count=ue_scores(e->request+2,e->request_n-2,now,e->reply+2);
+            if(e->reply[2]==USCORE_PENDING){
+                if(count==5u){e->score_wait_qid=ur_get32(e->reply+3);return status_push_service(e,c);}
+                if(count==1u && (uint32_t)(now-e->start_born)<15000u)return status_push_service(e,c);
+                e->reply[2]=USCORE_TIMEOUT;count=1u;
             }
+        }else{
+            uint8_t q[6]={is_top?USCORE_READ:USCORE_STATUS,0,0,0,0,0};
+            ur_put32(q+1,e->score_wait_qid);
+            count=ue_scores(q,is_top?6u:5u,now,e->reply+2);
+            if(e->reply[2]==USCORE_PENDING && count==(is_top?1u:8u))return status_push_service(e,c);
         }
+        e->score_wait_op=0;e->score_wait_qid=0;
+        scores_finish(e,count,is_top);
+        e->awaiting=0;un_send(UE_REPLY,e->reply,e->reply_n);return 1;
+    }
+    if(e->request[1]==UE_START && e->start_retry){
+        uint8_t res=start_retry_step(e,c,now);
+        if(res)error(e,res);
+        else if(!e->start_retry)ready(e,g,c,now);
     }
     else if(e->request[1]==UE_EXCHANGE)
         exchange(e,g,c,e->request+2,e->request_n-2,now);
@@ -1407,13 +1468,12 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
         if(opts & UE_START_OPT_UPPERCASE_NAME){e->name_mode=UE_UPPERCASE;e->name_fallback=' ';}
         uint8_t config[19];memcpy(config,p,sizeof config);config[18]&=(uint8_t)~UE_DEFER;
         uint8_t result=ue_start(config,now);
-        if(result==UE_NOT_READY && (p[18]&UE_DEFER) && (opts & UE_START_OPT_STATUS_PUSH)){
-            e->defer=1;e->start_opts=opts;e->configured=1;e->read_peer=4;e->delay=p[19]&0x7f;e->window=p[20];
-            e->policy[0]=(p[19]&0x80)?US_AUTO_DELAY:0;e->policy[2]=e->delay;
-            e->start_retry=1;e->start_born=e->start_retry_at=now;
-        }else if(result)error(e,result);else{
+        if(result && !(result==UE_NOT_READY && (p[18]&UE_DEFER)))error(e,result);
+        else{
             e->defer=!!(p[18]&UE_DEFER);e->start_opts=opts;e->configured=1;e->read_peer=4;e->delay=p[19]&0x7f;e->window=p[20];
-            e->policy[0]=(p[19]&0x80)?US_AUTO_DELAY:0;e->policy[2]=e->delay;ready(e,g,c,now);
+            e->policy[0]=(p[19]&0x80)?US_AUTO_DELAY:0;e->policy[2]=e->delay;
+            if(result){memcpy(c->config,config,sizeof config);e->start_retry=1;e->start_error=0;e->start_born=e->start_retry_at=now;}
+            else ready(e,g,c,now);
         }
     }else if(op==UE_POLL && !n && e->configured)ready(e,g,c,now);
     else if(op==UE_JOIN)join_command(e,c,p,n);
@@ -1425,7 +1485,9 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
     }
     else if(op==UE_LOBBY && n==3 && UR_IS_READYSTART(c->config[18]) &&
             (c->state!=UC_READY || !c->lobby.active)){
-        if(c->state==UC_FAILED)error(e,UE_BACKEND);
+        ue_tick(e,c,now);
+        if(e->start_error)error(e,e->start_error);
+        else if(c->state==UC_FAILED)error(e,UE_BACKEND);
     }
     else if(op==UE_LOBBY && n==3 && (c->protocol==UR_PROFILE_LOBBY || c->protocol==UR_PROFILE_READYSTART || c->protocol==UR_PROFILE_LIVE) && c->state==UC_READY && p[0]<=3){
         uint16_t epoch=(uint16_t)p[1]|((uint16_t)p[2]<<8);
@@ -1458,7 +1520,13 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
                         e->recovery_reported=c->recovery.generation;
                     }
                 }
-                if(c->protocol==UR_PROFILE_READYSTART){e->reply[8]=c->history.local;e->reply_n=9;}}
+                if(c->protocol==UR_PROFILE_READYSTART){
+                    e->reply[8]=c->history.local;e->reply_n=9;
+                    if(c->lobby.phase==2){
+                        if(start_running(e,g,c,now)>0){memcpy(e->reply+9,c->seed,4);e->reply_n=13;}
+                        else if(!(e->reply[1]&UE_ERROR)){e->reply[1]=0;e->reply_n=2;}
+                    }
+                }}
         }
     }
     else if(op==UE_SNAPSHOT)snapshot(e,c,p,n,now,0);
@@ -1475,16 +1543,15 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
         else performance(e,c,p[0],now);
     }
     else if(op==UE_SCORES){
+        uint8_t base=n?(uint8_t)(p[0]&(uint8_t)~USCORE_WAIT):0u;
         uint8_t count=ue_scores(p,n,now,e->reply+2);
-        if(!count || count>22)error(e,UE_BAD_REQUEST);
-        else{
-            e->reply[1]=UE_OK;e->reply_n=2+count;
-            if(n==6 && p[0]==4 && count>=9 && !e->reply[2]){
-                unsigned length=e->reply[10];
-                if(length>13 || count!=9+length)error(e,UE_BACKEND);
-                else for(unsigned i=0;i<length;i++)e->reply[11+i]=display_char(e,e->reply[11+i]);
-            }
-        }
+        if(n && (p[0]&USCORE_WAIT) && (base==USCORE_SUBMIT || base==USCORE_TOP) &&
+           e->reply[2]==USCORE_PENDING && (count==1u || count==5u)){
+            e->score_wait_op=base;
+            e->score_wait_qid=(count==5u)?ur_get32(e->reply+3):0u;
+            if(!e->score_wait_qid && !e->start_retry)e->start_born=e->start_retry_at=now;
+            e->awaiting=1;
+        }else scores_finish(e,count,(uint8_t)(n && p[0]==USCORE_READ && (n==2u || n==6u)));
     }
     else if(op==UE_CAPTURE_TIME && !n){
         e->reply[1]=UE_OK;e->reply[2]=1;e->reply[3]=32;e->reply[4]=1;e->reply[5]=2;e->reply_n=6;
@@ -1650,7 +1717,9 @@ void ue_command(UnEndpoint *e,UrGame *g,UrClient *c,const uint8_t *p,uint8_t n,u
             e->reply_n=13;
         }else error(e,UE_BAD_REQUEST);
     }else error(e,UE_BAD_REQUEST);
-    if(e->defer && !(op==UE_START && UR_IS_READYSTART(c->config[18])) && (op==UE_START || op==UE_POLL || op==UE_EXCHANGE || op==UE_SETTLE || op==UE_BARRIER || op==UE_END) &&
-       !(e->reply[1]&(UE_OK|UE_ERROR|UE_REPAIR|UE_JOINING)))e->awaiting=1;
-    else un_send(UE_REPLY,e->reply,e->reply_n);
+    if(!e->awaiting){
+        if(e->defer && !(op==UE_START && UR_IS_READYSTART(c->config[18])) && (op==UE_START || op==UE_POLL || op==UE_EXCHANGE || op==UE_SETTLE || op==UE_BARRIER || op==UE_END) &&
+           !(e->reply[1]&(UE_OK|UE_ERROR|UE_REPAIR|UE_JOINING)))e->awaiting=1;
+        else un_send(UE_REPLY,e->reply,e->reply_n);
+    }
 }

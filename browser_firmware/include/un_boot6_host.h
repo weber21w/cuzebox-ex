@@ -366,7 +366,7 @@ typedef struct {
     uint8_t  pki_checked;      /* 1 if PKI partitions inspected */
     uint8_t  crash_present;    /* 1 if RTC un_crash record valid */
     uint8_t  reset_reason;     /* esp_reset_reason() */
-    uint8_t  softap_room;      /* 0=OFF, 1=HOST, 2=AUTO */
+    uint8_t  softap_room;      /* 0=OFF, 1=HOST, 2=JOIN, 3=AUTO */
     char     ssid[33];
     char     crash_summary[28];
 } UnBoot6SysInfo;

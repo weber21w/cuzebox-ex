@@ -44,6 +44,7 @@ static uint32_t      web_ucp_rng = 0x9E3779B9u;
 static uint8_t       web_ucp_probe[16];
 static uint8_t       web_ucp_probe_pos;
 static uint8_t       web_ucp_offline_max;
+static unsigned      web_ucp_pa7_gate;
 static coproc_sys_bl6_info_t web_ucp_bl6 = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0}, {0} };
 extern void un_put(uint8_t value);
 
@@ -61,7 +62,7 @@ static unsigned web_umx_evq_count(void){
 }
 EMSCRIPTEN_KEEPALIVE void web_uart_unmux(unsigned enabled){
     web_unmux_mode = enabled ? 1U : 0U;
-    web_coproc = 0; web_ucp_state = 0; web_ucp_probe_pos = 0; web_ucp_offline_max = 0; web_umx_qh = web_umx_qt = 0;
+    web_coproc = 0; web_ucp_state = 0; web_ucp_probe_pos = 0; web_ucp_offline_max = 0; web_ucp_pa7_gate = 0; web_umx_qh = web_umx_qt = 0;
     web_at_size = web_at_overflow = 0;
 }
 EMSCRIPTEN_KEEPALIVE uint8_t *web_umx_rx_buf(void){ return web_umx_rx_staging; }
@@ -300,7 +301,7 @@ EM_JS(void, web_reset_connection, (), {
 EMSCRIPTEN_KEEPALIVE void web_uart_connect(unsigned enabled){
     web_connected=enabled;web_phase=web_low=0;web_rx_head=web_rx_tail=web_rx_wait=0;
     web_at_size=web_at_overflow=0;
-    web_coproc=0;web_ucp_state=0;web_ucp_probe_pos=0;web_ucp_offline_max=0;web_umx_qh=web_umx_qt=0;
+    web_coproc=0;web_ucp_state=0;web_ucp_probe_pos=0;web_ucp_offline_max=0;web_ucp_pa7_gate=0;web_umx_qh=web_umx_qt=0;
     web_passthrough=1;web_pluses=0;web_last_raw=0;
     web_service_cycle=cu_avr_get_state()->cycle;
     web_tx_at=web_service_cycle; /* A cartridge restart also resets the AVR clock. */
@@ -643,6 +644,7 @@ static void web_ucp_teardown(void){
     web_ucp_state = 0u;
     web_ucp_probe_pos = 0u;
     web_ucp_offline_max = 0u;
+    web_ucp_pa7_gate = 0u;
 }
 static void web_ucp_send(void *user, uint8_t opcode, uint8_t seq, const void *payload, uint16_t len){
     (void)user;
@@ -734,6 +736,8 @@ static void web_ucp_byte(uint8_t v){
     if(coproc_rx_feed(web_ucp_rx, v)){
         coproc_handle_packet(web_ucp_ctx, &web_ucp_rx->hdr,
                              web_ucp_rx->buf + COPROC_HDR_SIZE, web_ucp_send);
+        web_ucp_pa7_gate = (web_ucp_ctx && web_ucp_ctx->pa7_mode == COPROC_PA7_FLOW &&
+                            (web_ucp_ctx->pa7_flags & COPROC_PA7_FLAG_TX_GATE)) ? 1u : 0u;
         if(web_ucp_ctx && web_ucp_ctx->exit_requested){
             web_coproc = 0u;
             web_ucp_teardown();
@@ -843,7 +847,7 @@ auint cu_esp_uzebox_status(auint cycle){
     web_gpio_tick(cycle);
     auint flags=0;
     if((sint32)(cycle-web_tx_at)>=0)flags=(1u<<UDRE0)|(1u<<TXC0);
-    if(web_rx_head!=web_rx_tail && (web_radio || web_unmux_mode || web_coproc || web_phase<2 || (web_phase==3 && web_low))){
+    if(web_rx_head!=web_rx_tail && (web_radio || web_unmux_mode || (web_coproc ? (!web_ucp_pa7_gate || web_low) : (web_phase<2 || (web_phase==3 && web_low))))){
         if(!web_rx_wait){web_rx_at=WRAP32(cycle+web_uart_byte_cycles());web_rx_wait=1;}
         if((sint32)(cycle-web_rx_at)>=0)flags|=(1u<<RXC0);
     }
@@ -867,7 +871,7 @@ auint cu_esp_uzebox_read(auint cycle){
 void cu_esp_uzebox_modify(auint port,auint val,auint cycle){(void)port;(void)val;(void)cycle;}
 auint cu_esp_uzebox_read_ready(auint cycle){return cu_esp_uzebox_status(cycle)&(1u<<RXC0);}
 auint cu_esp_uzebox_write_ready(auint cycle){return cu_esp_uzebox_status(cycle)&((1u<<UDRE0)|(1u<<TXC0));}
-void cu_esp_reset_uart(void){web_rx_head=web_rx_tail=web_rx_wait=0;web_tx_at=0;web_unmux_mode=0;web_coproc=0;web_ucp_state=0;web_ucp_probe_pos=0;web_ucp_offline_max=0;web_umx_qh=web_umx_qt=0;web_at_size=web_at_overflow=0;}
+void cu_esp_reset_uart(void){web_rx_head=web_rx_tail=web_rx_wait=0;web_tx_at=0;web_unmux_mode=0;web_coproc=0;web_ucp_state=0;web_ucp_probe_pos=0;web_ucp_offline_max=0;web_ucp_pa7_gate=0;web_umx_qh=web_umx_qt=0;web_at_size=web_at_overflow=0;}
 
 /* GPIO0/PA7 open-drain entry and flow control, in emulated time. */
 static void web_gpio_tick(auint cycle){
@@ -900,7 +904,7 @@ static void web_gpio_tick(auint cycle){
 void web_uart_gpio(auint ddra,auint porta,auint cycle){
     unsigned low=(ddra&128) && !(porta&128);
     web_gpio_tick(cycle);
-    if(web_connected && low!=web_low){
+    if(web_connected && !web_coproc && low!=web_low){
         if(web_phase==0 && low){web_phase=1;web_edge=cycle;}
         else if(web_phase==1 && !low){
             auint duration=WRAP32(cycle-web_edge);
@@ -916,7 +920,7 @@ auint web_uart_pina(auint value,auint cycle){
     return (value&127)|((web_low || web_phase==2)?0:128);
 }
 void web_uart_break(void){
-    web_coproc = 0; web_ucp_state = 0; web_ucp_probe_pos = 0; web_ucp_offline_max = 0;
+    web_coproc = 0; web_ucp_state = 0; web_ucp_probe_pos = 0; web_ucp_offline_max = 0; web_ucp_pa7_gate = 0;
     web_phase = 0; web_passthrough = 0; web_pluses = 0;
     web_rx_head = web_rx_tail = web_rx_wait = 0;
     web_at_size = web_at_overflow = 0;

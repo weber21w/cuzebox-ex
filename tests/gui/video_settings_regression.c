@@ -6,7 +6,7 @@
 #include "../../microui/mui_integration.c"
 #include "../../frame.c"
 #define CHECK(c, msg) do { if (!(c)) { fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); return 1; } } while (0)
-static uint32 canvas[640U * 560U];
+static uint32 canvas[640U * 620U];
 static void draw(unsigned height)
 {
  memset(canvas, 0, sizeof(canvas));
@@ -86,11 +86,11 @@ int main(void)
  mui_filedialog_init(&mui_rom_dialog); mui_filedialog_init(&mui_dir_dialog);
  mui_filedialog_init(&mui_cfg_file_dialog);
  mui_open_config_page(mui_state.ctx, 0); mui_refresh_visibility();
- draw(560); draw(560);
+ draw(620); draw(620);
  CHECK(visible("EMULATION SPEED"), "game speed control visible");
  CHECK(visible("SAMPLING"), "sampling dropdown visible");
  CHECK(visible("PLL RECOVERY %") && visible("PLL SKEW %"), "both PLL controls visible");
- screenshot("video-settings.bmp", 560);
+ screenshot("video-settings.bmp", 620);
  CHECK(!(mui_window_descs[MUI_WIN_CFG_VIDEO].opts & MU_OPT_NOSCROLL), "video page permits scrolling");
  draw(360); draw(360);
  cnt = mui_find_container(mui_state.ctx, "VIDEO");
