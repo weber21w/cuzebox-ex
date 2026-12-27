@@ -59,11 +59,6 @@ static void uart_tx_buf(const void *p, uint16_t n)
     while (n--) uart_tx(*s++);
 }
 
-static void uart_tx_str(const char *s)
-{
-    while (*s) uart_tx((uint8_t)*s++);
-}
-
 static uint8_t uart_rx_timeout(uint8_t *out, uint16_t loops)
 {
     while (loops--) {
@@ -115,6 +110,31 @@ static void ubus_idle(void)
 
 static uint8_t cp_seq = 1U;
 
+static uint8_t cp_crc8(const uint8_t *p, uint8_t n)
+{
+    uint8_t crc = 0U;
+    while (n--) {
+        crc ^= *p++;
+        for (uint8_t b = 0U; b < 8U; ++b) {
+            crc = (crc & 1U) ? (uint8_t)((crc >> 1) ^ 0x8CU) : (uint8_t)(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+static void cp_send_ping_open(void)
+{
+    uint8_t frm[7];
+    frm[0] = COPROC_SYNC_MAGIC;
+    frm[1] = COPROC_CMD_PING;
+    frm[2] = cp_seq++;
+    frm[3] = 0U;
+    frm[4] = 0U;
+    frm[5] = 0U;
+    frm[6] = cp_crc8(frm, 6U);
+    uart_tx_buf(frm, sizeof(frm));
+}
+
 static void cp_send_full(uint8_t op, const void *data, uint16_t len)
 {
     coproc_hdr_t h;
@@ -142,6 +162,9 @@ static uint8_t cp_recv_full(uint8_t *out_op, uint8_t *buf, uint16_t cap, uint16_
     for (uint16_t i = 0U; i < h.length; ++i) {
         if (!uart_rx_timeout(&b, 5000U)) return 0U;
         if (i < cap) buf[i] = b;
+    }
+    if (!(h.flags & COPROC_FLAG_NO_CRC)) {
+        if (!uart_rx_timeout(&b, 5000U)) return 0U;
     }
     if (out_op) *out_op = h.opcode;
     if (out_len) *out_len = h.length;
@@ -207,11 +230,8 @@ int main(void)
     (void)ubus_xfer_p2(0U);
     ubus_idle();
 
-    /* Enter standalone AT+COPROC for Phases 1 & 2 */
-    uart_tx_str("AT+COPROC=1,115200\r\n");
-    uart_drain(200U);
-
-    cp_send_full(COPROC_CMD_PING, NULL, 0U);
+    /* Enter standalone coprocessor via binary CRC-8 PING open for Phases 1 & 2 */
+    cp_send_ping_open();
     if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_PONG) {
         fail(1U);
     }
@@ -322,24 +342,42 @@ int main(void)
         if (!vad_silenced) fail(4U);
 
         /* Verify COPROC_CMD_VOICE_CLIP: upload a 64-byte signed PCM8 square clip to ESP flash
-         * and play it back via VOICE_TICK (0 B ATmega644 Flash for audio data!) */
+         * via a guarded FLASH_SLOT span and play it back via VOICE_TICK (0 B ATmega644 Flash!) */
         {
             uint8_t fw_pkt[sizeof(coproc_cmd_flash_write_t) + 64U];
+            coproc_cmd_flash_slot_t fs;
+            coproc_rsp_flash_slot_t fs_rsp;
             coproc_cmd_flash_write_t fh;
             coproc_cmd_voice_clip_t cl;
             uint8_t clip_peak = 0U;
-            fh.flash_offset = 0x1000UL;
+            memset(&fs, 0, sizeof(fs));
+            fs.op = COPROC_FSLOT_OP_OPEN;
+            memcpy(fs.tag, "VCLIP001", 8U);
+            fs.byte_len = 64UL;
+            fs.crc32 = 0x12345678UL;
+            cp_send_full(COPROC_CMD_FLASH_SLOT, &fs, sizeof(fs));
+            if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) ||
+                rsp_op != COPROC_RSP_FLASH_SLOT || rsp_len < sizeof(fs_rsp)) {
+                fail(17U);
+            }
+            memcpy(&fs_rsp, rsp, sizeof(fs_rsp));
+            if (fs_rsp.status != COPROC_FSLOT_ST_MISS && fs_rsp.status != COPROC_FSLOT_ST_HIT) {
+                fail(17U);
+            }
+            fh.flash_offset = fs_rsp.flash_offset;
             fh.byte_len = 64U;
             fh.reserved = 0U;
             memcpy(fw_pkt, &fh, sizeof(fh));
             for (uint8_t i = 0U; i < 64U; ++i) {
                 fw_pkt[sizeof(fh) + i] = (i & 4U) ? (uint8_t)96 : (uint8_t)(int8_t)(-96);
             }
-            cp_send_full(COPROC_CMD_FLASH_WRITE, fw_pkt, sizeof(fw_pkt));
-            if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_ACK) {
-                fail(17U);
+            if (fs_rsp.status == COPROC_FSLOT_ST_MISS) {
+                cp_send_full(COPROC_CMD_FLASH_WRITE, fw_pkt, sizeof(fw_pkt));
+                if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_ACK) {
+                    fail(17U);
+                }
             }
-            uvc_fill_clip(&cl, 0x1000UL, 64UL, UN_VOICE_CODEC_PCM8, 128U, 0U);
+            uvc_fill_clip(&cl, fs_rsp.flash_offset, 64UL, UN_VOICE_CODEC_PCM8, 128U, 0U);
             cp_send_full(COPROC_CMD_VOICE_CLIP, &cl, sizeof(cl));
             if (!cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len) || rsp_op != COPROC_RSP_VOICE_STATUS) {
                 fail(18U);
@@ -357,6 +395,9 @@ int main(void)
                 uint8_t mag = (s < 0) ? (uint8_t)(-s) : (uint8_t)s;
                 if (mag > clip_peak) clip_peak = mag;
             }
+            fs.op = COPROC_FSLOT_OP_ABORT;
+            cp_send_full(COPROC_CMD_FLASH_SLOT, &fs, sizeof(fs));
+            (void)cp_recv_full(&rsp_op, rsp, sizeof(rsp), &rsp_len);
             MAILBOX[10] = clip_peak;
             if (clip_peak < 60U) fail(19U);
         }

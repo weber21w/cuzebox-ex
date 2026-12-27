@@ -70,11 +70,6 @@ static void uart_tx_buf(const uint8_t *p, uint16_t n)
 	while (n--) uart_tx(*p++);
 }
 
-static void uart_tx_str(const char *s)
-{
-	while (*s) uart_tx((uint8_t)*s++);
-}
-
 static uint8_t uart_rx_timeout(uint8_t *out, uint32_t spins)
 {
 	while (spins--) {
@@ -130,6 +125,31 @@ static void ubus_idle(void)
 
 /* ---- Coprocessor framing helpers (NO_CRC standard & 0xA6 short frames) ---- */
 static uint8_t cp_seq = 1U;
+
+static uint8_t cp_crc8(const uint8_t *p, uint8_t n)
+{
+	uint8_t crc = 0U;
+	while (n--) {
+		crc ^= *p++;
+		for (uint8_t b = 0U; b < 8U; ++b) {
+			crc = (crc & 1U) ? (uint8_t)((crc >> 1) ^ 0x8CU) : (uint8_t)(crc >> 1);
+		}
+	}
+	return crc;
+}
+
+static void cp_send_ping_open(void)
+{
+	uint8_t frm[7];
+	frm[0] = COPROC_SYNC_MAGIC;
+	frm[1] = COPROC_CMD_PING;
+	frm[2] = cp_seq++;
+	frm[3] = 0U;
+	frm[4] = 0U;
+	frm[5] = 0U;
+	frm[6] = cp_crc8(frm, 6U);
+	uart_tx_buf(frm, sizeof(frm));
+}
 
 static void cp_send_full(uint8_t op, const void *data, uint16_t len)
 {
@@ -220,21 +240,8 @@ int main(void)
 	uart_init();
 	uart_drain(2000);
 
-	/* 1. Enter standalone AT+COPROC=1,115200 mode */
-	uart_tx_str("AT+COPROC=1,115200\r\n");
-	{
-		uint8_t prev_b = 0U, b = 0U, got_ok = 0U;
-		for (uint16_t i = 0; i < 400U; ++i) {
-			if (!uart_rx_timeout(&b, 60000UL)) break;
-			if (prev_b == 'O' && b == 'K') { got_ok = 1U; break; }
-			prev_b = b;
-		}
-		if (!got_ok) fail(0xE1, prev_b, b, 0);
-		uart_drain(5);
-	}
-
-	/* 2. PING and verify COPROC_CAP_VOICE is advertised */
-	cp_send_full(COPROC_CMD_PING, NULL, 0U);
+	/* 1. Enter standalone coprocessor via binary CRC-8 PING open & verify COPROC_CAP_VOICE */
+	cp_send_ping_open();
 	if (!cp_recv_full(&rsp_op, buf, sizeof(buf), &rsp_len) ||
 	    rsp_op != COPROC_RSP_PONG || rsp_len < sizeof(coproc_rsp_pong_t)) {
 		fail(0xE2, rsp_op, (uint8_t)rsp_len, 0);

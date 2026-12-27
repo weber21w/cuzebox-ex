@@ -55,6 +55,7 @@ typedef SOCKET api_socket_t;
 #define API_CLOSESOCK closesocket
 #else
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -6317,6 +6318,46 @@ auint api_server_get_port(void)
 {
 	api_state_init_once();
 	return api_active_port();
+}
+
+/* Sleep until an API socket has input, or ms milliseconds pass. A paused
+ * headless run used to sleep a fixed 5 ms, so every command waited for it. */
+boole api_server_wait_input(auint ms)
+{
+#if !defined(WIN32) && !defined(_WIN32) && !defined(__CYGWIN__) && !defined(__MINGW32__) && !defined(__EMSCRIPTEN__)
+	fd_set rset;
+	fd_set wset;
+	fd_set *wptr = NULL;
+	struct timeval tv;
+	int top = -1;
+	auint i;
+	api_state_init_once();
+	if (!api_state.enabled){ return FALSE; }
+	FD_ZERO(&rset);
+	FD_ZERO(&wset);
+	if (api_state.listen_sock != API_INVALID_SOCKET && api_state.listen_sock < FD_SETSIZE){
+		FD_SET(api_state.listen_sock, &rset);
+		top = api_state.listen_sock;
+	}
+	for (i = 0U; i < API_MAX_CLIENTS; i++){
+		api_socket_t sock = api_state.clients[i].sock;
+		if (sock == API_INVALID_SOCKET || sock >= FD_SETSIZE){ continue; }
+		FD_SET(sock, &rset);
+		if (api_state.clients[i].tx_off < api_state.clients[i].tx_len){
+			FD_SET(sock, &wset);
+			wptr = &wset;
+		}
+		if (sock > top){ top = sock; }
+	}
+	if (top < 0){ return FALSE; }
+	tv.tv_sec = (long)(ms / 1000U);
+	tv.tv_usec = (long)((ms % 1000U) * 1000U);
+	(void)select(top + 1, &rset, wptr, NULL, &tv);
+	return TRUE;
+#else
+	(void)ms;
+	return FALSE;
+#endif
 }
 
 void api_server_tick(void)
