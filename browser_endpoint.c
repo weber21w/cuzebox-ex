@@ -146,7 +146,7 @@ void web_endpoint_byte(uint8_t value){
 static void web_rtc_mirror(const uint8_t *pkt, int pkt_len){
     if(client.state!=UC_READY || !client.history.local ||
        (client.protocol!=UR_PROFILE && client.protocol!=UR_PROFILE_REDUNDANT))return;
-    if(pkt_len<UV3_PACKET_MIN || pkt_len>UV3_PACKET_MAX)return;
+    if(pkt_len<(int)UV3_PACKET_MIN || pkt_len>(int)UV3_PACKET_MAX)return;
     size_t body=(size_t)pkt_len-UV3_MAC_SIZE,pos=UV3_HEADER_SIZE;
     while(pos+2u<=body){
         uint8_t rt=pkt[pos],rl=pkt[pos+1];

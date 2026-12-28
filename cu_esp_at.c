@@ -760,7 +760,7 @@ void cu_esp_uart_break(auint cycle){
 	if(esp_state.serial_route != CU_ESP_SERIAL_ESP_MODULE || !esp_state.reset_pin)
 		return;
 	cu_uzenet_reset();
-	esp_state.user_input_mode = ESP_USER_MODE_AT;
+	/* Mirror firmware BREAK: retain stock transparent-link mode. */
 	esp_state.write_buf_pos_in = 0;
 	esp_state.unvarnished_bytes = 0;
 	esp_state.unvarnished_end_cycle = 0;

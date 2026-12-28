@@ -10044,7 +10044,9 @@ int main (int argc, char** argv)
 #endif
   main_loop();
   /* A paused test must not busy-spin, even with --unthrottled. */
-  if (main_headless && main_ispause){ SDL_Delay(5U); }
+  if (main_headless && main_ispause){
+   if (!api_server_wait_input(5U)){ SDL_Delay(5U); }
+  }
  }
 
 
