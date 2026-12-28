@@ -86,4 +86,35 @@ static inline void cu_uzenet_unmux_reset(void){}
 static inline void cu_uzenet_unreturn_query(char *r,auint c,auint *st){if(r&&c)r[0]=0;if(st)*st=0;}
 static inline int cu_uzenet_unreturn_set(const char *r,auint st){(void)r;(void)st;return -1;}
 #endif
+/* ESP UART baud-switch timing.
+ * firmware un_uart_switch_baud(): uart_wait_tx_done(), then
+ * ets_delay_us(prev <= 19200 ? 2000 : 250) so the final byte leaves the shift
+ * register, then uart_set_baudrate(). The worker task is blocked meanwhile,
+ * so it neither reads RX nor sends anything until the switch is done. */
+#include <stdint.h>
+#include <stdlib.h>
+static inline uint32_t cu_uzenet_switch_guard_us(uint32_t prev_baud){
+ return prev_baud <= 19200u ? 2000u : 250u;
+}
+/* Coprocessor switch (SET_BAUD, CONFIG baud, PING_OPEN baud) as measured on
+ * an ESP-12F: after the ACK the ESP keeps the old rate for ~5-15 ms
+ * (uzenet-main HARDWARE_TIMING_REFERENCE.md, UNOS 1.79M baud-switch race).
+ * The emulator uses the slow end so a ROM that waits too little fails here
+ * as it can on hardware. CUZEBOX_ESP_BAUD_SETTLE_US overrides it (0..1000000);
+ * the firmware guard above is always the minimum. */
+#define CU_UZENET_COPROC_SETTLE_US_DEFAULT 15000u
+static inline uint32_t cu_uzenet_coproc_settle_us(uint32_t prev_baud){
+ uint32_t us = CU_UZENET_COPROC_SETTLE_US_DEFAULT, g = cu_uzenet_switch_guard_us(prev_baud);
+ const char *s = getenv("CUZEBOX_ESP_BAUD_SETTLE_US");
+ if(s && *s){
+  char *e; long v = strtol(s, &e, 10);
+  if(!*e && v >= 0 && v <= 1000000L) us = (uint32_t)v;
+ }
+ return us > g ? us : g;
+}
+/* AVR cycles (ESP_UZEBOX_CORE_FREQUENCY, 28,636,363 Hz) for a microsecond span. */
+static inline uint32_t cu_uzenet_us_to_cycles(uint32_t us){
+ return (uint32_t)(((uint64_t)us * 28636363ull + 999999ull) / 1000000ull);
+}
+
 #endif

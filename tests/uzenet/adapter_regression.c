@@ -491,10 +491,34 @@ static void coproc_transport(void)
  n=cp_ping(11,NULL,f);cp_write(f,n);
  step(1);assert(es.baud_rate==115200 && cp_frames(seqs,8)==1 && seqs[0]==10);
  step(1);assert(es.baud_rate==115200 && !output_n);  /* ACK still on the wire */
- drain();step(1);assert(es.baud_rate==500000 && cp_frames(seqs,8)==1 && seqs[0]==11);
+ /* Drained: the ESP sits in un_uart_switch_baud for the measured ESP-12F
+  * settle (15 ms by default), still at the old rate, sending nothing and
+  * reading nothing; input that arrives meanwhile waits and is answered after. */
+ drain();step(1);assert(es.baud_rate==115200 && ucp_baud_settling && !output_n);
+ n=cp_ping(13,NULL,f);cp_write(f,n);
+ step(13);assert(es.baud_rate==115200 && !output_n && ucp_rx_held());
+ step(1);assert(es.baud_rate==115200 && !output_n);
+ step(1);assert(es.baud_rate==500000 && !ucp_baud_settling && cp_frames(seqs,8)==1 && seqs[0]==11);
+ pump(3);assert(cp_frames(seqs,8)==1 && seqs[0]==13 && !ucp_rx_held());
  drain();sb.baud=0;cp_cmd(COPROC_CMD_SET_BAUD,12,&sb,sizeof sb);
  step(1);assert(es.baud_rate==500000 && cp_frames(seqs,8)==1 && seqs[0]==12);
- drain();step(1);assert(es.baud_rate==115200 && !ucp_saved_baud);
+ drain();step(15);assert(es.baud_rate==500000);
+ step(1);assert(es.baud_rate==115200 && !ucp_saved_baud);
+ /* CUZEBOX_ESP_BAUD_SETTLE_US overrides the measured part; the firmware
+  * guard (250 us above 19200 baud) stays. */
+ assert(cu_uzenet_coproc_settle_us(115200)==15000u && cu_uzenet_coproc_settle_us(9600)==15000u);
+ setenv("CUZEBOX_ESP_BAUD_SETTLE_US","0",1);
+ assert(cu_uzenet_coproc_settle_us(115200)==250u && cu_uzenet_coproc_settle_us(9600)==2000u);
+ setenv("CUZEBOX_ESP_BAUD_SETTLE_US","4000",1);assert(cu_uzenet_coproc_settle_us(115200)==4000u);
+ setenv("CUZEBOX_ESP_BAUD_SETTLE_US","junk",1);assert(cu_uzenet_coproc_settle_us(115200)==15000u);
+ setenv("CUZEBOX_ESP_BAUD_SETTLE_US","0",1);
+ sb.baud=500000u;cp_cmd(COPROC_CMD_SET_BAUD,14,&sb,sizeof sb);
+ step(1);assert(cp_frames(seqs,8)==1 && seqs[0]==14);
+ drain();step(1);assert(es.baud_rate==115200 && ucp_baud_settling); /* 250 us guard armed */
+ step(1);assert(es.baud_rate==500000);
+ sb.baud=0;cp_cmd(COPROC_CMD_SET_BAUD,15,&sb,sizeof sb);
+ step(1);assert(cp_frames(seqs,8)==1 && seqs[0]==15);drain();step(2);assert(es.baud_rate==115200);
+ unsetenv("CUZEBOX_ESP_BAUD_SETTLE_US");
 
  /* 2. A PA7 TX_ARM burst is a FIFO entry: it cannot overtake a queued reply. */
  pm.mode=COPROC_PA7_TX_ARM;cp_cmd(COPROC_CMD_PA7_MODE,20,&pm,sizeof pm);pump(3);
@@ -581,7 +605,7 @@ static void coproc_transport(void)
  assert(replayed_n==2 && replayed[0]==0x1b && replayed[1]=='B' && ucp_probe_pos==1);replayed_n=0;
  pump(50);assert(replayed_n==1 && replayed[0]==0xA5 && !ucp_probe_pos);
  cu_uzenet_reset();drain();output_n=replayed_n=0;
- puts("PASS: coproc SET_BAUD ack at old baud, PA7 burst FIFO order, RX backpressure, post-EXIT routing, session EXIT keeps replies, offline range/Wi-Fi stop, C3 caps, BL6/probe reader order");
+ puts("PASS: coproc SET_BAUD ack at old baud then 15 ms measured settle (RX held, env override), PA7 burst FIFO order, RX backpressure, post-EXIT routing, session EXIT keeps replies, offline range/Wi-Fi stop, C3 caps, BL6/probe reader order");
 }
 static void session_fixture(void)
 {
@@ -867,6 +891,16 @@ static void boot6_probe_replay(void)
  boot6_ctx->phase=BL6_PHASE_UI;es.baud_rate=99431u;
  pump(14000);assert(cu_uzenet_boot6_active());
  pump(1100);assert(!boot6_ctx && es.baud_rate==9600u);
+ /* un_boot6_io_set_baud: switch 2 ms after TX drains above 19200 baud, 3 ms
+  * at or below it (un_boot6_delay_us). */
+ es.baud_rate=99431u;boot6_pending_baud=9600u;drain();
+ step(1);assert(boot6_baud_settling && es.baud_rate==99431u);
+ step(1);assert(es.baud_rate==99431u);
+ step(1);assert(es.baud_rate==9600u && !boot6_baud_settling && !boot6_pending_baud);
+ boot6_pending_baud=99431u;
+ step(3);assert(es.baud_rate==9600u);
+ step(1);assert(es.baud_rate==99431u);
+ es.baud_rate=9600u;
  /* BL6 off in the firmware build: ESC goes straight to AT. */
  boot_fixture(CU_UN_FEAT_STOCK);avr(esc,FALSE);avr('B',FALSE);
  /* SYS_CTL return handoff: flags=0 RAM-only, flags=1 sticky prefs, 8.3 names only. */
@@ -1333,6 +1367,18 @@ int main(int argc,char **argv)
   assert(es.baud_rate==115200 && un_session.tx_batch==12);
   request(UN_SET_BAUD,b0,4);assert(decode(&rx)==6 && rx.data[0]==UN_SET_BAUD_REPLY && rx.data[5]==1);
   assert(es.baud_rate==9600 && un_session.tx_batch==1);
+  /* un_uart_switch_baud guard: once the reply has drained the worker waits
+   * 2 ms when leaving <= 19200 baud and 250 us above it, reading nothing. */
+  {
+   unsigned held=0,i;
+   queue_request(UN_SET_BAUD,b115,4);
+   for(i=0;i<200 && es.baud_rate==9600;i++){step(1);if(un_baud_settling && es.baud_rate==9600)held++;drain();}
+   assert(es.baud_rate==115200 && held==2 && !un_baud_settling && decode(&rx)==6);
+   held=0;queue_request(UN_SET_BAUD,b0,4);
+   for(i=0;i<200 && es.baud_rate==115200;i++){step(1);if(un_baud_settling && es.baud_rate==115200)held++;drain();}
+   assert(es.baud_rate==9600 && held==1 && decode(&rx)==6);
+   pump(20);output_n=0;
+  }
   request(UN_SET_BAUD,b115,4);assert(decode(&rx)==6 && es.baud_rate==115200);
   /* UN_SET_FEATURES (0x0A) */
   uint8_t fbad[2]={0x00,0x40},fok[2]={0xfe,0x3f};

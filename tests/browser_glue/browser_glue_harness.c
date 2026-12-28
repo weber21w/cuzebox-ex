@@ -100,6 +100,22 @@ int main(void){
     h_set_div(11); /* 28636360/(12*16)=149148: still != 230400 */
     h_set_div(7); /* 223722 within 4% of 230400 */
     CHECK(!web_baud_mismatch(), "AVR at 223722 matches 230400 within 4%");
+    /* 3b. SET_BAUD: ACK at the old rate, then the measured ESP-12F settle
+     * (cu_uzenet_coproc_settle_us, 15 ms): nothing leaves meanwhile. */
+    {
+        coproc_cmd_set_baud_t sb; memset(&sb,0,sizeof sb); sb.baud=230400u;
+        uint8_t b[64]; unsigned n;
+        h_cmd(COPROC_CMD_SET_BAUD,&sb,sizeof sb);
+        n=h_rx(b,sizeof b); /* ACK, then ~9 ms idle at 223722 */
+        CHECK(n>=7 && b[0]==0xA5 && b[1]==COPROC_RSP_ACK, "SET_BAUD ACK at the old rate");
+        sint32 left=(sint32)(web_baud_settle_at-h_cyc);
+        CHECK(web_baud_settling && left>0 && left<(sint32)cu_uzenet_us_to_cycles(15000u), "ESP inside the 15 ms switch settle");
+        uint8_t pg=10; h_cmd(COPROC_CMD_DIAG,&pg,1);
+        int rxc=0; while(web_baud_settling){ h_adv(1000u); if(cu_esp_uzebox_status(h_cyc)&(1u<<RXC0)) rxc++; }
+        CHECK(!rxc && web_esp_baud==230400u, "no reply leaves before the switch lands");
+        n=h_rx(b,sizeof b);
+        CHECK(n>=7 && b[0]==0xA5 && b[1]==COPROC_RSP_DIAG, "queued reply follows the switch");
+    }
     /* 4. diag 11 pages */
     { uint8_t pg=10; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); CHECK(len>0 && rop==COPROC_RSP_DIAG, "diag page 10 ok"); }
     { uint8_t pg=11; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); CHECK(len>0 && rop==COPROC_RSP_DIAG && pl[1]==11 && pl[2]==0, "diag page 11 invalid, total 11"); }

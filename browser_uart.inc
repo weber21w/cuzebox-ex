@@ -128,16 +128,37 @@ EMSCRIPTEN_KEEPALIVE unsigned web_uart_baud(void){
     return 286363600UL/web_uart_byte_cycles();
 }
 static uint32_t web_esp_cur_baud(void){ return web_esp_baud ? web_esp_baud : (uint32_t)web_uart_baud(); }
-static void web_esp_switch_baud(uint32_t target){
+/* Once the bytes ahead of the switch are out, the ESP stays at the old rate
+ * for web_baud_settle_us (un_uart_switch_baud guard plus the measured ESP-12F
+ * coprocessor latency, cu_uzenet_coproc_settle_us) and sends nothing. */
+static uint32_t web_baud_settle_us;
+static uint8_t  web_baud_settling;
+static auint    web_baud_settle_at;
+static void web_baud_apply(void){
+    web_esp_baud = web_baud_pending;
+    web_baud_pending_valid = 0u;
+    web_baud_settling = 0u;
+}
+static void web_baud_arm(void){
+    if(!web_baud_settle_us){ web_baud_apply(); return; }
+    web_baud_settling = 1u;
+    web_baud_settle_at = WRAP32(web_now_cycle + cu_uzenet_us_to_cycles(web_baud_settle_us));
+}
+static void web_esp_switch_baud(uint32_t target, uint32_t settle_us){
     web_baud_pending = target;
     web_baud_pending_valid = 1u;
+    web_baud_settle_us = settle_us;
+    web_baud_settling = 0u;
     web_baud_pending_left = web_out_total();
-    if(!web_baud_pending_left){ web_esp_baud = target; web_baud_pending_valid = 0u; }
+    if(!web_baud_pending_left) web_baud_arm();
 }
 static void web_baud_byte_sent(void){
-    if(!web_baud_pending_valid) return;
+    if(!web_baud_pending_valid || web_baud_settling) return;
     if(web_baud_pending_left) web_baud_pending_left--;
-    if(!web_baud_pending_left){ web_esp_baud = web_baud_pending; web_baud_pending_valid = 0u; }
+    if(!web_baud_pending_left) web_baud_arm();
+}
+static void web_baud_service(void){
+    if(web_baud_settling && (sint32)(web_now_cycle - web_baud_settle_at) >= 0) web_baud_apply();
 }
 static int web_baud_mismatch(void){
     if(!web_esp_baud) return 0;
@@ -575,7 +596,7 @@ EMSCRIPTEN_KEEPALIVE void web_uart_connect(unsigned enabled){
     /* A (re)connect is a fresh module: no coprocessor, stock baud. */
     web_ucp_exit();
     web_ucp_probe_reset();
-    web_esp_baud=0;web_baud_pending_valid=0;web_ucp_saved_valid=0;
+    web_esp_baud=0;web_baud_pending_valid=0;web_baud_settling=0;web_ucp_saved_valid=0;
     web_connected=enabled;web_phase=web_low=0;web_out_clear();
     web_high_at=cu_avr_get_state()->cycle;
     web_clk_last=web_high_at;
@@ -619,7 +640,7 @@ static int web_ucp_set_baud(void *user, uint32_t baud){
         web_ucp_saved_baud = web_esp_baud; /* 0: back to following the AVR */
         web_ucp_saved_valid = 1u;
     }
-    web_esp_switch_baud(target);
+    web_esp_switch_baud(target, cu_uzenet_coproc_settle_us(web_esp_cur_baud()));
     if(web_session_active()) web_endpoint_set_tx_batch(target ? target : (uint32_t)web_uart_baud());
     return 0;
 }
@@ -1226,7 +1247,7 @@ static void web_ucp_exit(void){
     web_ucp_pa7_prev = 1;
     if(web_ucp_saved_valid){
         web_ucp_saved_valid = 0u;
-        web_esp_switch_baud(web_ucp_saved_baud);
+        web_esp_switch_baud(web_ucp_saved_baud, 0u); /* teardown restore, as native */
     }
     web_heap_used = 0u;
     web_heap_limit = 0u;
@@ -1408,7 +1429,7 @@ static void web_ucp_try_binary_open(const uint8_t *frame){
     if(baud > 0u){
         web_ucp_saved_baud = web_esp_baud;
         web_ucp_saved_valid = 1u;
-        web_esp_switch_baud(baud); /* after the PONG is on the wire */
+        web_esp_switch_baud(baud, cu_uzenet_coproc_settle_us(web_esp_cur_baud())); /* after the PONG */
     }
 }
 /* firmware ucp_probe_eligible(): idle AT input only -- not in a PA7
@@ -1475,6 +1496,7 @@ static int web_ucp_probe_byte(uint8_t b){
 /* Worker-pass services: ucp_probe_service 40 ms flush, the 60 ms partial
  * frame reset (ucp_tick standalone / session worker), PA7 polling. */
 static void web_ucp_service(void){
+    web_baud_service();
     if(web_ucp_probe_pos && (!web_ucp_probe_eligible() || (uint32_t)(web_now_ms - web_ucp_probe_last_ms) > 40u))
         web_ucp_probe_flush();
     if(web_ucp_rx && web_ucp_rx->pos > 0u && (uint32_t)(web_now_ms - web_uart_last_rx_ms) > 60u)
@@ -1600,7 +1622,7 @@ auint cu_esp_uzebox_status(auint cycle){
     web_ucp_service();
     auint flags=0;
     if((sint32)(cycle-web_tx_at)>=0)flags=(1u<<UDRE0)|(1u<<TXC0);
-    if(web_rx_head!=web_rx_tail){
+    if(web_rx_head!=web_rx_tail && !web_baud_settling){
         unsigned ready;
         if(web_coproc)ready=web_ucp_gate_ok();
         else if(web_radio || web_unmux_mode)ready=1;
@@ -1636,7 +1658,7 @@ auint cu_esp_uzebox_read_ready(auint cycle){return cu_esp_uzebox_status(cycle)&(
 auint cu_esp_uzebox_write_ready(auint cycle){return cu_esp_uzebox_status(cycle)&((1u<<UDRE0)|(1u<<TXC0));}
 void cu_esp_reset_uart(void){
     web_ucp_exit();web_ucp_probe_reset();
-    web_esp_baud=0;web_baud_pending_valid=0;web_ucp_saved_valid=0;
+    web_esp_baud=0;web_baud_pending_valid=0;web_baud_settling=0;web_ucp_saved_valid=0;
     web_out_clear();web_tx_at=0;web_unmux_mode=0;web_at_size=web_at_overflow=0;
 }
 

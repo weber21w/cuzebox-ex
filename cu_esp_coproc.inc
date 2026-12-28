@@ -116,6 +116,10 @@ static uint32_t      ucp_tx_pause_start;
 static uint32_t      ucp_svc_blocking_us; /* host time the last service hook blocked (cu_esp_coproc_svc.inc) */
 static uint32_t      ucp_async_ready_at_cycle;
 static bool          ucp_tx_pending;    /* ucp_txq_n != 0 */
+/* A queued baud switch whose TX has drained: the ESP is inside
+ * un_uart_switch_baud until this AVR cycle (cu_uzenet_coproc_settle_us). */
+static bool          ucp_baud_settling;
+static uint32_t      ucp_baud_settle_at;
 
 static void ucp_txq_clear(void) {
     free(ucp_tx_q); ucp_tx_q = NULL; ucp_tx_q_cap = 0u;
@@ -124,6 +128,7 @@ static void ucp_txq_clear(void) {
     ucp_txq_n = 0u;
     ucp_tx_pending = false;
     ucp_tx_pause_start = 0u;
+    ucp_baud_settling = false;
 }
 
 /* Drop the fully sent head entry and shift the rest down. */
@@ -396,9 +401,21 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
         if ((int32_t)(now_cycle - ucp_txq[0].ready) < 0) return;
         uint32_t head_len = ucp_txq[0].end;
         if (head_len == 0u) {
-            /* ucp_set_baud -> un_uart_switch_baud: drain TX, then switch, and a
-             * PA7 session re-derives its TX burst batch. */
+            /* ucp_set_baud -> un_uart_switch_baud: drain TX, wait out the
+             * guard plus the measured ESP-12F switch latency, then switch, and
+             * a PA7 session re-derives its TX burst batch. Until then the old
+             * rate stays (AVR bytes sent at the new one are garbled) and
+             * nothing else leaves. */
             if (!un_output_empty()) return;
+            if (!ucp_baud_settling) {
+                cu_state_esp_t *es = cu_esp_get_state();
+                uint32_t prev = es ? (uint32_t)es->baud_rate : 0u;
+                ucp_baud_settling = true;
+                ucp_baud_settle_at = now_cycle +
+                    cu_uzenet_us_to_cycles(cu_uzenet_coproc_settle_us(prev));
+            }
+            if ((int32_t)(now_cycle - ucp_baud_settle_at) < 0) return;
+            ucp_baud_settling = false;
             uint32_t b = ucp_txq[0].baud;
             ucp_txq_pop();
             if (b && cu_esp_set_baud_rate((auint)b) == 0 && un_session.active)
@@ -517,7 +534,9 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
 /* firmware ucp_send_frame blocks (queue full) and EXIT tears the context down
  * before the next byte is read: either way the parser takes no more input. */
 static bool ucp_host_rx_blocked(void) {
-    return ucp_ctx && (ucp_ctx->exit_requested || ucp_txq_full());
+    /* ucp_baud_settling: the worker is blocked in un_uart_switch_baud; RX
+     * waits in the UART buffer (already decoded at the old rate). */
+    return ucp_ctx && (ucp_ctx->exit_requested || ucp_txq_full() || ucp_baud_settling);
 }
 
 static uint32_t ucp_pa7_sample_ms;

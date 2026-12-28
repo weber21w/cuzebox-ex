@@ -44,6 +44,27 @@ busy or has paused UART reception. Four local profile slots persist in
 `PATH.uzenet-profiles.bin`. This isolates player names when instances share a
 working directory. Other per-ROM files retain their normal directory rules.
 
+### Baud switches
+
+The ESP changes rate only after its reply has left the wire, and keeps the
+old rate a little longer. Until then it sends nothing and reads nothing, and
+AVR bytes sent at the new rate arrive garbled, as on hardware:
+
+| Switch | Extra time at the old rate after the reply drains |
+|---|---|
+| `UN_SET_BAUD` (PA7 session) | 2 ms when leaving 9600–19200 baud, 250 µs above (`un_uart_switch_baud` guard) |
+| BL6 `set_baud` | 3 ms when leaving 9600–19200 baud, 2 ms above (`un_boot6_io_set_baud`) |
+| Coprocessor `SET_BAUD`, `CONFIG` baud, `PING` open with a baud | 15 ms |
+
+The coprocessor figure is the slow end of the 5–15 ms measured on an ESP-12F
+(uzenet-main `custom-firmware/docs/esp8266-blobs/HARDWARE_TIMING_REFERENCE.md`,
+UNOS 1.79M baud-switch race). A ROM that changes `UBRR0` and transmits sooner
+fails here as it can on hardware; wait at least that long, or retry the first
+command at the new rate. `CUZEBOX_ESP_BAUD_SETTLE_US` (0–1000000) overrides
+the coprocessor figure; the firmware guard above is always the minimum. The
+browser build uses the same timing. Restoring the saved rate on EXIT is still
+immediate.
+
 ## Network prerequisites and current validation limits
 
 Room matchmaking uses the existing provisioned transparent TLS connection.

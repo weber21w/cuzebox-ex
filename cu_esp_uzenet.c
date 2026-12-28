@@ -104,6 +104,9 @@ static bool un_exiting, un_ack_low, un_io_failed, un_raw_output;
 static bool un_clock_valid, un_servicing, un_entry_pending;
 static uint32_t un_entry_at;
 static uint32_t un_cycle, un_now_cycle, un_ms, un_remainder;
+/* UN_SET_BAUD switch in un_uart_switch_baud: worker blocked until this cycle. */
+static bool un_baud_settling;
+static uint32_t un_baud_settle_at;
 static uint32_t un_ack_at, un_last_rx, un_sample_at, un_service_at;
 static uint32_t un_saved_baud, un_pending_baud;
 static uint16_t un_saved_features;
@@ -229,8 +232,21 @@ void cu_uzenet_reset(void)
  un_exiting=un_ack_low=un_io_failed=un_raw_output=false;
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_now_cycle=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
- un_saved_baud=un_pending_baud=0;
+ un_saved_baud=un_pending_baud=0;un_baud_settling=false;
  un_saved_features=0;un_saved_features_valid=un_exit_mode=un_pending_batch=0;
+}
+/* firmware un_uart_switch_baud guard for UN_SET_BAUD: called once TX has
+ * drained; true while the worker is still inside the guard delay. */
+static bool un_baud_guard_waiting(void)
+{
+ if(!un_baud_settling){
+  un_baud_settling=true;
+  un_baud_settle_at=un_now_cycle+cu_uzenet_us_to_cycles(
+   cu_uzenet_switch_guard_us((uint32_t)cu_esp_get_state()->baud_rate));
+ }
+ if((int32_t)(un_now_cycle-un_baud_settle_at)<0)return true;
+ un_baud_settling=false;
+ return false;
 }
 static void un_flush_reply(void)
 {
@@ -295,7 +311,7 @@ static void un_exit(void)
   * session. (A standalone binary-PING coproc keeps running.) */
  if(!ucp_active)cu_uzenet_coproc_exit();
  cu_uzenet_unmux_reset();
- un_pending_baud=0;un_pending_batch=0;
+ un_pending_baud=0;un_pending_batch=0;un_baud_settling=false;
  if(!un_exit_mode){
   if(un_saved_baud){
    if(cu_esp_get_state()->baud_rate!=un_saved_baud)(void)cu_esp_set_baud_rate(un_saved_baud);
@@ -401,7 +417,7 @@ void cu_uzenet_tick(auint cycle)
      un_entry_pending=false;un_entry_link_ready=0u;
      un_session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
      un_session.tx_batch=UN_PA7_TX_BATCH_FOR_BAUD(es->baud_rate);
-     un_saved_baud=es->baud_rate;un_pending_baud=0;un_pending_batch=0;un_exit_mode=0;
+     un_saved_baud=es->baud_rate;un_pending_baud=0;un_pending_batch=0;un_exit_mode=0;un_baud_settling=false;
      un_saved_features=es->un_rx_mask;un_saved_features_valid=1u;
      un_io_failed=un_exiting=false;un_tx_used=un_tx_pos=0;
      un_session_enter(&un_session);un_ack_low=true;un_ack_at=un_ms;
@@ -424,7 +440,7 @@ void cu_uzenet_tick(auint cycle)
    /* firmware ucp_send_frame is synchronous: the worker reads nothing while
     * it blocks (queue full) or after a coprocessor EXIT, and a UzeNet request
     * cannot be answered ahead of a coprocessor reply still owed. */
-   while(!un_ack_low && (!un_tx_used || un_full_duplex()) && !un_rx_pending_n &&
+   while(!un_ack_low && !un_baud_settling && (!un_tx_used || un_full_duplex()) && !un_rx_pending_n &&
          !un_exiting && !un_io_failed && un_rx_count && !ucp_host_rx_blocked() &&
          (!ucp_tx_pending || ucp_host_mux_wants(un_rx[un_rx_head])) && budget--){
     uint8_t byte=un_rx[un_rx_head++];un_rx_head%=sizeof(un_rx);un_rx_count--;
@@ -432,7 +448,9 @@ void cu_uzenet_tick(auint cycle)
     un_flush_reply();
    }
    if(un_pending_baud && !un_tx_used && !un_io_failed && un_output_empty() &&
-      !cu_esp_get_state()->uart_tx_shift_valid && !cu_esp_get_state()->uart_tx_udr_valid){
+      !cu_esp_get_state()->uart_tx_shift_valid && !cu_esp_get_state()->uart_tx_udr_valid &&
+      !un_baud_guard_waiting()){
+    /* un_uart_switch_baud's shift-register guard has elapsed. */
     uint32_t target=un_pending_baud;uint8_t cap=un_pending_batch;
     un_pending_baud=0;un_pending_batch=0;
     if(!cu_esp_set_baud_rate(target)){
@@ -442,7 +460,7 @@ void cu_uzenet_tick(auint cycle)
     }
    }
    /* firmware un_exit_locked runs after every coprocessor reply has left. */
-   if(un_exiting && !un_tx_used && !ucp_tx_pending && !un_io_failed && un_output_empty() &&
+   if(un_exiting && !un_baud_settling && !un_tx_used && !ucp_tx_pending && !un_io_failed && un_output_empty() &&
       !un_line_high())un_exit();
   }
   un_net_poll();

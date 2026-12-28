@@ -29,6 +29,10 @@ static void cu_boot6_lan_finish(void *ctx, bool ok, uint16_t pages_written,
                                 uint16_t pages_unchanged, const char *err_msg);
 static void cu_boot6_lan_refresh_ip(UnBoot6Host *h);
 static uint32_t boot6_pending_baud;
+/* un_boot6_io_set_baud: after at_port_wait_write_complete() the firmware
+ * waits un_boot6_delay_us(prev <= 19200 ? 3000 : 2000) before switching. */
+static bool     boot6_baud_settling;
+static uint32_t boot6_baud_settle_at;
 static bool boot6_release_pending;
 static UnBoot6Prefs boot6_mem_prefs;
 static bool boot6_has_mem_prefs;
@@ -1048,6 +1052,7 @@ static void cu_uzenet_boot6_reset(void)
     }
     boot6_probe_pos = 0u;
     boot6_pending_baud = 0u;
+    boot6_baud_settling = false;
     boot6_release_pending = false;
     boot6_tx_q_len = 0u;
     boot6_tx_ready_cyc = 0u;
@@ -1093,9 +1098,18 @@ static void cu_uzenet_boot6_tick(void)
         }
     }
     if (boot6_pending_baud && boot6_tx_q_len == 0u && un_output_empty()) {
-        uint32_t b = boot6_pending_baud;
-        boot6_pending_baud = 0u;
-        (void)cu_esp_set_baud_rate((auint)b);
+        uint32_t now_cyc = (uint32_t)cu_avr_get_state()->cycle;
+        if (!boot6_baud_settling) {
+            uint32_t prev = (uint32_t)cu_esp_get_state()->baud_rate;
+            boot6_baud_settling = true;
+            boot6_baud_settle_at = now_cyc + cu_uzenet_us_to_cycles(prev <= 19200u ? 3000u : 2000u);
+        }
+        if ((int32_t)(now_cyc - boot6_baud_settle_at) >= 0) {
+            uint32_t b = boot6_pending_baud;
+            boot6_pending_baud = 0u;
+            boot6_baud_settling = false;
+            (void)cu_esp_set_baud_rate((auint)b);
+        }
     }
     if (boot6_release_pending && boot6_tx_q_len == 0u && un_output_empty() && !boot6_pending_baud) {
         cu_uzenet_boot6_reset();
