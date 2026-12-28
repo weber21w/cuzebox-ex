@@ -6,6 +6,7 @@
 #include "un_voice_core.h"
 #include "un_mux_core.h"
 #include "un_saved_link.h"
+#include "cu_esp_uart_rx.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -160,6 +161,30 @@ static void web_baud_byte_sent(void){
 static void web_baud_service(void){
     if(web_baud_settling && (sint32)(web_now_cycle - web_baud_settle_at) >= 0) web_baud_apply();
 }
+
+/* ESP UART0 hardware RX FIFO, as native (cu_esp_uart_rx.h). The browser runs
+ * the full build, so the CONFIG_UN_UART0_FAST driver figures apply. */
+static cu_esp_uart_rx_t web_esp_rx;
+static uint16_t web_uart_rx_hwm, web_uart_rx_ovf;
+static void web_esp_wifi_start(void){
+    cu_esp_uart_rx_stall(&web_esp_rx, web_now_cycle, CU_ESP_RX_STALL_WIFI_US);
+}
+/* firmware ucp_sample_uart_hw(). */
+static void web_sample_uart_hw(void){
+    cu_esp_uart_rx_advance(&web_esp_rx, web_now_cycle);
+    if(web_esp_rx.count > web_uart_rx_hwm) web_uart_rx_hwm = web_esp_rx.count;
+    if(web_esp_rx.ovf_raw){ web_esp_rx.ovf_raw = 0u; if(web_uart_rx_ovf < 0xFFFFu) web_uart_rx_ovf++; }
+}
+
+/* ATmega644 USART RX: 2-byte FIFO + shift register (datasheet 18.7.2), as
+ * native cu_uart.c. Used where the ESP output is paced as on hardware -- a
+ * coprocessor or PA7 session -- so a guest that leaves UDR0 unread for more
+ * than two frames and a bit (336 clocks at 1.79M) loses bytes (DOR0). Plain
+ * AT, Radio and UNMUX output keep the lenient wire, which waits for reads. */
+static uint8  web_avr_fifo[2];
+static unsigned web_avr_n;
+static uint8  web_avr_shift, web_avr_shift_valid, web_avr_dor;
+static void web_avr_rx_reset(void){ web_avr_n = 0u; web_avr_shift_valid = 0u; web_avr_dor = 0u; }
 static int web_baud_mismatch(void){
     if(!web_esp_baud) return 0;
     uint32_t avr = (uint32_t)web_uart_baud();
@@ -888,14 +913,17 @@ static uint32_t web_ucp_us(void *user){
 }
 static void web_ucp_perf(void *user, void *out_perf, uint8_t reset){
     (void)user;
-    (void)reset;
     coproc_rsp_perf_t *p = (coproc_rsp_perf_t *)out_perf;
     p->heap_free_8bit  = (web_heap_limit > web_heap_used)
                        ? (uint32_t)(web_heap_limit - web_heap_used) : 262144u;
     p->heap_free_32bit = p->heap_free_8bit + 7800u; /* ~7.8 KiB free IRAM headroom */
     p->cpu_mhz         = 160u;
+    web_sample_uart_hw();
+    p->uart_rx_hwm     = web_uart_rx_hwm;
+    p->uart_rx_ovf     = web_uart_rx_ovf;
     p->wifi_stopped    = web_ucp_stopped_wifi ? 1u : 0u;
     p->turbo_160       = 1u;
+    if(reset){ web_uart_rx_hwm = 0u; web_uart_rx_ovf = 0u; }
 }
 /* Same identity as native ucp_host_fw_info: 4 MiB dual-slot ESP8266. */
 static int web_ucp_fw_info(void *user, coproc_rsp_fw_info_t *out){
@@ -1247,10 +1275,12 @@ static void web_ucp_exit(void){
     web_ucp_pa7_prev = 1;
     if(web_ucp_saved_valid){
         web_ucp_saved_valid = 0u;
-        web_esp_switch_baud(web_ucp_saved_baud, 0u); /* teardown restore, as native */
+        /* ucp_exit_locked -> un_uart_switch_baud: guard, then switch. */
+        web_esp_switch_baud(web_ucp_saved_baud, cu_uzenet_switch_guard_us(web_esp_cur_baud()));
     }
     web_heap_used = 0u;
     web_heap_limit = 0u;
+    if(web_ucp_stopped_wifi) web_esp_wifi_start(); /* esp_wifi_start() */
     web_ucp_stopped_wifi = 0u;
 }
 /* PA7 session exit (un_exit_locked -> ucp_exit_locked). */
@@ -1497,6 +1527,7 @@ static int web_ucp_probe_byte(uint8_t b){
  * frame reset (ucp_tick standalone / session worker), PA7 polling. */
 static void web_ucp_service(void){
     web_baud_service();
+    if(web_coproc) web_sample_uart_hw(); /* standalone ucp_tick */
     if(web_ucp_probe_pos && (!web_ucp_probe_eligible() || (uint32_t)(web_now_ms - web_ucp_probe_last_ms) > 40u))
         web_ucp_probe_flush();
     if(web_ucp_rx && web_ucp_rx->pos > 0u && (uint32_t)(web_now_ms - web_uart_last_rx_ms) > 60u)
@@ -1611,10 +1642,51 @@ void cu_esp_uzebox_write(uint8 val,auint cycle){
     web_ucp_service();
     web_tx_at=WRAP32(cycle+web_uart_byte_cycles());
     if(web_baud_mismatch())val=web_garble(val);
+    /* The ESP's 128-byte RX FIFO: lost if full while its ISR is late/masked. */
+    if(!cu_esp_uart_rx_byte(&web_esp_rx, web_tx_at, web_uart_byte_cycles(), 1)) return;
     web_uart_last_rx_ms=web_now_ms;
     if(web_coproc){web_ucp_byte(val);return;}
     if(web_ucp_probe_byte(val))return;
     web_idle_byte(val);
+}
+static unsigned web_rx_ready(void){
+    if(web_coproc) return (unsigned)web_ucp_gate_ok();
+    if(web_radio || web_unmux_mode) return 1u;
+    return web_phase<2 || (web_phase==3 && web_low);
+}
+static int web_rx_strict(void){ return web_coproc || web_session_active(); }
+/* One ESP byte has left the ESP and shifted in at the AVR. */
+static uint8 web_rx_take(void){
+    uint8 v=web_rx[web_rx_tail];web_rx_tail=(web_rx_tail+1)&4095;
+    web_spill_refill();
+    if(web_gate_fifo)web_gate_fifo--;
+    if(web_baud_mismatch())v=web_garble(v);
+    web_baud_byte_sent();
+    if(web_connected && !web_radio && !web_unmux_mode)web_endpoint_uart_delivered();
+    return v;
+}
+/* Bytes keep arriving one frame apart whether or not the guest reads them. */
+static void web_avr_rx_service(auint cycle){
+    auint fc=web_uart_byte_cycles(),bc=fc/10u?fc/10u:1u;
+    for(;;){
+        if(!web_rx_wait){
+            if(web_rx_head==web_rx_tail || web_baud_settling || !web_rx_ready()) return;
+            web_rx_at=WRAP32(cycle+fc);web_rx_wait=1;
+        }
+        /* A 3rd byte stalled in the shift register is lost at the next
+         * byte's start bit, and DOR0 latches. */
+        if(web_avr_shift_valid && (sint32)(cycle-WRAP32(web_rx_at-fc+bc))>=0){
+            web_avr_shift_valid=0u;web_avr_dor=1u;
+        }
+        if((sint32)(cycle-web_rx_at)<0) return;
+        uint8 v=web_rx_take();
+        if(web_avr_n<2u) web_avr_fifo[web_avr_n++]=v;
+        else{ web_avr_shift=v; web_avr_shift_valid=1u; }
+        web_rx_wait=0;
+        if(web_rx_head!=web_rx_tail && !web_baud_settling && web_rx_ready()){
+            web_rx_at=WRAP32(web_rx_at+fc);web_rx_wait=1;
+        }
+    }
 }
 auint cu_esp_uzebox_status(auint cycle){
     web_clock(cycle);
@@ -1622,11 +1694,14 @@ auint cu_esp_uzebox_status(auint cycle){
     web_ucp_service();
     auint flags=0;
     if((sint32)(cycle-web_tx_at)>=0)flags=(1u<<UDRE0)|(1u<<TXC0);
-    if(web_rx_head!=web_rx_tail && !web_baud_settling){
-        unsigned ready;
-        if(web_coproc)ready=web_ucp_gate_ok();
-        else if(web_radio || web_unmux_mode)ready=1;
-        else ready=web_phase<2 || (web_phase==3 && web_low);
+    if(web_rx_strict()) web_avr_rx_service(cycle);
+    if(web_avr_n){
+        flags|=(1u<<RXC0);
+        if(web_avr_dor)flags|=(1u<<DOR0);
+        return flags;
+    }
+    if(!web_rx_strict() && web_rx_head!=web_rx_tail && !web_baud_settling){
+        unsigned ready=web_rx_ready();
         if(ready){
             if(!web_rx_wait){web_rx_at=WRAP32(cycle+web_uart_byte_cycles());web_rx_wait=1;}
             if((sint32)(cycle-web_rx_at)>=0)flags|=(1u<<RXC0);
@@ -1636,12 +1711,15 @@ auint cu_esp_uzebox_status(auint cycle){
 }
 auint cu_esp_uzebox_read(auint cycle){
     if(!(cu_esp_uzebox_status(cycle)&(1u<<RXC0)))return 255;
-    auint value=web_rx[web_rx_tail];web_rx_tail=(web_rx_tail+1)&4095;
-    web_spill_refill();
-    if(web_gate_fifo)web_gate_fifo--;
-    if(web_baud_mismatch())value=web_garble((uint8)value);
-    web_baud_byte_sent();
-    if(web_connected && !web_radio && !web_unmux_mode)web_endpoint_uart_delivered();
+    if(web_avr_n){
+        /* Reading UDR0 pops the FIFO, the shift register moves up, and DOR0
+         * (which belonged to this read) clears. */
+        auint v=web_avr_fifo[0];web_avr_fifo[0]=web_avr_fifo[1];web_avr_n--;
+        if(web_avr_shift_valid){web_avr_fifo[web_avr_n++]=web_avr_shift;web_avr_shift_valid=0u;}
+        web_avr_dor=0u;
+        return v;
+    }
+    auint value=web_rx_take();
     /* Serial reception continues while the AVR handles the previous byte.
      * Starting a whole new character here charged ISR/decoder time twice and
      * reduced 115200-baud Radio to roughly 5.7 KB/s. Keep the wire clock, with
@@ -1660,6 +1738,7 @@ void cu_esp_reset_uart(void){
     web_ucp_exit();web_ucp_probe_reset();
     web_esp_baud=0;web_baud_pending_valid=0;web_baud_settling=0;web_ucp_saved_valid=0;
     web_out_clear();web_tx_at=0;web_unmux_mode=0;web_at_size=web_at_overflow=0;
+    web_avr_rx_reset();cu_esp_uart_rx_reset(&web_esp_rx);web_uart_rx_hwm=web_uart_rx_ovf=0u;
 }
 
 /* GPIO0/PA7 open-drain entry and flow control, in emulated time. */

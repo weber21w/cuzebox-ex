@@ -19,11 +19,13 @@
 #define CU_UN_FEAT_LAN_ROOM      0x0040u /* --lan-room      CONFIG_UN_LAN_ROOM       */
 #define CU_UN_FEAT_LAN_TERMINAL  0x0080u /* --lan-terminal  CONFIG_UN_LAN_TERMINAL   */
 #define CU_UN_FEAT_DEFERRED_LINK 0x0100u /* --deferred-link CONFIG_UN_DEFERRED_LINK  */
+#define CU_UN_FEAT_UART0_FAST    0x0200u /* --uart0-fast    CONFIG_UN_UART0_FAST     */
 #define CU_UN_FEAT_STOCK (CU_UN_FEAT_RELAY | CU_UN_FEAT_BOOT_STREAM)
 #define CU_UN_FEAT_FULL  (CU_UN_FEAT_STOCK | CU_UN_FEAT_COPROC | CU_UN_FEAT_VOICE | \
                           CU_UN_FEAT_UNMUX | CU_UN_FEAT_BOOT6 | CU_UN_FEAT_LAN_ROOM | \
-                          CU_UN_FEAT_DEFERRED_LINK)
-/* Default: the full coprocessor build the UzeNet games are developed against.
+                          CU_UN_FEAT_DEFERRED_LINK | CU_UN_FEAT_UART0_FAST)
+/* Default: the full coprocessor build the UzeNet games are developed against
+ * (the image qualified at 1.79M/3.58M on hardware includes --uart0-fast).
  * "stock" matches tools/build_firmware.py with no feature flags. */
 #define CU_UN_FEAT_DEFAULT CU_UN_FEAT_FULL
 
@@ -62,7 +64,15 @@ auint cu_esp_set_baud_rate(auint baud);
 void cu_uzenet_wifi_event(auint event, auint reason);
 void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result);
 void cu_uzenet_esp_boot(auint reason);
+/* ESP UART0 hardware RX FIFO (cu_esp_uart_rx.h): false when the byte that
+ * finished at `cycle` is lost; stall = UART0 interrupts masked for `us`. */
+boole cu_uzenet_esp_rx_accept(auint cycle, auint frame_cycles);
+void cu_uzenet_esp_rx_stall(auint us);
+void cu_uzenet_esp_wifi_start(void);
 #else
+static inline boole cu_uzenet_esp_rx_accept(auint cycle, auint frame_cycles){(void)cycle;(void)frame_cycles;return TRUE;}
+static inline void cu_uzenet_esp_rx_stall(auint us){(void)us;}
+static inline void cu_uzenet_esp_wifi_start(void){}
 static inline void cu_uzenet_wifi_event(auint event, auint reason){(void)event;(void)reason;}
 static inline void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result){(void)owner;(void)stage;(void)result;}
 static inline void cu_uzenet_esp_boot(auint reason){(void)reason;}

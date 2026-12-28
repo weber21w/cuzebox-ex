@@ -120,6 +120,35 @@ int main(void){
     { uint8_t pg=10; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); CHECK(len>0 && rop==COPROC_RSP_DIAG, "diag page 10 ok"); }
     { uint8_t pg=11; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); CHECK(len>0 && rop==COPROC_RSP_DIAG && pl[1]==11 && pl[2]==0, "diag page 11 invalid, total 11"); }
     { uint8_t pg=7; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); printf("  diag7 len=%d rop=%02X first=%02X%02X%02X%02X\n",len,rop,pl[0],pl[1],pl[2],pl[3]); }
+    /* 4b. AVR USART overrun in a coprocessor session: the reply keeps
+     * arriving while UDR0 is unread, so only the 2-byte FIFO and the shift
+     * register survive and DOR0 latches (as native cu_uart.c). */
+    {
+        uint8_t pg=10, b[16]; unsigned n=0; auint st;
+        h_cmd(COPROC_CMD_DIAG,&pg,1);
+        for(int i=0;i<200;i++){ h_adv(web_uart_byte_cycles()); (void)cu_esp_uzebox_status(h_cyc); }
+        st=cu_esp_uzebox_status(h_cyc);
+        CHECK((st&(1u<<RXC0)) && (st&(1u<<DOR0)), "unread UDR0 in a coproc session: DOR0 latches");
+        while(n<sizeof b && (cu_esp_uzebox_status(h_cyc)&(1u<<RXC0))) b[n++]=(uint8_t)cu_esp_uzebox_read(h_cyc);
+        CHECK(n==3 && b[0]==0xA5 && b[1]==COPROC_RSP_DIAG, "only the FIFO (2 B) and shift register (1 B) survive");
+        CHECK(!(cu_esp_uzebox_status(h_cyc)&(1u<<DOR0)), "reading UDR0 clears DOR0");
+    }
+    /* 4c. ESP RX FIFO: a Wi-Fi start masks UART0 for 357 us. At 3.58M
+     * (UBRR0=0, U2X0) with 20 bytes already waiting, the 128-byte FIFO
+     * overflows; PERF reports the depth and the latched overflow. */
+    {
+        uint8_t perf_flags=COPROC_PERF_FLAG_RESET; coproc_rsp_perf_t pr;
+        len=h_req(COPROC_CMD_PERF,&perf_flags,1,&rop,pl); /* clear counters */
+        cu_esp_uart_rx_reset(&web_esp_rx);
+        h_set_div(0); h_cpu.iors[0xc0]=2u; /* 3,579,545 baud */
+        for(int i=0;i<20;i++){ h_adv(80u); cu_esp_uzebox_write(0x00u,h_cyc); }
+        web_esp_wifi_start();
+        for(int i=0;i<200;i++){ h_adv(80u); cu_esp_uzebox_write(0x00u,h_cyc); }
+        CHECK(web_esp_rx.lost>0u && web_esp_rx.lost<40u && web_esp_rx.overflows>=1u, "Wi-Fi start at 3.58M: ESP RX FIFO overflows");
+        h_set_div(7); h_adv(28636u*70u); (void)cu_esp_uzebox_status(h_cyc); /* 60 ms partial-frame reset */
+        len=h_req(COPROC_CMD_PERF,&perf_flags,1,&rop,pl); memcpy(&pr,pl,sizeof pr);
+        CHECK(len==(int)sizeof pr && rop==COPROC_RSP_PERF && pr.uart_rx_hwm==128u && pr.uart_rx_ovf>=1u, "PERF uart_rx_hwm 128, uart_rx_ovf counted");
+    }
     /* 5. sys_ctl */
     { uint8_t s[2]={COPROC_SYS_LINK_STATUS,0}; len=h_req(COPROC_CMD_SYS_CTL,s,2,&rop,pl); CHECK(len==2+(int)sizeof(coproc_sys_link_status_t) && pl[1]==COPROC_SYS_ST_OK && pl[2]==0, "LINK_STATUS saved 0"); }
     { uint8_t s[2]={COPROC_SYS_CRASH_GET,0}; len=h_req(COPROC_CMD_SYS_CTL,s,2,&rop,pl); CHECK(pl[1]==0 && pl[2]==1, "CRASH_GET reset_reason 1"); }
@@ -143,7 +172,15 @@ int main(void){
     { uint8_t b[3]={0xA5,COPROC_CMD_DIAG,0}; h_tx(b,3); h_adv(28636u*70u); (void)cu_esp_uzebox_status(h_cyc);
       uint8_t pg=0; len=h_req(COPROC_CMD_DIAG,&pg,1,&rop,pl); CHECK(len>0 && rop==COPROC_RSP_DIAG, "60 ms partial-frame reset"); }
     /* 10. EXIT stops UMX and restores baud */
-    h_unmux_close=0; len=h_req(COPROC_CMD_EXIT,NULL,0,&rop,pl);
+    h_unmux_close=0; h_cmd(COPROC_CMD_EXIT,NULL,0);
+    {   /* ucp_exit_locked -> un_uart_switch_baud: the ACK leaves at the
+         * session rate, then 250 us at it before the saved rate returns. */
+        uint8_t b[32]; unsigned n=0, idle=0;
+        while(idle<3 && n<sizeof b){ h_adv(web_uart_byte_cycles()); if(cu_esp_uzebox_status(h_cyc)&(1u<<RXC0)){ b[n++]=(uint8_t)cu_esp_uzebox_read(h_cyc); idle=0; } else idle++; }
+        CHECK(n>=7 && b[0]==0xA5 && web_baud_settling && web_esp_baud==230400u, "EXIT reply at the session rate, then the 250 us switch guard");
+        h_adv(cu_uzenet_us_to_cycles(250u)); (void)cu_esp_uzebox_status(h_cyc);
+        CHECK(!web_baud_settling, "saved rate restored after the guard");
+    }
     h_adv(28636u*5u); (void)cu_esp_uzebox_status(h_cyc);
     CHECK(!web_coproc && !web_ucp_ctx && h_unmux_close==1 && !web_umx_tunnel, "EXIT tears down, closes UMX bridge");
     CHECK(web_esp_baud==0, "EXIT restores baud (follow AVR)");

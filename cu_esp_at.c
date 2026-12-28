@@ -1410,6 +1410,8 @@ void cu_esp_at_cwmode(sint8 *cmd_buf){
 	 * one restored when the flag is cleared. */
 	if(cu_esp_un_disabled(CU_UN_F_NO_SOFTAP) && (mode & ESP_WIFI_MODE_SOFTAP)){cu_esp_txp_error();return;}
 	if(esp_state.un_mode_saved)esp_state.un_saved_mode=(uint8)mode;
+	/* esp_wifi_set_mode() from off restarts Wi-Fi: UART0 masked meanwhile. */
+	if(mode && !esp_state.wifi_mode)cu_uzenet_esp_wifi_start();
 	esp_state.wifi_mode=(uint8)mode;
 	esp_state.wifi_autoconn=(uint8)auto_conn;
 	if(auto_conn)esp_state.state|=ESP_AUTOCONNECT;else esp_state.state&=~ESP_AUTOCONNECT;

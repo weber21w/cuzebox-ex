@@ -381,12 +381,23 @@ static uint32_t ucp_host_us(void *user) {
     return t;
 }
 
-/* ucp_perf. The firmware samples UART0's RX FIFO depth and overflow flag
- * only here; the emulated UART hands every byte to the coprocessor as it
- * arrives, so the FIFO is empty at each sample and both stay 0. */
+/* firmware ucp_sample_uart_hw(): UART0_STATUS rxfifo_cnt into the high-water
+ * mark, and a latched RXFIFO_OVF (cleared here) counted, from the modelled
+ * hardware FIFO (cu_esp_uart_rx.h). Called from ucp_perf and the standalone
+ * ucp_tick. */
+static void ucp_sample_uart_hw(void) {
+    cu_esp_uart_rx_advance(&un_esp_rx, un_avr_cycle());
+    if (un_esp_rx.count > ucp_uart_rx_hwm) ucp_uart_rx_hwm = un_esp_rx.count;
+    if (un_esp_rx.ovf_raw) {
+        un_esp_rx.ovf_raw = 0u;
+        if (ucp_uart_rx_ovf < 0xFFFFu) ucp_uart_rx_ovf++;
+    }
+}
+
 static void ucp_host_perf(void *user, void *out_perf, uint8_t reset) {
     (void)user;
     coproc_rsp_perf_t *p = (coproc_rsp_perf_t *)out_perf;
+    ucp_sample_uart_hw();
     p->heap_free_8bit  = (ucp_heap_limit > ucp_heap_used)
                        ? (uint32_t)(ucp_heap_limit - ucp_heap_used) : 262144u;
     p->heap_free_32bit = p->heap_free_8bit + 7800u; /* ~7.8 KiB free IRAM headroom */
@@ -640,6 +651,10 @@ void cu_uzenet_esp_boot(auint reason) {
     ucp_boots++;
     ucp_last_build = ucp_fw_current_build_id();
     ucp_reset_reason = (uint8_t)reason;
+    /* phy_wakeup_rf at boot holds vPortETSIntrLock: 234 us with the stock
+     * blobs, 40.4 us with CONFIG_UN_UART0_FAST's UART0-preserving lock. */
+    cu_uzenet_esp_rx_stall(un_uart0_fast() ? CU_ESP_RX_STALL_PHY_FAST_US : CU_ESP_RX_STALL_PHY_STOCK_US);
+    { cu_state_esp_t *bes = cu_esp_get_state(); if (bes && bes->wifi_mode) cu_uzenet_esp_wifi_start(); }
     memset(&ucp_wifi_diag, 0, sizeof(ucp_wifi_diag));
     memset(&ucp_ssl_timing, 0, sizeof(ucp_ssl_timing));
     memset(ucp_ssl_failures, 0, sizeof(ucp_ssl_failures));

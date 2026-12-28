@@ -247,8 +247,45 @@ static int test_esp_rx_fifo_overrun(void){
     return 0;
 }
 
+/* uzenet-main HARDWARE_TIMING_REFERENCE.md: at 1,789,772 baud (UBRR0=0,
+ * 160 clocks/frame, 16/bit) UDR0 must be read within 336 clocks of the first
+ * byte's arrival -- two frames plus the 4th byte's start bit -- or DOR0
+ * latches and the 3rd byte, stalled in the shift register, is lost. */
+static int test_esp_dor_179m(void){
+    static const uint8 msg[4] = {0x41u, 0x42u, 0x43u, 0x44u};
+    const auint base = 300000u, frame = 160u;
+    int rc;
+    for(unsigned late = 0u; late < 2u; ++late){
+        auint first = base + frame, t = first + 336u - 1u + late, st;
+        uint8 got[4]; unsigned n = 0u;
+        init_esp_uart();
+        test_state.baud_rate = 1789772u;
+        test_state.uart_baud_bits = 0u;
+        test_state.uart_baud_bits_module = 0u;
+        memcpy(test_state.read_buf, msg, sizeof msg);
+        test_state.read_buf_pos_out = 0u;
+        test_state.read_buf_pos_in = sizeof msg;
+        (void)cu_esp_uzebox_status(base);
+        st = cu_esp_uzebox_status(first - 1u);
+        if((rc=req(!(st & (1u << RXC0)), 95, "1.79M byte arrived before its frame"))) return rc;
+        st = cu_esp_uzebox_status(t);
+        if((rc=req((st & (1u << RXC0)) && !late == !(st & (1u << DOR0)), 96 + (int)late,
+                   late ? "DOR0 not latched at 336 clocks (1.79M)" : "DOR0 latched before 336 clocks (1.79M)"))) return rc;
+        if((rc=req((uint8)cu_esp_uzebox_read(t) == 0x41u, 98, "first 1.79M byte corrupted"))) return rc;
+        for(unsigned i = 1u; i < 8u && n < 4u; ++i){
+            auint c = t + i * frame;
+            if(cu_esp_uzebox_status(c) & (1u << RXC0)) got[n++] = (uint8)cu_esp_uzebox_read(c);
+        }
+        if(!late) rc = req(n == 3u && got[0] == 0x42u && got[1] == 0x43u && got[2] == 0x44u, 99, "on-time 1.79M read lost bytes");
+        else rc = req(n == 2u && got[0] == 0x42u && got[1] == 0x44u, 100, "late 1.79M read did not lose the shift-register byte");
+        if(rc) return rc;
+    }
+    return 0;
+}
+
 int main(void){
     int rc;
+    if((rc=test_esp_dor_179m()))return rc;
 #ifdef CU_ESP_AT_CAPTURE_PROFILE
     /* The host completes late. The ESP's internal chunk pause must still
      * follow actual reply transmission, rather than expiring beforehand. */
@@ -323,6 +360,6 @@ int main(void){
     rc = test_rx_first_frame(); if(rc) return rc;
     rc = test_esp_rx_fifo_overrun(); if(rc) return rc;
     rc = test_fast_poll_budget(); if(rc) return rc;
-    puts("ESP UART hot path OK: buffered TX, frame-timed RX, decoupled host polling, TX-only status");
+    puts("ESP UART hot path OK: buffered TX, frame-timed RX, decoupled host polling, TX-only status, 1.79M DOR0 at 336 clocks");
     return 0;
 }

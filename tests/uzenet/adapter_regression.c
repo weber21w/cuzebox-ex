@@ -607,6 +607,93 @@ static void coproc_transport(void)
  cu_uzenet_reset();drain();output_n=replayed_n=0;
  puts("PASS: coproc SET_BAUD ack at old baud then 15 ms measured settle (RX held, env override), PA7 burst FIFO order, RX backpressure, post-EXIT routing, session EXIT keeps replies, offline range/Wi-Fi stop, C3 caps, BL6/probe reader order");
 }
+/* ESP UART0 RX FIFO (cu_esp_uart_rx.h) and the exit-path baud guard. */
+static unsigned rxf_stream(cu_esp_uart_rx_t *f,uint32_t *t,unsigned n,uint32_t bc,int fast)
+{
+ unsigned lost=0;
+ for(unsigned i=0;i<n;i++){*t+=bc;if(!cu_esp_uart_rx_byte(f,*t,bc,fast))lost++;}
+ return lost;
+}
+static void esp_uart_fidelity(void)
+{
+ static uint8_t f[COPROC_MAX_FRAME_BYTES];
+ uint8_t seqs[8];
+ cu_esp_uart_rx_t q;uint32_t t;auint m;
+ /* 1. Continuous AVR TX (1.79M = 160, 3.58M = 80 clocks/byte). The stock
+  * driver (thresh 100, 125 us flash ISR) keeps up at 1.79M but not 3.58M;
+  * CONFIG_UN_UART0_FAST (thresh 32, 24 us IRAM ISR) keeps up at both. */
+ cu_esp_uart_rx_reset(&q);t=1000;assert(rxf_stream(&q,&t,4096,160,0)==0);
+ cu_esp_uart_rx_reset(&q);t=1000;{unsigned l=rxf_stream(&q,&t,4096,80,0);assert(l>0 && q.overflows>0);}
+ cu_esp_uart_rx_reset(&q);t=1000;assert(rxf_stream(&q,&t,4096,160,1)==0);
+ cu_esp_uart_rx_reset(&q);t=1000;assert(rxf_stream(&q,&t,4096,80,1)==0);
+ /* Below threshold the bytes wait for the rx timeout (4 byte times + ISR). */
+ cu_esp_uart_rx_reset(&q);t=1000;assert(!rxf_stream(&q,&t,20,160,1) && q.count==20);
+ cu_esp_uart_rx_advance(&q,t+4*160+cu_esp_uart_rx_us(24)-1);assert(q.count==20);
+ cu_esp_uart_rx_advance(&q,t+4*160+cu_esp_uart_rx_us(24));assert(q.count==0);
+ /* 2. A 357 us Wi-Fi start with 20 bytes already waiting: lost at 3.58M,
+  * absorbed at 1.79M (fast driver). */
+ cu_esp_uart_rx_reset(&q);t=1000;rxf_stream(&q,&t,20,80,1);
+ cu_esp_uart_rx_stall(&q,t,CU_ESP_RX_STALL_WIFI_US);
+ {unsigned l=rxf_stream(&q,&t,400,80,1);assert(l>0 && l<40 && q.overflows==1);}
+ cu_esp_uart_rx_reset(&q);t=1000;rxf_stream(&q,&t,20,160,1);
+ cu_esp_uart_rx_stall(&q,t,CU_ESP_RX_STALL_WIFI_US);assert(rxf_stream(&q,&t,400,160,1)==0);
+ /* 3. Build flag: "uart0-fast" is in the full build, not stock. */
+ assert(cu_uzenet_parse_features("full",&m) && (m&CU_UN_FEAT_UART0_FAST));
+ assert(cu_uzenet_parse_features("stock",&m) && !(m&CU_UN_FEAT_UART0_FAST));
+ assert(cu_uzenet_parse_features("full,-uart0-fast",&m) && !(m&CU_UN_FEAT_UART0_FAST) && (m&CU_UN_FEAT_COPROC));
+ assert(cu_uzenet_parse_features("stock,+uart0_fast",&m) && (m&CU_UN_FEAT_UART0_FAST));
+ /* 4. Through the adapter: bytes lost to a full FIFO never reach the
+  * firmware, and ucp_sample_uart_hw reports the depth and the latched OVF. */
+ memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
+ es.serial_route=CU_ESP_SERIAL_ESP_MODULE;es.emulation_model=1;es.reset_pin=1;
+ es.at_firmware_profile=CU_ESP_AT_FW_UZENET;es.baud_rate=115200;es.user_input_mode=ESP_USER_MODE_AT;
+ cu_uzenet_set_features(CU_UN_FEAT_FULL&~CU_UN_FEAT_UART0_FAST);
+ cu_uzenet_reset();drain();output_n=0;
+ {
+  coproc_rsp_perf_t p;unsigned ok=0;
+  cpu.cycle=5000;
+  for(unsigned i=0;i<50;i++){cpu.cycle+=80;ok+=cu_uzenet_esp_rx_accept(cpu.cycle,80);}
+  memset(&p,0,sizeof p);ucp_host_perf(NULL,&p,0);assert(ok==50 && p.uart_rx_hwm==50 && !p.uart_rx_ovf);
+  for(unsigned i=0;i<85;i++){cpu.cycle+=80;ok+=cu_uzenet_esp_rx_accept(cpu.cycle,80);}
+  memset(&p,0,sizeof p);ucp_host_perf(NULL,&p,1);
+  assert(ok==128 && p.uart_rx_hwm==128 && p.uart_rx_ovf==1);
+  memset(&p,0,sizeof p);ucp_host_perf(NULL,&p,0);assert(!p.uart_rx_ovf);
+  /* Fast driver, Wi-Fi start (esp_wifi_start) masking UART0 mid-stream. */
+  cu_uzenet_set_features(CU_UN_FEAT_FULL);cu_uzenet_reset();
+  cpu.cycle=200000;ok=0;
+  for(unsigned i=0;i<20;i++){cpu.cycle+=80;ok+=cu_uzenet_esp_rx_accept(cpu.cycle,80);}
+  cu_uzenet_esp_wifi_start();
+  for(unsigned i=0;i<200;i++){cpu.cycle+=80;ok+=cu_uzenet_esp_rx_accept(cpu.cycle,80);}
+  assert(ok>=128 && ok<220);
+  /* Not with the stock AT firmware profile: the model is UzeNet-only. */
+  es.at_firmware_profile=CU_ESP_AT_FW_ESPAT_230;cu_uzenet_esp_wifi_start();ok=0;
+  for(unsigned i=0;i<200;i++){cpu.cycle+=80;ok+=cu_uzenet_esp_rx_accept(cpu.cycle,80);}
+  assert(ok==200);es.at_firmware_profile=CU_ESP_AT_FW_UZENET;
+ }
+ /* 5. Coprocessor RX held while the ESP is blocked: the AT ring (1024 B) and
+  * the hardware FIFO (128 B), no more. */
+ assert(sizeof(ucp_rx_hold)==1024u+128u);
+ /* 6. Coprocessor EXIT restores the saved baud through un_uart_switch_baud:
+  * 250 us after the EXIT ACK drains; AT input meanwhile waits, then reaches AT. */
+ setenv("CUZEBOX_ESP_BAUD_SETTLE_US","0",1);
+ cu_uzenet_reset();drain();output_n=0;replayed_n=0;
+ {
+  coproc_cmd_ping_open_t op;memset(&op,0,sizeof op);op.baud=500000u;
+  unsigned n=cp_ping(1,&op,f);cp_write(f,n);pump(5);
+  assert(ucp_active && es.baud_rate==500000 && cp_frames(seqs,8)==1);
+  cp_cmd(COPROC_CMD_EXIT,2,NULL,0);
+  for(unsigned i=0;i<20 && ucp_active;i++){step(1);drain();}
+  assert(!ucp_active && un_tail_pending && es.baud_rate==500000);
+  cp_write((const uint8_t *)"AT\r\n",4);assert(!replayed_n && ucp_rx_held());
+  step(1);
+  assert(!un_tail_pending && es.baud_rate==115200 && replayed_n==4 && !memcmp(replayed,"AT\r\n",4));
+  replayed_n=0;output_n=0;
+ }
+ unsetenv("CUZEBOX_ESP_BAUD_SETTLE_US");
+ cu_uzenet_set_features(CU_UN_FEAT_DEFAULT);
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: ESP UART0 RX FIFO (stock/fast driver, Wi-Fi start stall, PERF hwm/ovf), 1152 B RX hold, coproc EXIT baud guard");
+}
 static void session_fixture(void)
 {
  cu_uzenet_reset();memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
@@ -1394,8 +1481,15 @@ int main(int argc,char **argv)
   assert(decode(&rx)==9 && rx.data[0]==UN_LINK_CTRL_REPLY && rx.data[2]==2 && stub_unlink_calls==1);
   /* UN_EXIT(0) restores baud and features */
  }
- request(UN_EXIT,NULL,0);
- assert(!un_session.active && es.baud_rate==9600 && es.un_rx_mask==0 && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
+ /* un_exit_locked: un_uart_switch_baud (250 us guard above 19200 baud) runs
+  * before the deferred stock output is written. */
+ queue_request(UN_EXIT,NULL,0);
+ for(unsigned i=0;i<200 && un_session.active;i++){step(1);drain();}
+ assert(!un_session.active && un_tail_pending && es.baud_rate==115200 && un_tail_out_n==4);
+ assert(output_n<4 || memcmp(output+output_n-4,"AT\r\n",4));
+ step(1);
+ assert(!un_tail_pending && es.baud_rate==9600 && es.un_rx_mask==0 && output_n>=4 && !memcmp(output+output_n-4,"AT\r\n",4));
+ drain();
  /* UN_EXIT(1) keeps baud and feature mask and re-enters passthrough when link 0 is open */
  output_n=0;entry();
  {
@@ -1420,7 +1514,7 @@ int main(int argc,char **argv)
  assert(!cu_uzenet_uart_write(0x7e,cpu.cycle));
  assert(cu_uzenet_pina(0x5a,cpu.cycle)==0x5a);
  puts("Uzenet adapter GPIO/ACK/flow/framing/retry/profiles/EXIT: PASS");
- duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();
+ duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();esp_uart_fidelity();
  echo_diagnostic();online_scores();lan_room();sys_ctl();coproc_services();
 #ifdef ENABLE_ESP_ROM
  coproc_pki();

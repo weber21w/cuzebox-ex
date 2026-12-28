@@ -4,6 +4,7 @@
  * This file replaces GPIO/UART/RTOS scheduling with emulated-cycle scheduling.
  */
 #include "cu_esp_uzenet.h"
+#include "cu_esp_uart_rx.h"
 #ifdef ENABLE_UZENET
 #include "cu_esp.h"
 #include "cu_uart.h"
@@ -35,6 +36,7 @@ static const struct { const char *name; auint mask; } un_feature_names[] = {
  {"coproc",CU_UN_FEAT_COPROC},{"voice",CU_UN_FEAT_VOICE},{"unmux",CU_UN_FEAT_UNMUX},
  {"boot6",CU_UN_FEAT_BOOT6},{"lan-room",CU_UN_FEAT_LAN_ROOM},
  {"lan-terminal",CU_UN_FEAT_LAN_TERMINAL},{"deferred-link",CU_UN_FEAT_DEFERRED_LINK},
+ {"uart0-fast",CU_UN_FEAT_UART0_FAST},
  {"stock",CU_UN_FEAT_STOCK},{"full",CU_UN_FEAT_FULL},
 };
 boole cu_uzenet_parse_features(const char *spec, auint *out_mask)
@@ -104,6 +106,27 @@ static bool un_exiting, un_ack_low, un_io_failed, un_raw_output;
 static bool un_clock_valid, un_servicing, un_entry_pending;
 static uint32_t un_entry_at;
 static uint32_t un_cycle, un_now_cycle, un_ms, un_remainder;
+/* ESP UART0 hardware RX FIFO (cu_esp_uart_rx.h). */
+static cu_esp_uart_rx_t un_esp_rx;
+static int un_uart0_fast(void){ return cu_uzenet_has(CU_UN_FEAT_UART0_FAST) ? 1 : 0; }
+static uint32_t un_avr_cycle(void){ return (uint32_t)cu_avr_get_state()->cycle; }
+boole cu_uzenet_esp_rx_accept(auint cycle, auint frame_cycles)
+{
+ if(!cu_uzenet_enabled())return TRUE;
+ return cu_esp_uart_rx_byte(&un_esp_rx,(uint32_t)cycle,(uint32_t)frame_cycles,un_uart0_fast())?TRUE:FALSE;
+}
+void cu_uzenet_esp_rx_stall(auint us)
+{
+ if(!cu_uzenet_enabled())return;
+ cu_esp_uart_rx_stall(&un_esp_rx,un_avr_cycle(),(uint32_t)us);
+}
+/* esp_wifi_start(): PHY wake-up and SPI-flash reads mask UART0; the flash
+ * reads (>= 357 us) outlast either PHY lock (234 us stock, 40.4 us fast). */
+void cu_uzenet_esp_wifi_start(void)
+{
+ uint32_t phy=un_uart0_fast()?CU_ESP_RX_STALL_PHY_FAST_US:CU_ESP_RX_STALL_PHY_STOCK_US;
+ cu_uzenet_esp_rx_stall(phy>CU_ESP_RX_STALL_WIFI_US?phy:CU_ESP_RX_STALL_WIFI_US);
+}
 /* UN_SET_BAUD switch in un_uart_switch_baud: worker blocked until this cycle. */
 static bool un_baud_settling;
 static uint32_t un_baud_settle_at;
@@ -185,6 +208,35 @@ static void un_raw_write(const uint8_t *bytes,unsigned n)
  un_raw_output=false;
  cu_uart_esp_rx_kick((auint)un_now_cycle);
 }
+/* Exit-path baud restore (firmware ucp_exit_locked / un_exit_locked call
+ * un_uart_switch_baud): after TX has drained, the worker blocks for the
+ * shift-register guard, switches, and only then writes the deferred stock
+ * output. Input meanwhile waits (ucp_rx_hold), decoded at the old rate. */
+static bool un_tail_pending;
+static uint32_t un_tail_at, un_tail_baud;
+static uint8_t un_tail_out[UN_DEFERRED_BYTES];
+static unsigned un_tail_out_n;
+static void un_tail_switch(uint32_t target)
+{
+ uint32_t cur=un_tail_pending?un_tail_baud:(uint32_t)cu_esp_get_state()->baud_rate;
+ if(!target||target==cur)return;
+ un_tail_at=(un_tail_pending?un_tail_at:un_now_cycle)+
+            cu_uzenet_us_to_cycles(cu_uzenet_switch_guard_us(cur));
+ un_tail_baud=target;un_tail_pending=true;
+}
+static void un_tail_write(const uint8_t *bytes,unsigned n)
+{
+ if(!un_tail_pending){un_raw_write(bytes,n);return;}
+ if(n>sizeof(un_tail_out)-un_tail_out_n)n=(unsigned)(sizeof(un_tail_out)-un_tail_out_n);
+ memcpy(un_tail_out+un_tail_out_n,bytes,n);un_tail_out_n+=n;
+}
+static void un_tail_service(void)
+{
+ if(!un_tail_pending||(int32_t)(un_now_cycle-un_tail_at)<0)return;
+ un_tail_pending=false;
+ (void)cu_esp_set_baud_rate((auint)un_tail_baud);
+ if(un_tail_out_n){unsigned n=un_tail_out_n;un_tail_out_n=0;un_raw_write(un_tail_out,n);}
+}
 void un_put(uint8_t byte)
 {
  if(un_tx_used<sizeof(un_tx))un_tx[un_tx_used++]=byte;
@@ -211,6 +263,9 @@ void cu_uzenet_reset(void)
  un_pin_no_link=un_session_no_link=false;
  ucp_rx_hold_n=ucp_rx_hold_pos=0u;
  cu_uzenet_coproc_exit();
+ /* A reset does not wait out the exit-path switch guard. */
+ if(un_tail_pending){un_tail_pending=false;(void)cu_esp_set_baud_rate((auint)un_tail_baud);}
+ un_tail_out_n=0;
  cu_uzenet_unroom_reset();
  cu_uzenet_unmux_reset();
  cu_uzenet_voice_reset();
@@ -233,6 +288,8 @@ void cu_uzenet_reset(void)
  un_clock_valid=un_servicing=un_entry_pending=false;un_entry_at=0;un_now_cycle=0;un_ms=un_remainder=0;
  un_ack_at=un_last_rx=un_sample_at=un_service_at=0;
  un_saved_baud=un_pending_baud=0;un_baud_settling=false;
+ cu_esp_uart_rx_reset(&un_esp_rx);
+ un_tail_pending=false;un_tail_out_n=0;
  un_saved_features=0;un_saved_features_valid=un_exit_mode=un_pending_batch=0;
 }
 /* firmware un_uart_switch_baud guard for UN_SET_BAUD: called once TX has
@@ -313,9 +370,7 @@ static void un_exit(void)
  cu_uzenet_unmux_reset();
  un_pending_baud=0;un_pending_batch=0;un_baud_settling=false;
  if(!un_exit_mode){
-  if(un_saved_baud){
-   if(cu_esp_get_state()->baud_rate!=un_saved_baud)(void)cu_esp_set_baud_rate(un_saved_baud);
-  }
+  if(un_saved_baud)un_tail_switch(un_saved_baud);
   if(un_saved_features_valid)(void)cu_esp_un_f_set(un_saved_features);
  }else{
   /* firmware: exit mode 1 only requests the held saved link (deferred-link
@@ -332,7 +387,7 @@ static void un_exit(void)
  memset(&un_trigger,0,sizeof(un_trigger));memset(&un_link_pulse,0,sizeof(un_link_pulse));
  memset(&un_coproc_pulse,0,sizeof(un_coproc_pulse));
  memset(&un_link_entry,0,sizeof(un_link_entry));
- if(count)un_raw_write(bytes,count);
+ if(count)un_tail_write(bytes,count);
 }
 void cu_uzenet_tick(auint cycle)
 {
@@ -340,11 +395,13 @@ void cu_uzenet_tick(auint cycle)
  un_servicing=true;
  un_now_cycle=(uint32_t)cycle;
  ucp_last_cycle=(uint32_t)cycle;
+ un_tail_service();
  ucp_host_flush_pending((uint32_t)cycle);
  ucp_host_service_timeouts();
  ucp_host_pa7_poll();
  ucp_host_drain_held(); /* RX the ESP could not read yet (queue full / EXIT) */
  if(ucp_active){
+  ucp_sample_uart_hw(); /* standalone ucp_tick */
   if(!un_clock_valid){un_cycle=cycle;un_clock_valid=true;}
   uint32_t d=(uint32_t)(cycle-un_cycle);
   if(d<=0x7fffffffU){
@@ -481,6 +538,7 @@ auint cu_uzenet_pina(auint value,auint cycle)
 /* One AVR->ESP byte through the firmware's readers. FALSE: plain AT input. */
 static boole un_uart_route(uint8 byte)
 {
+ if(un_tail_pending && !ucp_rx_draining){ucp_rx_hold_byte(byte);return TRUE;}
  if(cu_uzenet_boot6_active()&&cu_uzenet_boot6_rx_byte(byte))return TRUE;
  if(cu_boot_stream_rx_owned(byte))return TRUE; /* CONFIG_UN_BOOT_STREAM owns UART */
  if(ucp_host_rx_byte(byte))return TRUE; /* standalone coproc, or RX held for it */

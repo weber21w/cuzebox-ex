@@ -189,7 +189,9 @@ static uint32_t ucp_scheduled_baud(void) {
 /* Coprocessor RX that arrived while the ESP could not read it (reply queue
  * full, or EXIT requested and not yet torn down). It stays in order, as in the
  * ESP-AT UART RX buffer, and an ESP-sized buffer overflows like the UART. */
-static uint8_t       ucp_rx_hold[4096];
+/* ESP-AT UART RX ring (1024 B, stock driver and un_uart0_fast.S alike) plus
+ * the 128-byte hardware FIFO behind it: beyond that the bytes are lost. */
+static uint8_t       ucp_rx_hold[1024u + 128u];
 static uint32_t      ucp_rx_hold_n, ucp_rx_hold_pos;
 static bool          ucp_rx_draining;
 static bool ucp_host_rx_blocked(void);
@@ -636,6 +638,7 @@ static void ucp_wifi_restart(void) {
     cu_state_esp_t *es = cu_esp_get_state();
     if (!ucp_stopped_wifi) return;
     ucp_stopped_wifi = false;
+    cu_uzenet_esp_wifi_start(); /* esp_wifi_start() */
     if (es && ucp_wifi_stop_rejoin && !(es->state & ESP_AP_CONNECTED))
         cu_esp_wifi_join_cycles(0u, &es->join_delay_timer, &es->ip_delay_timer);
     ucp_wifi_stop_rejoin = false;
@@ -785,7 +788,7 @@ void cu_uzenet_coproc_exit(void) {
     }
     ucp_active = false;
     if (ucp_saved_baud) {
-        (void)cu_esp_set_baud_rate((auint)ucp_saved_baud);
+        un_tail_switch(ucp_saved_baud); /* un_uart_switch_baud: guard, then switch */
         ucp_saved_baud = 0;
     }
     ucp_wifi_restart();
@@ -1024,6 +1027,7 @@ static bool ucp_host_rx_byte(uint8_t byte) {
  * firmware drops the rest of the chunk it read with the EXIT frame. */
 static boole un_uart_route(uint8 byte);
 static void ucp_host_drain_held(void) {
+    if (un_tail_pending) return; /* still inside the exit-path baud switch */
     while (ucp_rx_held()) {
         if (ucp_active && ucp_host_rx_blocked()) return;
         uint8_t b = ucp_rx_hold[ucp_rx_hold_pos++];

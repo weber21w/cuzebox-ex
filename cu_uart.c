@@ -1451,6 +1451,11 @@ static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
     if(cu_esp_rom_write_byte(send_val))return;
 #endif
 
+	/* The ESP's 128-byte RX FIFO (custom UzeNet firmware): a byte that finds
+	 * it full while the RX interrupt is late or masked is lost. */
+	if(!cu_uzenet_esp_rx_accept(cycle, cu_uart_get_frame_cycles()))
+		return;
+
 	/* An undecodable UART frame is not AT text. In particular, baud probing
 	 * must not prepend synthetic scrambled bytes to the first valid AT line.
 	 * Raw serial routes and transparent payloads retain their noise model. */
