@@ -288,6 +288,20 @@ int main(void){
     cu_esp_uzebox_modify(CU_IO_UBRR0H, 1u, 1u);
     cu_esp_uzebox_modify(CU_IO_UBRR0L, 116u, 2u);
     if((rc=req(!test_state.uart_scramble, 56, "valid double-speed 9600 baud was scrambled"))) return rc;
+    /* Actual-rate tolerance (2.5%), not nearest-divisor equality. */
+    test_state.baud_rate = 230400u;
+    cu_esp_uzebox_modify(CU_IO_UBRR0H, 0u, 3u);
+    cu_esp_uzebox_modify(CU_IO_UBRR0L, 15u, 4u);
+    if((rc=req(test_state.uart_baud_bits_module==15u && test_state.uart_scramble, 120, "230400 accepted on U2X UBRR 15 (3.0% slow)"))) return rc;
+    test_state.baud_rate = 223722u;
+    cu_esp_uzebox_modify(CU_IO_UBRR0L, 15u, 5u);
+    if((rc=req(!test_state.uart_scramble, 121, "exact 223722 baud on U2X UBRR 15 was scrambled"))) return rc;
+    cu_esp_uzebox_modify(CU_IO_UCSR0A, 0u, 6u);
+    test_state.baud_rate = 9600u;
+    cu_esp_uzebox_modify(CU_IO_UBRR0L, 186u, 7u);
+    if((rc=req(!test_state.uart_scramble, 122, "9600 on UBRR 186 (0.3% slow) was scrambled"))) return rc;
+    cu_esp_uzebox_modify(CU_IO_UBRR0L, 180u, 8u);
+    if((rc=req(test_state.uart_scramble, 123, "9600 on UBRR 180 (3.0% fast) accepted"))) return rc;
     init_esp_uart();
     test_state.uart_rx_enabled = 0u;
     test_state.read_buf[0] = 'X';

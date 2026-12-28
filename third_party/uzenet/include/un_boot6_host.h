@@ -40,7 +40,9 @@ extern "C" {
 /* ATmega644 Thin-Client SRAM Memory Map (38x24 Full 6x8 Seamless RAM Font, 1:1 UZENET.UZE match) */
 #define BL6_COLS               38u
 #define BL6_ROWS               24u
-#define BL6_VRAM_SIZE          (BL6_COLS * BL6_ROWS) /* 912 bytes */
+#define BL6_VISIBLE_ROWS       23u
+#define BL6_VISIBLE_LINES      184u
+#define BL6_VRAM_SIZE          (BL6_COLS * BL6_ROWS) /* 912 bytes (fixed AVR SRAM ABI) */
 
 #define BL6_ADDR_RAM_FONT      0x0100u
 #define BL6_RAM_FONT_SIZE      1024u   /* 8 rows x 128 glyphs, row-interleaved (pages 0x01..0x04) */
@@ -89,6 +91,7 @@ enum {
 #define BL6_FLAG_OP_ERR        (1u << 2)
 #define BL6_FLAG_KBD           (1u << 3)
 #define BL6_FLAG_PA7_FLOW      (1u << 4) /* AVR supports open-drain PA7 VBlank flow-pause + OP_SET_BAUD */
+#define BL6_FLAG_FAST_PROG     (1u << 5) /* AVR blank_prog VSYNC/bar polls RX (<=37us max blind window) */
 
 /* ui_ctrl[16] offsets & flags */
 #define BL6_CTRL_ICON_Y        0u      /* 0..176, or 200 (BL6_CUR_HIDDEN) */
@@ -204,6 +207,7 @@ typedef enum {
     BL6_PHASE_READ_BOOT_PREF,
     BL6_PHASE_READ_EE_FLAGS,
     BL6_PHASE_REINIT_SD,
+    BL6_PHASE_SD_POLL,
     BL6_PHASE_LOAD_ICON,
     BL6_PHASE_SYNC_ONLINE,
     BL6_PHASE_UI,
@@ -234,7 +238,7 @@ typedef enum {
 #endif
 #ifndef BL6_MAX_ONLINE
 #ifdef __XTENSA__
-#define BL6_MAX_ONLINE         16u
+#define BL6_MAX_ONLINE         48u
 #else
 #define BL6_MAX_ONLINE         64u
 #endif
@@ -304,6 +308,17 @@ enum {
     BL6_CAT_COUNT     = 4u
 };
 
+/* .UZE header peripheral & hardware hints (0x152 psupport, 0x193 pdefault, 0x194 jamma, 0x19B uart, 0x19C video) */
+#define BL6_PERIPH_MOUSE       (1u << 0)
+#define BL6_PERIPH_KEYBOARD    (1u << 1)
+#define BL6_PERIPH_LIGHTGUN    (1u << 2)
+#define BL6_PERIPH_MULTITAP    (1u << 3)
+#define BL6_PERIPH_SPIRAM      (1u << 4)
+#define BL6_PERIPH_ESP8266     (1u << 5)
+#define BL6_PERIPH_ESP8266_AP  (1u << 6)
+#define BL6_UART_UZELINK_SUP   0x01u
+#define BL6_UART_UZELINK_DEF   0x10u
+
 enum {
     BL6_VIEW_SD       = 0u,
     BL6_VIEW_ONLINE   = 1u,
@@ -311,20 +326,25 @@ enum {
     BL6_VIEW_COLORS   = 3u,
     BL6_VIEW_LIVE     = 4u,
     BL6_VIEW_DIAG     = 5u,
-    BL6_VIEW_WIFI     = 6u
+    BL6_VIEW_WIFI     = 6u,
+    BL6_VIEW_ROM_INFO = 7u
 };
 
 enum {
-    BL6_FILTER_ALL = 0u,
-    BL6_FILTER_FAV = 1u,
-    BL6_FILTER_UPD = 2u,
-    BL6_FILTER_COUNT = 3u
+    BL6_FILTER_ALL   = 0u,
+    BL6_FILTER_FAV   = 1u,
+    BL6_FILTER_UPD   = 2u,
+    BL6_FILTER_MOUSE = 3u,
+    BL6_FILTER_KBD   = 4u,
+    BL6_FILTER_RAM   = 5u,
+    BL6_FILTER_NET   = 6u,
+    BL6_FILTER_OTHER = 7u,
+    BL6_FILTER_COUNT = 8u
 };
 
 enum {
     BL6_SFX_MODE_OFF   = 0u,
-    BL6_SFX_MODE_SFX   = 1u,
-    BL6_SFX_MODE_MUSIC = 2u
+    BL6_SFX_MODE_SFX   = 1u
 };
 
 enum {
@@ -343,7 +363,7 @@ enum {
 };
 
 #define BL6_SETTINGS_COUNT     15u
-#define BL6_SETTINGS_VISIBLE   10u
+#define BL6_SETTINGS_VISIBLE   15u
 #define BL6_LAN_PUSH_PORT      6060u
 
 /* Optional host system telemetry & zero-reboot actions (ESP8266 un_sys_ctl.inc) */
@@ -402,9 +422,10 @@ typedef struct {
 } UnBoot6Prefs;
 
 typedef struct {
-    uint32_t size;              /* Total .UZE bytes in incoming LAN push */
+    uint32_t size;              /* Total bytes in incoming LAN push */
     uint32_t crc32;             /* Optional IEEE CRC32 (0 = skip check) */
-    char     save_name[13];     /* Empty = direct OP_FLASH_PAGE; non-empty = save to SD + boot */
+    uint8_t  no_boot;           /* 0 = auto-boot after save/flash; 1 = save to SD only & stay in BL6 */
+    char     save_name[13];     /* Empty = direct OP_FLASH_PAGE; non-empty = save to SD root */
     char     title[29];         /* Optional display title */
 } UnBoot6LanReq;
 
@@ -432,7 +453,9 @@ typedef struct {
     uint8_t  is_fav;       /* 1 if starred favorite */
     uint8_t  online_idx;   /* Index into online[] or 0xFF if unmatched */
     uint8_t  update_avail; /* 1 if newer/different build exists online */
-    char     name[29];     /* Null-terminated title from .uze header or 8.3 name */
+    uint8_t  psupport;     /* .UZE header 0x152 supported peripherals bitmask */
+    uint8_t  pdefault;     /* .UZE header 0x193 recommended/default peripherals bitmask */
+    char     name[33];     /* Null-terminated title from .uze header or 8.3 name */
     char     filename[13]; /* 8.3 filename on SD (e.g. "RADIO.UZE") */
     char     author[21];   /* Null-terminated author */
 } UnBoot6RomEntry;
@@ -448,7 +471,7 @@ typedef struct {
     uint8_t  meta;         /* RUCAT3 r[21]: bit7=valid, bit0=WIP, bits1..2=cat */
     char     id[9];        /* 8-byte Room ROM ID + NUL */
     char     filename[13]; /* 8.3 destination filename + NUL */
-    char     title[25];    /* Display title + NUL */
+    char     title[41];    /* Display title + NUL (auto-scrolls when >25 cols) */
 } UnBoot6OnlineEntry;
 
 typedef struct {
@@ -498,6 +521,8 @@ typedef struct {
     bool (*cache_commit)(void *ctx, uint32_t crc32);
     /* Optional: persistent delta-flash page CRC16 cache (survives AVR resets) */
     UnBoot6DeltaCache *delta_cache;
+    /* Optional: terse diagnostic event logger (e.g. ESP8266 :6060 /log ring) */
+    void (*log_event)(void *ctx, const char *msg);
     void *ctx;
 } UnBoot6Io;
 
@@ -521,7 +546,7 @@ typedef struct {
     uint16_t     joy_prev;
     uint16_t     ext_cur;
     int16_t      mouse_x;       /* 0..227 px (38*6) */
-    int16_t      mouse_y;       /* 0..191 px (24*8) */
+    int16_t      mouse_y;       /* 0..183 px (23*8) */
     uint8_t      mouse_active;
     uint8_t      mouse_absent_ticks; /* Debounce frames without BL6_MOUSE_SIG_BIT */
     uint8_t      audio_rd_pair; /* Latest AVR OCR0B ring read cursor (0..255 pairs) */
@@ -532,10 +557,7 @@ typedef struct {
     uint16_t     audio_total;   /* Initial SFX duration for envelope decay */
     uint8_t      audio_sfx_kind;
     uint8_t      boot_sfx_played;
-    uint32_t     music_phase1;  /* Ambient chiptune lead phase */
-    uint32_t     music_phase2;  /* Ambient chiptune bass phase */
-    uint16_t     music_tick;    /* Samples remaining in current arpeggio step */
-    uint8_t      music_step;    /* 0..15 arpeggio step index */
+    uint16_t     audio_tx_bytes;/* Wire bytes sent by flush_audio_stream this tick */
 
     /* FAT16 / FAT32 geometry & subdirectory navigation discovered via OP_SD_READ */
     uint8_t      sd_ok;
@@ -555,8 +577,9 @@ typedef struct {
     char         cur_dir_name[13];
     uint32_t     scan_lba;
     uint16_t     scan_sec_idx;
-    /* Mutually exclusive 528 B sector / TX RLE / PCM work buffer (avoids >1 KiB stack frames) */
+    /* Mutually exclusive 528 B 4-byte-aligned sector / TX RLE / JSON work buffer */
     union {
+        uint32_t align_u32;
         uint8_t  scan_dir_sec[512];
         uint8_t  net_dl_buf[512];
         uint8_t  sd_inst_dir_buf[512];
@@ -564,6 +587,7 @@ typedef struct {
     } sec_u;
     uint8_t      scan_entry_idx;
     uint8_t      sd_retry_ticks;
+    uint8_t      sd_init_retry;
     uint8_t      initial_scan_done;
 
     /* Cached SD ROM catalog & active selection details */
@@ -580,6 +604,11 @@ typedef struct {
     uint8_t            icon_loaded_idx;
     char               sel_desc1[33];  /* 2-line .UZE description (0x153..0x172) */
     char               sel_desc2[33];  /* 2-line .UZE description (0x173..0x192) */
+    uint8_t            sel_jamma;      /* .UZE header 0x194 JAMMA rotation/flip */
+    uint8_t            sel_spiram_banks;/* .UZE header 0x199 SPI RAM 64K bank count */
+    uint8_t            sel_uart;       /* .UZE header 0x19B UzeLink support/default */
+    uint8_t            sel_video;      /* .UZE header 0x19C video hints */
+    uint32_t           sel_dep_len;    /* .UZE header 0x195..0x198 extra data length */
     uint8_t            nav_hold_ticks; /* D-pad hold-to-repeat counter */
     uint16_t           nav_hold_mask;
     uint8_t            boot_pref_val; /* Cached AVR EEPROM[0x16] */
@@ -607,9 +636,16 @@ typedef struct {
     uint8_t            net_dl_from_cache; /* 1 when streaming [ONLINE] ROM from UZFC cache */
     uint8_t            net_dl_cache_wr;   /* 1 when mirroring HTTP ROM into UZFC cache */
     uint8_t            view_mode;         /* BL6_VIEW_* */
+    uint16_t           marquee_key;       /* (view_mode<<8)|sel_idx for selected-row auto-scroll */
+    uint8_t            marquee_ticks;     /* Frame timer for smooth CRT marquee */
+    uint8_t            marquee_off;       /* Current character scroll offset on selected row */
 
     /* Live UzeNet players & active rooms (RULIV1 via HTTP "live.bin") */
+#ifdef __XTENSA__
+    UnBoot6LiveEntry  *live;      /* Lazily allocated on [LIVE] sync (saves 444 B DRAM) */
+#else
     UnBoot6LiveEntry   live[BL6_MAX_LIVE];
+#endif
     uint16_t           live_total;
     uint8_t            live_count;
     uint8_t            live_sel_idx;
@@ -619,6 +655,9 @@ typedef struct {
     uint8_t            auto_update;       /* 1 = auto-update outdated ROMs on launch */
     uint8_t            t5_catalog_active;
     uint8_t            t5_poll_ticks;
+    uint8_t            http_cat_pending;  /* 1 while non-blocking async HTTPS catalog sync runs */
+    uint8_t            http_live_pending; /* 1 while non-blocking async live.bin sync runs */
+    uint8_t            http_live_quiet;   /* 1 to suppress status toast on async live completion */
     uint8_t            net_dl_idx;        /* Index into online[] being downloaded */
     uint8_t            net_dl_to_sd;      /* 0 = direct flash, 1 = save/update SD */
     uint8_t            net_dl_auto_boot;  /* 1 = boot after SD save */
@@ -646,9 +685,9 @@ typedef struct {
     uint32_t           sd_inst_dir_clus;     /* Current FAT32 root cluster while scanning dir */
     uint16_t           sd_inst_dir_sec_idx;  /* Sector index within FAT16 root or FAT32 cluster */
     uint32_t           sd_inst_dir_lba;
-    uint32_t           sd_inst_last_lba;     /* Last data LBA written (for CRC retry) */
+    uint32_t           sd_inst_last_lba;     /* Last data LBA written (for CRC/SPI retry) */
+    uint32_t           sd_inst_old_clus;     /* Replaced file's old cluster chain (freed after dir commit) */
     uint8_t            sd_inst_dir_slot;
-    uint8_t            sd_inst_reusing;      /* 1 while following existing file's cluster chain */
     uint8_t            sd_inst_sec_in_clus;
     uint8_t            sd_inst_fat_loaded;   /* 1 when fat_sec_buf holds sd_inst_fat_sec */
     uint8_t            sd_inst_fat_dirty;    /* 1 when fat_sec_buf has uncommitted writes */
@@ -656,6 +695,7 @@ typedef struct {
     uint8_t            sd_inst_fat_op;       /* Current FAT read action */
     uint8_t            sd_inst_fat_after;    /* Action after FAT flush completes */
     uint8_t            sd_write_retries;
+    uint8_t            sd_read_retries;
 
     /* Direct OP_FLASH_PAGE streaming state */
     uint16_t     flash_total_pages;
@@ -673,7 +713,11 @@ typedef struct {
     uint8_t      sdw_done;
 
     /* Display shadow, 6x8 RAM font, UZENET.UZE 1:1 theme & Settings state */
+#ifdef __XTENSA__
+    uint8_t     *ram_font;      /* Lazily allocated 1024 B only for SD .THM / UZENET.UZE fonts */
+#else
     uint8_t      ram_font[BL6_RAM_FONT_SIZE];
+#endif
     uint8_t      pal_fg[16];
     uint8_t      pal_bg[16];
     uint8_t      linecol[192];
@@ -692,6 +736,7 @@ typedef struct {
     uint8_t      theme_send_step;
     uint8_t      font_dirty;
     uint8_t      font_send_page;
+    uint8_t      font_loaded;    /* 1 after initial default or custom font upload queued */
     uint8_t      font_is_custom; /* 1 when ram_font holds SD UZENET.UZE/.THM glyphs */
     uint8_t      vram_dirty;
     uint8_t      vram_send_row;
@@ -763,6 +808,13 @@ typedef struct {
     uint8_t      lan_dl_active;
     char         lan_filename[13];
     uint32_t     lan_crc32;
+    /* Opt-in LAN remote input injection (active only when lan_push=1) */
+    uint16_t     inj_joy_mask;
+    uint8_t      inj_mouse;
+    uint8_t      inj_mx;
+    uint8_t      inj_my;
+    uint8_t      inj_kb_scan;
+    uint8_t      inj_frames;
     char         status_msg[46];
 } UnBoot6Host;
 
@@ -834,6 +886,10 @@ void un_boot6_set_ram_return(UnBoot6Host *h, const char *rom);
 
 /* Arm a transient RAM-only one-shot launch handoff (SD ROM, Online ID, or "@U:/NAME.UZE") */
 void un_boot6_set_pending_boot(UnBoot6Host *h, const char *target);
+
+/* Inject synthetic joypad / mouse / keyboard input for N frames (requires lan_push=1) */
+void un_boot6_inject_input(UnBoot6Host *h, uint16_t joy_mask, bool is_mouse,
+                           uint8_t mx, uint8_t my, uint8_t kb_scan, uint8_t frames);
 
 #ifdef __cplusplus
 }

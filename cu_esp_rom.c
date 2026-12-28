@@ -125,6 +125,12 @@ int cu_esp_rom_write_byte(uint8 byte){
  }
  return 1;
 }
+int cu_esp_rom_program(uint32 offset,const uint8 *data,uint32 size){
+ if(!load()||!data||offset>=CAPACITY||size>CAPACITY-offset)return 0;
+ if(!size)return 1;
+ for(uint32 i=0;i<size;i++)flash[offset+i]&=data[i];
+ return save(offset,size);
+}
 const uint8 *cu_esp_rom_pki(const char *name,unsigned slot,unsigned *size){
  uint32 offset,length;if(!cu_esp_rom_partition(name,&offset,&length)||length<8)return NULL;
  const uint8 *p=flash+offset;

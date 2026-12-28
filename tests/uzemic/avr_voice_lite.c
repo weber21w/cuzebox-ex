@@ -4,7 +4,8 @@
  *  Verifies all client-resource-saving binary voice features on ATmega644:
  *    1. Asymmetric UART codecs: ADPCM4 uplink (33 B @ 3.9 kHz) + signed PCM8 downlink
  *       (ZERO ADPCM decoder on AVR!), UN_VOICE_RX_AUTO (0xFF), TX_VAD, DUCK_GAME hint.
- *    2. UN_VOICE_CFG_DIRECT_PCM + PCM8_U8 paced raw-byte downlink (1-byte AVR RAM!).
+ *    2. UN_VOICE_CFG_DIRECT_PCM opens, but (as in firmware un_coproc.inc, which
+ *       never calls un_voice_pull_sample) no raw paced bytes reach UART0.
  *    3. Simultaneous PA7 UzeNet v4 session (0x7E) + Voice Coprocessor (0xA6) TX arbitration.
  *
  *  Result mailbox in SRAM at 0x0500:
@@ -13,8 +14,8 @@
  *    0x0502 = phase1_pcm8_peak (signed magnitude 0..127)
  *    0x0503 = phase1_duck_seen (1 if UN_VOICE_ST_DUCK_GAME observed)
  *    0x0504 = phase1_vad_silenced (1 if TX_VAD gated silence cleanly)
- *    0x0505 = phase2_direct_peak (unsigned swing around 0x80)
- *    0x0506 = phase2_direct_tail (last byte after tone ends == 0x80)
+ *    0x0505 = phase2_raw_bytes (unsolicited UART0 bytes; must be 0)
+ *    0x0506 = phase2_last_raw (last unsolicited byte, 0 if none)
  *    0x0507 = phase3_pa7_ok (1 if 0x7E + 0xA6 coexisted cleanly)
  */
 
@@ -407,7 +408,8 @@ int main(void)
     }
 
     /* =====================================================================
-     * PHASE 2: UN_VOICE_CFG_DIRECT_PCM + PCM8_U8 (1-byte AVR RAM downlink!)
+     * PHASE 2: UN_VOICE_CFG_DIRECT_PCM + PCM8_U8: the firmware has no paced
+     * raw downlink, so nothing but command replies may arrive.
      * ===================================================================== */
     {
         coproc_cmd_voice_open_t cmd;
@@ -423,7 +425,7 @@ int main(void)
             fail(5U);
         }
 
-        /* Trigger a 120 ms local DTMF '5' tone; receive paced raw unsigned bytes directly! */
+        /* Trigger a 120 ms local DTMF '5' tone; no raw bytes may follow. */
         dt.tone_id = '5';
         dt.flags = UN_VOICE_DTMF_LOCAL;
         dt.duration_ms = 120U;
@@ -432,22 +434,19 @@ int main(void)
             fail(6U);
         }
 
-        /* Collect paced raw PCM8_U8 bytes straight from UDR0 for ~220 ms */
-        uint8_t lo = 255U, hi = 0U, last_b = 0U;
+        /* Watch UDR0 for ~220 ms: it must stay silent. */
+        uint8_t last_b = 0U;
         uint16_t got = 0U;
         for (uint16_t t = 0U; t < 22000U; ++t) {
             if (UCSR0A & (1U << RXC0)) {
-                uint8_t b = UDR0;
-                if (b < lo) lo = b;
-                if (b > hi) hi = b;
-                last_b = b;
+                last_b = UDR0;
                 got++;
             }
             _delay_us(10);
         }
-        MAILBOX[5] = (hi > lo) ? (uint8_t)(hi - lo) : 0U;
+        MAILBOX[5] = (got > 255U) ? 255U : (uint8_t)got;
         MAILBOX[6] = last_b;
-        if (got < 200U || (uint8_t)(hi - lo) < 40U || last_b != 0x80U) fail(7U);
+        if (got != 0U) fail(7U);
 
         /* Close voice and exit standalone COPROC back to AT mode */
         cp_send_full(COPROC_CMD_VOICE_CLOSE, NULL, 0U);

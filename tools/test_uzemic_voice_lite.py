@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify ultra-lightweight AVR voice client modes:
   1. Asymmetric ADPCM4 UL + PCM8 DL @ 3.9 kHz (zero AVR ADPCM decoder), RX_AUTO, TX_VAD, DUCK_GAME
-  2. UN_VOICE_CFG_DIRECT_PCM + PCM8_U8 paced raw-byte downlink (1-byte AVR RAM)
+  2. UN_VOICE_CFG_DIRECT_PCM opens but, as in the firmware, emits no paced raw bytes
   3. Simultaneous PA7 UzeNet v4 session (0x7E) + Voice Coprocessor (0xA6) coexistence
 """
 import os
@@ -83,8 +83,8 @@ def main():
                     f"PASS: Ultra-lightweight voice modes verified! "
                     f"asym_pcm8_peak={mb[2]}/127 duck={mb[3]} local_talk={mb[8]} "
                     f"prox_radio_peak={mb[9]} tx_vad_silenced={mb[4]} "
-                    f"flash_clip_peak={mb[10]} direct_pcm_swing={mb[5]} "
-                    f"tail=0x{mb[6]:02X} pa7_coexist={mb[7]}"
+                    f"flash_clip_peak={mb[10]} direct_pcm_raw_bytes={mb[5]} "
+                    f"pa7_coexist={mb[7]}"
                 )
             except Exception:
                 log.flush(); log.seek(0)

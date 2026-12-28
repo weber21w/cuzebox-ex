@@ -3,10 +3,60 @@
  */
 
 #include "cu_esp.h"
+#include "cu_esp_uzenet.h"
 
 #if !defined(ENABLE_ESP)
 /* ESP8266 emulation disabled: translation unit intentionally empty. */
 #else
+
+/* cu_esp_net.c: hardware-measured association timing in emulated cycles. */
+void cu_esp_wifi_join_cycles(uint8 boot, auint *connect_cycles, auint *gotip_cycles);
+
+/* Station association timers, in emulated AVR cycles. A real ESP8266 prints
+ * WIFI CONNECTED when it associates and WIFI GOT IP after DHCP. Clearing
+ * ip_delay_timer (auto-connect disabled, SoftAP-only mode, leave) cancels a
+ * pending association notice too: only an association that will complete
+ * reports WIFI CONNECTED. */
+/* Station associated (WIFI CONNECTED seen, with or without an address yet). */
+static uint8 cu_esp_sta_associated(const cu_state_esp_t *es)
+{
+	return (uint8)(((es->state & ESP_AP_CONNECTED) != 0u) ||
+	               (es->ip_delay_timer != 0u && es->join_delay_timer == 0u));
+}
+
+static void cu_esp_wifi_timers_tick(cu_state_esp_t *es, auint tdelta)
+{
+	if(es->join_delay_timer && !es->ip_delay_timer)
+		es->join_delay_timer = 0;
+
+	if(es->join_delay_timer){
+		if(es->join_delay_timer <= tdelta){
+			es->join_delay_timer = 0;
+			cu_uzenet_wifi_event(CU_UN_WIFI_EV_CONNECTED, 0u);
+			cu_esp_txp("WIFI CONNECTED\r\n");
+		}else{
+			es->join_delay_timer -= tdelta;
+		}
+	}
+
+	if(es->ip_delay_timer){
+		if(es->ip_delay_timer <= tdelta){
+			es->ip_delay_timer = 0;
+			es->state |= ESP_AP_CONNECTED;
+			es->state |= ESP_INTERNET_ACCESS;
+			cu_uzenet_wifi_event(CU_UN_WIFI_EV_GOT_IP, 0u);
+			print_message("ESP: Wifi Got IP\n");
+			cu_esp_txp("WIFI GOT IP\r\n");
+			if(es->wifi_join_pending){
+				es->wifi_join_pending = 0u;
+				cu_esp_txp_ok();
+			}
+		}else{
+			es->ip_delay_timer -= tdelta;
+		}
+	}
+}
+
 #if !defined(ENABLE_ESP_SOFTAP)
 
 #include <string.h>
@@ -82,8 +132,10 @@ sint32 cu_esp_ap_start_join(cu_state_esp_t *es, const char *ssid, const char *pw
 
 void cu_esp_ap_join_tick(cu_state_esp_t *es, auint tdelta)
 {
-	(void)es;
-	(void)tdelta;
+	/* No SoftAP/LAN overlay, but saved-credential auto-connect at reset
+	 * still has to report WIFI CONNECTED / WIFI GOT IP. */
+	if(es != NULL)
+		cu_esp_wifi_timers_tick(es, tdelta);
 }
 
 sint32 cu_esp_ap_query_join(cu_state_esp_t *es, sint8 *out, auint out_sz)
@@ -922,6 +974,9 @@ sint32 cu_esp_ap_start_join(cu_state_esp_t *es, const char *ssid, const char *pw
 	if(es == NULL || ssid == NULL || ssid[0] == '\0' || pwd == NULL)
 		return -1;
 
+	/* A new join drops the current association first (WIFI_REASON_ASSOC_LEAVE). */
+	if(cu_esp_sta_associated(es))
+		cu_uzenet_wifi_event(CU_UN_WIFI_EV_DISCONNECTED, 8u);
 	snprintf((char *)es->wifi_name, sizeof(es->wifi_name), "%s", ssid);
 	snprintf((char *)es->wifi_pass, sizeof(es->wifi_pass), "%s", pwd);
 
@@ -956,8 +1011,8 @@ sint32 cu_esp_ap_start_join(cu_state_esp_t *es, const char *ssid, const char *pw
 		es->wifi_rssi = -30;
 		if(es->wifi_mac[0] == '\0')
 			snprintf((char *)es->wifi_mac, sizeof(es->wifi_mac), "00:00:00:00:00:00");
-		es->join_delay_timer = ESP_AT_CWJAP_DELAY + ((auint)(rand() % 1000) * ESP_AT_MS_DELAY);
-		es->ip_delay_timer = es->join_delay_timer + ESP_AT_CWJAP_DELAY;
+		/* Same measured association/DHCP times as the boot auto-connect. */
+		cu_esp_wifi_join_cycles(0u, &es->join_delay_timer, &es->ip_delay_timer);
 	}
 
 	es->state &= ~ESP_AP_CONNECTED;
@@ -979,6 +1034,7 @@ void cu_esp_ap_join_tick(cu_state_esp_t *es, auint tdelta)
 			es->lan.join_req_pending = 0u;
 			es->wifi_join_pending = 0u;
 			cu_esp_ap_leave(es);
+			cu_uzenet_wifi_event(CU_UN_WIFI_EV_DISCONNECTED, 201u); /* NO_AP_FOUND */
 			cu_esp_txp("+CWJAP:1\r\nERROR\r\n");
 		}
 	}
@@ -988,36 +1044,15 @@ void cu_esp_ap_join_tick(cu_state_esp_t *es, auint tdelta)
 		es->lan.join_fail_code = 0u;
 		es->wifi_join_pending = 0u;
 		cu_esp_ap_leave(es);
+		/* 4WAY_HANDSHAKE_TIMEOUT for a wrong key, else NO_AP_FOUND */
+		cu_uzenet_wifi_event(CU_UN_WIFI_EV_DISCONNECTED, code == CU_ESP_LAN_JOIN_BAD_AUTH ? 15u : 201u);
 		if(code == CU_ESP_LAN_JOIN_BAD_AUTH)
 			cu_esp_txp("+CWJAP:2\r\nERROR\r\n");
 		else
 			cu_esp_txp("+CWJAP:1\r\nERROR\r\n");
 	}
 
-	if(es->ip_delay_timer){
-		if(es->ip_delay_timer <= tdelta){
-			es->ip_delay_timer = 0;
-			es->state |= ESP_AP_CONNECTED;
-			es->state |= ESP_INTERNET_ACCESS;
-			print_message("ESP: Wifi Got IP\n");
-			cu_esp_txp("WIFI GOT IP\r\n");
-			if(es->wifi_join_pending){
-				es->wifi_join_pending = 0u;
-				cu_esp_txp_ok();
-			}
-		}else{
-			es->ip_delay_timer -= tdelta;
-		}
-	}
-
-	if(es->join_delay_timer){
-		if(es->join_delay_timer <= tdelta){
-			es->join_delay_timer = 0;
-			cu_esp_txp("WIFI CONNECTED\r\n");
-		}else{
-			es->join_delay_timer -= tdelta;
-		}
-	}
+	cu_esp_wifi_timers_tick(es, tdelta);
 }
 
 static uint32 cu_esp_ipv4_to_be_local(const char *ipstr, uint32 fallback_be)
@@ -1173,8 +1208,7 @@ static void cu_esp_lan_begin_local_join_success(cu_state_esp_t *es)
 {
 	if(es == NULL)
 		return;
-	es->join_delay_timer = ESP_AT_CWJAP_DELAY;
-	es->ip_delay_timer = es->join_delay_timer + ESP_AT_CWJAP_DELAY;
+	cu_esp_wifi_join_cycles(2u, &es->join_delay_timer, &es->ip_delay_timer);
 }
 
 static void cu_esp_ap_refresh_softap_ipv4_state(cu_state_esp_t *es)
@@ -1377,6 +1411,8 @@ void cu_esp_ap_disconnect(cu_state_esp_t *es, uint8 close_sockets)
 	if(es == NULL)
 		return;
 
+	if(cu_esp_sta_associated(es))
+		cu_uzenet_wifi_event(CU_UN_WIFI_EV_DISCONNECTED, 8u); /* ASSOC_LEAVE */
 	if(close_sockets != 0u){
 		cu_esp_close_socket(ESP_ALL_CONNECTIONS);
 		memset(es->link_is_ssl, 0, sizeof(es->link_is_ssl));

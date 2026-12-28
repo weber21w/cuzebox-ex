@@ -1,4 +1,5 @@
 #define ENABLE_ESP 1
+#define CU_ESP_AT_LEGACY_UN 1
 #define HEADLESS 0
 #include "types.h"
 /* AT+UNDIAG reads the flash image, declared only with ENABLE_ESP_ROM; this
@@ -98,6 +99,18 @@ int main(void){
     esp_state.uart_double_speed=1;
     CHECK(!cu_esp_set_baud_rate(19200) && esp_state.uart_baud_bits_module==185,"double-speed 19200 baud divisor");
     CHECK(cu_esp_set_baud_rate(0) && cu_esp_set_baud_rate(0xFFFFFFFFu),"reject invalid baud without overflow");
+    /* Baud tolerance: actual AVR F/(8*(UBRR+1)) against ESP 80 MHz/round(80 MHz/baud), 2.5% limit. */
+    esp_state.uart_double_speed=1;esp_state.uart_baud_bits=15;esp_state.uart_synchronous=0;
+    esp_state.uart_data_bits=8;esp_state.uart_stop_bits=1;esp_state.uart_parity=0;esp_state.uart_scramble=1;
+    CHECK(!cu_esp_set_baud_rate(230400) && esp_state.uart_baud_bits_module==15 && esp_state.uart_scramble,
+          "230400 vs U2X UBRR 15 (223722, 3.0% slow) stays scrambled though it is the nearest divisor");
+    CHECK(!cu_esp_set_baud_rate(223722) && !esp_state.uart_scramble,"exact UzeNet 223722 baud is clean");
+    esp_state.uart_double_speed=0;esp_state.uart_baud_bits=186;esp_state.uart_scramble=1;
+    CHECK(!cu_esp_set_baud_rate(9600) && esp_state.uart_baud_bits_module==185 && !esp_state.uart_scramble,
+          "9600 vs UBRR 186 (0.3% slow) is clean on hardware");
+    esp_state.uart_baud_bits=180;esp_state.uart_scramble=1;
+    CHECK(!cu_esp_set_baud_rate(9600) && esp_state.uart_scramble,"9600 vs UBRR 180 (3.0% fast) stays scrambled");
+    esp_state.uart_baud_bits=0;esp_state.uart_scramble=0;
     { sint8 c[]="AT+UART_DEF=9600,8,1,0,0\r\n"; cu_esp_at_uart_def(c); }
     CHECK(esp_state.uart_baud_rate_default==9600,"UART_DEF stores boot baud");
     esp_state.flash_dirty=0;
@@ -260,11 +273,14 @@ int main(void){
     out_clear(); { sint8 c[]="AT+UNLINKDEL\r\n"; cu_esp_at_unlinkdel(c); }
     CHECK(has("OK") && save_count==1 && esp_state.uzenet_link_enabled==0 && esp_state.translink_state==0 &&
           esp_state.translink_enabled==1 && esp_state.translink_port==1234,"UNLINKDEL clears only UzeNet link");
-    CHECK(cu_esp_at_dispatch_find("UNLINK",6)->id==CU_AT_ID_UNLINK &&
-          cu_esp_at_dispatch_find("UNLINKDEL",9)->id==CU_AT_ID_UNLINKDEL &&
-          cu_esp_at_dispatch_find("UNLINKSAVE",10)->id==CU_AT_ID_UNLINKSAVE &&
-          cu_esp_at_dispatch_find("UNCRASH",7)->id==CU_AT_ID_UNCRASH,
-          "UNLINK, UNLINKDEL, UNLINKSAVE, and UNCRASH dispatch");
+    /* The firmware registers only +UZFW, +F and +FD (un_esp.inc): every
+     * AT+UN* command now answers ERROR; SYS_CTL replaced them. */
+    CHECK(!cu_esp_at_dispatch_find("UNLINK",6) && !cu_esp_at_dispatch_find("UNLINKDEL",9) &&
+          !cu_esp_at_dispatch_find("UNLINKSAVE",10) && !cu_esp_at_dispatch_find("UNCRASH",7) &&
+          !cu_esp_at_dispatch_find("UNMUX",5) && !cu_esp_at_dispatch_find("UNROOM",6) &&
+          !cu_esp_at_dispatch_find("UNRETURN",8) && cu_esp_at_dispatch_find("UZFW",4) &&
+          cu_esp_at_dispatch_find("F",1) && cu_esp_at_dispatch_find("FD",2),
+          "only UZFW, F and FD remain as UzeNet AT commands");
     out_clear(); { sint8 c[]="AT+UNCRASH?\r\n"; cu_esp_at_uncrash(c); }
     CHECK(has("+UNCRASH:1,0,0,0x00000000,0x00000000\r\n\r\nOK"),"UNCRASH reports power-on and no crash");
     out_clear(); { sint8 c[]="AT+UNCRASH\r\n"; cu_esp_at_uncrash(c); }

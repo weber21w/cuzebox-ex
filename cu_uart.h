@@ -18,5 +18,8 @@ auint	cu_uart_get_frame_cycles(void);
 void	cu_uart_debug_logic_capture_set(boole tx_enable, boole rx_enable);
 void	cu_uart_debug_logic_capture_get(boole* tx_enable, boole* rx_enable);
 void	cu_uart_esp_rx_kick(auint cycle);
+/* Hand bytes the UzeNet adapter buffered (probe sniffing) back to the stock
+ * AT/transparent input path, in order, as if they had just arrived. */
+void	cu_uart_esp_replay(const uint8 *bytes, auint n, auint cycle);
 
 #endif

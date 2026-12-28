@@ -24,5 +24,13 @@ int main(int argc,char **argv){
  cu_tls_ctx_free(0);
  uint32 offset,size;assert(cu_esp_rom_partition("client_key",&offset,&size));assert(cu_esp_rom_erase(offset,size));
  assert(cu_tls_ctx_init(0)<0);
- puts("PASS: named PKI flash partitions, streamed writes, persistence, TLS credential loading and missing-key rejection");
+ /* Coprocessor upper-flash region: NOR program (bits only clear), written through. */
+ static const uint8 pa[4]={0xf0,0xf0,0xff,0x00},pb[4]={0x0f,0xff,0xf0,0xff};
+ assert(cu_esp_rom_erase(0x200000,4096));
+ assert(cu_esp_rom_program(0x200000,pa,4)&&cu_esp_rom_program(0x200000,pb,4));
+ assert(!cu_esp_rom_program(0x3ffffe,pa,4));
+ cu_esp_rom_set_path(argv[1]);assert(cu_esp_rom_reset(0)==0);
+ const uint8 *rd=cu_esp_rom_read(0x200000,8);
+ assert(rd&&rd[0]==0x00&&rd[1]==0xf0&&rd[2]==0xf0&&rd[3]==0x00&&rd[4]==0xff);
+ puts("PASS: named PKI flash partitions, streamed writes, persistence, TLS credential loading and missing-key rejection, coprocessor NOR program");
 }

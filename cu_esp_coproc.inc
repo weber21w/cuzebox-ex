@@ -34,7 +34,8 @@ typedef int ucp_sock_t;
 #endif
 
 #define CU_COPROC_ARENA_BYTES        65536u
-#define CU_COPROC_ONLINE_ARENA_BYTES 12288u /* Matches real ESP8266 un_coproc.inc (12 KiB online arena) */
+#define CU_COPROC_DEFAULT_ARENA_BYTES 16384u /* firmware UN_COPROC_ARENA_BYTES */
+#define CU_COPROC_ONLINE_ARENA_BYTES 10496u /* firmware UN_COPROC_ONLINE_ARENA_BYTES; falls back to 8 KiB, then 1 KiB */
 #define CU_COPROC_ONLINE_HEAP_LIMIT  28672u /* Matches real ESP8266 ~28 KiB free DRAM in PA7 online mode */
 #define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone binary PING */
 #define CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT 51200u /* Matches real ESP8266 ~50 KiB free DRAM with Wi-Fi stopped (mem_mode=2) */
@@ -45,11 +46,9 @@ typedef int ucp_sock_t;
 static bool          ucp_active;      /* true only in standalone binary PING mode */
 static coproc_ctx_t *ucp_ctx;
 static coproc_rx_t  *ucp_rx;
-static uint8_t      *ucp_flash;
 static uint32_t      ucp_rng_state = 0x9E3779B9u;
 static uint8_t       ucp_reply_flags;
 static uint32_t      ucp_saved_baud;
-static uint32_t      ucp_pending_baud;
 static uint8_t       ucp_probe_buf[16];
 static uint8_t       ucp_probe_pos;
 extern int           cu_esp_at_build_id(uint32 *build);
@@ -59,7 +58,9 @@ static bool          ucp_stopped_wifi;
 static size_t        ucp_heap_used;
 static size_t        ucp_heap_limit;  /* 0 = unlimited (standalone), >0 = simulated ESP8266 DRAM cap */
 static uint32_t      ucp_sim_us;
+static uint32_t      ucp_last_rx_ms;
 
+static void ucp_note_heap(void); /* cu_esp_coproc_svc.inc */
 static void *ucp_host_alloc(void *user, size_t n) {
     (void)user;
     if (n == 0u) return NULL;
@@ -70,6 +71,7 @@ static void *ucp_host_alloc(void *user, size_t n) {
     if (!hdr) return NULL;
     *hdr = n;
     ucp_heap_used += n;
+    ucp_note_heap();
     return (void *)(hdr + 1);
 }
 
@@ -83,14 +85,114 @@ static void ucp_host_free(void *user, void *p) {
     free(hdr);
 }
 
-/* Deferred reply queue for rough simulated ESP8266 execution latency */
-static uint8_t       ucp_tx_q[COPROC_MAX_FRAME_BYTES];
-static uint16_t      ucp_tx_q_len;
-static uint16_t      ucp_tx_q_pos;
-static uint32_t      ucp_ready_at_cycle;
+/* Deferred reply FIFO for rough simulated ESP8266 execution latency.
+ * The firmware (ucp_send_frame -> ucp_send_raw) never drops a reply: each one
+ * is appended to un_tx or written through the PA7 gate in order, and a raw
+ * PA7 burst (ucp_send_raw_cb) takes the same path. Entries queue here with
+ * their own ready time and drain strictly in order. A zero-length entry is a
+ * deferred baud switch (ucp_set_baud: un_uart_switch_baud drains TX first).
+ *
+ * ucp_send_frame blocks while the AVR holds the PA7 gate, so the ESP stops
+ * reading UART RX. The emulator models that backpressure: once the queue
+ * reaches the depth below, further coprocessor RX bytes wait (ucp_rx_hold, or
+ * un_rx inside a PA7 session) until it drains. A single request that emits
+ * more replies than that (EXEC_CHAIN) still queues them all. */
+#define UCP_TXQ_FRAMES 16u
+#define UCP_TXQ_BYTES  (COPROC_MAX_FRAME_BYTES * 4u)
+typedef struct {
+    uint32_t end;    /* end offset of the entry in ucp_tx_q */
+    uint32_t ready;  /* AVR cycle the entry may start leaving */
+    uint32_t baud;   /* zero-length entry: baud to switch to once TX drained */
+} ucp_txq_ent_t;
+static uint8_t      *ucp_tx_q;
+static uint32_t      ucp_tx_q_cap;
+static uint32_t      ucp_tx_q_len;      /* bytes queued (all entries) */
+static uint32_t      ucp_tx_q_pos;      /* bytes of the head entry already sent */
+static ucp_txq_ent_t *ucp_txq;
+static uint32_t      ucp_txq_cap;
+static uint32_t      ucp_txq_n;
+static uint32_t      ucp_ready_at_cycle; /* latest ready cycle in the queue */
 static uint32_t      ucp_tx_pause_start;
+static uint32_t      ucp_svc_blocking_us; /* host time the last service hook blocked (cu_esp_coproc_svc.inc) */
 static uint32_t      ucp_async_ready_at_cycle;
-static bool          ucp_tx_pending;
+static bool          ucp_tx_pending;    /* ucp_txq_n != 0 */
+
+static void ucp_txq_clear(void) {
+    free(ucp_tx_q); ucp_tx_q = NULL; ucp_tx_q_cap = 0u;
+    free(ucp_txq); ucp_txq = NULL; ucp_txq_cap = 0u;
+    ucp_tx_q_len = ucp_tx_q_pos = 0u;
+    ucp_txq_n = 0u;
+    ucp_tx_pending = false;
+    ucp_tx_pause_start = 0u;
+}
+
+/* Drop the fully sent head entry and shift the rest down. */
+static void ucp_txq_pop(void) {
+    uint32_t end = ucp_txq[0].end;
+    memmove(ucp_tx_q, ucp_tx_q + end, ucp_tx_q_len - end);
+    ucp_tx_q_len -= end;
+    for (uint32_t i = 1; i < ucp_txq_n; i++) {
+        ucp_txq[i - 1u] = ucp_txq[i];
+        ucp_txq[i - 1u].end -= end;
+    }
+    ucp_txq_n--;
+    ucp_tx_q_pos = 0u;
+    ucp_tx_pause_start = 0u;
+    ucp_tx_pending = ucp_txq_n != 0u;
+}
+
+/* Append one entry (bytes, or a baud switch when n == 0). */
+static void ucp_txq_push(const uint8_t *bytes, uint32_t n, uint32_t ready, uint32_t baud) {
+    if (ucp_txq_n == ucp_txq_cap) {
+        uint32_t cap = ucp_txq_cap ? ucp_txq_cap * 2u : UCP_TXQ_FRAMES;
+        ucp_txq_ent_t *q = (ucp_txq_ent_t *)realloc(ucp_txq, cap * sizeof(*q));
+        if (!q) { if (n) un_raw_write(bytes, n); return; }
+        ucp_txq = q; ucp_txq_cap = cap;
+    }
+    if (ucp_tx_q_len + n > ucp_tx_q_cap) {
+        uint32_t cap = ucp_tx_q_cap ? ucp_tx_q_cap : UCP_TXQ_BYTES;
+        while (cap < ucp_tx_q_len + n) cap *= 2u;
+        uint8_t *q = (uint8_t *)realloc(ucp_tx_q, cap);
+        if (!q) { if (n) un_raw_write(bytes, n); return; }
+        ucp_tx_q = q; ucp_tx_q_cap = cap;
+    }
+    if (n) memcpy(ucp_tx_q + ucp_tx_q_len, bytes, n);
+    ucp_tx_q_len += n;
+    ucp_txq[ucp_txq_n].end = ucp_tx_q_len;
+    ucp_txq[ucp_txq_n].ready = ready;
+    ucp_txq[ucp_txq_n].baud = baud;
+    if (!ucp_tx_pending || (int32_t)(ready - ucp_ready_at_cycle) > 0) ucp_ready_at_cycle = ready;
+    ucp_txq_n++;
+    ucp_tx_pending = true;
+}
+
+/* The ESP is blocked in ucp_send_frame: stop reading coprocessor input. */
+static bool ucp_txq_full(void) {
+    return ucp_txq_n >= UCP_TXQ_FRAMES || ucp_tx_q_len + COPROC_MAX_FRAME_BYTES > UCP_TXQ_BYTES;
+}
+
+/* Baud the UART will run at once every queued switch has happened. */
+static uint32_t ucp_scheduled_baud(void) {
+    for (uint32_t i = ucp_txq_n; i-- > 0u;) {
+        uint32_t len = ucp_txq[i].end - (i ? ucp_txq[i - 1u].end : 0u);
+        if (!len && ucp_txq[i].baud) return ucp_txq[i].baud;
+    }
+    cu_state_esp_t *es = cu_esp_get_state();
+    return es ? (uint32_t)es->baud_rate : 0u;
+}
+
+/* Coprocessor RX that arrived while the ESP could not read it (reply queue
+ * full, or EXIT requested and not yet torn down). It stays in order, as in the
+ * ESP-AT UART RX buffer, and an ESP-sized buffer overflows like the UART. */
+static uint8_t       ucp_rx_hold[4096];
+static uint32_t      ucp_rx_hold_n, ucp_rx_hold_pos;
+static bool          ucp_rx_draining;
+static bool ucp_host_rx_blocked(void);
+static bool ucp_rx_held(void) { return ucp_rx_hold_pos < ucp_rx_hold_n; }
+static void ucp_rx_hold_byte(uint8_t b) {
+    if (ucp_rx_hold_pos == ucp_rx_hold_n) ucp_rx_hold_pos = ucp_rx_hold_n = 0u;
+    if (ucp_rx_hold_n < sizeof(ucp_rx_hold)) ucp_rx_hold[ucp_rx_hold_n++] = b;
+}
 static uint32_t      ucp_last_cycle;
 static uint32_t      ucp_last_esp_cycles;
 
@@ -282,36 +384,52 @@ static uint32_t ucp_host_trng(void *user) {
     return ucp_rng_state;
 }
 
+/* firmware ucp_send_raw_cb: a PA7 TX_ARM burst goes through ucp_send_raw like
+ * any reply, so it joins the FIFO (ready now) and can never overtake one. */
 static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
     (void)user;
-    un_raw_write(data, len);
+    if (data && len) ucp_txq_push(data, len, ucp_last_cycle, 0u);
 }
 
 static void ucp_host_flush_pending(uint32_t now_cycle) {
-    if (ucp_tx_pending) {
-        if ((int32_t)(now_cycle - ucp_ready_at_cycle) < 0) return;
-        /* Hardware PA7 VBlank flow-pause matching ESP8266 ucp_send_raw():
-         * PA7 LOW (0) = AVR READY; PA7 HIGH (1) = AVR BUSY (active video).
-         * Emit <=8-byte chunks while PA7 is LOW, pausing between chunks if PA7
-         * rises, with a 40 ms safety timeout so legacy callers never hang. */
-        bool pa7_gate = un_session.active ||
-                        (ucp_ctx && ucp_ctx->pa7_mode == COPROC_PA7_FLOW &&
-                         (ucp_ctx->pa7_flags & COPROC_PA7_FLAG_TX_GATE));
-        if (un_session.active && ucp_tx_q_pos == 0u) {
-            if (un_ack_low || (un_tx_used > 0u && ucp_tx_q_len > (uint16_t)(sizeof(un_tx) - un_tx_used)))
-                return;
-            if (ucp_tx_q_len <= (uint16_t)(sizeof(un_tx) - un_tx_used)) {
-                memcpy(un_tx + un_tx_used, ucp_tx_q, ucp_tx_q_len);
-                un_tx_used = (uint8_t)(un_tx_used + ucp_tx_q_len);
-                ucp_tx_pending = false;
-                ucp_pending_baud = 0u;
-                ucp_probe_pos = 0u;
-                ucp_tx_q_len = 0;
-                ucp_tx_q_pos = 0;
+    while (ucp_tx_pending) {
+        if ((int32_t)(now_cycle - ucp_txq[0].ready) < 0) return;
+        uint32_t head_len = ucp_txq[0].end;
+        if (head_len == 0u) {
+            /* ucp_set_baud -> un_uart_switch_baud: drain TX, then switch, and a
+             * PA7 session re-derives its TX burst batch. */
+            if (!un_output_empty()) return;
+            uint32_t b = ucp_txq[0].baud;
+            ucp_txq_pop();
+            if (b && cu_esp_set_baud_rate((auint)b) == 0 && un_session.active)
+                un_session.tx_batch = UN_PA7_TX_BATCH_FOR_BAUD(b);
+            continue;
+        }
+        if (un_session.active && !ucp_active && ucp_tx_q_pos == 0u) {
+            /* firmware ucp_send_raw: only while a UzeNet reply is still pending
+             * does a whole frame join it in un_tx (so it cannot split a 0x7E
+             * frame); otherwise it is written directly. */
+            if (un_ack_low) return;
+            if (un_tx_used > 0u) {
+                if (head_len <= (uint32_t)(sizeof(un_tx) - un_tx_used)) {
+                    memcpy(un_tx + un_tx_used, ucp_tx_q, head_len);
+                    un_tx_used = (uint8_t)(un_tx_used + head_len);
+                    ucp_txq_pop();
+                    continue;
+                }
+                /* Keep-sane: the firmware would write this frame directly and
+                 * interleave it with the pending un_tx bytes. Wait instead. */
                 return;
             }
-            if (un_tx_used > 0u || !un_output_empty()) return;
         }
+        /* firmware ucp_send_raw gate: PA7_FLOW only, always inside a PA7
+         * session, else only with COPROC_PA7_FLAG_TX_GATE. Hardware PA7 VBlank
+         * flow-pause matching un_uart_tx_bytes(): PA7 LOW (0) = AVR READY;
+         * PA7 HIGH (1) = AVR BUSY. Emit <=8-byte chunks while PA7 is LOW,
+         * pausing between chunks if PA7 rises. Keep-sane: a 40 ms per-chunk
+         * timeout (the firmware waits forever) so legacy callers never hang. */
+        bool pa7_gate = ucp_ctx && ucp_ctx->pa7_mode == COPROC_PA7_FLOW &&
+                        (un_session.active || (ucp_ctx->pa7_flags & COPROC_PA7_FLAG_TX_GATE));
         if (pa7_gate) {
             if (un_line_high()) {
                 if (ucp_tx_pause_start == 0u) ucp_tx_pause_start = now_cycle ? now_cycle : 1u;
@@ -321,23 +439,15 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
             /* Match real ESP8266 un_esp.inc: refill <=8 B once TX FIFO drops to <=4 B
              * so wire stays continuous while PA7 is LOW and <=12 B in-flight on PA7 rise. */
             if (un_output_used() > 4u) return;
-            uint16_t rem = (uint16_t)(ucp_tx_q_len - ucp_tx_q_pos);
-            uint16_t chunk = (rem > 8u) ? 8u : rem;
+            uint32_t rem = head_len - ucp_tx_q_pos;
+            uint16_t chunk = (rem > 8u) ? 8u : (uint16_t)rem;
             un_raw_write(ucp_tx_q + ucp_tx_q_pos, chunk);
-            ucp_tx_q_pos = (uint16_t)(ucp_tx_q_pos + chunk);
-            if (ucp_tx_q_pos < ucp_tx_q_len) return;
+            ucp_tx_q_pos += chunk;
+            if (ucp_tx_q_pos < head_len) return;
         } else {
-            un_raw_write(ucp_tx_q, ucp_tx_q_len);
+            un_raw_write(ucp_tx_q + ucp_tx_q_pos, (uint16_t)(head_len - ucp_tx_q_pos));
         }
-        ucp_tx_pending = false;
-        ucp_tx_q_len = 0;
-        ucp_tx_q_pos = 0;
-        ucp_tx_pause_start = 0;
-    }
-    if (ucp_pending_baud && !ucp_tx_pending && un_output_empty()) {
-        uint32_t b = ucp_pending_baud;
-        ucp_pending_baud = 0u;
-        (void)cu_esp_set_baud_rate((auint)b);
+        ucp_txq_pop();
     }
     if (ucp_ctx && ucp_ctx->exit_requested && un_output_empty()) {
         cu_uzenet_coproc_exit();
@@ -370,45 +480,58 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
         fflush(stderr);
     }
     uint32_t start_cyc = ucp_last_cycle;
-    if (ucp_tx_pending) {
-        /* Pipeline safety: emit the earlier reply only if it won't split an active 0x7E frame */
-        if (!un_session.active || (un_tx_used == 0u && !un_ack_low && un_output_empty())) {
-            un_raw_write(ucp_tx_q + ucp_tx_q_pos, (uint16_t)(ucp_tx_q_len - ucp_tx_q_pos));
-            if ((int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
-        }
-        ucp_tx_pending = false;
-        ucp_tx_q_len = 0;
-        ucp_tx_q_pos = 0;
-        ucp_tx_pause_start = 0;
-    }
+    /* The ESP works through requests one at a time: a reply queued behind an
+     * earlier one cannot be ready before it. */
+    if (ucp_tx_pending && (int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
+    uint8_t frame[COPROC_MAX_FRAME_BYTES];
     uint16_t frame_n;
     if (ucp_rx && ucp_rx->hdr.magic == COPROC_SYNC_SHORT && len <= 255u) {
-        frame_n = coproc_encode_short(opcode, data, (uint8_t)len,
-                                      ucp_tx_q, sizeof(ucp_tx_q));
+        frame_n = coproc_encode_short(opcode, data, (uint8_t)len, frame, sizeof(frame));
     } else {
         uint8_t flags = (uint8_t)(ucp_reply_flags & COPROC_FLAG_NO_CRC);
-        frame_n = coproc_encode_frame(opcode, seq, flags, data, len,
-                                      ucp_tx_q, sizeof(ucp_tx_q));
+        frame_n = coproc_encode_frame(opcode, seq, flags, data, len, frame, sizeof(frame));
     }
     if (!frame_n) return;
     uint32_t esp_cyc = ucp_estimate_esp_cycles(&ucp_rx->hdr, opcode,
                                                (const uint8_t *)data, len);
     ucp_last_esp_cycles = esp_cyc;
-    ucp_tx_q_len = frame_n;
-    ucp_tx_q_pos = 0;
-    ucp_tx_pause_start = 0;
-    ucp_ready_at_cycle = start_cyc + ucp_esp_to_avr_cycles(esp_cyc);
+    uint32_t ready = start_cyc + ucp_esp_to_avr_cycles(esp_cyc);
+    if (ucp_svc_blocking_us) {
+        /* NET_FETCH / LINK_TEST / ENROLL block the ESP worker on hardware
+         * while the AVR keeps running: the reply leaves that much later in
+         * emulated time (capped at 60 s to stay within the cycle window). */
+        uint64_t us = ucp_svc_blocking_us > 60000000u ? 60000000u : ucp_svc_blocking_us;
+        ready += (uint32_t)(us * (uint64_t)ESP_UZEBOX_CORE_FREQUENCY / 1000000u);
+        ucp_svc_blocking_us = 0u;
+    }
     if (ucp_rx && (ucp_rx->hdr.opcode == COPROC_CMD_FRAME_SYNC ||
                    ucp_rx->hdr.opcode == COPROC_CMD_ASYNC_POLL) &&
-        (int32_t)(ucp_async_ready_at_cycle - ucp_ready_at_cycle) > 0) {
-        ucp_ready_at_cycle = ucp_async_ready_at_cycle;
+        (int32_t)(ucp_async_ready_at_cycle - ready) > 0) {
+        ready = ucp_async_ready_at_cycle;
     }
-    ucp_tx_pending = true;
+    /* Never dropped and never pushed out ungated: a queue past its depth
+     * only stops further RX (ucp_host_rx_blocked). */
+    ucp_txq_push(frame, frame_n, ready, 0u);
 }
 
+/* firmware ucp_send_frame blocks (queue full) and EXIT tears the context down
+ * before the next byte is read: either way the parser takes no more input. */
+static bool ucp_host_rx_blocked(void) {
+    return ucp_ctx && (ucp_ctx->exit_requested || ucp_txq_full());
+}
+
+static uint32_t ucp_pa7_sample_ms;
+static bool ucp_pa7_sampled;
 static void ucp_host_pa7_poll(void) {
     if (!ucp_ctx || ucp_ctx->pa7_mode == COPROC_PA7_FLOW) return;
     if (ucp_ctx->pa7_mode == COPROC_PA7_IRQ_OUT) return;
+    /* firmware polls PA7 only from ucp_tick (standalone) or the PA7 session
+     * worker, once per ~1 ms pass: sub-millisecond pulses are missed and
+     * several edges inside one pass collapse into one sample. */
+    if (!ucp_active && !un_session.active) return;
+    if (ucp_pa7_sampled && ucp_pa7_sample_ms == un_ms) return;
+    ucp_pa7_sampled = true;
+    ucp_pa7_sample_ms = un_ms;
     int cur = un_line_high() ? 1 : 0;
     if (cur != ucp_pa7_prev) {
         int rising = cur;
@@ -421,59 +544,25 @@ static bool ucp_host_pa7_irq_low(void) {
     /* While a deferred reply is still "executing" on simulated ESP8266,
      * hold IRQ_OUT high (busy) until ucp_ready_at_cycle arrives. */
     if (ucp_tx_pending) return false;
+    /* firmware ucp_exit_locked releases PA7 (ucp_pa7_release) */
+    if (!ucp_active && !un_session.active) return false;
     return ucp_ctx && ucp_ctx->pa7_mode == COPROC_PA7_IRQ_OUT && ucp_ctx->pa7_irq_low;
 }
 
+/* firmware ucp_set_baud: the core has already queued the ACK, and
+ * un_uart_switch_baud waits for TX to drain, so the ACK leaves at the old
+ * baud. The switch is a FIFO entry behind it; later replies use the new baud. */
 static int ucp_host_set_baud(void *user, uint32_t baud) {
     (void)user;
-    if (baud == 0) {
-        if (ucp_saved_baud) {
-            (void)cu_esp_set_baud_rate((auint)ucp_saved_baud);
-            ucp_saved_baud = 0;
-        }
-        return 0;
+    uint32_t target = baud;
+    if (target == 0u) {
+        if (!ucp_saved_baud) return 0;
+        target = ucp_saved_baud;
+        ucp_saved_baud = 0u;
+    } else if (!ucp_saved_baud) {
+        ucp_saved_baud = ucp_scheduled_baud();
     }
-    if (!ucp_saved_baud) {
-        cu_state_esp_t *es = cu_esp_get_state();
-        if (es) ucp_saved_baud = (uint32_t)es->baud_rate;
-    }
-    return cu_esp_set_baud_rate((auint)baud) == 0 ? 0 : -1;
-}
-
-static int ucp_host_flash_info(void *user, coproc_rsp_flash_info_t *out) {
-    (void)user;
-    out->total_bytes = CU_COPROC_FLASH_BYTES;
-    out->page_size = 4096u;
-    out->writable = 1u;
-    out->reserved[0] = out->reserved[1] = out->reserved[2] = 0;
-    return 0;
-}
-
-static int ucp_host_flash_write(void *user, uint32_t off, const uint8_t *d, uint16_t n) {
-    (void)user;
-    if (off > CU_COPROC_FLASH_BYTES || n > CU_COPROC_FLASH_BYTES - off) return -1;
-    if (!ucp_flash) {
-        ucp_flash = (uint8_t *)malloc(CU_COPROC_FLASH_BYTES);
-        if (!ucp_flash) return -1;
-        memset(ucp_flash, 0xFF, CU_COPROC_FLASH_BYTES);
-    }
-    /* Emulate 4 KiB sector erase on sector-boundary writes */
-    uint32_t first_sec = (off + 4095u) & ~4095u;
-    for (uint32_t sa = first_sec; sa < off + n; sa += 4096u) {
-        memset(ucp_flash + sa, 0xFF, 4096u);
-    }
-    memcpy(ucp_flash + off, d, n);
-    return 0;
-}
-
-static int ucp_host_flash_read(void *user, uint32_t off, uint8_t *d, uint16_t n) {
-    (void)user;
-    if (off > CU_COPROC_FLASH_BYTES || n > CU_COPROC_FLASH_BYTES - off) return -1;
-    if (!ucp_flash) {
-        memset(d, 0xFF, n);
-        return 0;
-    }
-    memcpy(d, ucp_flash + off, n);
+    ucp_txq_push(NULL, 0u, ucp_tx_pending ? ucp_ready_at_cycle : ucp_last_cycle, target);
     return 0;
 }
 
@@ -508,669 +597,82 @@ static int ucp_host_umx_io(void *user, const coproc_cmd_umx_io_t *cmd,
     return cu_uzenet_unmux_bridge_io(cmd, data, data_len, out, out_data, out_cap, out_len);
 }
 
-static uint32_t ucp_host_us(void *user) {
-    (void)user;
-    /* Deterministic simulated microsecond clock advancing from calibrated ESP cycles */
-    ucp_sim_us += (ucp_last_esp_cycles / CU_COPROC_ESP_MHZ) + 1u;
-    return ucp_sim_us;
-}
+#include "cu_esp_coproc_svc.inc"
 
-static void ucp_host_perf(void *user, void *out_perf, uint8_t reset) {
-    (void)user;
-    (void)reset;
-    coproc_rsp_perf_t *p = (coproc_rsp_perf_t *)out_perf;
-    p->heap_free_8bit  = (ucp_heap_limit > ucp_heap_used)
-                       ? (uint32_t)(ucp_heap_limit - ucp_heap_used) : 262144u;
-    p->heap_free_32bit = p->heap_free_8bit + 7800u; /* ~7.8 KiB free IRAM headroom */
-    p->cpu_mhz         = CU_COPROC_ESP_MHZ;
-    p->wifi_stopped    = ucp_stopped_wifi ? 1u : 0u;
-    p->turbo_160       = (CU_COPROC_ESP_MHZ >= 160u) ? 1u : 0u;
-}
-
-static int16_t ucp_host_tz_override = 0;
-static uint8_t ucp_host_tz_set = 0u;
-static time_t  ucp_host_boot_sec = 0;
-
-static int ucp_host_clock_io(void *user, const coproc_cmd_clock_t *cmd,
-                             coproc_rsp_clock_t *out) {
-    (void)user;
-    if (!out) return -1;
-    time_t now = time(NULL);
-    if (!ucp_host_boot_sec) ucp_host_boot_sec = now;
-    if (cmd && (cmd->flags & COPROC_CLK_FLAG_SET_TZ)) {
-        if (cmd->tz_min >= -720 && cmd->tz_min <= 840) {
-            ucp_host_tz_override = cmd->tz_min;
-            ucp_host_tz_set = 1u;
-        }
-    }
-    int16_t tz_min = ucp_host_tz_override;
-    if (!ucp_host_tz_set) {
-        struct tm *lp = localtime(&now);
-        if (lp) {
-            struct tm lt = *lp;
-            struct tm *gp = gmtime(&now);
-            if (gp) {
-                struct tm gt = *gp;
-                int dm = (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
-                int dd = lt.tm_yday - gt.tm_yday;
-                if (dd > 1) dd = -1; else if (dd < -1) dd = 1;
-                tz_min = (int16_t)(dm + dd * 1440);
-            } else { tz_min = 0; }
-        } else {
-            tz_min = 0;
-        }
-    }
-    int64_t loc = (int64_t)now + (int64_t)tz_min * 60;
-    int64_t sod = loc % 86400;
-    if (sod < 0) sod += 86400;
-    out->unix_utc   = (uint32_t)now;
-    out->tz_min     = tz_min;
-    out->hour       = (uint8_t)(sod / 3600);
-    out->minute     = (uint8_t)((sod % 3600) / 60);
-    out->second     = (uint8_t)(sod % 60);
-    out->flags      = COPROC_CLK_FLAG_SYNCED;
-    out->uptime_min = (uint16_t)((now >= ucp_host_boot_sec) ? ((now - ucp_host_boot_sec) / 60) : 0);
-    return 0;
-}
-
-/* Simulated ESP8266 firmware identity & dual-slot 4 MiB OTA state */
-static uint32_t ucp_fw_build_id    = 2026122501u;
-static uint8_t  ucp_fw_ota_applied = 0u;
-static uint32_t ucp_fw_flash_bytes = 4u * 1024u * 1024u;
-static uint8_t  ucp_fw_ota_capable = 1u;
-static uint8_t  ucp_fw_ota_slot    = 0u;
-static uint8_t  ucp_fw_ota_active  = 0u;
-static uint32_t ucp_fw_ota_exp_bld = 0u;
-static uint32_t ucp_fw_ota_total   = 0u;
-static uint32_t ucp_fw_ota_written = 0u;
-static uint32_t ucp_fw_ota_crc     = 0xFFFFFFFFu;
-
-static uint32_t ucp_crc32_update(uint32_t crc, const uint8_t *p, uint16_t n) {
-    while (n--) {
-        crc ^= (uint32_t)(*p++);
-        for (uint8_t b = 0; b < 8u; b++) {
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-        }
-    }
-    return crc;
-}
-
-static uint32_t ucp_fw_current_build_id(void) {
-    if (ucp_fw_ota_applied) return ucp_fw_build_id;
-    uint32 bld = 0u;
-    return cu_esp_at_build_id(&bld) ? (uint32_t)bld : ucp_fw_build_id;
-}
-
-static int ucp_host_fw_info(void *user, coproc_rsp_fw_info_t *out) {
-    (void)user;
-    memset(out, 0, sizeof(*out));
-    out->build_id    = ucp_fw_current_build_id();
-    out->flash_bytes = ucp_fw_flash_bytes;
-    out->ota_capable = ucp_fw_ota_capable;
-    out->ota_active  = ucp_fw_ota_active;
-    out->ota_slot    = ucp_fw_ota_slot;
-    out->reserved    = 0u;
-    return 0;
-}
-
-static int ucp_host_fw_ota(void *user, const coproc_cmd_fw_ota_t *cmd,
-                           const uint8_t *data, uint16_t data_len,
-                           coproc_rsp_fw_ota_t *out) {
-    (void)user;
-    out->written = ucp_fw_ota_written;
-    out->crc32   = ~ucp_fw_ota_crc;
-    if (!ucp_fw_ota_capable) {
-        out->status = COPROC_OTA_ST_UNSUPPORTED;
-        return 0;
-    }
-    if (cmd->op == COPROC_OTA_OP_BEGIN) {
-        if (cmd->arg1 == 0u || cmd->arg1 > 0xE0000u) {
-            out->status = COPROC_OTA_ST_BAD_SIZE;
-            return 0;
-        }
-        ucp_fw_ota_active  = 1u;
-        ucp_fw_ota_exp_bld = cmd->arg0;
-        ucp_fw_ota_total   = cmd->arg1;
-        ucp_fw_ota_written = 0u;
-        ucp_fw_ota_crc     = 0xFFFFFFFFu;
-        out->status  = COPROC_OTA_ST_OK;
-        out->written = 0u;
-        out->crc32   = 0u;
-        return 0;
-    }
-    if (cmd->op == COPROC_OTA_OP_ABORT) {
-        ucp_fw_ota_active = 0u;
-        ucp_fw_ota_written = 0u;
-        out->status = COPROC_OTA_ST_OK;
-        return 0;
-    }
-    if (!ucp_fw_ota_active) {
-        out->status = COPROC_OTA_ST_BAD_STATE;
-        return 0;
-    }
-    if (cmd->op == COPROC_OTA_OP_WRITE) {
-        if (cmd->arg0 != ucp_fw_ota_written ||
-            (uint32_t)data_len > ucp_fw_ota_total - ucp_fw_ota_written) {
-            out->status = COPROC_OTA_ST_BAD_OFFSET;
-            return 0;
-        }
-        if (ucp_fw_ota_written == 0u && data_len > 0u && data[0] != 0xE9u) {
-            out->status = COPROC_OTA_ST_BAD_MAGIC;
-            return 0;
-        }
-        ucp_fw_ota_crc = ucp_crc32_update(ucp_fw_ota_crc, data, data_len);
-        ucp_fw_ota_written += data_len;
-        out->status  = COPROC_OTA_ST_OK;
-        out->written = ucp_fw_ota_written;
-        out->crc32   = ~ucp_fw_ota_crc;
-        return 0;
-    }
-    if (cmd->op == COPROC_OTA_OP_FINISH) {
-        uint32_t final_crc = ~ucp_fw_ota_crc;
-        if (ucp_fw_ota_written != ucp_fw_ota_total) {
-            out->status = COPROC_OTA_ST_BAD_SIZE;
-            return 0;
-        }
-        if (cmd->arg0 != 0u && final_crc != cmd->arg0) {
-            out->status = COPROC_OTA_ST_CRC_MISMATCH;
-            ucp_fw_ota_active = 0u;
-            return 0;
-        }
-        ucp_fw_ota_active = 0u;
-        ucp_fw_ota_slot ^= 1u;
-        if (ucp_fw_ota_exp_bld) {
-            ucp_fw_build_id = ucp_fw_ota_exp_bld;
-            ucp_fw_ota_applied = 1u;
-        }
-        out->status  = COPROC_OTA_ST_OK;
-        out->written = ucp_fw_ota_written;
-        out->crc32   = final_crc;
-        return 0;
-    }
-    out->status = COPROC_OTA_ST_BAD_STATE;
-    return 0;
-}
-
-static int ucp_host_diag_page(void *user, uint8_t page, uint8_t out[24], uint8_t *total_pages) {
-    (void)user;
-    if (total_pages) *total_pages = 1u;
-    if (page != 0u) return -1;
-    memset(out, 0, 24);
-    uint32_t bld = ucp_fw_current_build_id();
-    out[0] = (uint8_t)(bld);
-    out[1] = (uint8_t)(bld >> 8);
-    out[2] = (uint8_t)(bld >> 16);
-    out[3] = (uint8_t)(bld >> 24);
-    return 0;
-}
-
-static coproc_sys_bl6_info_t ucp_host_bl6 = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0}, {0} };
-
-static void ucp_parse_mac_str(const char *s, uint8_t out[6]) {
-    memset(out, 0, 6);
-    if (!s || !s[0]) return;
-    unsigned v[6] = {0, 0, 0, 0, 0, 0};
-    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
-        for (int i = 0; i < 6; i++) out[i] = (uint8_t)(v[i] & 0xFFu);
-    }
-}
-
-static uint32_t ucp_parse_ipv4_be(const char *s, uint32_t fallback_be) {
-    if (!s || !s[0]) return fallback_be;
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
-        a <= 255u && b <= 255u && c <= 255u && d <= 255u) {
-        return htonl((a << 24) | (b << 16) | (c << 8) | d);
-    }
-    return fallback_be;
-}
-
-static int ucp_host_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
-                            const uint8_t *data, uint16_t data_len,
-                            uint8_t *out_status, uint8_t *out_buf,
-                            uint16_t out_cap, uint16_t *out_len) {
-    (void)user;
-    if (!cmd || !out_status || !out_len) return -1;
-    *out_len = 0u;
-    *out_status = COPROC_SYS_ST_UNSUPPORTED;
+/* firmware mem_mode 2 (ESP8266 only): esp_wifi_stop() drops the station and,
+ * with it, every AT link; exit or a failed ensure runs esp_wifi_start() +
+ * esp_wifi_connect(). The emulator closes the AT links, drops the association
+ * and later rejoins with its normal measured association timing. */
+void cu_esp_wifi_join_cycles(uint8 boot, auint *connect_cycles, auint *gotip_cycles);
+static bool ucp_wifi_stop_rejoin;
+static void ucp_wifi_stop(void) {
     cu_state_esp_t *es = cu_esp_get_state();
-    switch (cmd->op) {
-        case COPROC_SYS_LINK_STATUS: {
-            if (out_cap < sizeof(coproc_sys_link_status_t)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            coproc_sys_link_status_t st;
-            memset(&st, 0, sizeof(st));
-            if (es) {
-                st.saved = es->uzenet_link_enabled ? 1u : 0u;
-                st.state = es->translink_state;
-                st.kind  = es->uzenet_link_kind;
-                st.port  = es->uzenet_link_port;
-                st.keepalive = es->uzenet_link_keepalive;
-                size_t hl = strlen((const char *)es->uzenet_link_host);
-                if (hl >= sizeof(st.host)) hl = sizeof(st.host) - 1u;
-                memcpy(st.host, es->uzenet_link_host, hl);
-            }
-            memcpy(out_buf, &st, sizeof(st));
-            *out_len = (uint16_t)sizeof(st);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_LINK_START:
-            *out_status = cu_esp_unlink_start() ? COPROC_SYS_ST_OK : COPROC_SYS_ST_FAILED;
-            return 0;
-        case COPROC_SYS_LINK_SAVE: {
-            if (!es || data_len < sizeof(coproc_sys_link_save_t) + 1u) {
-                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
-            }
-            coproc_sys_link_save_t ls;
-            memcpy(&ls, data, sizeof(ls));
-            size_t hl = (size_t)(data_len - sizeof(ls));
-            while (hl > 0u && data[sizeof(ls) + hl - 1u] == 0u) hl--;
-            if ((ls.kind != 1u && ls.kind != 2u) || ls.port == 0u || hl == 0u || hl >= sizeof(es->uzenet_link_host)) {
-                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
-            }
-            es->uzenet_link_enabled = 1u;
-            es->uzenet_link_kind = ls.kind;
-            es->uzenet_link_port = ls.port;
-            es->uzenet_link_keepalive = ls.keepalive;
-            es->uzenet_link_reconnect = ls.reconnect ? ls.reconnect : 10u;
-            es->uzenet_link_auth = ls.auth;
-            es->uzenet_link_pki = ls.pki;
-            es->uzenet_link_ca = ls.ca;
-            memcpy(es->uzenet_link_host, data + sizeof(ls), hl);
-            es->uzenet_link_host[hl] = '\0';
-            if (es->translink_state == 0u || es->translink_state == 3u) es->translink_state = 1u;
-            cu_esp_save_config();
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_LINK_DEL:
-            if (es) {
-                es->uzenet_link_enabled = 0u;
-                es->uzenet_link_kind = 0u;
-                es->uzenet_link_port = 0u;
-                es->uzenet_link_keepalive = 0u;
-                es->uzenet_link_reconnect = 0u;
-                es->uzenet_link_auth = 0u;
-                es->uzenet_link_pki = 0u;
-                es->uzenet_link_ca = 0u;
-                es->uzenet_link_host[0] = '\0';
-                if (es->translink_state == 1u || es->translink_state == 3u) es->translink_state = 0u;
-                cu_esp_save_config();
-            }
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_CRASH_GET: {
-            if (out_cap < sizeof(coproc_sys_crash_t)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            memset(out_buf, 0, sizeof(coproc_sys_crash_t));
-            *out_len = (uint16_t)sizeof(coproc_sys_crash_t);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_CRASH_CLEAR:
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_SSL_INFO: {
-            if (out_cap < sizeof(coproc_sys_ssl_info_t)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            memset(out_buf, 0, sizeof(coproc_sys_ssl_info_t));
-            *out_len = (uint16_t)sizeof(coproc_sys_ssl_info_t);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_BL6_GET:
-            if (out_cap < sizeof(ucp_host_bl6)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            memcpy(out_buf, &ucp_host_bl6, sizeof(ucp_host_bl6));
-            *out_len = (uint16_t)sizeof(ucp_host_bl6);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_BL6_SET_RETURN: {
-            ucp_host_bl6.return_sticky = (cmd->flags & 1u) ? 1u : 0u;
-            size_t n = data_len;
-            if (n >= sizeof(ucp_host_bl6.return_rom)) n = sizeof(ucp_host_bl6.return_rom) - 1u;
-            memset(ucp_host_bl6.return_rom, 0, sizeof(ucp_host_bl6.return_rom));
-            if (n) memcpy(ucp_host_bl6.return_rom, data, n);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_BL6_SET_BOOT: {
-            size_t n = data_len;
-            if (n >= sizeof(ucp_host_bl6.boot_target)) n = sizeof(ucp_host_bl6.boot_target) - 1u;
-            memset(ucp_host_bl6.boot_target, 0, sizeof(ucp_host_bl6.boot_target));
-            if (n) memcpy(ucp_host_bl6.boot_target, data, n);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_BL6_SET_PRESENCE:
-            ucp_host_bl6.presence = (cmd->flags & 1u) ? 1u : 0u;
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_BL6_SET_THEME:
-            ucp_host_bl6.theme_preset = cmd->flags;
-            if (data_len >= 3u) {
-                ucp_host_bl6.custom_fg = data[0];
-                ucp_host_bl6.custom_bg = data[1];
-                ucp_host_bl6.custom_accent = data[2];
-            }
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_BL6_SET_PUSH:
-            ucp_host_bl6.lan_push = (cmd->flags & 1u) ? 1u : 0u;
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        case COPROC_SYS_PKI_INFO: {
-            if (out_cap < sizeof(coproc_sys_pki_info_t)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            coproc_sys_pki_info_t pi;
-            memset(&pi, 0, sizeof(pi));
-            pi.slot = cmd->flags;
-            const char *path = NULL;
-            if (es) {
-                if (cmd->flags == 0u) path = (const char *)es->ssl_ca_path[1];
-                else if (cmd->flags == 1u) path = (const char *)es->ssl_pki_cert_path[0];
-                else if (cmd->flags == 2u) path = (const char *)es->ssl_pki_key_path[0];
-            }
-            if (path && path[0]) {
-                FILE *f = fopen(path, "rb");
-                if (f) {
-                    fseek(f, 0, SEEK_END);
-                    long sz = ftell(f);
-                    fclose(f);
-                    if (sz > 0) {
-                        pi.present = 1u;
-                        pi.valid_hdr = 1u;
-                        pi.valid_pem = 1u;
-                        pi.item_count = 1u;
-                        pi.image_bytes = (uint16_t)(sz > 65535L ? 65535u : (uint16_t)sz);
-                    }
-                }
-            }
-            memcpy(out_buf, &pi, sizeof(pi));
-            *out_len = (uint16_t)sizeof(pi);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_WIFI_INFO: {
-            if (out_cap < sizeof(coproc_sys_wifi_info_t)) {
-                *out_status = COPROC_SYS_ST_FAILED; return 0;
-            }
-            coproc_sys_wifi_info_t wi;
-            memset(&wi, 0, sizeof(wi));
-            if (es) {
-                wi.connected = (!ucp_stopped_wifi && (es->state & ESP_AP_CONNECTED)) ? 1u : 0u;
-                wi.rssi = wi.connected ? (es->wifi_rssi ? (int8_t)es->wifi_rssi : (int8_t)-45) : (int8_t)0;
-                wi.channel = es->wifi_channel ? es->wifi_channel : 6u;
-                wi.ntp_synced = 1u;
-                wi.ip4 = ucp_parse_ipv4_be((const char *)es->station_ip, htonl(0x7F000001u));
-                wi.gw4 = ucp_parse_ipv4_be((const char *)es->station_gateway, htonl(0x7F000001u));
-                ucp_parse_mac_str((const char *)es->station_mac, wi.mac);
-                size_t sl = strlen((const char *)es->wifi_name);
-                if (sl > sizeof(wi.ssid)) sl = sizeof(wi.ssid);
-                wi.ssid_len = (uint8_t)sl;
-                if (sl) memcpy(wi.ssid, es->wifi_name, sl);
-            }
-            memcpy(out_buf, &wi, sizeof(wi));
-            *out_len = (uint16_t)sizeof(wi);
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        case COPROC_SYS_WIFI_JOIN: {
-            if (!es || data_len < 2u) { *out_status = COPROC_SYS_ST_BAD_ARG; return 0; }
-            uint8_t sl = data[0], pl = data[1];
-            if ((uint16_t)(2u + sl + pl) > data_len || sl == 0u || sl >= sizeof(es->wifi_name) || pl >= sizeof(es->wifi_pass)) {
-                *out_status = COPROC_SYS_ST_BAD_ARG; return 0;
-            }
-            memcpy(es->wifi_name, data + 2u, sl);
-            es->wifi_name[sl] = '\0';
-            if (pl) memcpy(es->wifi_pass, data + 2u + sl, pl);
-            es->wifi_pass[pl] = '\0';
-            es->state |= ESP_AP_CONNECTED;
-            if (cmd->flags & 1u) cu_esp_save_config();
-            *out_status = COPROC_SYS_ST_OK;
-            return 0;
-        }
-        default:
-            return 0;
+    if (es) {
+        ucp_wifi_stop_rejoin = (es->state & ESP_AP_CONNECTED) != 0u || es->ip_delay_timer != 0u;
+        cu_esp_ap_disconnect(es, 1u);
     }
+    ucp_stopped_wifi = true;
+}
+static void ucp_wifi_restart(void) {
+    cu_state_esp_t *es = cu_esp_get_state();
+    if (!ucp_stopped_wifi) return;
+    ucp_stopped_wifi = false;
+    if (es && ucp_wifi_stop_rejoin && !(es->state & ESP_AP_CONNECTED))
+        cu_esp_wifi_join_cycles(0u, &es->join_delay_timer, &es->ip_delay_timer);
+    ucp_wifi_stop_rejoin = false;
 }
 
-#if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
-typedef struct {
-    uint32_t flash_off;
-    uint32_t max_bytes;
-    uint32_t done;
-    int      err;
-} ucp_curl_fetch_t;
-
-static size_t ucp_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    ucp_curl_fetch_t *st = (ucp_curl_fetch_t *)userdata;
-    size_t n = size * nmemb;
-    if (n == 0u) return 0u;
-    if (st->done + n > st->max_bytes) { st->err = 4; return 0u; }
-    size_t pos = 0u;
-    while (pos < n) {
-        uint16_t chunk = (uint16_t)((n - pos > 4096u) ? 4096u : (n - pos));
-        if (ucp_host_flash_write(NULL, st->flash_off + st->done, (const uint8_t *)ptr + pos, chunk) != 0) {
-            st->err = 6;
-            return 0u;
-        }
-        st->done += chunk;
-        pos += chunk;
-    }
-    return n;
-}
-#endif
-
-static int ucp_host_net_fetch(void *user, const void *cmd_fetch, const char *url,
-                              uint32_t flash_off, uint32_t max_bytes, void *out_fetch) {
-    (void)user;
-    const coproc_cmd_net_fetch_t *cmd = (const coproc_cmd_net_fetch_t *)cmd_fetch;
-    coproc_rsp_net_fetch_t *rsp = (coproc_rsp_net_fetch_t *)out_fetch;
-    if (cmd->op == COPROC_NFETCH_OP_STATUS || cmd->op == COPROC_NFETCH_OP_ABORT) {
-        rsp->state = COPROC_NFETCH_ST_IDLE;
-        return 0;
-    }
-    if (ucp_stopped_wifi || !url || !url[0] || max_bytes == 0u ||
-        (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
-        rsp->state = COPROC_NFETCH_ST_ERR;
-        rsp->err_code = 2u;
-        return -1;
-    }
-#if defined(ENABLE_REMOTE_ROMS_LIBCURL) && !defined(__EMSCRIPTEN__)
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        rsp->state = COPROC_NFETCH_ST_ERR;
-        rsp->err_code = 2u;
-        return -1;
-    }
-    ucp_curl_fetch_t st = { flash_off, max_bytes, 0u, 0 };
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, ucp_curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &st);
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(curl);
-    rsp->http_status = (uint16_t)(code > 0 ? code : 0);
-    rsp->bytes_done = st.done;
-    rsp->bytes_total = st.done ? st.done : cmd->expected_len;
-    if (code != 200L) {
-        rsp->state = COPROC_NFETCH_ST_ERR;
-        rsp->err_code = 3u;
-        return -1;
-    }
-    if (res != CURLE_OK || st.err != 0 || st.done == 0u) {
-        rsp->state = COPROC_NFETCH_ST_ERR;
-        rsp->err_code = (uint8_t)(st.err ? st.err : 2u);
-        return -1;
-    }
-    rsp->state = COPROC_NFETCH_ST_DONE;
-    return 0;
-#else
-    (void)flash_off;
-    rsp->state = COPROC_NFETCH_ST_ERR;
-    rsp->err_code = 1u;
-    return -1;
-#endif
-}
-
-#if !defined(__EMSCRIPTEN__)
-static ucp_sock_t ucp_host_vm_sock = UCP_INVALID_SOCK;
-
-static void ucp_host_vm_net_close(void) {
-    if (ucp_host_vm_sock != UCP_INVALID_SOCK) {
-        ucp_sock_close(ucp_host_vm_sock);
-        ucp_host_vm_sock = UCP_INVALID_SOCK;
-    }
-}
-
-static int32_t ucp_host_vm_net(void *user, uint8_t op, uint32_t a, uint32_t b, uint32_t c,
-                               uint8_t *buf, uint32_t buf_len) {
-    (void)user;
-    if (op == COPROC_VM_NET_CLOSE) { ucp_host_vm_net_close(); return 0; }
-    if (ucp_stopped_wifi) return -1;
-    if (op == COPROC_VM_NET_MY_IP) {
-        ucp_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if (fd == UCP_INVALID_SOCK) return (int32_t)htonl(0x7F000001u);
-        struct sockaddr_in dst, loc;
-        memset(&dst, 0, sizeof(dst));
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(53);
-        dst.sin_addr.s_addr = htonl(0x01010101u);
-        uint32_t ip = htonl(0x7F000001u);
-        if (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
-            socklen_t sl = sizeof(loc);
-            if (getsockname(fd, (struct sockaddr *)&loc, &sl) == 0 && loc.sin_addr.s_addr != 0u) {
-                ip = loc.sin_addr.s_addr;
-            }
-        }
-        ucp_sock_close(fd);
-        return (int32_t)ip;
-    }
-    if (op == COPROC_VM_NET_OPEN_TCP || op == COPROC_VM_NET_OPEN_UDP) {
-        ucp_host_vm_net_close();
-        if (!a || !b || b > 65535u) return -22;
-        ucp_sock_t fd = socket(AF_INET, op == COPROC_VM_NET_OPEN_UDP ? SOCK_DGRAM : SOCK_STREAM, 0);
-        if (fd == UCP_INVALID_SOCK) return -1;
-        uint32_t ms = (c >= 200u && c <= 5000u) ? c : 2000u;
-        struct sockaddr_in dst;
-        memset(&dst, 0, sizeof(dst));
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons((uint16_t)b);
-        dst.sin_addr.s_addr = a;
-        int ok = 0;
-        if (op == COPROC_VM_NET_OPEN_TCP) {
-#ifdef _WIN32
-            u_long nb = 1;
-            ioctlsocket(fd, FIONBIO, &nb);
-            int cr = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
-            if (cr == 0) {
-                ok = 1;
-            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-                fd_set wf; FD_ZERO(&wf); FD_SET(fd, &wf);
-                struct timeval tv; tv.tv_sec = (long)(ms / 1000u); tv.tv_usec = (long)((ms % 1000u) * 1000u);
-                int so_err = 0; int sl = (int)sizeof(so_err);
-                if (select(0, NULL, &wf, NULL, &tv) > 0 &&
-                    getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &sl) == 0 && so_err == 0)
-                    ok = 1;
-            }
-            nb = 0;
-            if (ok) ioctlsocket(fd, FIONBIO, &nb);
-#else
-            int fl = fcntl(fd, F_GETFL, 0);
-            if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-            int cr = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
-            if (cr == 0) {
-                ok = 1;
-            } else if (errno == EINPROGRESS) {
-                fd_set wf; FD_ZERO(&wf); FD_SET(fd, &wf);
-                struct timeval tv; tv.tv_sec = (time_t)(ms / 1000u); tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
-                int so_err = 0; socklen_t sl = sizeof(so_err);
-                if (select(fd + 1, NULL, &wf, NULL, &tv) > 0 &&
-                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0)
-                    ok = 1;
-            }
-            if (ok && fl >= 0) (void)fcntl(fd, F_SETFL, fl);
-#endif
-        } else {
-            ok = (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
-        }
-        if (!ok) { ucp_sock_close(fd); return -110; }
-#ifdef _WIN32
-        DWORD wms = (DWORD)ms;
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wms, sizeof(wms));
-        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&wms, sizeof(wms));
-#else
-        struct timeval tv; tv.tv_sec = (time_t)(ms / 1000u); tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
-        ucp_host_vm_sock = fd;
-        return 0;
-    }
-    if (ucp_host_vm_sock == UCP_INVALID_SOCK) return -9;
-    if (op == COPROC_VM_NET_SEND) {
-        int r = (int)send(ucp_host_vm_sock, (const char *)buf, (int)buf_len, 0);
-        return (r >= 0) ? (int32_t)r : -5;
-    }
-    if (op == COPROC_VM_NET_RECV) {
-#ifdef _WIN32
-        if (c & 1u) { u_long nb = 1; ioctlsocket(ucp_host_vm_sock, FIONBIO, &nb); }
-        int r = (int)recv(ucp_host_vm_sock, (char *)buf, (int)buf_len, 0);
-        int e = (r < 0) ? WSAGetLastError() : 0;
-        if (c & 1u) { u_long nb = 0; ioctlsocket(ucp_host_vm_sock, FIONBIO, &nb); }
-        return (r >= 0) ? (int32_t)r : ((e == WSAEWOULDBLOCK) ? -11 : -5);
-#else
-        int r = (int)recv(ucp_host_vm_sock, buf, buf_len, (c & 1u) ? MSG_DONTWAIT : 0);
-        return (r >= 0) ? (int32_t)r : ((errno == EAGAIN || errno == EWOULDBLOCK) ? -11 : -5);
-#endif
-    }
-    return -38;
-}
-#endif
-
+static void cu_uzenet_boot6_free_delta_cache(void);
 static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     if (ucp_ctx && ucp_rx) return true;
-    /* Enforce realistic ESP8266 DRAM budget in PA7 online (~28 KiB), standalone
-     * binary PING (~29 KiB), and offline Wi-Fi-stopped mode (mem_mode=2, ~50 KiB)
-     * so ROMs match real ESP8266 hardware! ESP32 models (>=2) remain uncapped. */
+    /* firmware un_boot6_free_delta_cache(): reclaim the BL6 LAN delta cache. */
+    if (cu_uzenet_has(CU_UN_FEAT_BOOT6)) cu_uzenet_boot6_free_delta_cache();
+    /* EmulationModel 1 is the ESP8266 build. Models 2/3 (ESP32, ESP32-ETH01)
+     * stand for the firmware's only other target, the ESP32-C3 build: it shares
+     * every target-independent cap but has no Wi-Fi stop, no flash cache and
+     * no simulated DRAM limit. */
     cu_state_esp_t *es_mem = cu_esp_get_state();
     bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
-    ucp_stopped_wifi = (mem_mode == 2u && !un_session.active);
+    if (is_esp8266 && mem_mode == 2u && !ucp_stopped_wifi && !un_session.active) ucp_wifi_stop();
+    /* Enforce realistic ESP8266 DRAM budget in PA7 online (~28 KiB), standalone
+     * binary PING (~29 KiB), and offline Wi-Fi-stopped mode (mem_mode=2, ~50 KiB). */
     ucp_heap_used = 0u;
-    ucp_heap_limit = un_session.active ? (size_t)CU_COPROC_ONLINE_HEAP_LIMIT
-                   : (is_esp8266
-                      ? (size_t)(ucp_stopped_wifi ? CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT
-                                                  : CU_COPROC_ESP8266_HEAP_LIMIT)
-                      : 0u);
+    ucp_heap_limit = !is_esp8266 ? 0u
+                   : un_session.active ? (size_t)CU_COPROC_ONLINE_HEAP_LIMIT
+                   : (size_t)(ucp_stopped_wifi ? CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT
+                                               : CU_COPROC_ESP8266_HEAP_LIMIT);
     if (ucp_heap_limit > 0u) ucp_heap_used += CU_COPROC_CTX_RX_ESP_BYTES;
 
     coproc_ctx_t *ctx = (coproc_ctx_t *)calloc(1, sizeof(*ctx));
     coproc_rx_t  *rx  = (coproc_rx_t *)calloc(1, sizeof(*rx));
     uint8_t *arena = NULL;
     uint8_t owns_arena = 1;
-    if (mem_mode == 1u && !un_session.active) {
+    /* firmware: borrowing un_client needs CONFIG_UN_RELAY without a lazily
+     * allocated client, and ESP8266 BL6+HTTP builds always allocate it lazily. */
+    bool can_borrow = cu_uzenet_has(CU_UN_FEAT_RELAY) &&
+                      !(is_esp8266 && cu_uzenet_has(CU_UN_FEAT_BOOT6));
+    if (mem_mode == 1u && !un_session.active && can_borrow) {
         memset(&un_client, 0, sizeof(un_client));
         arena = (uint8_t *)&un_client;
         arena_bytes = (auint)sizeof(un_client);
         owns_arena = 0;
         ucp_borrowed_client = true;
     } else {
-        if (!arena_bytes) arena_bytes = is_esp8266 ? 16384u : CU_COPROC_ARENA_BYTES;
+        /* firmware ucp_ensure_ctx: 32 KiB cap, 48 KiB with Wi-Fi stopped, and
+         * a 32/24/16/8 KiB ladder when that first malloc fails. */
+        uint32_t max_arena = ucp_stopped_wifi ? 49152u : 32768u;
         if (arena_bytes < 1024u) arena_bytes = 1024u;
-        if (arena_bytes > 65536u) arena_bytes = 65536u;
+        if (arena_bytes > max_arena) arena_bytes = max_arena;
         arena = (uint8_t *)ucp_host_alloc(NULL, arena_bytes);
+        if (!arena && ucp_stopped_wifi) {
+            static const uint32_t ladder[] = { 32768u, 24576u, 16384u, 8192u };
+            for (size_t i = 0; i < sizeof(ladder) / sizeof(ladder[0]); i++) {
+                if (ladder[i] < arena_bytes) {
+                    arena = (uint8_t *)ucp_host_alloc(NULL, ladder[i]);
+                    if (arena) { arena_bytes = ladder[i]; break; }
+                }
+            }
+        }
     }
     if (!ctx || !rx || !arena) {
         if (ucp_borrowed_client) {
@@ -1179,7 +681,7 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
         } else {
             ucp_host_free(NULL, arena);
         }
-        ucp_stopped_wifi = false;
+        ucp_wifi_restart();
         ucp_heap_used = 0u;
         ucp_heap_limit = 0u;
         free(ctx); free(rx);
@@ -1190,21 +692,29 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.alloc_fn = ucp_host_alloc;
     plat.free_fn = ucp_host_free;
     plat.trng_fn = ucp_host_trng;
-    plat.flash_info_fn = ucp_host_flash_info;
-    plat.flash_write_fn = ucp_host_flash_write;
-    plat.flash_read_fn = ucp_host_flash_read;
     plat.set_baud_fn = ucp_host_set_baud;
-    plat.umx_io_fn = ucp_host_umx_io;
-    plat.voice_io_fn = ucp_host_voice_io;
+    /* Same hook set as firmware un_coproc.inc ucp_ensure_ctx: the flash cache
+     * and NET_FETCH only on the ESP8266 (UN_COPROC_FLASH_CACHE_ESP8266), UMX
+     * and voice only in builds that include them, and no OTA hook (the
+     * firmware leaves fw_ota_fn unset, so FW_OTA answers OTA_ST_UNSUPPORTED). */
+    /* ...and only when the chip leaves >= 3 sectors above 0x200000, i.e.
+     * not on 1/2 MiB parts (CUZEBOX_ESP_FLASH_MB), where firmware keeps the
+     * hooks unset and CAP_FLASH_CACHE is not advertised. */
+    if (is_esp8266 && ucp_flash_region_bytes() != 0u) {
+        plat.flash_info_fn = ucp_host_flash_info;
+        plat.flash_write_fn = ucp_host_flash_write;
+        plat.flash_read_fn = ucp_host_flash_read;
+        plat.net_fetch_fn = ucp_host_net_fetch;
+    }
+    if (cu_uzenet_has(CU_UN_FEAT_UNMUX)) plat.umx_io_fn = ucp_host_umx_io;
+    if (cu_uzenet_has(CU_UN_FEAT_VOICE)) plat.voice_io_fn = ucp_host_voice_io;
     plat.clock_io_fn = ucp_host_clock_io;
     plat.fw_info_fn = ucp_host_fw_info;
-    plat.fw_ota_fn = ucp_host_fw_ota;
     plat.diag_page_fn = ucp_host_diag_page;
     plat.sys_ctl_fn = ucp_host_sys_ctl;
     plat.cpu_mhz = CU_COPROC_ESP_MHZ;
     plat.us_fn = ucp_host_us;
     plat.perf_fn = ucp_host_perf;
-    plat.net_fetch_fn = ucp_host_net_fetch;
 #if !defined(__EMSCRIPTEN__)
     plat.vm_net_fn = ucp_host_vm_net;
 #endif
@@ -1221,16 +731,24 @@ boole cu_uzenet_coproc_active(void) {
     return (boole)(cu_uzenet_enabled() && ucp_active);
 }
 
+static void cu_uzenet_voice_reset(void);
 void cu_uzenet_coproc_exit(void) {
+    /* firmware ucp_exit_locked: voice reset, PA7 release, VM socket close,
+     * UMX stop, then free the context, rx and flash cache, restore the baud
+     * and restart Wi-Fi if mem_mode 2 stopped it. Every queued reply has
+     * already left (callers wait for the FIFO); RX still held for the
+     * coprocessor is handed to the idle AT/probe path afterwards. */
+    cu_uzenet_voice_reset();
 #if !defined(__EMSCRIPTEN__)
     ucp_host_vm_net_close();
 #endif
-    ucp_tx_pending = false;
-    ucp_tx_q_len = 0;
+    cu_uzenet_unmux_reset();
+    ucp_pa7_sampled = false;
+    ucp_txq_clear();
     ucp_probe_pos = 0u;
-    ucp_pending_baud = 0u;
     ucp_pa7_prev = 1;
     ucp_last_esp_cycles = 0;
+    ucp_svc_on_exit(); /* the flash read cache goes with the context */
     if (ucp_ctx) {
         coproc_ctx_free(ucp_ctx);
         free(ucp_ctx);
@@ -1238,7 +756,6 @@ void cu_uzenet_coproc_exit(void) {
     }
     ucp_heap_used = 0u;
     ucp_heap_limit = 0u;
-    ucp_stopped_wifi = false;
     if (ucp_borrowed_client) {
         uc_reset(&un_client);
         ucp_borrowed_client = false;
@@ -1252,26 +769,16 @@ void cu_uzenet_coproc_exit(void) {
         (void)cu_esp_set_baud_rate((auint)ucp_saved_baud);
         ucp_saved_baud = 0;
     }
+    ucp_wifi_restart();
 }
 
-int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, auint mem_mode) {
-    if (!cu_uzenet_enabled() || un_session.active || ucp_active) return -1;
-    if (mode != COPROC_XPORT_UART && mode != COPROC_XPORT_HBLANK_1B && mode != COPROC_XPORT_HBLANK_3B)
-        return -1;
-    if (!ucp_host_ensure(mode, arena_bytes, mem_mode)) return -1;
-    if (param > 0 && !ucp_saved_baud) {
-        cu_state_esp_t *es = cu_esp_get_state();
-        if (es) ucp_saved_baud = (uint32_t)es->baud_rate;
-    }
-    un_raw_write((const uint8_t *)"\r\nOK\r\n", 6u);
-    ucp_active = true;
-    return 0;
+/* firmware ucp_send_open_oom / PONG: written through ucp_send_raw. */
+static void ucp_host_open_reply(const uint8_t *b, uint16_t n) {
+    if (ucp_tx_pending) ucp_txq_push(b, n, ucp_last_cycle, 0u);
+    else un_raw_write(b, n);
 }
 
-int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes) {
-    return cu_uzenet_coproc_enter_ex(mode, param, arena_bytes, 0u);
-}
-
+/* firmware ucp_try_binary_open_locked. */
 static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     if (un_session.active || ucp_active) return false;
     uint32_t target_baud = 0u;
@@ -1296,27 +803,39 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         auint max_b = (auint)((raw_arena >> 8) & 0xFFu) * 1024u;
         if (min_b < 1024u) min_b = 1024u;
         if (max_b < min_b) max_b = min_b;
-        if (borrow_net && !offline_max) {
-            ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
-        } else {
-            cu_state_esp_t *es_mem = cu_esp_get_state();
-            bool is_esp8266 = (!es_mem || es_mem->emulation_model == 1u);
-            auint esp8266_cap = offline_max ? 49152u : 30720u;
-            auint try_b = (is_esp8266 && max_b > esp8266_cap) ? esp8266_cap : (max_b > 65536u ? 65536u : max_b);
+        if (mem_req) {
+            /* Borrow tries the minimum; offline steps down from 48 KiB. No
+             * AUTO_BORROW fallback once a memory mode was requested. */
+            auint cap = (mem_req == 2u) ? 49152u : 32768u;
+            auint try_b = (mem_req == 2u) ? (max_b > cap ? cap : max_b) : min_b;
             for (;;) {
-                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, offline_max ? 2u : 0u)) { ok = true; break; }
+                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, mem_req)) { ok = true; break; }
                 if (try_b <= min_b) break;
                 try_b = (try_b > min_b + 2048u) ? (try_b - 2048u) : min_b;
             }
-            if (!ok && auto_borrow) {
-                ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
+        } else {
+            auint try_b = max_b > 30720u ? 30720u : max_b;
+            for (;;) {
+                if (ucp_host_ensure(COPROC_XPORT_UART, try_b, 0u)) { ok = true; break; }
+                if (try_b <= min_b) break;
+                try_b = (try_b > min_b + 2048u) ? (try_b - 2048u) : min_b;
             }
+            if (!ok && auto_borrow) ok = ucp_host_ensure(COPROC_XPORT_UART, min_b, 1u);
         }
     } else {
-        auint arena_bytes = (raw_arena == 0xFFFFu) ? 65536u : (auint)raw_arena;
-        ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, mem_req);
-        if (!ok && !borrow_net && !offline_max && auto_borrow) {
-            ok = ucp_host_ensure(COPROC_XPORT_UART, arena_bytes, 1u);
+        auint arena_req = CU_COPROC_DEFAULT_ARENA_BYTES;
+        if (raw_arena == 0xFFFFu) arena_req = 65536u;
+        else if (raw_arena > 0u) arena_req = raw_arena;
+        if (arena_req < 1024u) arena_req = 1024u;
+        if (mem_req) {
+            auint cap = (mem_req == 2u) ? 49152u : 65536u;
+            if (arena_req > cap) arena_req = cap;
+            ok = ucp_host_ensure(COPROC_XPORT_UART, arena_req, mem_req);
+        } else if (arena_req <= 32768u) {
+            ok = ucp_host_ensure(COPROC_XPORT_UART, arena_req, 0u);
+            if (!ok && auto_borrow) ok = ucp_host_ensure(COPROC_XPORT_UART, arena_req, 1u);
+        } else if (auto_borrow) {
+            ok = ucp_host_ensure(COPROC_XPORT_UART, arena_req, 1u);
         }
     }
 
@@ -1328,7 +847,7 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         }
         if (short_ack) {
             uint8_t sh[4] = { COPROC_SYNC_SHORT, COPROC_RSP_ERROR, 1u, (uint8_t)COPROC_ERR_ARENA_OOM };
-            un_raw_write(sh, sizeof(sh));
+            ucp_host_open_reply(sh, sizeof(sh));
             return true;
         }
         uint8_t err_pl[4] = { (uint8_t)COPROC_ERR_ARENA_OOM, COPROC_CMD_PING, 0u, 0u };
@@ -1341,15 +860,11 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
         ebuf[5] = 0u;
         memcpy(ebuf + COPROC_HDR_SIZE, err_pl, 4u);
         ebuf[COPROC_HDR_SIZE + 4u] = coproc_crc8(ebuf, COPROC_HDR_SIZE + 4u);
-        un_raw_write(ebuf, sizeof(ebuf));
+        ucp_host_open_reply(ebuf, sizeof(ebuf));
         return true;
     }
-    if (target_baud > 0u) {
-        cu_state_esp_t *es = cu_esp_get_state();
-        if (es && !ucp_saved_baud) ucp_saved_baud = (uint32_t)es->baud_rate;
-        ucp_pending_baud = target_baud;
-    }
     ucp_active = true;
+    ucp_last_rx_ms = un_ms;
     if (ucp_trace_enabled()) {
         fprintf(stderr, "[COPROC_TRACE] OPEN_OK baud=%u arena_cap=%u mem_req=%u flags=0x%02X heap=%zu/%zu\n",
                 (unsigned)target_baud,
@@ -1360,15 +875,20 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
     }
     if (short_ack) {
         uint8_t sh[3] = { COPROC_SYNC_SHORT, COPROC_RSP_PONG, 0u };
-        un_raw_write(sh, sizeof(sh));
-        return true;
-    }
-    for (uint8_t i = 0u; i < need; i++) {
-        if (coproc_rx_feed(ucp_rx, frm[i])) {
-            ucp_reply_flags = ucp_rx->hdr.flags;
-            coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
-                                 ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
+        ucp_host_open_reply(sh, sizeof(sh));
+    } else {
+        for (uint8_t i = 0u; i < need; i++) {
+            if (coproc_rx_feed(ucp_rx, frm[i])) {
+                ucp_reply_flags = ucp_rx->hdr.flags;
+                coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
+                                     ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
+            }
         }
+    }
+    /* The PONG leaves at the current baud; then un_uart_switch_baud. */
+    if (target_baud > 0u) {
+        ucp_saved_baud = ucp_scheduled_baud();
+        ucp_txq_push(NULL, 0u, ucp_tx_pending ? ucp_ready_at_cycle : ucp_last_cycle, target_baud);
     }
     return true;
 }
@@ -1386,55 +906,140 @@ static void ucp_host_dispatch_rx(void) {
     if (ucp_ctx && ucp_ctx->exit_requested && !ucp_tx_pending && un_output_empty()) cu_uzenet_coproc_exit();
 }
 
-static bool ucp_host_rx_byte(uint8_t byte) {
-    if (!ucp_active || !ucp_ctx || !ucp_rx) {
-        if (un_session.active) { ucp_probe_pos = 0u; return false; }
-        if (ucp_probe_pos == 0u) {
-            if (byte != COPROC_SYNC_MAGIC) return false;
+static bool cu_uzenet_boot6_active(void);
+static uint32_t ucp_probe_last_ms;
+
+/* firmware ucp_probe_eligible(): the binary-open sniffer only watches idle AT
+ * input -- never inside a PA7 session, transparent passthrough, a UzeNet
+ * capture or a BL6/boot-stream owned UART. */
+static bool ucp_probe_eligible(void) {
+    cu_state_esp_t *es = cu_esp_get_state();
+    bool transparent = es && es->user_input_mode == ESP_USER_MODE_UNVARNISHED;
+    return cu_uzenet_has(CU_UN_FEAT_COPROC) && !un_session.active && !ucp_active &&
+           !transparent && !un_capture && !cu_uzenet_boot6_active();
+}
+
+/* firmware ucp_probe_flush_pass(): bytes held while matching a PING-open
+ * header are handed back to the AT parser in order, never dropped. */
+static void ucp_probe_flush(void) {
+    uint8_t held[sizeof(ucp_probe_buf)];
+    uint8_t n = ucp_probe_pos;
+    if (!n) return;
+    memcpy(held, ucp_probe_buf, n);
+    ucp_probe_pos = 0u;
+    cu_uart_esp_replay(held, n, (auint)un_now_cycle);
+}
+
+/* Called from cu_uzenet_tick: the firmware's ucp_probe_service() 40 ms probe
+ * flush and the 60 ms partial-frame reset (ucp_tick standalone, the session
+ * worker in PA7 mode). Keep-sane: no reset while the input is only waiting
+ * behind a blocked reply queue. */
+static void ucp_host_service_timeouts(void) {
+    if (ucp_probe_pos && (!ucp_probe_eligible() || (uint32_t)(un_ms - ucp_probe_last_ms) > 40u))
+        ucp_probe_flush();
+    if (ucp_rx && ucp_rx->pos > 0 && !ucp_rx_held() && !ucp_host_rx_blocked()) {
+        uint32_t last = (un_session.active && !ucp_active) ? un_last_rx : ucp_last_rx_ms;
+        if ((uint32_t)(un_ms - last) > 60u) coproc_rx_reset(ucp_rx);
+    }
+}
+
+/* firmware ucp_probe_byte(): returns false when the byte is not taken. A byte
+ * that breaks a held header goes to AT right after the held prefix
+ * (ucp_pass_push), never to the BL6 matcher or the boot-stream filter. */
+static bool ucp_host_probe_byte(uint8_t byte) {
+    if (!ucp_probe_eligible()) {
+        if (ucp_probe_pos) ucp_probe_flush();
+        return false;
+    }
+    ucp_probe_last_ms = un_ms;
+    if (ucp_probe_pos == 0u) {
+        if (byte != COPROC_SYNC_MAGIC) return false;
+        ucp_probe_buf[0] = byte;
+        ucp_probe_pos = 1u;
+        return true;
+    }
+    bool ok = true;
+    if (ucp_probe_pos == 1u && byte != COPROC_CMD_PING) ok = false;
+    else if (ucp_probe_pos == 3u && (byte & COPROC_FLAG_NO_CRC) != 0u) ok = false;
+    else if (ucp_probe_pos == 4u && byte != 0u && byte != sizeof(coproc_cmd_ping_open_t)) ok = false;
+    else if (ucp_probe_pos == 5u && byte != 0u) ok = false;
+    if (!ok) {
+        ucp_probe_flush();
+        if (byte == COPROC_SYNC_MAGIC) {
             ucp_probe_buf[0] = byte;
             ucp_probe_pos = 1u;
             return true;
         }
-        bool ok = true;
-        if (ucp_probe_pos == 1u && byte != COPROC_CMD_PING) ok = false;
-        else if (ucp_probe_pos == 3u && (byte & COPROC_FLAG_NO_CRC) != 0u) ok = false;
-        else if (ucp_probe_pos == 4u && byte != 0u && byte != sizeof(coproc_cmd_ping_open_t)) ok = false;
-        else if (ucp_probe_pos == 5u && byte != 0u) ok = false;
-        if (!ok) {
-            ucp_probe_pos = 0u;
-            if (byte == COPROC_SYNC_MAGIC) {
-                ucp_probe_buf[0] = byte;
-                ucp_probe_pos = 1u;
-                return true;
-            }
-            return false;
-        }
-        ucp_probe_buf[ucp_probe_pos++] = byte;
-        if (ucp_probe_pos >= 6u) {
-            uint8_t need = (uint8_t)(7u + ucp_probe_buf[4]);
-            if (ucp_probe_pos == need) {
-                uint8_t want_crc = coproc_crc8(ucp_probe_buf, (size_t)(need - 1u));
-                ucp_probe_pos = 0u;
-                if (byte == want_crc) {
-                    return ucp_host_try_binary_open(ucp_probe_buf, need);
-                }
-            }
-        }
+        cu_uart_esp_replay(&byte, 1u, (auint)un_now_cycle);
         return true;
     }
+    ucp_probe_buf[ucp_probe_pos++] = byte;
+    if (ucp_probe_pos >= 6u) {
+        uint8_t need = (uint8_t)(7u + ucp_probe_buf[4]);
+        if (ucp_probe_pos == need) {
+            uint8_t want_crc = coproc_crc8(ucp_probe_buf, (size_t)(need - 1u));
+            if (byte == want_crc) {
+                ucp_probe_pos = 0u;
+                (void)ucp_host_try_binary_open(ucp_probe_buf, need);
+            } else {
+                ucp_probe_flush();
+            }
+        }
+    }
+    return true;
+}
+
+/* Standalone binary-PING coprocessor input (firmware ucp_tick). Bytes the ESP
+ * cannot read yet wait in ucp_rx_hold, in order, behind earlier held ones. */
+static bool ucp_host_rx_byte(uint8_t byte) {
+    if (!ucp_rx_draining && ucp_rx_held()) { ucp_rx_hold_byte(byte); return true; }
+    if (!ucp_active || !ucp_ctx || !ucp_rx) return false;
+    if (ucp_host_rx_blocked()) { ucp_rx_hold_byte(byte); return true; }
+    ucp_last_rx_ms = un_ms;
     if (coproc_rx_feed(ucp_rx, byte)) ucp_host_dispatch_rx();
     return true;
 }
 
+/* Hand held RX on once the ESP can read again: to the coprocessor while it
+ * runs, else (after EXIT) through the idle probe/BL6/AT path. Keep-sane: the
+ * firmware drops the rest of the chunk it read with the EXIT frame. */
+static boole un_uart_route(uint8 byte);
+static void ucp_host_drain_held(void) {
+    while (ucp_rx_held()) {
+        if (ucp_active && ucp_host_rx_blocked()) return;
+        uint8_t b = ucp_rx_hold[ucp_rx_hold_pos++];
+        ucp_rx_draining = true;
+        if (!un_uart_route(b)) cu_uart_esp_replay(&b, 1u, (auint)un_now_cycle);
+        ucp_rx_draining = false;
+    }
+    ucp_rx_hold_pos = ucp_rx_hold_n = 0u;
+}
+
 /* Idle-boundary 0x7E/0xA5 mux hook for PA7 UzeNet sessions. */
+static bool ucp_host_mux_wants(uint8_t byte) {
+    if (ucp_rx && ucp_rx->pos > 0) return true;
+    return cu_uzenet_has(CU_UN_FEAT_COPROC) &&
+           (byte == COPROC_SYNC_MAGIC || byte == COPROC_SYNC_SHORT) &&
+           un_session.rx.count == 0 && !(un_session.rx.flags & 2u);
+}
 static bool ucp_host_mux_byte(uint8_t byte) {
     if (ucp_rx && ucp_rx->pos > 0) {
         if (coproc_rx_feed(ucp_rx, byte)) ucp_host_dispatch_rx();
         return true;
     }
+    if (!cu_uzenet_has(CU_UN_FEAT_COPROC)) return false;
     if ((byte == COPROC_SYNC_MAGIC || byte == COPROC_SYNC_SHORT) &&
         un_session.rx.count == 0 && !(un_session.rx.flags & 2u)) {
-        if (!ucp_host_ensure(COPROC_XPORT_UART, CU_COPROC_ONLINE_ARENA_BYTES, 0u)) return false;
+        /* firmware ucp_mux_byte: 1 KiB in a no-link (500..900 ms pulse)
+         * session; otherwise 10.25 KiB, then 8 KiB, then 1 KiB. */
+        if (un_session_no_link) {
+            if (!ucp_host_ensure(COPROC_XPORT_UART, 1024u, 0u)) return false;
+        } else if (!ucp_host_ensure(COPROC_XPORT_UART, CU_COPROC_ONLINE_ARENA_BYTES, 0u) &&
+                   !(CU_COPROC_ONLINE_ARENA_BYTES > 8192u &&
+                     ucp_host_ensure(COPROC_XPORT_UART, 8192u, 0u)) &&
+                   !ucp_host_ensure(COPROC_XPORT_UART, 1024u, 0u)) {
+            return false;
+        }
         (void)coproc_rx_feed(ucp_rx, byte);
         return true;
     }

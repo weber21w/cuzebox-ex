@@ -778,6 +778,38 @@ static uint8 cu_uart_current_rx_error_flags(void)
 	return flags;
 }
 
+/* Whether the AVR and ESP8266 bit clocks agree closely enough for clean 8N1.
+ * Both ends divide a fixed clock by an integer, so neither runs at the
+ * nominal rate:
+ *   AVR   F / (k * (UBRR + 1)),  F = 28.636363 MHz, k = 16, or 8 with U2X
+ *   ESP   80 MHz / round(80 MHz / baud)   (integer UART_CLKDIV)
+ * The link is clean when they differ by at most CU_UART_BAUD_TOL_PERMILLE of
+ * the ESP rate. 25 (2.5%): an 8N1 receiver resynchronises on each start bit
+ * and samples the stop bit 9.5 bits later, so half a bit (5.3%) is the
+ * theoretical limit for the combined error; start-edge detection costs
+ * 1/16 bit (1/8 with U2X) and majority sampling a little more, which the
+ * ATmega644 datasheet reflects as about +3.5/-4.0% (U2X) .. +-4.5% maximum
+ * total error. 2.5% stays inside both modes' limits with margin for the
+ * ESP8266 receiver. The usual rates at their nearest UBRR are within 1%
+ * (9600/UBRR 185 0.23%, 115200/U2X UBRR 30 0.17%, 38400/UBRR 46 0.84%);
+ * 230400 has no usable divisor (UBRR 15 with U2X is 3.0% slow). */
+#define CU_UART_BAUD_TOL_PERMILLE 25u
+static boole cu_uart_esp_baud_clean(void)
+{
+	uint64_t avr_den, esp_div, lhs, rhs;
+	if(!esp_state.baud_rate) /* older states only kept a divisor */
+		return (esp_state.uart_baud_bits == esp_state.uart_baud_bits_module) ? TRUE : FALSE;
+	avr_den = (uint64_t)(esp_state.uart_double_speed ? 8u : 16u) * (uint64_t)((esp_state.uart_baud_bits & 0x0FFFu) + 1u);
+	esp_div = (80000000ull + (uint64_t)esp_state.baud_rate / 2u) / (uint64_t)esp_state.baud_rate;
+	if(esp_div == 0u)
+		esp_div = 1u;
+	/* |F/avr_den - 80e6/esp_div| <= tol * 80e6/esp_div, cross-multiplied */
+	lhs = (uint64_t)ESP_UZEBOX_CORE_FREQUENCY * esp_div;
+	rhs = 80000000ull * avr_den;
+	lhs = (lhs > rhs) ? lhs - rhs : rhs - lhs;
+	return (lhs * 1000u <= rhs * CU_UART_BAUD_TOL_PERMILLE) ? TRUE : FALSE;
+}
+
 static uint8 cu_esp_serial_trace_health_flags(void)
 {
 	uint8 flags = 0u;
@@ -789,7 +821,7 @@ static uint8 cu_esp_serial_trace_health_flags(void)
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_TX_DISABLED;
 	if(!esp_state.uart_rx_enabled)
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_RX_DISABLED;
-	if(esp_rules && (esp_state.uart_baud_bits != esp_state.uart_baud_bits_module))
+	if(esp_rules && !cu_uart_esp_baud_clean())
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_BAD_BAUD;
 	if(esp_rules && ((esp_state.uart_data_bits != 8u) || (esp_state.uart_stop_bits != 1u) || (esp_state.uart_parity != 0u)))
 		flags |= CU_ESP_SERIAL_TRACE_FLAG_BAD_FORMAT;
@@ -1241,53 +1273,15 @@ static void cu_uart_schedule_tx_ready(auint cycle)
 	esp_state.uart_tx_complete_cycle = WRAP32(cycle + frame_cycles);
 }
 
-static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
+/* Deliver one AVR->ESP byte to the stock AT/transparent paths: everything
+ * after the UzeNet hook. Split out so the UzeNet adapter can replay bytes it
+ * buffered while sniffing a binary probe, exactly as the firmware hands
+ * non-matching probe bytes back to the AT parser. */
+static void cu_uart_esp_accept(uint8 val, uint8 send_val, auint cycle)
 {
-#ifdef ENABLE_ESP_ROM
-    if(cu_uart_route_uses_esp_rules() && esp_state.emulation_model && !esp_state.reset_pin)return;
-    if(cu_uart_route_uses_esp_rules() && esp_state.emulation_model && cu_esp_rom_blocked()){
-        if(esp_state.reset_pin && cu_esp_rom_active() && esp_state.uart_data_bits==8u &&
-           esp_state.uart_stop_bits==1u && !esp_state.uart_parity){
-            /* ROM SYNC autobaud follows the AVR; retain its byte timing. */
-            esp_state.uart_baud_bits_module=esp_state.uart_baud_bits;
-            esp_state.baud_rate=ESP_UZEBOX_CORE_FREQUENCY/((esp_state.uart_baud_bits+1u)*(esp_state.uart_double_speed?8u:16u));
-            esp_state.uart_scramble=0;
-            cu_esp_rom_byte(val);
-        }
-        return;
-    }
-#endif
-	uint8 send_val = val;
 	auint max;
 	uint32 send_sock;
 	char ch;
-
-	if(esp_state.uart_scramble)
-		send_val = cu_uart_scramble_byte(send_val, cycle, 0x11u);
-
-	/* A raw endpoint is the device on the far side of the UART. The ESP module
-	 * has its own in-process parser, so avoid running the generic endpoint
-	 * dispatch chain for every ESP byte on this hot path. */
-	if(cu_uart_route_is_passthrough()){
-		cu_uart_backend_write(send_val, cycle);
-		return;
-	}
-
-	if(!cu_uart_route_uses_esp_rules() || !esp_state.emulation_model)
-		return;
-#ifdef ENABLE_ESP_ROM
-    if(cu_esp_rom_write_byte(send_val))return;
-#endif
-
-	/* An undecodable UART frame is not AT text. In particular, baud probing
-	 * must not prepend synthetic scrambled bytes to the first valid AT line.
-	 * Raw serial routes and transparent payloads retain their noise model. */
-	if(esp_state.uart_scramble && esp_state.user_input_mode == ESP_USER_MODE_AT){
-		esp_state.write_buf_pos_in = 0u;
-		return;
-	}
-
-	if(cu_uzenet_uart_write(send_val,cycle))return;
 
 	max = (auint)sizeof(esp_state.write_buf);
 	if(esp_state.write_buf_pos_in >= (max - 1u)){
@@ -1415,6 +1409,59 @@ static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
 			esp_state.write_buf[0] = '\0';
 		}
 	}
+}
+
+void cu_uart_esp_replay(const uint8 *bytes, auint n, auint cycle)
+{
+	while(n--){ uint8 b = *bytes++; cu_uart_esp_accept(b, b, cycle); }
+}
+
+static void cu_uart_emit_tx_byte(uint8 val, auint cycle)
+{
+#ifdef ENABLE_ESP_ROM
+    if(cu_uart_route_uses_esp_rules() && esp_state.emulation_model && !esp_state.reset_pin)return;
+    if(cu_uart_route_uses_esp_rules() && esp_state.emulation_model && cu_esp_rom_blocked()){
+        if(esp_state.reset_pin && cu_esp_rom_active() && esp_state.uart_data_bits==8u &&
+           esp_state.uart_stop_bits==1u && !esp_state.uart_parity){
+            /* ROM SYNC autobaud follows the AVR; retain its byte timing. */
+            esp_state.uart_baud_bits_module=esp_state.uart_baud_bits;
+            esp_state.baud_rate=ESP_UZEBOX_CORE_FREQUENCY/((esp_state.uart_baud_bits+1u)*(esp_state.uart_double_speed?8u:16u));
+            esp_state.uart_scramble=0;
+            cu_esp_rom_byte(val);
+        }
+        return;
+    }
+#endif
+	uint8 send_val = val;
+
+	if(esp_state.uart_scramble)
+		send_val = cu_uart_scramble_byte(send_val, cycle, 0x11u);
+
+	/* A raw endpoint is the device on the far side of the UART. The ESP module
+	 * has its own in-process parser, so avoid running the generic endpoint
+	 * dispatch chain for every ESP byte on this hot path. */
+	if(cu_uart_route_is_passthrough()){
+		cu_uart_backend_write(send_val, cycle);
+		return;
+	}
+
+	if(!cu_uart_route_uses_esp_rules() || !esp_state.emulation_model)
+		return;
+#ifdef ENABLE_ESP_ROM
+    if(cu_esp_rom_write_byte(send_val))return;
+#endif
+
+	/* An undecodable UART frame is not AT text. In particular, baud probing
+	 * must not prepend synthetic scrambled bytes to the first valid AT line.
+	 * Raw serial routes and transparent payloads retain their noise model. */
+	if(esp_state.uart_scramble && esp_state.user_input_mode == ESP_USER_MODE_AT){
+		esp_state.write_buf_pos_in = 0u;
+		return;
+	}
+
+	if(cu_uzenet_uart_write(send_val,cycle))return;
+
+	cu_uart_esp_accept(val, send_val, cycle);
 }
 
 static void cu_uart_start_tx_shift(uint8 val, auint cycle)
@@ -1760,7 +1807,7 @@ void cu_esp_uzebox_modify(auint port, auint val, auint cycle)
 		esp_state.uart_rx_enabled = 0u;
 	}
 
-	if(esp_rules && ((esp_state.uart_baud_bits != esp_state.uart_baud_bits_module) ||
+	if(esp_rules && (!cu_uart_esp_baud_clean() ||
 	   (esp_state.uart_data_bits != 8u) ||
 	   (esp_state.uart_stop_bits != 1u) ||
 	   (esp_state.uart_parity != 0u))){

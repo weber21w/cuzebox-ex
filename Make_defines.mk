@@ -573,6 +573,11 @@ CFLAGS+= -DENABLE_API_SERVER=1
 endif
 ifneq ($(ENABLE_ESP),0)
 CFLAGS+= -DENABLE_ESP=1 -DENABLE_UZENET=1 -DENABLE_ESP_ROM=1
+# The ESP8266 firmware builds the 68000 coprocessor core only with
+# --with-68k (CONFIG_UN_COPROC_CPU_68K); match that. make UZENET_COPROC_68K=1
+# emulates a --with-68k build.
+UZENET_COPROC_68K ?= 0
+CFLAGS+= -DCOPROC_ENABLE_68K=$(UZENET_COPROC_68K)
 # The ESP's SSL links (AT+CIPSTART "SSL", the UzeNet saved TLS link) need
 # OpenSSL. FLAG_OPENSSL=1 forces it on and FLAG_OPENSSL=0 off. auto (the
 # Make_config.mk default) turns it on for a Linux build when pkg-config finds

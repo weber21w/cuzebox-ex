@@ -44,10 +44,14 @@ def main():
             env.update(ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
                        UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
         sdl = subprocess.check_output(["pkg-config", "--cflags", "sdl2"], text=True).split()
-        for tls in (False, True):
-            exe = work / ("adapter-tls" if tls else "adapter")
+        # The emulator build always has the module flash model (ENABLE_ESP_ROM);
+        # the plain variants cover the RAM fallback of the coprocessor region.
+        for tls, rom in ((False, False), (True, False), (False, True), (True, True)):
+            exe = work / ("adapter" + ("-tls" if tls else "") + ("-rom" if rom else ""))
             subprocess.run(common + sdl + (["-DENABLE_OPENSSL=1"] if tls else []) +
+                           (["-DENABLE_ESP_ROM=1"] if rom else []) +
                            [str(ROOT/"tests/uzenet/adapter_regression.c")] +
+                           ([str(ROOT/"cu_esp_rom.c")] if rom else []) +
                            [str(p) for p in sources] + (["-lcrypto", "-lssl"] if tls else []) +
                            ["-o", str(exe)], check=True)
             subprocess.run([str(exe)], cwd=work, env=env, check=True)
@@ -67,7 +71,7 @@ def main():
                 command += [str(fixtures/'relay_crypto.c'), '-lcrypto']
             subprocess.run(command + ['-o', str(exe)], check=True)
             subprocess.run([str(exe)], cwd=work, env=env, check=True)
-    print("PASS: pinned firmware hashes, adapter with/without TLS, portable route/pacing/endpoint/boot regressions" +
+    print("PASS: pinned firmware hashes, adapter with/without TLS and the module flash model, portable route/pacing/endpoint/boot regressions" +
           (" under ASan/UBSan" if args.sanitize else ""))
 
 

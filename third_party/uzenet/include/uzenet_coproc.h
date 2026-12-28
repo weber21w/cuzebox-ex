@@ -46,12 +46,22 @@ extern "C" {
 #define COPROC_CAP_BITMAP_BLIT  (1UL << 30) /* Generic 1/2/4bpp VRAM blit      */
 #define COPROC_CAP_UMX_BRIDGE   (1UL << 31) /* Framed UMX1 UDP tunnel bridge   */
 
+/* Optional Motorola 68000 retro CPU core (~6.2 KiB flash).
+ * Disabled by default on ESP8266 (set CONFIG_UN_COPROC_CPU_68K=y to include). */
+#ifndef COPROC_ENABLE_68K
+#if defined(CONFIG_IDF_TARGET_ESP8266) && !defined(CONFIG_UN_COPROC_CPU_68K)
+#define COPROC_ENABLE_68K 0
+#else
+#define COPROC_ENABLE_68K 1
+#endif
+#endif
+
 #define COPROC_CAPS_CORE ( \
     COPROC_CAP_2D_SPAN | COPROC_CAP_3D_XFORM | COPROC_CAP_TREE_WALK | \
     COPROC_CAP_COLLIDE_RAY | COPROC_CAP_MATH_NOISE | COPROC_CAP_SPATIAL_SFX | \
     COPROC_CAP_INTERNAL_FB | COPROC_CAP_BYTECODE_VM | COPROC_CAP_VM_FIBERS | \
     COPROC_CAP_FB_DELTA_RLE | COPROC_CAP_CPU_6502 | COPROC_CAP_CPU_Z80 | \
-    COPROC_CAP_CPU_68000 | COPROC_CAP_CPU_PAGING | COPROC_CAP_PA7_MUX | \
+    (COPROC_ENABLE_68K ? COPROC_CAP_CPU_68000 : 0UL) | COPROC_CAP_CPU_PAGING | COPROC_CAP_PA7_MUX | \
     COPROC_CAP_INFLATE | COPROC_CAP_FB_BTC4 | COPROC_CAP_CPU_MMIO | \
     COPROC_CAP_CPU_SM83 | COPROC_CAP_PLANAR_TILE | COPROC_CAP_BANK_MAPPER | \
     COPROC_CAP_MMIO_LOG | COPROC_CAP_BITMAP_BLIT | \
@@ -3125,6 +3135,8 @@ typedef struct {
     uint8_t             fb_fmt;
     uint8_t             fb_clear;
     uint8_t             fb_flags;
+    uint8_t             fb_dirty_x0;   /* min dirty byte offset since last clean frame */
+    uint8_t             fb_dirty_x1;   /* max dirty byte offset since last clean frame */
     uint8_t             blend_mode;
     uint8_t             blend_flags;
     uint8_t             blend_tint;
@@ -4104,9 +4116,11 @@ void     coproc_6502_reset(coproc_6502_t *c, coproc_cpu_bus_t *bus,
 uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
 void     coproc_z80_reset(coproc_z80_t *c, uint16_t init_pc, uint16_t init_sp);
 uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
+#if COPROC_ENABLE_68K
 void     coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
                           uint32_t init_pc, uint32_t init_sp);
 uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
+#endif
 void     coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp);
 uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *bus, uint32_t budget);
 void     coproc_6809_reset(coproc_6809_t *c, coproc_cpu_bus_t *bus,

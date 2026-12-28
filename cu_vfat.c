@@ -23,6 +23,9 @@
 #define VFAT_HOST_NAMECMP strcmp
 #endif
 #include <stdint.h>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 
 /* Disk geometry. One cluster is 64 512-byte sectors (32768 bytes). */
 #define VFAT_DATA_SIZE       0xFFEEU
@@ -992,6 +995,113 @@ static void vfat_rebuild_root_nodes(void)
 void cu_vfat_set_subfolders(boole enable){ vfat_subfolders = enable ? TRUE : FALSE; }
 boole cu_vfat_subfolders_hidden(void){ return vfat_hidden; }
 
+/* Raw SD card image (CUZEBOX_SD_IMAGE=path). The default card is a generated
+** FAT16 superfloppy with 32 KiB clusters allocated from cluster 2, which hides
+** code paths that only real cards reach (MBR partition tables, FAT32, small
+** clusters, high cluster numbers, fragmented files). An image serves exactly
+** the bytes of a real card dump, read/write (read-only when the file is not
+** writable). The SD model addresses up to 4 GiB; cu_spisd.c reports an SDHC
+** card (block addressing) when the image is larger than 2 GiB or
+** CUZEBOX_SD_SDHC=1. Example 256 MiB FAT32 card with an MBR and 4 KiB
+** clusters (dosfstools 4.2+, mtools):
+**   truncate -s 256M sd.img && mkfs.vfat -F 32 -s 8 --mbr=y sd.img
+**   mcopy -i sd.img@@1M GAME.UZE ::
+** Savestates do not capture image contents. */
+static FILE* vfat_img;
+static boole vfat_img_ro;
+static uint64_t vfat_img_size;
+static auint vfat_img_sector = 0xFFFFFFFFU;
+static uint8 vfat_img_buf[512U];
+static char vfat_img_path[VFAT_PATH_MAX];
+
+/* 64-bit file offsets (cards past 2 GiB; long is 32-bit on Windows). */
+static int vfat_img_seek(uint64_t off)
+{
+#if defined(_WIN32)
+ return _fseeki64(vfat_img, (__int64)off, SEEK_SET);
+#else
+ return fseeko(vfat_img, (off_t)off, SEEK_SET);
+#endif
+}
+
+static uint64_t vfat_img_length(void)
+{
+#if defined(_WIN32)
+ __int64 n;
+ if (_fseeki64(vfat_img, 0, SEEK_END) != 0){ return 0U; }
+ n = _ftelli64(vfat_img);
+#else
+ off_t n;
+ if (fseeko(vfat_img, 0, SEEK_END) != 0){ return 0U; }
+ n = ftello(vfat_img);
+#endif
+ return (n > 0) ? (uint64_t)n : 0U;
+}
+
+static void vfat_image_close(void)
+{
+ if (vfat_img != NULL){ fclose(vfat_img); }
+ vfat_img = NULL; vfat_img_ro = FALSE; vfat_img_size = 0U; vfat_img_sector = 0xFFFFFFFFU;
+ vfat_img_path[0] = 0;
+}
+
+/* Returns TRUE when the card is served from an image. */
+static boole vfat_image_open(void)
+{
+ char const* path = getenv("CUZEBOX_SD_IMAGE");
+ if ((path == NULL) || (path[0] == 0)){ vfat_image_close(); return FALSE; }
+ if ((vfat_img != NULL) && (strcmp(path, vfat_img_path) == 0)){
+  fflush(vfat_img); vfat_img_sector = 0xFFFFFFFFU; return TRUE;
+ }
+ vfat_image_close();
+ vfat_img = fopen(path, "r+b");
+ if (vfat_img == NULL){ vfat_img = fopen(path, "rb"); vfat_img_ro = (vfat_img != NULL) ? TRUE : FALSE; }
+ if (vfat_img == NULL){
+  print_error("SD CARD: cannot open image %s, using the host folder\n", path);
+  return FALSE;
+ }
+ vfat_img_size = vfat_img_length();
+ if (vfat_img_size > 0x100000000ULL){
+  print_error("SD CARD: image %s is larger than 4 GiB; only the first 4 GiB are addressable\n", path);
+ }
+ strncpy(vfat_img_path, path, sizeof(vfat_img_path) - 1U); vfat_img_path[sizeof(vfat_img_path) - 1U] = 0;
+ vfat_img_sector = 0xFFFFFFFFU;
+ print_message("SD CARD: raw image %s (%lu KiB%s)\n", path,
+               (unsigned long)(vfat_img_size >> 10), vfat_img_ro ? ", read-only" : "");
+ return TRUE;
+}
+
+static void vfat_image_load(auint sector)
+{
+ uint64_t off = (uint64_t)sector << 9;
+ memset(vfat_img_buf, 0, sizeof(vfat_img_buf));
+ vfat_img_sector = sector;
+ if ((off + 512U) > vfat_img_size){ return; } /* Past the card's end */
+ if (vfat_img_seek(off) != 0){ return; }
+ if (fread(vfat_img_buf, 1U, 512U, vfat_img) != 512U){ memset(vfat_img_buf, 0, sizeof(vfat_img_buf)); }
+}
+
+static auint vfat_image_read(auint pos)
+{
+ if (((pos & 0x1FFU) == 0U) || ((pos >> 9) != vfat_img_sector)){ vfat_image_load(pos >> 9); }
+ return vfat_img_buf[pos & 0x1FFU];
+}
+
+static void vfat_image_write(auint pos, auint data)
+{
+ if (((pos & 0x1FFU) == 0U) || ((pos >> 9) != vfat_img_sector)){ vfat_image_load(pos >> 9); }
+ vfat_img_buf[pos & 0x1FFU] = (uint8)data;
+ if (((pos & 0x1FFU) == 0x1FFU) && !vfat_img_ro){
+  uint64_t off = (uint64_t)vfat_img_sector << 9;
+  if (((off + 512U) <= vfat_img_size) && (vfat_img_seek(off) == 0)){
+   if (fwrite(vfat_img_buf, 1U, 512U, vfat_img) != 512U){
+    print_error("SD CARD: write to image %s failed\n", vfat_img_path);
+   }
+   fflush(vfat_img);
+  }
+ }
+}
+
 void cu_vfat_reset(void)
 {
  vfat_import_ent_t* list = NULL;
@@ -999,6 +1109,11 @@ void cu_vfat_reset(void)
  uint8 ent[32U];
  vfat_runtime_clear();
  memset(&vfat_state, 0, sizeof(vfat_state));
+ if (vfat_image_open()){
+  vfat_state.isacc = FALSE;
+  vfat_last_node = VFAT_NODE_NONE; vfat_lnode = VFAT_NODE_NONE; vfat_broken = FALSE;
+  return;
+ }
  memcpy(vfat_state.sys, vfat_data_mbr, sizeof(vfat_data_mbr));
  vfat_state.sys[0x1FEU]=0x55U; vfat_state.sys[0x1FFU]=0xAAU;
  memcpy(&vfat_state.sys[0x200U], vfat_data_fat, sizeof(vfat_data_fat));
@@ -1067,6 +1182,7 @@ auint cu_vfat_read(auint pos)
 {
  auint data;
  if (vfat_read_hook && vfat_read_hook(pos, &data)){ return data; }
+ if (vfat_img != NULL){ return vfat_image_read(pos); }
  vfat_state.isacc = TRUE;
  if (pos < CU_VFAT_SYS_SIZE){ return vfat_state.sys[pos]; }
  if ((pos & 0x1FFU) == 0U){ vfat_buffer_data_sector(pos >> 9); }
@@ -1076,6 +1192,7 @@ auint cu_vfat_read(auint pos)
 void cu_vfat_write(auint pos, auint data)
 {
  if (vfat_write_hook && vfat_write_hook(pos, data)){ return; }
+ if (vfat_img != NULL){ vfat_image_write(pos, data); return; }
  vfat_state.isacc = TRUE;
  if (pos < CU_VFAT_SYS_SIZE){
   vfat_state.sys[pos] = data; vfat_broken = FALSE; vfat_last_node = VFAT_NODE_NONE;

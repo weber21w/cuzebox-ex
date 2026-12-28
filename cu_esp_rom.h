@@ -15,6 +15,8 @@ const uint8 *cu_esp_rom_read(uint32 offset,uint32 size);
 int cu_esp_rom_erase(uint32 offset,uint32 size);
 int cu_esp_rom_write_begin(uint32 offset,uint32 size);
 int cu_esp_rom_write_byte(uint8 byte);
+/* NOR program (bits only clear) and write the range through to the file. */
+int cu_esp_rom_program(uint32 offset,const uint8 *data,uint32 size);
 const uint8 *cu_esp_rom_pki(const char *name,unsigned slot,unsigned *size);
 #else
 static inline void cu_esp_rom_set_path(const char *p){(void)p;}

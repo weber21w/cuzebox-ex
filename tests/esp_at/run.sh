@@ -34,6 +34,13 @@ COMMON=(-std=gnu17 -O2 -ffunction-sections -fdata-sections -DTARGET_LINUX -DENAB
 "$CC_BIN" "${COMMON[@]}" -c "$ROOT/cu_esp_net.c" -o "$TMP/cu_esp_net.o"
 "$CC_BIN" "${COMMON[@]}" "$ROOT/tests/esp_at/network_regression.c" "$TMP/cu_esp_net.o" -Wl,--gc-sections -pthread -o "$TMP/network_regression"
 "$TMP/network_regression"
+# Hardware-measured Wi-Fi/connect/TLS timing on emulated time. The ESP AP
+# module without SoftAP supplies the LAN stubs and the association timers.
+TLS_FLAGS=()
+if pkg-config --exists openssl 2>/dev/null; then TLS_FLAGS=(-DENABLE_OPENSSL=1 $(pkg-config --cflags --libs openssl)); fi
+"$CC_BIN" "${COMMON[@]}" "$ROOT/tests/esp_at/net_timing_regression.c" "$ROOT/cu_esp_ap.c" "${TLS_FLAGS[@]}" -Wl,--gc-sections -pthread -o "$TMP/net_timing_regression"
+env -u CUZEBOX_ESP_FAST_NET "$TMP/net_timing_regression"
+CUZEBOX_ESP_FAST_NET=1 "$TMP/net_timing_regression" fast
 "$CC_BIN" "${COMMON[@]}" "$ROOT/tests/esp_at/mqtt_regression.c" "$TMP/cu_esp_net.o" -Wl,--gc-sections -pthread -o "$TMP/mqtt_regression"
 "$TMP/mqtt_regression"
 

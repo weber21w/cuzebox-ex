@@ -2,7 +2,45 @@
 #ifndef CU_ESP_UZENET_H
 #define CU_ESP_UZENET_H
 #include "types.h"
+
+/* Firmware build features, one per uzenet-main build_firmware.py option /
+ * Kconfig symbol. The real ESP firmware is compiled with a subset of these;
+ * the emulator selects the same subset at run time so a ROM sees exactly the
+ * commands, probes and pulses that the image flashed on hardware provides.
+ * Select with CUZEBOX_UZENET_FEATURES: "stock", "full", or a comma list of
+ * names (optionally starting from a preset and adding/removing with +name /
+ * -name), e.g. "stock,+coproc,+unmux" or "full,-lan-room". */
+#define CU_UN_FEAT_RELAY         0x0001u /* CONFIG_UN_RELAY (always in stock)       */
+#define CU_UN_FEAT_BOOT_STREAM   0x0002u /* CONFIG_UN_BOOT_STREAM (stock)            */
+#define CU_UN_FEAT_COPROC        0x0004u /* --coproc        CONFIG_UN_COPROC         */
+#define CU_UN_FEAT_VOICE         0x0008u /* --voice (default with --coproc)          */
+#define CU_UN_FEAT_UNMUX         0x0010u /* --unmux         CONFIG_UN_MUX            */
+#define CU_UN_FEAT_BOOT6         0x0020u /* --boot6         CONFIG_UN_BOOT6_HOST     */
+#define CU_UN_FEAT_LAN_ROOM      0x0040u /* --lan-room      CONFIG_UN_LAN_ROOM       */
+#define CU_UN_FEAT_LAN_TERMINAL  0x0080u /* --lan-terminal  CONFIG_UN_LAN_TERMINAL   */
+#define CU_UN_FEAT_DEFERRED_LINK 0x0100u /* --deferred-link CONFIG_UN_DEFERRED_LINK  */
+#define CU_UN_FEAT_STOCK (CU_UN_FEAT_RELAY | CU_UN_FEAT_BOOT_STREAM)
+#define CU_UN_FEAT_FULL  (CU_UN_FEAT_STOCK | CU_UN_FEAT_COPROC | CU_UN_FEAT_VOICE | \
+                          CU_UN_FEAT_UNMUX | CU_UN_FEAT_BOOT6 | CU_UN_FEAT_LAN_ROOM | \
+                          CU_UN_FEAT_DEFERRED_LINK)
+/* Default: the full coprocessor build the UzeNet games are developed against.
+ * "stock" matches tools/build_firmware.py with no feature flags. */
+#define CU_UN_FEAT_DEFAULT CU_UN_FEAT_FULL
+
+/* ESP firmware events the coprocessor services observe (un_diagnostics.inc
+ * Wi-Fi/IP handlers, patched esp_tls stage marks, boot record). */
+#define CU_UN_WIFI_EV_CONNECTED    1u /* WIFI_EVENT_STA_CONNECTED */
+#define CU_UN_WIFI_EV_DISCONNECTED 2u /* WIFI_EVENT_STA_DISCONNECTED, reason */
+#define CU_UN_WIFI_EV_GOT_IP       3u /* IP_EVENT_STA_GOT_IP */
+#define CU_UN_BOOT_POWERON 1u /* ESP_RST_POWERON */
+#define CU_UN_BOOT_EXT     2u /* ESP_RST_EXT (reset pin) */
+#define CU_UN_BOOT_SW      3u /* ESP_RST_SW (AT+RST / esp_restart) */
 #ifdef ENABLE_UZENET
+/* Parse a feature specification; returns 0 on an unknown name. */
+boole cu_uzenet_parse_features(const char *spec, auint *out_mask);
+auint cu_uzenet_features(void);
+void cu_uzenet_set_features(auint mask);
+static inline boole cu_uzenet_has(auint feature){ return (cu_uzenet_features() & feature) == feature; }
 void cu_uzenet_set_config_path(const char *path);
 boole cu_uzenet_enabled(void);
 void cu_uzenet_reset(void);
@@ -13,23 +51,23 @@ boole cu_uzenet_stock_write(const char *bytes, auint length);
 auint cu_uzenet_stock_capacity(void);
 boole cu_uzenet_coproc_active(void);
 boole cu_uzenet_coproc_tx_active(void);
-boole cu_uzenet_voice_direct_active(void);
-int cu_uzenet_coproc_enter(auint mode, auint param, auint arena_bytes);
-int cu_uzenet_coproc_enter_ex(auint mode, auint param, auint arena_bytes, auint mem_mode);
 void cu_uzenet_coproc_exit(void);
 void cu_uzenet_unroom_reset(void);
 int cu_uzenet_unroom_set(auint mode, auint slot);
 void cu_uzenet_unroom_query(auint *out_mode, auint *out_slot, auint *out_seats, auint *out_port);
 void cu_uzenet_unmux_reset(void);
-void cu_uzenet_unmux_query(auint *out_en, auint *out_conn, auint *out_port, auint *out_open);
-int cu_uzenet_unmux_start(const char *sid_hex, const char *key_hex, const char *ip, auint port);
-int cu_uzenet_unmux_open(auint sid, auint svc, const char *target);
-int cu_uzenet_unmux_close(auint sid, boole is_rst, auint err_code);
-int cu_uzenet_unmux_send(auint sid, const char *data, auint flags);
 void cu_uzenet_unreturn_query(char *out_rom, auint out_cap, auint *out_sticky);
 int cu_uzenet_unreturn_set(const char *rom, auint sticky);
 auint cu_esp_set_baud_rate(auint baud);
+void cu_uzenet_wifi_event(auint event, auint reason);
+void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result);
+void cu_uzenet_esp_boot(auint reason);
 #else
+static inline void cu_uzenet_wifi_event(auint event, auint reason){(void)event;(void)reason;}
+static inline void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result){(void)owner;(void)stage;(void)result;}
+static inline void cu_uzenet_esp_boot(auint reason){(void)reason;}
+static inline auint cu_uzenet_features(void){return 0u;}
+static inline boole cu_uzenet_has(auint feature){(void)feature;return FALSE;}
 static inline void cu_uzenet_set_config_path(const char *path){(void)path;}
 static inline boole cu_uzenet_enabled(void){return FALSE;}
 static inline void cu_uzenet_reset(void){}
@@ -40,19 +78,11 @@ static inline boole cu_uzenet_stock_write(const char *bytes,auint length){(void)
 static inline auint cu_uzenet_stock_capacity(void){return 4096;}
 static inline boole cu_uzenet_coproc_active(void){return FALSE;}
 static inline boole cu_uzenet_coproc_tx_active(void){return FALSE;}
-static inline boole cu_uzenet_voice_direct_active(void){return FALSE;}
-static inline int cu_uzenet_coproc_enter(auint mode,auint param,auint arena_bytes){(void)mode;(void)param;(void)arena_bytes;return -1;}
-static inline int cu_uzenet_coproc_enter_ex(auint mode,auint param,auint arena_bytes,auint mem_mode){(void)mode;(void)param;(void)arena_bytes;(void)mem_mode;return -1;}
 static inline void cu_uzenet_coproc_exit(void){}
 static inline void cu_uzenet_unroom_reset(void){}
 static inline int cu_uzenet_unroom_set(auint mode,auint slot){(void)mode;(void)slot;return -1;}
 static inline void cu_uzenet_unroom_query(auint *m,auint *s,auint *p,auint *pt){if(m)*m=0;if(s)*s=0;if(p)*p=0;if(pt)*pt=0;}
 static inline void cu_uzenet_unmux_reset(void){}
-static inline void cu_uzenet_unmux_query(auint *e,auint *c,auint *p,auint *o){if(e)*e=0;if(c)*c=0;if(p)*p=0;if(o)*o=0;}
-static inline int cu_uzenet_unmux_start(const char *s,const char *k,const char *i,auint p){(void)s;(void)k;(void)i;(void)p;return -1;}
-static inline int cu_uzenet_unmux_open(auint s,auint v,const char *t){(void)s;(void)v;(void)t;return -1;}
-static inline int cu_uzenet_unmux_close(auint s,boole r,auint e){(void)s;(void)r;(void)e;return -1;}
-static inline int cu_uzenet_unmux_send(auint s,const char *d,auint f){(void)s;(void)d;(void)f;return -1;}
 static inline void cu_uzenet_unreturn_query(char *r,auint c,auint *st){if(r&&c)r[0]=0;if(st)*st=0;}
 static inline int cu_uzenet_unreturn_set(const char *r,auint st){(void)r;(void)st;return -1;}
 #endif
