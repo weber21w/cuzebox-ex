@@ -1,4 +1,12 @@
 /* Exercise the production adapter with a deterministic host/UART boundary. */
+/* The LAN room binds real loopback ports. The firmware's default (43810) lies
+ * in the ephemeral range, where any other process may hold it, so the test
+ * moves the base to a free block below that range. The emulator is unchanged. */
+#include "../../third_party/uzenet/include/un_room_core.h"
+_Static_assert(UNROOM_DEFAULT_PORT==43810u,"firmware LAN room port changed");
+#undef UNROOM_DEFAULT_PORT
+#define UNROOM_DEFAULT_PORT test_lan_port()
+static unsigned test_lan_port(void);
 #include "../../cu_esp_uzenet.c"
 #include <assert.h>
 #include <errno.h>
@@ -754,6 +762,25 @@ static void online_scores(void)
 static uint64_t room_now_us(void *u){(void)u;return (uint64_t)un_ms*1000u;}
 static int room_rand(void *u,uint8_t *p,size_t n){(void)u;for(size_t i=0;i<n;i++)p[i]=(uint8_t)(i*37u+11u);return 1;}
 static void room_send(void *u,const ur_core_addr_t *a,const uint8_t *p,size_t n){(void)u;(void)a;(void)p;(void)n;}
+static int port_free(int type,unsigned port)
+{
+ int fd=socket(AF_INET,type,0);assert(fd>=0);int one=1;
+ setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+ struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons((uint16_t)port);
+ int ok=bind(fd,(struct sockaddr*)&a,sizeof a)==0 && (type!=SOCK_STREAM || listen(fd,1)==0);
+ close(fd);return ok;
+}
+/* First free block of 16 (one port per slot), starting from this process's own. */
+static unsigned test_lan_port(void)
+{
+ static unsigned base;
+ for(unsigned i=0;!base && i<750u;i++){
+  unsigned p=20000u+(((unsigned)getpid()+i)%750u)*16u,n=0;
+  while(n<16u && port_free(SOCK_DGRAM,p+n) && port_free(SOCK_STREAM,p+n))n++;
+  if(n==16u)base=p;
+ }
+ assert(base);return base;
+}
 static int open_fake(int type,uint16_t port)
 {
  int fd=socket(AF_INET,type,0);assert(fd>=0);int one=1;
