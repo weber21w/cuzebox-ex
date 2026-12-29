@@ -227,6 +227,28 @@ regressions. The host adapter still lacks the hardware BL6 transfer service
 and score-service integration; portable source parity alone does not imply
 complete firmware feature parity.
 
+## Bootloader 6 internet access
+
+Matches uzenet-main 918cb70f. The ROM list comes from `https://uzenet.us/api/roms`
+once the Bootloader 6 menu is up; `live.bin` (rooms open now) loads after it.
+Both load in the background, so the menu keeps running, and the status line shows
+the firmware's own progress and error texts. As on an ESP8266 the list holds 48
+entries with 26-character titles; official ROMs displace experimental ones when
+it is full. A ROM is one stream from `/api/roms/<id>/download`. If it breaks, it
+resumes with an HTTP `Range` request, up to three attempts, and also works with a
+server that ignores `Range`.
+
+This needs a build with `FLAG_REMOTE_ROMS=1` (libcurl) and an ESP joined to an
+access point. `CUZEBOX_BL6_UPDATER_URL` replaces the update address:
+
+| Value | Effect |
+|---|---|
+| not set | `uzenet.us` over HTTPS, as the firmware |
+| `http://host:port/path/` | the list from `http://host:port/api/roms`, files from that path; if the list fails, the older `catalog.rum` in that path |
+| empty | no internet access from Bootloader 6 |
+
+`tools/test_bl6_http.py` tests all of this against a local server.
+
 ## Player identities and automatic matchmaking
 
 In **CONFIG > DEVICES**, select the ESP module and **UZENET UART V4** firmware.

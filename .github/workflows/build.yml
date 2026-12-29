@@ -52,6 +52,8 @@ jobs:
           python3 tools/test_netplay_compat.py
       - name: Pinned UzeNet firmware and adapter regression
         run: python3 tools/test_uzenet.py
+      - name: Bootloader 6 ROM list, live rooms and download regression
+        run: python3 tools/test_bl6_http.py
       - name: Netplay rollback regression
         run: |
           mkdir -p _obj_
@@ -152,6 +154,10 @@ jobs:
           python3 tools/test_hardware_strictness_api.py ./cuzebox
       - name: CPU interrupt, EEPROM, Timer1 and Timer2 regressions
         run: make -j2 TSYS=linux -f tests/preferences/Makefile interrupt-test timer1-test hardware-test timer2-test
+      - name: GDB stub regressions
+        run: |
+          CUZEBOX_ARGS=--headless bash test/gdb/run_tests.sh
+          python3 tools/test_gdb_halt_picture.py ./cuzebox
       - name: Fuse, lock bit and signature read regression
         run: make -j2 TSYS=linux -f tests/preferences/Makefile fuse-test
       - name: Writable SD and bootloader regressions

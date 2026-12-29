@@ -1077,9 +1077,14 @@ static int web_ucp_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
         }
         coproc_sys_enroll_rsp_t er;
         memset(&er, 0, sizeof(er));
+        static const char why[] = "CA missing in client_ca";
+        uint8_t rsp[sizeof(er) + sizeof(why) - 1u];
         er.server_status = 0xFFu; /* ucp_enroll_task: no client_ca to pin TLS */
-        uint16_t copy = (uint16_t)sizeof(er) < out_cap ? (uint16_t)sizeof(er) : out_cap;
-        return web_ucp_reply(out_status, out_buf, out_cap, out_len, &er, copy);
+        er.name_len = (uint8_t)(sizeof(why) - 1u);
+        memcpy(rsp, &er, sizeof(er));
+        memcpy(rsp + sizeof(er), why, sizeof(why) - 1u);
+        uint16_t copy = (uint16_t)sizeof(rsp) < out_cap ? (uint16_t)sizeof(rsp) : out_cap;
+        return web_ucp_reply(out_status, out_buf, out_cap, out_len, rsp, copy);
     }
     case COPROC_SYS_WIFI_INFO: {
         coproc_sys_wifi_info_t wi;

@@ -1145,6 +1145,13 @@ static void boot6_lan_push(void)
  uint8_t body[6];assert(cu_boot6_lan_read(NULL,0,body,6)==6 && !memcmp(body,"ABCDEF",6));
  cu_boot6_lan_finish(NULL,true,3,1,NULL);lan_reply(fd,buf,sizeof buf);
  assert(strstr(buf,"200 OK") && strstr(buf,"\"w\":3,\"u\":1"));
+ /* a sender which stops short: the reason is on the status line and in /log */
+ fd=lan_client("POST /p?f=game.uze HTTP/1.1\r\nContent-Length: 6\r\n\r\nAB");
+ assert(cu_boot6_lan_poll(NULL,&req));shutdown(fd,SHUT_WR);
+ assert(cu_boot6_lan_read(NULL,0,body,6)==-1 && !strncmp(boot6_ctx->status_msg,"DL LANRX 0 H=",13));
+ cu_boot6_lan_finish(NULL,false,0,0,"read");lan_reply(fd,buf,sizeof buf);
+ fd=lan_client("GET /log HTTP/1.1\r\n\r\n");
+ assert(!cu_boot6_lan_poll(NULL,&req));lan_reply(fd,buf,sizeof buf);assert(strstr(buf,"DL LANRX 0 H="));
  cu_uzenet_reset();unsetenv("CUZEBOX_BL6_LAN_PORT");
  puts("PASS: BL6 LAN push /s, 404, no-len, 8.3 name, 511-byte header cap, POST /p headers/body/finish");
 }
@@ -1482,7 +1489,8 @@ static void coproc_pki(void)
  assert(lt.stage==COPROC_LINK_TEST_BAD_PKI);
  /* ENROLL without a CA: status 0xFF */
  uint8_t en[2+9+3]={9,3};memcpy(en+2,"127.0.0.1",9);memcpy(en+11,"req",3);
- assert(svc_sys(COPROC_SYS_ENROLL,0,en,sizeof en,raw,&l)==COPROC_SYS_ST_OK && l==sizeof(coproc_sys_enroll_rsp_t) && raw[0]==0xFF);
+ assert(svc_sys(COPROC_SYS_ENROLL,0,en,sizeof en,raw,&l)==COPROC_SYS_ST_OK && l==sizeof(coproc_sys_enroll_rsp_t)+23 && raw[0]==0xFF && raw[2]==23 &&
+        !memcmp(raw+sizeof(coproc_sys_enroll_rsp_t),"CA missing in client_ca",23));
  svc_wifi(0);
  /* the asset region is the module image's [0x200000, 0x3F0000), persisted */
  assert(ucp_host_flash_write(NULL,100,(const uint8_t*)"persist",7)==0);

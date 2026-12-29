@@ -148,142 +148,7 @@ static bool boot6_pa7_waiting;
 static uint32_t boot6_pa7_wait_at;
 
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
-/* CUZEBOX_BL6_UPDATER_URL overrides the firmware's built-in updater base;
- * set it empty to disable BL6 HTTP entirely. */
-static const char *cu_boot6_updater_url(void)
-{
-    const char *base = getenv("CUZEBOX_BL6_UPDATER_URL");
-    return base ? base : CU_BOOT6_UPDATER_URL_DEFAULT;
-}
-
-static CURL *boot6_curl;
-
-typedef struct {
-    uint8_t *dst;
-    size_t   cap;
-    size_t   used;
-} CuBoot6CurlBuf;
-
-static size_t cu_boot6_curl_write(void *ptr, size_t size, size_t nmemb, void *userdata)
-{
-    CuBoot6CurlBuf *b = (CuBoot6CurlBuf *)userdata;
-    size_t total = size * nmemb;
-    size_t avail = (b->used < b->cap) ? (b->cap - b->used) : 0u;
-    size_t take = total < avail ? total : avail;
-    if (take > 0u) {
-        memcpy(b->dst + b->used, ptr, take);
-        b->used += take;
-    }
-    return total;
-}
-
-/* "Content-Range: bytes a-b/TOTAL" gives the file size the firmware reports
- * (offset + Content-Length of its open-ended "Range: bytes=offset-"). */
-static size_t cu_boot6_curl_header(char *buf, size_t size, size_t nitems, void *userdata)
-{
-    uint32_t *total = (uint32_t *)userdata;
-    size_t n = size * nitems;
-    static const char k[] = "content-range:";
-    if (n > sizeof(k) - 1u) {
-        size_t i = 0u;
-        while (i < sizeof(k) - 1u && (char)(buf[i] | 0x20) == k[i]) i++;
-        if (i == sizeof(k) - 1u) {
-            const char *slash = memchr(buf, '/', n);
-            if (slash && (size_t)(slash - buf) + 1u < n && slash[1] >= '0' && slash[1] <= '9') {
-                *total = (uint32_t)strtoul(slash + 1, NULL, 10);
-            }
-        }
-    }
-    return n;
-}
-
-/* RUCAT3 / public ROM byte-range fetcher, mirroring un_boot6_esp_http_range()
- * plain-HTTP path: requires a station IP, never follows redirects, offset 0
- * accepts 200/206 and offset > 0 only 206, a 5 s socket timeout (4 s for
- * live.bin), and one retry when an opened stream yields no bytes. Reuses one
- * libcurl handle for keep-alive. The firmware's async HTTPS /api/roms JSON
- * catalog fallback is not modelled. */
-static int cu_boot6_io_http_get_range(void *ctx, const char *path, uint32_t offset,
-                                      uint8_t *dst, size_t len, uint32_t *out_total)
-{
-    (void)ctx;
-    const char *base = cu_boot6_updater_url();
-    if (!base[0] || !path || !dst || len == 0u) {
-        return -1;
-    }
-    /* un_b6_sta_ip4() == 0 -> no request. */
-    if (!(cu_esp_get_state()->state & ESP_AP_CONNECTED)) {
-        return -1;
-    }
-    /* Keep cold boot instant: catalog fetch only once the UI is up. */
-    if (strcmp(path, "catalog.rum") == 0 && offset == 0u &&
-        (!boot6_ctx || boot6_ctx->phase != BL6_PHASE_UI)) {
-        return -1;
-    }
-    char url[512];
-    size_t blen = strlen(base);
-    int ulen = snprintf(url, sizeof(url), "%s%s%s",
-                        base, (blen > 0u && base[blen - 1u] == '/') ? "" : "/", path);
-    if (ulen <= 0 || (size_t)ulen >= sizeof(url)) {
-        return -1;
-    }
-    char range[64];
-    snprintf(range, sizeof(range), "%lu-%lu",
-             (unsigned long)offset, (unsigned long)(offset + (uint32_t)len - 1u));
-    long timeout_s = (strcmp(path, "live.bin") == 0) ? 4L : 5L;
-
-    for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
-        if (!boot6_curl) {
-            boot6_curl = curl_easy_init();
-            if (!boot6_curl) {
-                return -1;
-            }
-        }
-        CuBoot6CurlBuf buf = { dst, len, 0u };
-        uint32_t range_total = 0u;
-        curl_easy_setopt(boot6_curl, CURLOPT_URL, url);
-        curl_easy_setopt(boot6_curl, CURLOPT_RANGE, range);
-        curl_easy_setopt(boot6_curl, CURLOPT_WRITEFUNCTION, cu_boot6_curl_write);
-        curl_easy_setopt(boot6_curl, CURLOPT_WRITEDATA, &buf);
-        curl_easy_setopt(boot6_curl, CURLOPT_HEADERFUNCTION, cu_boot6_curl_header);
-        curl_easy_setopt(boot6_curl, CURLOPT_HEADERDATA, &range_total);
-        curl_easy_setopt(boot6_curl, CURLOPT_CONNECTTIMEOUT, timeout_s);
-        /* SO_RCVTIMEO equivalent: abort after timeout_s without progress. */
-        curl_easy_setopt(boot6_curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-        curl_easy_setopt(boot6_curl, CURLOPT_LOW_SPEED_TIME, timeout_s);
-        curl_easy_setopt(boot6_curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(boot6_curl, CURLOPT_FOLLOWLOCATION, 0L);
-
-        CURLcode res = curl_easy_perform(boot6_curl);
-        long http_code = 0;
-        curl_easy_getinfo(boot6_curl, CURLINFO_RESPONSE_CODE, &http_code);
-        bool ok_st = (offset == 0u && (http_code == 200L || http_code == 206L)) ||
-                     (offset > 0u && http_code == 206L);
-        if (res != CURLE_OK && buf.used == 0u && http_code == 0L) {
-            return -1; /* open failed: the firmware does not retry */
-        }
-        if (!ok_st) {
-            return -1;
-        }
-        if (out_total) {
-            if (http_code == 206L && range_total > 0u) {
-                *out_total = range_total;
-            } else {
-                curl_off_t cl = -1;
-                if (curl_easy_getinfo(boot6_curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl > 0) {
-                    *out_total = (uint32_t)cl;
-                }
-            }
-        }
-        if (buf.used > 0u) {
-            return (int)buf.used;
-        }
-        /* Opened but empty: close the stream and retry once. */
-        curl_easy_cleanup(boot6_curl);
-        boot6_curl = NULL;
-    }
-    return -1;
-}
+#include "cu_esp_boot6_api.inc"
 #endif
 
 /* Prefs persist like NVS: CUZEBOX_BL6_PREFS_PATH, else a file next to the
@@ -583,14 +448,14 @@ static boole cu_boot6_sys_ctl(uint8_t op, uint8_t flags, const uint8_t *data, ui
     return st == COPROC_SYS_ST_OK;
 }
 
-/* ---- /log ring (un_boot6_log_append, 512 B, only while LAN Push is on) ---- */
+/* ---- /log ring (un_boot6_log_append, 512 B, while LAN Push or App Debug is on) ---- */
 #define CU_BOOT6_LOG_CAP 512u
 static char boot6_log_buf[CU_BOOT6_LOG_CAP];
 static uint16_t boot6_log_len;
 
 static void cu_boot6_log_append(const char *msg)
 {
-    if (!msg || !msg[0] || !boot6_ctx || !boot6_ctx->lan_push) return;
+    if (!msg || !msg[0] || (!boot6_app_dbg_enabled && (!boot6_ctx || !boot6_ctx->lan_push))) return;
     char line[76];
     uint32_t ms = (uint32_t)(((uint64_t)cu_avr_get_state()->cycle * 1000u /
                               ESP_UZEBOX_CORE_FREQUENCY) % 100000u);
@@ -1103,12 +968,23 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
         }
         boot6_lan_lz4 = true;
     }
-    cu_boot6_lan_timeouts(cli, 15000u, 5000u);
+    /* Under the AVR's 17.1 s bl6_uart_rx watchdog, so a stall ends cleanly. */
+    cu_boot6_lan_timeouts(cli, 14000u, 5000u);
     out_req->size = use_lz4 ? ulen : clen;
     boot6_lan_cli = cli;
     boot6_lan_pre_pos = (uint16_t)hdr_end;
     boot6_lan_pre_len = (uint16_t)got;
     return true;
+}
+
+/* un_boot6_dl_err for a push: the reason goes to the status line and /log. */
+static void cu_boot6_lan_err(const char *tag, int code)
+{
+    char m[40];
+    unsigned long heap = (unsigned long)ucp_heap_free_now();
+    snprintf(m, sizeof(m), "DL %s %X H=%lu L=%lu", tag, (unsigned)(code < 0 ? -code : code), heap, heap);
+    cu_boot6_log_append(m);
+    if (boot6_ctx) snprintf(boot6_ctx->status_msg, sizeof(boot6_ctx->status_msg), "%s", m);
 }
 
 static int cu_boot6_lan_read_raw(uint8_t *dst, size_t len)
@@ -1126,7 +1002,10 @@ static int cu_boot6_lan_read_raw(uint8_t *dst, size_t len)
 #ifndef _WIN32
         if (r < 0 && errno == EINTR) continue;
 #endif
-        if (r <= 0) return -1;
+        if (r <= 0) {
+            cu_boot6_lan_err("LANRX", (r == 0) ? 0 : errno);
+            return -1;
+        }
         have += (size_t)r;
     }
     return (int)have;
@@ -1141,10 +1020,17 @@ static int cu_boot6_lan_read(void *ctx, uint32_t offset, uint8_t *dst, size_t le
         uint8_t hdr2[2];
         if (cu_boot6_lan_read_raw(hdr2, 2u) != 2) return -1;
         uint16_t flen = (uint16_t)hdr2[0] | ((uint16_t)hdr2[1] << 8);
-        if (flen == 0u || flen > sizeof(boot6_lan_lz4_buf)) return -1;
+        if (flen == 0u || flen > sizeof(boot6_lan_lz4_buf)) {
+            cu_boot6_lan_err("LANLZ", (int)flen);
+            return -1;
+        }
         if (cu_boot6_lan_read_raw(boot6_lan_lz4_buf, flen) != (int)flen) return -1;
         int dec = coproc_lz4_decompress_block(boot6_lan_lz4_buf, flen, dst, (uint32_t)len);
-        return (dec == (int)len) ? dec : -1;
+        if (dec != (int)len) {
+            cu_boot6_lan_err("LANLZ", dec < 0 ? 0xFF : dec);
+            return -1;
+        }
+        return dec;
     }
     return cu_boot6_lan_read_raw(dst, len);
 }
@@ -1405,10 +1291,7 @@ static void cu_boot6_app_dbg_tick(void)
 static void cu_uzenet_boot6_release_inner(bool full_reset)
 {
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
-    if (boot6_curl) {
-        curl_easy_cleanup(boot6_curl);
-        boot6_curl = NULL;
-    }
+    cu_boot6_http_shutdown();
 #endif
     if (full_reset || !boot6_app_dbg_enabled) {
         cu_boot6_lan_close_all();
