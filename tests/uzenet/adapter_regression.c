@@ -907,8 +907,21 @@ static void sys_ctl(void)
  assert(st==COPROC_SYS_ST_OK && es.translink_state==UNSL_STARTING && !stub_unlink_calls);
  ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);assert(st==COPROC_SYS_ST_BUSY);
  step(2);assert(stub_unlink_calls==1 && es.translink_state==UNSL_STARTED);
+ /* NET_BUF_CTL: query, profiles, clamps, bad profile, defaults after a restart. */
+ coproc_sys_net_buf_t nb;uint8_t wnd[4]={0x10,0x27,0x88,0x13}; /* 10000 B, 5000 ms */
+ cmd.op=COPROC_SYS_NET_BUF_CTL;cmd.flags=0xff;
+ ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);memcpy(&nb,buf,sizeof nb);
+ assert(st==COPROC_SYS_ST_OK && len==sizeof nb && nb.profile==COPROC_NET_BUF_DEFAULT && nb.tcp_wnd==4320 && nb.ota_timeout_ms==20000);
+ cmd.flags=COPROC_NET_BUF_FAST_DL;ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);
+ memcpy(&nb,buf,sizeof nb);assert(st==COPROC_SYS_ST_OK && nb.tcp_wnd==7200 && nb.ota_timeout_ms==20000);
+ cmd.flags=COPROC_NET_BUF_CUSTOM;ucp_host_sys_ctl(NULL,&cmd,wnd,4,&st,buf,sizeof buf,&len);
+ memcpy(&nb,buf,sizeof nb);assert(st==COPROC_SYS_ST_OK && nb.tcp_wnd==8640 && nb.ota_timeout_ms==5000);
+ cmd.flags=COPROC_NET_BUF_CUSTOM+1;ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);assert(st==COPROC_SYS_ST_BAD_ARG);
+ cu_uzenet_esp_boot(CU_UN_BOOT_EXT);cmd.flags=0xff;
+ ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);
+ memcpy(&nb,buf,sizeof nb);assert(nb.profile==COPROC_NET_BUF_DEFAULT && nb.tcp_wnd==4320 && nb.ota_timeout_ms==20000);
  cu_uzenet_reset();drain();output_n=0;
- puts("PASS: SYS_CTL ROOM_CTL/LINK_* gating, limits and deferred LINK_START match un_sys_ctl.inc");
+ puts("PASS: SYS_CTL NET_BUF_CTL and ROOM_CTL/LINK_* gating, limits and deferred LINK_START match un_sys_ctl.inc");
 }
 /* Stock CONFIG_UN_BOOT_STREAM byte filtering and the BL6 probe at 9600. */
 static void boot_fixture(auint features)
@@ -1031,6 +1044,59 @@ static void boot6_probe_replay(void)
   assert(!cu_boot6_sys_ctl(COPROC_SYS_BL6_SET_THEME,0,buf,2,&st,buf,sizeof buf,&n) && st==COPROC_SYS_ST_BAD_ARG);
  }
  puts("PASS: BL6 probe prefix replay, RAM boot/return handoffs, sticky return prefs, 1.8 s/15 s idle release");
+}
+static void step_us(unsigned us){cpu.cycle+=cu_uzenet_us_to_cycles(us);cu_uzenet_tick(cpu.cycle);}
+/* firmware un_boot6_io_tx with the PA7 gate, and un_boot6_sys_action. */
+static void boot6_pa7_pacing(void)
+{
+ boot_fixture(CU_UN_FEAT_FULL);
+ avr(0x1b,TRUE);avr('B',TRUE);avr('L',TRUE);avr('6',TRUE);assert(boot6_ctx);
+ pump(5);assert(!boot6_tx_q_len);output_n=0;
+ boot6_ctx->phase=BL6_PHASE_UI;boot6_ctx->avr_flags=BL6_FLAG_FAST_SD;
+ boot6_ctx->ui_ctrl[BL6_CTRL_VIDEO_FLAGS]=0;
+ cu_boot6_io_set_pa7_gate(NULL,true);boot6_need_pace_gap=false;
+ cpu.iors[CU_IO_DDRA]=0x80;cpu.iors[CU_IO_PORTA]=0;          /* PA7 LOW: ready */
+ cu_boot6_io_tx(NULL,(const uint8_t *)"abcdef",6);
+ step_us(100);assert(!output_n);                               /* turnaround */
+ step_us(100);assert(output_n==1 && cu_uzenet_coproc_fast_tick());
+ step_us(100);assert(output_n==1);                             /* TX FIFO not empty */
+ drain();step_us(1);step_us(14);assert(output_n==1);           /* 16 us/byte with FAST_SD */
+ step_us(3);assert(output_n==2);
+ cpu.iors[CU_IO_DDRA]=0;drain();for(int i=0;i<10;i++)step_us(1000);
+ assert(output_n==2);                                          /* PA7 HIGH: held */
+ cpu.iors[CU_IO_DDRA]=0x80;step_us(1);assert(output_n==3);     /* a pause drops the gap */
+ boot6_ctx->avr_flags=0;drain();step_us(1);step_us(100);assert(output_n==3);
+ step_us(12);assert(output_n==4);                              /* 110 us/byte legacy */
+ cpu.iors[CU_IO_DDRA]=0;drain();step_us(1);
+ for(int i=0;i<39;i++)step_us(1000);
+ assert(output_n==4);
+ step_us(1500);step_us(200);assert(output_n==5);               /* 40 ms cap per byte */
+ cpu.iors[CU_IO_DDRA]=0x80;drain();step_us(1);assert(output_n==6 && !boot6_tx_q_len);
+ assert(!memcmp(output,"abcdef",6));
+
+ char msg[48];
+ assert(!cu_boot6_io_run_sys_action(NULL,BL6_SYS_ACT_WIFI_JOIN,"",NULL,msg,sizeof msg) && !strcmp(msg,"SSID REQUIRED"));
+ unsigned joins=stub_join_calls;
+ assert(cu_boot6_io_run_sys_action(NULL,BL6_SYS_ACT_WIFI_JOIN,"net","pw",msg,sizeof msg) && !strcmp(msg,"JOINING net..."));
+ assert(stub_join_calls==joins+1 && !strcmp((char *)es.wifi_name,"net") && !strcmp((char *)es.wifi_pass,"pw"));
+ assert(cu_boot6_io_run_sys_action(NULL,BL6_SYS_ACT_CRASH_CLEAR,NULL,NULL,msg,sizeof msg));
+ static const char *const rooms[]={"LAN ROOM: AUTO","LAN ROOM: HOST","LAN ROOM: JOIN","LAN ROOM: OFF"};
+ for(int i=0;i<4;i++)assert(cu_boot6_io_run_sys_action(NULL,BL6_SYS_ACT_ROOM_TOGGLE,NULL,NULL,msg,sizeof msg) && !strcmp(msg,rooms[i]));
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: BL6 PA7-gated 16/110 us byte pacing, pause/40 ms cap, Settings actions run SYS_CTL");
+}
+/* firmware un_worker: UART RX notifications wake the worker at once, so a
+ * coprocessor session does not wait for the next 1 ms service tick. */
+static void coproc_rx_wake(void)
+{
+ static uint8_t f[COPROC_MAX_FRAME_BYTES];
+ session_fixture();
+ unsigned n=cp_ping(1,NULL,f);cp_write(f,n);pump(5);assert(un_session.active && ucp_ctx);
+ un_service_at=un_ms;
+ n=cp_ping(2,NULL,f);cp_write(f,n);
+ step_us(20);assert(un_service_at==un_ms && !un_rx_count);
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: PA7 coprocessor session reads UART RX without waiting for the 1 ms tick");
 }
 #ifndef _WIN32
 /* LAN Dev Push (:6060 in firmware) on a host loopback socket. */
@@ -1546,7 +1612,7 @@ int main(int argc,char **argv)
 #ifdef ENABLE_ESP_ROM
  coproc_pki();
 #endif
- boot_stream_filter();boot6_probe_replay();
+ boot_stream_filter();boot6_probe_replay();boot6_pa7_pacing();coproc_rx_wake();
 #ifndef _WIN32
  boot6_lan_push();
 #endif

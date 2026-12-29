@@ -36,7 +36,7 @@ typedef int ucp_sock_t;
 #define CU_COPROC_ARENA_BYTES        65536u
 #define CU_COPROC_DEFAULT_ARENA_BYTES 16384u /* firmware UN_COPROC_ARENA_BYTES */
 #define CU_COPROC_ONLINE_ARENA_BYTES 10496u /* firmware UN_COPROC_ONLINE_ARENA_BYTES; falls back to 8 KiB, then 1 KiB */
-#define CU_COPROC_ONLINE_HEAP_LIMIT  28672u /* Matches real ESP8266 ~28 KiB free DRAM in PA7 online mode */
+#define CU_COPROC_ONLINE_HEAP_LIMIT  31744u /* Matches real ESP8266 Build #29 ~31 KiB free DRAM in PA7 online mode */
 #define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone binary PING */
 #define CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT 51200u /* Matches real ESP8266 ~50 KiB free DRAM with Wi-Fi stopped (mem_mode=2) */
 #define CU_COPROC_CTX_RX_ESP_BYTES   2816u  /* Approximate 32-bit ESP8266 sizeof(ctx)+sizeof(rx) overhead */
@@ -65,6 +65,7 @@ static void *ucp_host_alloc(void *user, size_t n) {
     (void)user;
     if (n == 0u) return NULL;
     if (ucp_heap_limit > 0u && (n > ucp_heap_limit || ucp_heap_used + n > ucp_heap_limit)) {
+        DIAGNOSTIC(DIAG_ESP_LEAK, 3U);
         return NULL;
     }
     size_t *hdr = (size_t *)malloc(sizeof(size_t) + n);
@@ -260,6 +261,8 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             cyc += 220u + (uint32_t)rsp_len * 10u;
             break;
         case COPROC_CMD_SET_BAUD:
+            /* Command cost only: the drain and the measured switch latency are
+             * modelled in ucp_host_flush_pending(), after the ACK has left. */
             cyc += 4800u;
             break;
         case COPROC_CMD_PA7_MODE:
@@ -267,7 +270,11 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             cyc += 200u + (uint32_t)req->length * 4u;
             break;
         case COPROC_CMD_FB_DRAW:
-            cyc += (uint32_t)req->length * 90u;
+            cyc += 600u + (uint32_t)req->length * 160u;
+            break;
+        case COPROC_CMD_FRAME_SYNC:
+            /* Real ESP8266 dirty-row scan (~220 cyc/row) + SPAN_RLE pack (~28 cyc/B) */
+            cyc += 1200u + (uint32_t)(ucp_ctx ? ucp_ctx->fb_h : 64u) * 220u + (uint32_t)rsp_len * 28u;
             break;
         case COPROC_CMD_FB_SAMPLE:
             cyc += 300u + (uint32_t)rsp_len * 14u;
@@ -479,7 +486,7 @@ static bool ucp_trace_enabled(void) {
     return cached != 0;
 }
 
-boole cu_uzenet_coproc_tx_active(void) {
+static boole cu_uzenet_coproc_tx_active(void) {
     return (boole)(ucp_tx_pending && !un_line_high());
 }
 

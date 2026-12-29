@@ -43,6 +43,57 @@ static cu_ctr_latch_hook_t cu_ctr_latch_hook;
 #include "diagnostics.h"
 void cu_ctr_set_latch_hook(cu_ctr_latch_hook_t hook){ cu_ctr_latch_hook = hook; }
 
+/* Hyperkin optical SNES mouse cycle-timestamp validator (28.636363 MHz AVR clocks) */
+#define CU_MOUSE_MIN_LATCH_HI_CYC  343U /* 12.0 us */
+#define CU_MOUSE_MIN_LATCH_LO_CYC  343U /* 12.0 us */
+#define CU_MOUSE_MIN_CLK_LO_CYC    114U /*  4.0 us */
+#define CU_MOUSE_MIN_WORD_GAP_CYC  446U /* 15.6 us (bit 16->17 & bit 24) */
+static boole  cu_ctr_mouse_strict = FALSE;
+static boole  cu_ctr_mouse_latch_seen;
+static boole  cu_ctr_mouse_clk_lo_seen;
+static boole  cu_ctr_mouse_clk_hi_seen;
+static auint  cu_ctr_mouse_latch_rise_cyc;
+static auint  cu_ctr_mouse_latch_fall_cyc;
+static auint  cu_ctr_mouse_clk_fall_cyc;
+static auint  cu_ctr_mouse_clk_rise_cyc;
+static boole  cu_ctr_ubus_wire_active;
+static auint  cu_ctr_ubus_last_edge_cyc;
+
+void cu_ctr_set_mouse_strict(boole enable){ cu_ctr_mouse_strict = enable ? TRUE : FALSE; }
+boole cu_ctr_get_mouse_strict(void){ return cu_ctr_mouse_strict; }
+
+static boole cu_ctr_port_is_mouse(auint player, auint slot)
+{
+	if ((player == 0U) && (slot == 0U) && (cu_mouse_get_enabled() != 0U)){
+		return TRUE;
+	}
+	if (cu_ctr_override_enable[player][slot] && (cu_ctr_override_bits[player][slot] == 32U) &&
+	    ((cu_ctr_override_packet[player][slot] & 0x8000U) != 0U)){
+		return TRUE;
+	}
+	auint vdev = cu_multitap_get_slot_vdev(player, slot);
+	if (vdev != CU_VDEV_INVALID){
+		cu_vdev_t const* dev = cu_vdev_get(vdev);
+		if ((dev != NULL) && (dev->type == CU_VDEV_TYPE_SUPERMOUSE32)){
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static void cu_ctr_mouse_violation(auint code)
+{
+	DIAGNOSTIC(DIAG_MOUSE_TIMING, code);
+	if (cu_ctr_mouse_strict){
+		/* Simulate Hyperkin internal-MCU shift-register slip on the active mouse port(s). */
+		for (auint p = 0U; p < 2U; ++p){
+			if (cu_ctr_port_is_mouse(p, cu_multitap_get_active_slot(p) < CU_MULTITAP_MAX_SLOTS ? cu_multitap_get_active_slot(p) : 0U)){
+				cu_ctr_blatch[p] >>= 1;
+			}
+		}
+	}
+}
+
 
 typedef struct{
 	auint state;
@@ -531,6 +582,11 @@ void cu_ctr_reset(void)
 		}
 		cu_ctr_ubus_reset_port(i);
 	}
+	cu_ctr_mouse_latch_seen = FALSE;
+	cu_ctr_mouse_clk_lo_seen = FALSE;
+	cu_ctr_mouse_clk_hi_seen = FALSE;
+	cu_ctr_ubus_wire_active = FALSE;
+	cu_ctr_ubus_last_edge_cyc = 0U;
 	cu_vdev_reset();
 	cu_mouse_set_speed(0U); /* power-on speed is low */
 	cu_multitap_reset();
@@ -554,6 +610,7 @@ auint cu_ctr_process(auint prev, auint curr)
 {
 	auint chg  = prev ^ curr;
 	auint rise = chg  & curr;
+	auint fall = chg  & prev;
 	auint i;
 	auint ret = 0U;
 	auint tick = cu_avr_getcycle();
@@ -610,6 +667,78 @@ auint cu_ctr_process(auint prev, auint curr)
 	}
 	if (port_use_ctr[1U]){
 		ret |= ((auint)(cu_ctr_blatch[1] & 1ULL) << 1);
+	}
+
+	{
+		boole any_ubus = (!ubus_idle[0U]) || (!ubus_idle[1U]) ||
+		                 (cu_ctr_ubus_bus_active(0U) != 0U) || (cu_ctr_ubus_bus_active(1U) != 0U);
+		boole any_mouse = (port_use_ctr[0U] && cu_ctr_port_is_mouse(0U, slot[0U])) ||
+		                  (port_use_ctr[1U] && cu_ctr_port_is_mouse(1U, slot[1U]));
+		/* UzeBus START condition: LATCH rises while CLK is LOW (PS/2 keyboard, UzeMic, Haptic).
+		** Keep suppressing mouse-timing checks across the burst (even across an HSYNC ISR)
+		** until the bus is idle >= 143 us (~2.25 scanlines). */
+		if (any_ubus || ((rise & 0x04U) && ((curr & 0x08U) == 0U))){
+			cu_ctr_ubus_wire_active = TRUE;
+			cu_ctr_ubus_last_edge_cyc = tick;
+			cu_ctr_mouse_latch_seen = FALSE;
+			cu_ctr_mouse_clk_lo_seen = FALSE;
+			cu_ctr_mouse_clk_hi_seen = FALSE;
+		}else if (cu_ctr_ubus_wire_active){
+			if (((auint)(tick - cu_ctr_ubus_last_edge_cyc)) >= 4096U){
+				cu_ctr_ubus_wire_active = FALSE;
+			}else if (chg & 0x0CU){
+				cu_ctr_ubus_last_edge_cyc = tick;
+			}
+		}
+		if (!cu_ctr_ubus_wire_active){
+			/* Normal SNES latch has CLK HIGH while LATCH rises. */
+			if ((rise & 0x04U) && ((curr & 0x08U) != 0U)){
+				cu_ctr_mouse_latch_rise_cyc = tick;
+				cu_ctr_mouse_latch_seen = TRUE;
+				cu_ctr_mouse_clk_lo_seen = FALSE;
+				cu_ctr_mouse_clk_hi_seen = FALSE;
+			}
+			if (fall & 0x04U){
+				if (any_mouse && cu_ctr_mouse_latch_seen){
+					auint dt = (auint)(tick - cu_ctr_mouse_latch_rise_cyc);
+					if (dt < CU_MOUSE_MIN_LATCH_HI_CYC){
+						cu_ctr_mouse_violation(1U);
+					}
+				}
+				cu_ctr_mouse_latch_fall_cyc = tick;
+			}
+			if (fall & 0x08U){
+				if (any_mouse && cu_ctr_mouse_latch_seen && ((curr & 0x04U) == 0U)){
+					auint sc = (port_use_ctr[0U] && cu_ctr_port_is_mouse(0U, slot[0U]))
+					           ? cu_ctr_shift_count[0U] : cu_ctr_shift_count[1U];
+					if (sc == 0U){
+						auint dt = (auint)(tick - cu_ctr_mouse_latch_fall_cyc);
+						if (dt < CU_MOUSE_MIN_LATCH_LO_CYC){
+							cu_ctr_mouse_violation(2U);
+						}
+					}else if ((sc == 16U || sc == 24U) && cu_ctr_mouse_clk_hi_seen){
+						auint dt = (auint)(tick - cu_ctr_mouse_clk_rise_cyc);
+						if (dt < CU_MOUSE_MIN_WORD_GAP_CYC){
+							cu_ctr_mouse_violation((sc == 16U) ? 4U : 5U);
+						}
+					}else if (sc >= 32U){
+						cu_ctr_mouse_latch_seen = FALSE;
+					}
+				}
+				cu_ctr_mouse_clk_fall_cyc = tick;
+				cu_ctr_mouse_clk_lo_seen = TRUE;
+			}
+			if (rise & 0x08U){
+				if (any_mouse && cu_ctr_mouse_latch_seen && cu_ctr_mouse_clk_lo_seen && ((curr & 0x04U) == 0U)){
+					auint dt = (auint)(tick - cu_ctr_mouse_clk_fall_cyc);
+					if (dt < CU_MOUSE_MIN_CLK_LO_CYC){
+						cu_ctr_mouse_violation(3U);
+					}
+				}
+				cu_ctr_mouse_clk_rise_cyc = tick;
+				cu_ctr_mouse_clk_hi_seen = TRUE;
+			}
+		}
 	}
 
 	if (rise == 0x04U){  /* Latch command */

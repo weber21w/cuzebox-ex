@@ -21,7 +21,7 @@ observations at the same PC within a frame are coalesced.
 
 | Bit / value | Observation | Detail / interpretation |
 | --- | --- | --- |
-| 0 / 1 | SPI write collision | Attempted byte; a write during an active, enabled transfer is rejected by the hardware. |
+| 0 / 1 | SPI write collision | Attempted byte; a write during an active, enabled transfer (or within the real ATmega644 1-cycle post-`SPIF` shift-register release tail — i.e., `OUT SPDR → OUT SPDR` with fewer than 17 gap cycles / 18 clocks write-to-write at `fosc/2`, such as `spiram.s` when `-Wl,--relax` turns `call spiram_address` into `rcall`) is rejected by the hardware and sets `WCOL`. `OUT SPDR → IN SPDR` still completes after 16 gap cycles. |
 | 1 / 2 | Unread SPI receive | Previous receive byte overwritten before an SPDR read. Write-only traffic may intentionally do this. |
 | 2 / 4 | UART overrun | Dropped loopback byte, or zero for a modeled RX deadline overrun. Uses the existing UART overrun model. |
 | 3 / 8 | Stack high write with interrupts enabled | SPH value. The usual CLI / SPH / saved-SREG / SPL sequence is allowed. |
@@ -32,8 +32,12 @@ observations at the same PC within a frame are coalesced.
 | 8 / 256 | Assertion failure | Caller-defined numeric ID from a harness or manual capture. |
 | 9 / 512 | SPI used by an interrupt mid-transfer (`spi_interrupt_mid_transfer`) | Word PC of the code the interrupt stopped. Raised once per interrupt, at the interrupt's SPDR write, when the stopped code had an SPI byte in flight or SPI RAM selected (CS low). Mode 748-style drawing interrupts that read SPI RAM corrupt a main-program transfer this way. |
 | 10 / 1024 | Stack below floor (`stack_below_floor`) | SP value. Needs `STACK_PROBE FLOOR`; see [api-stack.md](api-stack.md#stack-floor). |
+| 11 / 2048 | Dual SPI chip-select (`spi_dual_cs`) | Byte written to `SPDR` while both `PA4` (`SPI_RAM_CS`) and `PD6` (`SD_CS`) are active LOW simultaneously, causing MISO bus contention on real hardware. |
+| 12 / 4096 | Open-drain line driven HIGH (`open_drain_driven_high`) | Pin ID (`0xA7` = `PA7`/ESP `GPIO0`, `0xD3` = `PD3`/ESP `RESET`). Driving either 3.3 V open-drain ESP line actively HIGH (`DDR=1, PORT=1`) instead of tri-stating (`DDR=0`) risks 5 V-into-3.3 V back-powering. |
+| 13 / 8192 | Hyperkin optical SNES mouse timing (`mouse_timing_violation`) | Violation code (`1` = `LATCH` HIGH < 12 µs, `2` = `LATCH` LOW → 1st `CLK` < 12 µs, `3` = `CLK` LOW < 4 µs, `4` = word 0→1 bit 16→17 gap < 15.6 µs, `5` = byte 2→3 bit 24 gap < 15.6 µs). Optional `EMU_SET mouse_strict 1` also injects realistic shift-register bit-slip on violations. |
+| 14 / 16384 | ESP8266 resource leak / heap OOM (`esp_resource_leak`) | Code (`1` = UMX1 session still open on BL6 entry, `2` = coprocessor still active on BL6 entry, `3` = simulated ESP8266 DRAM heap exhausted). |
 
-`DIAGNOSTICS MASK <bits>` selects observations (default **2047**, all).
+`DIAGNOSTICS MASK <bits>` selects observations (default **32767**, all).
 `DIAGNOSTICS TRIGGERS <bits>` selects automatic capture triggers (default
 **480**, watchdog/guard/replay/assertion). Trigger selection is independent of
 the warning mask. Zero triggers enables manual-only capture. Warnings indicate
@@ -60,6 +64,14 @@ them on replays only with the same settings.
   `RAM_INIT` reports it as `last_seed`, so a failing run can be repeated.
   `RAM_INIT ZERO` clears SRAM at each reset. `RAM_INIT KEEP` (the default)
   keeps the contents across resets, as before.
+- `EMU_SET mouse_strict <0|1>` (default `0`, diagnostic-only): when enabled,
+  Hyperkin SNES mouse timing violations (`mouse_timing_violation`) also inject
+  shift-register bit-slip into the active mouse packet, reproducing real ghost
+  clicks and jumps.
+- `EMU_SET esp_net_rtt_ms <ms>` (default `0`, idealized instant localhost/LAN
+  packet delivery; also `CUZEBOX_ESP_NET_RTT_MS`): injects opt-in simulated
+  Wi-Fi UDP RTT (0–2000 ms) into UMX1 RX packets to expose handshake races
+  (such as `UMX_OPEN_OK` vs `SEND`) while keeping normal emulation snappy.
 - `RESET_INFO` reports why the CPU last started at its reset vector:
   `power_on` (load or `MCU_RESET`), `watchdog`, or `jump_to_reset_vector`
   (reached without a reset, as after a wild jump or a `jmp 0` soft reset).

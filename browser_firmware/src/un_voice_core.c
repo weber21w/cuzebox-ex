@@ -252,6 +252,7 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
     }
 }
 
+#if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
 static int16_t uv_next_tone_sample(un_voice_ctx_t *v) {
     if (v->tone_samples_left == 0u) return 0;
     v->tone_samples_left--;
@@ -261,6 +262,7 @@ static int16_t uv_next_tone_sample(un_voice_ctx_t *v) {
     v->tone_phase2 += v->tone_step2;
     return (int16_t)((s1 + s2) >> 2); /* Comfortable -6 dBFS tone level */
 }
+#endif
 
 static int uv_clip_read_byte(un_voice_ctx_t *v, uint8_t *out) {
     if (!v->clip_active || !v->plat.flash_read) return 0;
@@ -476,6 +478,7 @@ void un_voice_clip(un_voice_ctx_t *v, uint32_t flash_off, uint32_t byte_len,
     v->clip_active = 1u;
 }
 
+#if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
 void un_voice_dtmf(un_voice_ctx_t *v, uint8_t tone_id, uint16_t duration_ms, uint8_t flags) {
     uint32_t f1 = 0u, f2 = 0u;
     uint32_t sr;
@@ -520,6 +523,7 @@ void un_voice_dtmf(un_voice_ctx_t *v, uint8_t tone_id, uint16_t duration_ms, uin
         v->tone_samples_left = (total > 65535u) ? 65535u : (uint16_t)total;
     }
 }
+#endif
 
 void un_voice_rx_udp(un_voice_ctx_t *v, const uint8_t *pkt, uint16_t len, uint32_t now_ms) {
     uint32_t room;
@@ -776,6 +780,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             }
         }
 
+#if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
         /* Mix local DTMF / dial / ringback tones if active */
         if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
             any_dl = 1u;
@@ -787,6 +792,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 mix[i] = (int16_t)acc;
             }
         }
+#endif
     }
 
     /* 3. Scale RX gain, compute 3-bit VU peak, and encode UART downlink */
@@ -914,6 +920,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         uv_send_ul_bundle(v, now_ms);
     }
 
+#if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
     /* Optional network DTMF TX when no mic audio is running */
     if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_TX_NET) && !(v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
         uint16_t n = uv_frame_samples(v->sample_div);
@@ -922,6 +929,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         }
         uv_send_ul_bundle(v, now_ms);
     }
+#endif
 
     if (out_status) *out_status = status;
     if (out_talkers) *out_talkers = talkers;
@@ -980,10 +988,12 @@ int un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms) 
             int16_t cs = uv_next_clip_sample(v, &got);
             if (got) { acc += (int32_t)cs; any = 1u; }
         }
+#if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
         if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
             acc += (int32_t)uv_next_tone_sample(v);
             any = 1u;
         }
+#endif
     }
 
     if (!any) {

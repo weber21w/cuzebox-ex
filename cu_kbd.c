@@ -453,6 +453,9 @@ static void cu_kbd_queue_route_event(SDL_Event const* ev)
 void cu_kbd_reset_sessions(void)
 {
 	auint i;
+	if (cu_kbd_enabled == CU_KBD_ENABLED_BOOT_AUTO){
+		cu_kbd_enabled = 0U;
+	}
 	for (i = 0U; i < CU_KBD_PORTS; ++i){
 		cu_kbd_port[i].state = KBD_STOP;
 		cu_kbd_port[i].clock = 0U;
@@ -579,6 +582,16 @@ static auint cu_kbd_process_port(auint port, auint prev, auint curr, boole prese
 
 	if (cu_kbd_bypassed){
 		return 0U;
+	}
+
+	/* If legacy boot-auto keyboard detection was released upon leaving the
+	** resident bootloader, clear any unfinished session state before checks. */
+	if (legacy_direct && (cu_kbd_enabled == 0U) && (kp->state != KBD_STOP)){
+		kp->state = KBD_STOP;
+		kp->clock = 0U;
+		kp->data_in = 0U;
+		kp->data_out = 0U;
+		kp->data_hold = 0U;
 	}
 
 	if (kp->state == KBD_STOP){

@@ -10,6 +10,7 @@
 #include "cu_uart.h"
 #include "cu_avr.h"
 #include "cu_types.h"
+#include "diagnostics.h"
 #include "configfile.h"
 #include "third_party/uzenet/include/un_session.h"
 #include "third_party/uzenet/include/un_endpoint.h"
@@ -189,17 +190,16 @@ static bool un_line_high(void)
  /* PA7/GPIO0 has an external pullup. Both endpoints may pull it low. */
  return !(cpu->iors[CU_IO_DDRA]&0x80U) || (cpu->iors[CU_IO_PORTA]&0x80U);
 }
-static bool un_output_empty(void)
-{
- cu_state_esp_t *es=cu_esp_get_state();
- return es->read_buf_pos_in==es->read_buf_pos_out;
-}
 static unsigned un_output_used(void)
 {
  cu_state_esp_t *es=cu_esp_get_state();
  if(es->read_buf_pos_in>=es->read_buf_pos_out)
   return (unsigned)(es->read_buf_pos_in-es->read_buf_pos_out);
  return (unsigned)(sizeof(es->read_buf)-es->read_buf_pos_out+es->read_buf_pos_in);
+}
+static bool un_output_empty(void)
+{
+ return un_output_used()==0u;
 }
 static void un_raw_write(const uint8_t *bytes,unsigned n)
 {
@@ -389,6 +389,21 @@ static void un_exit(void)
  memset(&un_link_entry,0,sizeof(un_link_entry));
  if(count)un_tail_write(bytes,count);
 }
+/* un_service() receive loop.
+ * firmware ucp_send_frame is synchronous: the worker reads nothing while it
+ * blocks (queue full) or after a coprocessor EXIT, and a UzeNet request cannot
+ * be answered ahead of a coprocessor reply still owed. */
+static void un_drain_rx(void)
+{
+ unsigned budget=512;
+ while(!un_ack_low && !un_baud_settling && (!un_tx_used || un_full_duplex()) && !un_rx_pending_n &&
+       !un_exiting && !un_io_failed && un_rx_count && !ucp_host_rx_blocked() &&
+       (!ucp_tx_pending || ucp_host_mux_wants(un_rx[un_rx_head])) && budget--){
+  uint8_t byte=un_rx[un_rx_head++];un_rx_head%=sizeof(un_rx);un_rx_count--;
+  un_last_rx=un_ms;un_receive_byte(byte);
+  un_flush_reply();
+ }
+}
 void cu_uzenet_tick(auint cycle)
 {
  if(!cu_uzenet_enabled() || un_servicing)return;
@@ -450,6 +465,12 @@ void cu_uzenet_tick(auint cycle)
      unlp_sample(&un_link_pulse,un_line_high(),un_ms) && cu_esp_unlink_start())
    cu_esp_txp("\r\n>");
  }
+ if(un_session.active && ucp_ctx && un_rx_count && !un_tx_used){
+  /* firmware un_worker(): the UART RX notification wakes the worker at once
+   * instead of at the next 1 ms service tick. */
+  un_drain_rx();
+  ucp_host_flush_pending((uint32_t)cycle);
+ }
  if(un_ms-un_service_at>=UN_PA7_SERVICE_MS){
   un_service_at=un_ms;
   if(!un_session.active && un_entry_pending){
@@ -493,17 +514,7 @@ void cu_uzenet_tick(auint cycle)
     un_rx_pending_n=0;un_flush_reply();
    }
    if(!un_tx_used && un_ms-un_last_rx>250)un_session_rx_reset(&un_session);
-   unsigned budget=64;
-   /* firmware ucp_send_frame is synchronous: the worker reads nothing while
-    * it blocks (queue full) or after a coprocessor EXIT, and a UzeNet request
-    * cannot be answered ahead of a coprocessor reply still owed. */
-   while(!un_ack_low && !un_baud_settling && (!un_tx_used || un_full_duplex()) && !un_rx_pending_n &&
-         !un_exiting && !un_io_failed && un_rx_count && !ucp_host_rx_blocked() &&
-         (!ucp_tx_pending || ucp_host_mux_wants(un_rx[un_rx_head])) && budget--){
-    uint8_t byte=un_rx[un_rx_head++];un_rx_head%=sizeof(un_rx);un_rx_count--;
-    un_last_rx=un_ms;un_receive_byte(byte);
-    un_flush_reply();
-   }
+   un_drain_rx();
    if(un_pending_baud && !un_tx_used && !un_io_failed && un_output_empty() &&
       !cu_esp_get_state()->uart_tx_shift_valid && !cu_esp_get_state()->uart_tx_udr_valid &&
       !un_baud_guard_waiting()){
@@ -584,5 +595,12 @@ auint cu_uzenet_stock_capacity(void)
  if(!cu_uzenet_enabled() || !un_session.active)return 4096;
  /* Prefix mismatches can emit three retained bytes plus the current byte. */
  return (UN_DEFERRED_BYTES-un_session.count)/4;
+}
+/* Paced or gated ESP output, or received bytes a coprocessor session has yet
+ * to read, need finer servicing than the idle interval. */
+boole cu_uzenet_coproc_fast_tick(void)
+{
+ return (cu_uzenet_coproc_tx_active() || boot6_tx_q_len>0u ||
+         (un_session.active && ucp_ctx && un_rx_count>0u)) ? TRUE : FALSE;
 }
 #endif

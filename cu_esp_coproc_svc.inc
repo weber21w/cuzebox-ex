@@ -634,6 +634,23 @@ static bool ucp_crash_valid(void) {
     return (tag >> 20) == 0xC5Au && (tag & 0xFFu) == (x & 0xFFu);
 }
 
+/* un_esp.inc un_net_buf_*: lwIP receive window and AT+USEROTA timeout. RAM
+ * only on the ESP, so a restart restores the defaults. */
+#define CU_NET_BUF_WND_DEFAULT 4320u
+static uint8_t  ucp_net_buf_profile = COPROC_NET_BUF_DEFAULT;
+static uint16_t ucp_net_buf_tcp_wnd = CU_NET_BUF_WND_DEFAULT;
+static uint16_t ucp_net_buf_ota_ms  = 20000u;
+static bool ucp_net_buf_set(uint8_t profile, uint16_t wnd, uint16_t ota_ms) {
+    if (profile > COPROC_NET_BUF_CUSTOM) return false;
+    ucp_net_buf_profile = profile;
+    if (profile == COPROC_NET_BUF_HEAP_SAVER) wnd = 2880u;
+    else if (profile == COPROC_NET_BUF_FAST_DL) wnd = 7200u;
+    else if (profile == COPROC_NET_BUF_DEFAULT || !wnd) wnd = CU_NET_BUF_WND_DEFAULT;
+    ucp_net_buf_tcp_wnd = wnd < 1440u ? 1440u : (wnd > 8640u ? 8640u : wnd);
+    if (ota_ms) ucp_net_buf_ota_ms = ota_ms < 5000u ? 5000u : (ota_ms > 60000u ? 60000u : ota_ms);
+    return true;
+}
+
 /* un_diag_init + un_start at every ESP boot: RTC boot record, RAM-only
  * diagnostics reset, NVS clock/tz reload. */
 void cu_uzenet_esp_boot(auint reason) {
@@ -661,6 +678,8 @@ void cu_uzenet_esp_boot(auint reason) {
     ucp_ssl_failure_next = ucp_ssl_failure_count = 0u;
     ucp_heap_min_ever = 0xFFFFFFFFu;
     ucp_flash_chip_cfg = 0u;
+    ucp_net_buf_ota_ms = 20000u;
+    (void)ucp_net_buf_set(COPROC_NET_BUF_DEFAULT, 0u, 0u);
     ucp_uptime_base = 0u - un_ms; /* uptime restarts at 0 (AT+RST keeps un_ms) */
     ucp_sim_us = 0u;
     ucp_ntp_utc = ucp_ntp_mono_s = ucp_ntp_last_try_ms = ucp_ntp_saved_utc = 0u;
@@ -1686,6 +1705,23 @@ static int ucp_host_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
             if (ucp_stopped_wifi) { st = COPROC_SYS_ST_FAILED; break; }
             ucp_wifi_rejoin(es);
             break;
+        }
+        case COPROC_SYS_NET_BUF_CTL: {
+            if (cmd->flags != 0xFFu) {
+                uint16_t cw = (data_len >= 2u) ? (uint16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8)) : 0u;
+                uint16_t om = (data_len >= 4u) ? (uint16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8)) : 0u;
+                if (!ucp_net_buf_set(cmd->flags, cw, om)) { st = COPROC_SYS_ST_BAD_ARG; break; }
+            }
+            coproc_sys_net_buf_t nb;
+            memset(&nb, 0, sizeof(nb));
+            nb.profile         = ucp_net_buf_profile;
+            nb.wifi_rx_pkt_cap = 6u; /* CONFIG_ESP8266_WIFI_RX_PKT_NUM */
+            nb.tcp_wnd         = ucp_net_buf_tcp_wnd;
+            nb.ota_timeout_ms  = ucp_net_buf_ota_ms;
+            nb.tcp_wnd_default = CU_NET_BUF_WND_DEFAULT;
+            nb.free_heap       = ucp_heap_free_now();
+            nb.largest_free_block = nb.free_heap; /* host heap: no fragmentation model */
+            return ucp_reply(out_status, out_buf, out_cap, out_len, &nb, sizeof(nb));
         }
         default:
             st = COPROC_SYS_ST_UNSUPPORTED;

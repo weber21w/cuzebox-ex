@@ -23,7 +23,6 @@ static char boot6_ram_return[13];
 static char boot6_ram_boot[24];
 /* Firmware Kconfig UN_BOOT6_UPDATER_URL default. */
 #define CU_BOOT6_UPDATER_URL_DEFAULT "http://uzenet.us/api/roms/updater/"
-#define CU_BOOT6_FW_BUILD 2026122501u
 static void cu_boot6_lan_close_all(void);
 static void cu_boot6_lan_finish(void *ctx, bool ok, uint16_t pages_written,
                                 uint16_t pages_unchanged, const char *err_msg);
@@ -38,10 +37,16 @@ static UnBoot6Prefs boot6_mem_prefs;
 static bool boot6_has_mem_prefs;
 /* Realistic ESP8266 RX_TOUT=1 + RTOS wakeup turnaround (~160 us = ~4580 AVR cyc) */
 #define CU_BOOT6_ESP8266_TURNAROUND_CYC 4580u
-static uint8_t boot6_tx_q[1024];
+static uint8_t boot6_tx_q[2048];
+static uint16_t boot6_tx_q_head;
 static uint16_t boot6_tx_q_len;
 static uint32_t boot6_tx_ready_cyc;
 static bool boot6_esp8266_timing;
+static bool boot6_pa7_gate;
+static bool boot6_need_pace_gap;
+static bool boot6_pace_armed;
+static bool boot6_pa7_waiting;
+static uint32_t boot6_pa7_wait_at;
 
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
 /* CUZEBOX_BL6_UPDATER_URL overrides the firmware's built-in updater base;
@@ -703,7 +708,7 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
                  "\"mx\":%d,\"my\":%d,\"cat\":%u,\"msg\":\"%s\"}\n",
                  bh->sd_ok ? 1u : 0u, bh->lan_ip,
                  cu_uzenet_has(CU_UN_FEAT_COPROC) ? 1u : 0u,
-                 (unsigned long)CU_BOOT6_FW_BUILD, 0ul, 0ul,
+                 (unsigned long)ucp_fw_current_build_id(), 0ul, 0ul,
                  (unsigned)bh->view_mode, (unsigned)bh->phase, (unsigned)bh->state,
                  (unsigned)cur_sel, (unsigned)cur_top,
                  (unsigned)bh->rom_count, (unsigned)bh->online_count,
@@ -966,24 +971,67 @@ static void cu_boot6_lan_finish(void *ctx, bool ok, uint16_t pages_written,
 { (void)ctx; (void)ok; (void)pages_written; (void)pages_unchanged; (void)err_msg; }
 #endif
 
+static uint32_t cu_boot6_pace_cyc(void)
+{
+    bool blank_prog = (boot6_ctx != NULL &&
+                       (boot6_ctx->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG) != 0u);
+    uint32_t pace_us;
+    if (boot6_ctx != NULL && (boot6_ctx->avr_flags & BL6_FLAG_FAST_SD)) {
+        pace_us = blank_prog ? 11u : 16u;
+    } else if (blank_prog) {
+        pace_us = (boot6_ctx != NULL && (boot6_ctx->avr_flags & BL6_FLAG_FAST_PROG)) ? 52u : 80u;
+    } else {
+        pace_us = 110u;
+    }
+    return (pace_us * 28636u) / 1000u;
+}
+
+static void cu_boot6_io_set_pa7_gate(void *ctx, bool enabled)
+{
+    (void)ctx;
+    boot6_pa7_gate = enabled;
+}
+
+static void cu_boot6_tx_q_push(const uint8_t *data, size_t len)
+{
+    for (size_t i = 0u; i < len; ++i) {
+        uint16_t idx = (uint16_t)((boot6_tx_q_head + boot6_tx_q_len) % sizeof(boot6_tx_q));
+        boot6_tx_q[idx] = data[i];
+        boot6_tx_q_len++;
+    }
+}
+
+static void cu_boot6_tx_q_flush_all(void)
+{
+    while (boot6_tx_q_len > 0u) {
+        uint16_t contig = (uint16_t)(sizeof(boot6_tx_q) - boot6_tx_q_head);
+        if (contig > boot6_tx_q_len) {
+            contig = boot6_tx_q_len;
+        }
+        un_raw_write(boot6_tx_q + boot6_tx_q_head, contig);
+        boot6_tx_q_head = (uint16_t)((boot6_tx_q_head + contig) % sizeof(boot6_tx_q));
+        boot6_tx_q_len = (uint16_t)(boot6_tx_q_len - contig);
+    }
+    boot6_tx_q_head = 0u;
+}
+
 static void cu_boot6_io_tx(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
     if (len == 0u) {
         return;
     }
-    if (boot6_esp8266_timing && len <= (size_t)(sizeof(boot6_tx_q) - boot6_tx_q_len)) {
+    if ((boot6_esp8266_timing || boot6_pa7_gate) && len <= (size_t)(sizeof(boot6_tx_q) - boot6_tx_q_len)) {
         if (boot6_tx_q_len == 0u) {
-            boot6_tx_ready_cyc = (uint32_t)cu_avr_get_state()->cycle + CU_BOOT6_ESP8266_TURNAROUND_CYC;
+            uint32_t now_cyc = (uint32_t)cu_avr_get_state()->cycle;
+            boot6_tx_ready_cyc = boot6_esp8266_timing
+                ? (now_cyc + CU_BOOT6_ESP8266_TURNAROUND_CYC)
+                : now_cyc;
         }
-        memcpy(boot6_tx_q + boot6_tx_q_len, data, len);
-        boot6_tx_q_len = (uint16_t)(boot6_tx_q_len + (uint16_t)len);
+        cu_boot6_tx_q_push(data, len);
         return;
     }
-    if (boot6_tx_q_len > 0u) {
-        un_raw_write(boot6_tx_q, boot6_tx_q_len);
-        boot6_tx_q_len = 0u;
-    }
+    cu_boot6_tx_q_flush_all();
     un_raw_write(data, (unsigned)len);
 }
 
@@ -1003,7 +1051,7 @@ static bool cu_boot6_io_get_sys_info(void *ctx, bool check_pki, UnBoot6SysInfo *
     memset(out, 0, sizeof(*out));
     out->wifi_connected = 1u;
     out->rssi = -45;
-    out->fw_build = CU_BOOT6_FW_BUILD;
+    out->fw_build = ucp_fw_current_build_id();
     time_t now = time(NULL);
     struct tm *lt = localtime(&now);
     if (lt) {
@@ -1019,12 +1067,93 @@ static bool cu_boot6_io_get_sys_info(void *ctx, bool check_pki, UnBoot6SysInfo *
     return true;
 }
 
+static bool cu_boot6_sys_call(uint8_t op, uint8_t flags, const void *in, uint16_t ilen,
+                              void *out, uint16_t olen)
+{
+    coproc_cmd_sys_ctl_t cmd;
+    uint8_t st = COPROC_SYS_ST_FAILED;
+    uint8_t buf[COPROC_MAX_PAYLOAD];
+    uint16_t len = 0u;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.op = op;
+    cmd.flags = flags;
+    if (ucp_host_sys_ctl(NULL, &cmd, (const uint8_t *)in, ilen, &st, buf, sizeof(buf), &len) != 0 ||
+        st != COPROC_SYS_ST_OK) {
+        return false;
+    }
+    if (out) {
+        if (len < olen) return false;
+        memcpy(out, buf, olen);
+    }
+    return true;
+}
+
+/* firmware un_boot6_sys_action(): BL6 Settings actions run the same SYS_CTL
+ * operations a coprocessor client would. */
+static bool cu_boot6_io_run_sys_action(void *ctx, uint8_t action, const char *arg1,
+                                       const char *arg2, char *out_msg, size_t cap)
+{
+    (void)ctx;
+    if (action == BL6_SYS_ACT_LINK_TEST) {
+        coproc_sys_link_test_t lt;
+        if (cu_boot6_sys_call(COPROC_SYS_LINK_TEST, 0u, NULL, 0u, &lt, sizeof(lt))) {
+            if (lt.stage == COPROC_LINK_TEST_OK) {
+                snprintf(out_msg, cap, "LINK OK (%ums)", (unsigned)lt.elapsed_ms);
+                return true;
+            }
+            snprintf(out_msg, cap, "LINK FAIL ST=%u E=%d", (unsigned)lt.stage, (int)lt.tls_err);
+            return false;
+        }
+        snprintf(out_msg, cap, "LINK TEST BUSY/FAIL");
+        return false;
+    }
+    if (action == BL6_SYS_ACT_CRASH_CLEAR) {
+        (void)cu_boot6_sys_call(COPROC_SYS_CRASH_CLEAR, 0u, NULL, 0u, NULL, 0u);
+        snprintf(out_msg, cap, "CRASH RECORD CLEARED");
+        return true;
+    }
+    if (action == BL6_SYS_ACT_ROOM_TOGGLE) {
+        coproc_sys_room_info_t ri;
+        memset(&ri, 0, sizeof(ri));
+        (void)cu_boot6_sys_call(COPROC_SYS_ROOM_CTL, 0xFFu, NULL, 0u, &ri, sizeof(ri));
+        /* Cycle: OFF (0) -> AUTO (3) -> HOST (1) -> JOIN (2) -> OFF (0). */
+        uint8_t next = (ri.mode == 0u) ? 3u : (ri.mode == 3u) ? 1u : (ri.mode == 1u) ? 2u : 0u;
+        uint8_t slot0 = 0u;
+        if (cu_boot6_sys_call(COPROC_SYS_ROOM_CTL, next, &slot0, 1u, &ri, sizeof(ri))) {
+            snprintf(out_msg, cap, "LAN ROOM: %s",
+                     next == 0u ? "OFF" : (next == 1u ? "HOST" : (next == 2u ? "JOIN" : "AUTO")));
+            return true;
+        }
+        snprintf(out_msg, cap, "LAN ROOM UNSUPPORTED");
+        return false;
+    }
+    if (action == BL6_SYS_ACT_WIFI_JOIN) {
+        if (!arg1 || !arg1[0]) {
+            snprintf(out_msg, cap, "SSID REQUIRED");
+            return false;
+        }
+        size_t slen = strnlen(arg1, 32u);
+        size_t plen = arg2 ? strnlen(arg2, 64u) : 0u;
+        uint8_t buf[98];
+        buf[0] = (uint8_t)slen;
+        buf[1] = (uint8_t)plen;
+        memcpy(buf + 2u, arg1, slen);
+        if (plen) memcpy(buf + 2u + slen, arg2, plen);
+        bool ok = cu_boot6_sys_call(COPROC_SYS_WIFI_JOIN, 1u, buf, (uint16_t)(2u + slen + plen), NULL, 0u);
+        if (ok) snprintf(out_msg, cap, "JOINING %.20s...", arg1);
+        else snprintf(out_msg, cap, "WIFI JOIN FAILED");
+        return ok;
+    }
+    return false;
+}
+
 static void cu_boot6_io_release(void *ctx, uint8_t reason)
 {
     (void)ctx;
     if (reason == BL6_RELEASE_BOOT_SD) {
         memset(&boot6_delta_cache, 0, sizeof(boot6_delta_cache));
     }
+    boot6_pa7_gate = false;
     boot6_release_pending = true;
 }
 
@@ -1054,18 +1183,56 @@ static void cu_uzenet_boot6_reset(void)
     boot6_pending_baud = 0u;
     boot6_baud_settling = false;
     boot6_release_pending = false;
+    boot6_tx_q_head = 0u;
     boot6_tx_q_len = 0u;
     boot6_tx_ready_cyc = 0u;
     boot6_esp8266_timing = false;
+    boot6_pa7_gate = false;
+    boot6_need_pace_gap = false;
+    boot6_pace_armed = false;
+    boot6_pa7_waiting = false;
+}
+
+/* firmware un_boot6_io_tx() with the PA7 gate on: each byte waits for PA7 LOW
+ * (at most 40 ms), an empty TX FIFO and the per-byte pace gap. The gap is
+ * dropped when PA7 rises and falls again, or when the AVR sends something. */
+static void cu_boot6_gate_service(uint32_t now_cyc)
+{
+    if (un_line_high()) {
+        if (!boot6_pa7_waiting) {
+            boot6_pa7_waiting = true;
+            boot6_pa7_wait_at = now_cyc;
+        }
+        if ((uint32_t)(now_cyc - boot6_pa7_wait_at) < cu_uzenet_us_to_cycles(40000u)) return;
+    } else if (boot6_pa7_waiting) {
+        boot6_pa7_waiting = false;
+        boot6_need_pace_gap = false;
+        boot6_pace_armed = false;
+    }
+    if (!un_output_empty()) return;
+    if (boot6_need_pace_gap && !boot6_pace_armed) {
+        boot6_tx_ready_cyc = now_cyc + cu_boot6_pace_cyc();
+        boot6_pace_armed = true;
+    }
+    if ((int32_t)(now_cyc - boot6_tx_ready_cyc) < 0) return;
+    uint8_t b = boot6_tx_q[boot6_tx_q_head];
+    boot6_tx_q_head = (uint16_t)((boot6_tx_q_head + 1u) % sizeof(boot6_tx_q));
+    if (--boot6_tx_q_len == 0u) boot6_tx_q_head = 0u;
+    un_raw_write(&b, 1u);
+    boot6_need_pace_gap = true;
+    boot6_pace_armed = false;
+    boot6_pa7_waiting = un_line_high(); /* the 40 ms cap is per byte */
+    boot6_pa7_wait_at = now_cyc;
 }
 
 static void cu_uzenet_boot6_tick(void)
 {
     if (boot6_tx_q_len > 0u) {
         uint32_t now_cyc = (uint32_t)cu_avr_get_state()->cycle;
-        if ((int32_t)(now_cyc - boot6_tx_ready_cyc) >= 0) {
-            un_raw_write(boot6_tx_q, boot6_tx_q_len);
-            boot6_tx_q_len = 0u;
+        if (boot6_pa7_gate) {
+            cu_boot6_gate_service(now_cyc);
+        } else if ((int32_t)(now_cyc - boot6_tx_ready_cyc) >= 0) {
+            cu_boot6_tx_q_flush_all();
         }
     }
     if (cu_uzenet_boot6_active() && !boot6_release_pending) {
@@ -1133,6 +1300,8 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
     cu_uzenet_boot6_tick();
     if (cu_uzenet_boot6_active()) {
         boot6_last_rx_cyc = (uint32_t)cu_avr_get_state()->cycle;
+        boot6_need_pace_gap = false;
+        boot6_pace_armed = false;
         un_boot6_feed(boot6_ctx, &byte, 1u);
         cu_uzenet_boot6_tick();
         return TRUE;
@@ -1153,6 +1322,14 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
         boot6_probe_pos++;
         if (boot6_probe_pos == 4u) {
             boot6_probe_pos = 0u;
+            if (umx_h_ctx) {
+                DIAGNOSTIC(DIAG_ESP_LEAK, 1U);
+                cu_uzenet_unmux_reset();
+            }
+            if (ucp_ctx) {
+                DIAGNOSTIC(DIAG_ESP_LEAK, 2U);
+                cu_uzenet_coproc_exit();
+            }
             boot6_ctx = (UnBoot6Host *)calloc(1u, sizeof(UnBoot6Host));
             if (!boot6_ctx) {
                 return TRUE;
@@ -1174,7 +1351,9 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
             /* Firmware wires get_sys_info only in coprocessor builds. */
             if (cu_uzenet_has(CU_UN_FEAT_COPROC)) {
                 io.get_sys_info = cu_boot6_io_get_sys_info;
+                io.run_sys_action = cu_boot6_io_run_sys_action;
             }
+            io.set_pa7_gate = cu_boot6_io_set_pa7_gate;
             io.delta_cache = &boot6_delta_cache;
             bool is_esp8266 = (es->emulation_model == 1u);
             boot6_esp8266_timing = is_esp8266;

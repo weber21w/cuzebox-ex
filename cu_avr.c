@@ -1146,12 +1146,23 @@ static void cu_avr_hwexec(void)
    cu_avr_spi_complete(&cpu_state);
    event_it = TRUE;
    cu_spi_send(cpu_state.spi_tx, cpu_state.cycle);
+   if (nextev > 2U){ nextev = 2U; }
 
   }else{
 
    t0 = WRAP32(cpu_state.spi_end - cpu_state.cycle);
    if (nextev > t0){ nextev = t0; }
 
+  }
+
+ }else if ((cpu_state.spi_clear & CU_SPI_WCOL_TAIL) != 0U){
+
+  t0 = WRAP32(cpu_state.cycle - cpu_state.spi_end);
+  if (t0 >= 2U){
+   cpu_state.spi_clear &= ~CU_SPI_WCOL_TAIL;
+  }else{
+   t0 = 2U - t0;
+   if (nextev > t0){ nextev = t0; }
   }
 
  }
@@ -1227,8 +1238,8 @@ static void cu_avr_hwexec(void)
  /* Service the custom firmware even while the AVR is busy or UART is paused. */
  if (cu_uzenet_enabled()){
   cu_uzenet_tick(cpu_state.cycle);
-  if (cu_uzenet_coproc_tx_active()){
-   if (nextev > 480U){ nextev = 480U; }
+  if (cu_uzenet_coproc_fast_tick()){
+   if (nextev > 160U){ nextev = 160U; }
   }else if (nextev > 28636U){ nextev = 28636U; }
  }
 
@@ -1427,14 +1438,31 @@ static void  cu_avr_write_io(auint port, auint val)
    trace_old_pina = cpu_state.iors[CU_IO_PINA];
    trace_pina_valid = TRUE;
 #endif
-   t2 = cu_hap_process(pio, cio);
-   t0 = cu_ctr_process(pio, cio);
-   t1 = cu_kbd_process(pio, cio);
+   {
+    boole in_boot = ((cpu_state.fuse[1] & 1U) == 0U) &&
+                    ((WRAP32(cpu_state.pc - 1U) & 0x7FFFU) >= boot_start);
+    boole kbd_was_off;
+    if (!in_boot && (cu_kbd_enabled == 2U)){
+     cu_kbd_enabled = 0U;
+    }
+    kbd_was_off = (cu_kbd_enabled == 0U);
+    t2 = cu_hap_process(pio, cio);
+    t0 = cu_ctr_process(pio, cio);
+    t1 = cu_kbd_process(pio, cio);
+    if (in_boot && kbd_was_off && (cu_kbd_enabled == 1U)){
+     cu_kbd_enabled = 2U;
+    }
+   }
    cpu_state.iors[CU_IO_PINA] = t2|t1|t0;
 #ifdef TARGET_EMSCRIPTEN
    web_uart_gpio(port==CU_IO_DDRA?cval:cpu_state.iors[CU_IO_DDRA],port==CU_IO_PORTA?cval:cpu_state.iors[CU_IO_PORTA],cpu_state.cycle);
 #endif
 
+   DIAG_CALL({
+    auint pa_ddr = (port == CU_IO_DDRA) ? cval : cpu_state.iors[CU_IO_DDRA];
+    auint pa_out = (port == CU_IO_PORTA) ? cval : cpu_state.iors[CU_IO_PORTA];
+    if ((pa_ddr & 0x80U) && (pa_out & 0x80U)){ diagnostics_event(DIAG_OPEN_DRAIN_HIGH, 0xA7U); }
+   });
    cu_spi_cs_set(CU_SPI_CS_RAM, (cio & 0x10U) == 0U, cpu_state.cycle);
    break;
 
@@ -1651,6 +1679,11 @@ static void  cu_avr_write_io(auint port, auint val)
    }else{
     cio = cval & cpu_state.iors[CU_IO_PORTD];
    }
+   DIAG_CALL({
+    auint pd_ddr = (port == CU_IO_DDRD) ? cval : cpu_state.iors[CU_IO_DDRD];
+    auint pd_out = (port == CU_IO_PORTD) ? cval : cpu_state.iors[CU_IO_PORTD];
+    if ((pd_ddr & 0x08U) && (pd_out & 0x08U)){ diagnostics_event(DIAG_OPEN_DRAIN_HIGH, 0xD3U); }
+   });
    cu_spi_cs_set(CU_SPI_CS_SD, (cio & 0x40U) == 0U, cpu_state.cycle);
    break;
 
@@ -1790,7 +1823,7 @@ static void  cu_avr_write_io(auint port, auint val)
 
   case CU_IO_SPDR:    /* SPI data */
 
-   DIAG_CALL(if(cpu_state.spi_tran && (cpu_state.iors[CU_IO_SPCR]&0x40U))
+   DIAG_CALL(if(cu_avr_spi_busy(&cpu_state) && (cpu_state.iors[CU_IO_SPCR]&0x40U))
     diagnostics_event(DIAG_SPI_COLLISION,cval));
    if (cu_avr_spi_start(&cpu_state, cval)){
      if ((spi_margin | spi_jitter) != 0U){ cpu_state.spi_end = WRAP32(cpu_state.spi_end + cu_avr_spi_extra()); }
@@ -1816,7 +1849,10 @@ static void  cu_avr_write_io(auint port, auint val)
 
   case CU_IO_SPCR:    /* SPI control */
 
-   if (!(cval & 0x40U)) cpu_state.spi_tran = FALSE;
+   if (!(cval & 0x40U)){
+    cpu_state.spi_tran = FALSE;
+    cpu_state.spi_clear &= ~CU_SPI_WCOL_TAIL;
+   }
    break;
 
   case CU_IO_SPSR:    /* Only SPI2X is writable; flags are read-only. */

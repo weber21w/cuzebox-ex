@@ -2584,7 +2584,15 @@ enum {
     COPROC_SYS_LINK_TEST        = 18, /* Zero-reboot mutual-TLS + Room proof test (optional trailing host) */
     COPROC_SYS_ENROLL           = 19, /* Autonomous on-ESP TLS enrollment (:34568/:34569) -> direct PKI flash */
     COPROC_SYS_WIFI_INFO        = 20, /* Binary Wi-Fi STA status (connected, RSSI, ch, IPv4, GW, MAC, SSID, NTP) */
-    COPROC_SYS_WIFI_JOIN        = 21  /* Binary Wi-Fi STA join (flags bit0=persist; payload: ssid_len,pass_len,ssid,pass) */
+    COPROC_SYS_WIFI_JOIN        = 21, /* Binary Wi-Fi STA join (flags bit0=persist; payload: ssid_len,pass_len,ssid,pass) */
+    COPROC_SYS_NET_BUF_CTL      = 22  /* Query (flags=0xFF) or tune runtime lwIP TCP_WND & OTA timeout (0=def,1=heap,2=fast,3=custom) */
+};
+
+enum {
+    COPROC_NET_BUF_DEFAULT    = 0,    /* Compile-time baseline (4320 B = 3 MSS) + smart BL6 auto-tuning */
+    COPROC_NET_BUF_HEAP_SAVER = 1,    /* 2880 B (2 MSS): max contiguous DRAM for TLS / heavy coproc */
+    COPROC_NET_BUF_FAST_DL    = 2,    /* 7200 B (5 MSS): max bulk HTTP / LAN streaming throughput */
+    COPROC_NET_BUF_CUSTOM     = 3     /* Explicit tcp_wnd (1440..8640 B) + optional ota_timeout_ms */
 };
 
 enum {
@@ -2738,6 +2746,16 @@ typedef struct COPROC_PACKED {
     uint8_t  reserved;
     char     ssid[32];    /* Connected or configured SSID */
 } coproc_sys_wifi_info_t; /* 52 B */
+
+typedef struct COPROC_PACKED {
+    uint8_t  profile;            /* COPROC_NET_BUF_* */
+    uint8_t  wifi_rx_pkt_cap;    /* Compiled CONFIG_ESP8266_WIFI_RX_PKT_NUM */
+    uint16_t tcp_wnd;            /* Active runtime lwIP TCP_WND cap (bytes) */
+    uint16_t ota_timeout_ms;     /* Active AT+USEROTA HTTP read timeout (ms) */
+    uint16_t tcp_wnd_default;    /* Compile-time TCP_WND baseline (bytes) */
+    uint32_t free_heap;          /* Current free DRAM (bytes) */
+    uint32_t largest_free_block; /* Largest contiguous free block (bytes) */
+} coproc_sys_net_buf_t;   /* 16 B */
 
 /* =========================================================================
  * 9. Voice Chat / UzeNetPhone Coprocessor Service (COPROC_CMD_VOICE_*)

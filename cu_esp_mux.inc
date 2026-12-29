@@ -40,6 +40,35 @@ typedef struct {
 
 static cu_umx_evq_t *umx_h_evq;
 
+/* Opt-in simulated Wi-Fi packet RTT delay (default 0 ms = idealized instant localhost). */
+#define CU_UMX_RTT_Q_CAP 16u
+typedef struct {
+    uint32_t deliver_ms;
+    uint16_t len;
+    uint8_t  wire[UMX_MAX_PACKET];
+} cu_umx_rtt_pkt_t;
+static cu_umx_rtt_pkt_t umx_rtt_q[CU_UMX_RTT_Q_CAP];
+static uint8_t  umx_rtt_head;
+static uint8_t  umx_rtt_count;
+static auint    umx_net_rtt_ms;
+static boole    umx_net_rtt_init;
+
+void cu_uzenet_set_net_rtt_ms(auint ms) {
+    umx_net_rtt_ms = (ms > 2000U) ? 2000U : ms;
+    umx_net_rtt_init = TRUE;
+}
+auint cu_uzenet_get_net_rtt_ms(void) {
+    if (!umx_net_rtt_init) {
+        const char *env = getenv("CUZEBOX_ESP_NET_RTT_MS");
+        if (env && env[0]) {
+            long v = strtol(env, NULL, 10);
+            if (v > 0) umx_net_rtt_ms = (v > 2000L) ? 2000U : (auint)v;
+        }
+        umx_net_rtt_init = TRUE;
+    }
+    return umx_net_rtt_ms;
+}
+
 static void umx_h_evq_push(const umx_pkt_t *pkt) {
     if (!umx_h_evq) {
         umx_h_evq = (cu_umx_evq_t *)ucp_host_alloc(NULL, sizeof(*umx_h_evq));
@@ -126,11 +155,14 @@ void cu_uzenet_unmux_reset(void) {
     umx_h_port = 0;
     umx_h_dbg_rx_pkts = 0u;
     umx_h_dbg_last_rc = 0x80u;
+    umx_rtt_head = 0u;
+    umx_rtt_count = 0u;
 }
 
 void cu_uzenet_unmux_tick(void) {
     if (!umx_h_ctx || umx_h_fd == ESP_INVALID_SOCKET) return;
     uint32_t now = (uint32_t)un_ms;
+    auint rtt = cu_uzenet_get_net_rtt_ms();
     uint8_t buf[UMX_MAX_PACKET];
     for (int i = 0; i < 8; i++) {
         struct sockaddr_in from;
@@ -138,8 +170,23 @@ void cu_uzenet_unmux_tick(void) {
         int n = (int)recvfrom(umx_h_fd, (char *)buf, (int)sizeof(buf), 0,
                               (struct sockaddr *)&from, &flen);
         if (n <= 0) break;
+        if (rtt == 0U) {
+            umx_h_dbg_rx_pkts++;
+            umx_h_dbg_last_rc = (uint8_t)umx_rx(umx_h_ctx, buf, (uint16_t)n, now);
+        } else if (umx_rtt_count < CU_UMX_RTT_Q_CAP && n <= (int)UMX_MAX_PACKET) {
+            uint8_t idx = (uint8_t)((umx_rtt_head + umx_rtt_count) % CU_UMX_RTT_Q_CAP);
+            umx_rtt_q[idx].deliver_ms = now + (uint32_t)rtt;
+            umx_rtt_q[idx].len = (uint16_t)n;
+            memcpy(umx_rtt_q[idx].wire, buf, (size_t)n);
+            umx_rtt_count++;
+        }
+    }
+    while (umx_rtt_count > 0u && (int32_t)(now - umx_rtt_q[umx_rtt_head].deliver_ms) >= 0) {
+        cu_umx_rtt_pkt_t *p = &umx_rtt_q[umx_rtt_head];
         umx_h_dbg_rx_pkts++;
-        umx_h_dbg_last_rc = (uint8_t)umx_rx(umx_h_ctx, buf, (uint16_t)n, now);
+        umx_h_dbg_last_rc = (uint8_t)umx_rx(umx_h_ctx, p->wire, p->len, now);
+        umx_rtt_head = (uint8_t)((umx_rtt_head + 1u) % CU_UMX_RTT_Q_CAP);
+        umx_rtt_count--;
     }
     (void)umx_tick(umx_h_ctx, now);
 }

@@ -135,6 +135,13 @@ static void wr_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+static void wr_le24(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+}
+
 uint32_t un_boot6_baud_rate(uint8_t baud_cfg)
 {
     if (baud_cfg == BL6_BAUD_CFG_1790K) {
@@ -319,9 +326,11 @@ static uint16_t send_mem_auto(UnBoot6Host *h, uint16_t addr, const uint8_t *data
         }
     }
     if (len <= 912u && rle_cap > 0u) {
-        /* Under PA7 1.79M (110 us/B phase-independent), cap RLE runs to <=64 B so
-         * AVR op_mem_rle (64 x 14 cy = 31.3 us) + 7.3 us HSYNC stays < 1/5 UDR0 headroom. */
-        size_t max_run = h->pa7_flow_active ? 64u : 129u;
+        /* Under FAST_SD (16 us/B UI pacing -> 32 us 2-byte UDR0 headroom), cap RLE runs
+         * to <=12 B (12 x 14 cy = 5.9 us + 7.3 us HSYNC = 13.2 us < 32 us, >2.4x margin!).
+         * Under legacy PA7 1.79M (110 us/B), cap RLE runs to <=64 B (38.6 us < 220 us). */
+        size_t max_run = (h->avr_flags & BL6_FLAG_FAST_SD) ? 12u
+                       : (h->pa7_flow_active ? 64u : 129u);
         size_t rlen = rle_encode_bounded(data, len, rle, rle_cap, max_run);
         if (rlen > 0u && rlen < (size_t)len) {
             send_mem_rle_pkt(h, addr, len, rle, rlen);
@@ -378,6 +387,61 @@ static void __attribute__((noinline)) send_eeprom_rw(UnBoot6Host *h, uint8_t op,
     await_rx(h, BL6_STATE_WAIT_EEPROM, 3u);
 }
 
+static void __attribute__((noinline)) send_spiram_write(
+    UnBoot6Host *h, uint32_t addr, const uint8_t *data, uint16_t len)
+{
+    uint8_t hdr[6];
+    hdr[0] = BL6_OP_SPIRAM_WRITE;
+    wr_le24(hdr + 1u, addr);
+    wr_le16(hdr + 4u, len);
+    uint8_t crc_le[2];
+    wr_le16(crc_le, un_boot6_crc16(0u, data, len));
+    tx_bytes(h, hdr, sizeof(hdr));
+    tx_bytes(h, data, len);
+    tx_bytes(h, crc_le, sizeof(crc_le));
+    await_rx(h, BL6_STATE_WAIT_SPIRAM_WR, 2u);
+}
+
+static void __attribute__((noinline)) send_spiram_read(
+    UnBoot6Host *h, uint32_t addr, uint16_t len)
+{
+    uint8_t cmd[6];
+    cmd[0] = BL6_OP_SPIRAM_READ;
+    wr_le24(cmd + 1u, addr);
+    wr_le16(cmd + 4u, len);
+    h->sp_rd_len = len;
+    tx_bytes(h, cmd, sizeof(cmd));
+    await_rx(h, BL6_STATE_WAIT_SPIRAM_RD, 2u);
+}
+
+static void __attribute__((noinline)) send_flash_spiram(
+    UnBoot6Host *h, uint32_t addr, uint8_t num_pages)
+{
+    uint8_t cmd[5];
+    cmd[0] = BL6_OP_FLASH_SPIRAM;
+    wr_le24(cmd + 1u, addr);
+    cmd[4] = num_pages;
+    tx_bytes(h, cmd, sizeof(cmd));
+    await_rx(h, BL6_STATE_WAIT_FLASH_SPIRAM, 2u);
+}
+
+static void __attribute__((noinline)) send_spiram_blit(
+    UnBoot6Host *h, uint32_t spi_addr, uint16_t sram_addr, uint16_t len)
+{
+    uint8_t cmd[8];
+    cmd[0] = BL6_OP_SPIRAM_BLIT;
+    wr_le24(cmd + 1u, spi_addr);
+    wr_le16(cmd + 4u, sram_addr);
+    wr_le16(cmd + 6u, len);
+    tx_bytes(h, cmd, sizeof(cmd));
+}
+
+static uint32_t spiram_cache_slot_addr(uint32_t cluster)
+{
+    return BL6_SPIRAM_CACHE_BASE + (cluster % BL6_SPIRAM_CACHE_SLOTS) * BL6_SPIRAM_CACHE_SLOT_SZ;
+}
+
+#ifndef __XTENSA__
 static void fill_prog_bar_cells(uint8_t dst[32], uint8_t filled_64)
 {
     uint8_t rem = (filled_64 > 64u) ? 64u : filled_64;
@@ -404,6 +468,7 @@ static void update_flash_bar_vram(UnBoot6Host *h, uint8_t filled_64)
         send_mem_write(h, (uint16_t)(BL6_ADDR_VRAM + off), bar, sizeof(bar));
     }
 }
+#endif
 
 static void __attribute__((noinline)) update_prog_ui(UnBoot6Host *h, uint32_t cur, uint32_t total)
 {
@@ -414,15 +479,18 @@ static void __attribute__((noinline)) update_prog_ui(UnBoot6Host *h, uint32_t cu
         h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = px;
         send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX), &px, 1u);
     }
+#ifndef __XTENSA__
     if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
         update_flash_bar_vram(h, (uint8_t)((cur * 64u) / total));
     }
+#endif
 }
 
 static void ui_puts(UnBoot6Host *h, uint8_t row, uint8_t col, const char *s, uint8_t max_chars);
 static void ui_put_glyph(UnBoot6Host *h, uint8_t row, uint8_t col, uint8_t glyph);
 static void ui_draw_box_rows(UnBoot6Host *h, const char *title, uint8_t title_col, uint8_t top_row, uint8_t bot_row);
 
+#ifndef __XTENSA__
 static void render_flash_modal(UnBoot6Host *h, const char *heading, const char *title,
                                const char *sub, uint8_t filled_64, bool keep_icon, uint8_t vflags)
 {
@@ -449,28 +517,44 @@ static void render_flash_modal(UnBoot6Host *h, const char *heading, const char *
     h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;
     h->ui_ctrl[BL6_CTRL_CUR_Y] = BL6_CUR_HIDDEN;
     if (!keep_icon) h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = vflags;
     h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = (uint8_t)(((uint16_t)filled_64 * 228u) / 64u);
+    uint8_t ctrl_tx[8];
+    memcpy(ctrl_tx, h->ui_ctrl, 8u);
+    ctrl_tx[BL6_CTRL_VIDEO_FLAGS] = vflags;
 
+    /* Keep h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] unchanged during TX so un_boot6_io_tx
+     * keeps Active-Video-safe 110 us/B pacing until AVR applies vflags at VSYNC. */
     (void)send_mem_auto(h, BL6_ADDR_VRAM, h->vram, (uint16_t)(BL6_VISIBLE_ROWS * BL6_COLS));
     send_mem_write(h, (uint16_t)(BL6_ADDR_LINECOL + 88u), bar_lcbuf, sizeof(bar_lcbuf));
-    send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, sizeof(h->ui_ctrl));
+    send_mem_write(h, BL6_ADDR_UI_CTRL, ctrl_tx, 8u);
+    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = vflags;
     h->vram_dirty = 0u;
     h->vram_send_row = 0u;
     h->vram_row_valid = 0u;
+}
+#endif
+
+static void __attribute__((noinline)) send_blank_prog_ctrl(UnBoot6Host *h)
+{
+    /* Keep h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] cleared during TX so un_boot6_io_tx
+     * uses Active-Video-safe 110 us/B pacing until AVR applies vflags at VSYNC. */
+    h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;
+    h->ui_ctrl[BL6_CTRL_CUR_Y] = BL6_CUR_HIDDEN;
+    h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
+    h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 0u;
+    uint8_t ctrl_tx[8];
+    memcpy(ctrl_tx, h->ui_ctrl, 8u);
+    ctrl_tx[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
+    send_mem_write(h, BL6_ADDR_UI_CTRL, ctrl_tx, 8u);
 }
 
 static void enter_blank_prog_frame(UnBoot6Host *h)
 {
     /* Wait 1 VSYNC (OP_END_FRAME -> next TICK) so AVR mirrors ui_ctrl[4] bit 0 into
      * GPIOR0.7 and turns off 192-line active video BEFORE streaming 260B/520B bursts. */
-    h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_CUR_Y] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
-    h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 0u;
-    send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, sizeof(h->ui_ctrl));
+    send_blank_prog_ctrl(h);
     send_end_frame(h);
+    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
 }
 
 static void delta_cache_clear(UnBoot6Host *h)
@@ -502,16 +586,12 @@ static void send_boot_sd(UnBoot6Host *h, uint32_t cluster)
     /* Use the fast 8-line blank progress bar (BL6_VFLAG_BLANK_PROG) for ~2.5-3x
      * faster SD flashing while leaving the 'B','S' SPI RAM custom-loader mailbox
      * (0x1FF00) intact for Bootld_Request() callers. */
-    h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_CUR_Y] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
-    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
-    h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 0u;
-    send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, sizeof(h->ui_ctrl));
+    send_blank_prog_ctrl(h);
     uint8_t cmd[5];
     cmd[0] = BL6_OP_BOOT_SD;
     wr_le32(cmd + 1, cluster);
     tx_bytes(h, cmd, sizeof(cmd));
+    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
     h->pending_boot_reason = BL6_RELEASE_BOOT_SD;
     h->phase = BL6_PHASE_BOOTING;
     h->state = BL6_STATE_WAIT_BOOT_ACK;
@@ -755,10 +835,77 @@ static bool fav_is_starred(const UnBoot6Host *h, const char *filename)
     return false;
 }
 
+#ifdef BL6_COMPACT_ROMS
+static bool rom_is_dir(const UnBoot6RomEntry *re) { return (re->flags & BL6_RF_DIR) != 0u; }
+static bool rom_is_fav(const UnBoot6RomEntry *re) { return (re->flags & BL6_RF_FAV) != 0u; }
+static bool rom_is_upd(const UnBoot6RomEntry *re) { return (re->flags & BL6_RF_UPD) != 0u; }
+static void rom_set_fav(UnBoot6RomEntry *re, bool v)
+{
+    if (v) re->flags |= BL6_RF_FAV; else re->flags &= (uint8_t)~BL6_RF_FAV;
+}
+static void rom_set_upd(UnBoot6RomEntry *re, bool v)
+{
+    if (v) re->flags |= BL6_RF_UPD; else re->flags &= (uint8_t)~BL6_RF_UPD;
+}
+
+static const char * __attribute__((noinline)) format_fn83_str(
+    char out[13], const uint8_t fn83[11], bool base_only)
+{
+    if (base_only && fn83[0] == '.' && fn83[1] == '.' && fn83[2] == ' ') {
+        out[0] = '.'; out[1] = '.'; out[2] = '\0';
+        return out;
+    }
+    uint8_t p = 0u;
+    uint8_t lim = base_only ? 8u : 11u;
+    bool dot_added = false;
+    for (uint8_t i = 0u; i < lim; ++i) {
+        uint8_t c = fn83[i];
+        if (c == ' ' || c == 0u) continue;
+        if (i >= 8u && !dot_added) {
+            out[p++] = '.';
+            dot_added = true;
+        }
+        out[p++] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : '_';
+    }
+    out[p] = '\0';
+    return out;
+}
+
+static const char * __attribute__((noinline)) rom_get_filename(const UnBoot6RomEntry *re, char tmp[13])
+{
+    return format_fn83_str(tmp, re->fn83, rom_is_dir(re));
+}
+
+static bool rom_is_parent_dir(const UnBoot6RomEntry *re)
+{
+    return rom_is_dir(re) && re->fn83[0] == '.' && re->fn83[1] == '.' && re->fn83[2] == ' ';
+}
+
+static uint8_t __attribute__((noinline)) rom_find_online_idx(const UnBoot6Host *h, uint8_t rom_idx)
+{
+    if (!h->online || h->online_count == 0u || rom_idx >= h->rom_count) return 0xFFu;
+    for (uint8_t j = 0u; j < h->online_count; ++j) {
+        if (h->online[j].local_idx == rom_idx) return j;
+    }
+    return 0xFFu;
+}
+#else
+static bool rom_is_dir(const UnBoot6RomEntry *re) { return re->is_dir != 0u; }
+static bool rom_is_fav(const UnBoot6RomEntry *re) { return re->is_fav != 0u; }
+static bool rom_is_upd(const UnBoot6RomEntry *re) { return re->update_avail != 0u; }
+static void rom_set_fav(UnBoot6RomEntry *re, bool v) { re->is_fav = v ? 1u : 0u; }
+static void rom_set_upd(UnBoot6RomEntry *re, bool v) { re->update_avail = v ? 1u : 0u; }
+static const char *rom_get_filename(const UnBoot6RomEntry *re, char tmp[13]) { (void)tmp; return re->filename; }
+static bool rom_is_parent_dir(const UnBoot6RomEntry *re) { return re->is_dir && strcmp(re->name, "..") == 0; }
+static uint8_t rom_find_online_idx(const UnBoot6Host *h, uint8_t rom_idx) { return h->roms[rom_idx].online_idx; }
+#endif
+
 static void sync_rom_fav_flags(UnBoot6Host *h)
 {
     for (uint8_t i = 0u; i < h->rom_count; ++i) {
-        h->roms[i].is_fav = (!h->roms[i].is_dir && fav_is_starred(h, h->roms[i].filename)) ? 1u : 0u;
+        char ftmp[13];
+        rom_set_fav(&h->roms[i], !rom_is_dir(&h->roms[i]) &&
+                                 fav_is_starred(h, rom_get_filename(&h->roms[i], ftmp)));
     }
 }
 
@@ -788,10 +935,15 @@ static bool fav_toggle(UnBoot6Host *h, const char *filename)
 
 static const char *sd_filter_tag(uint8_t flt)
 {
+#ifdef BL6_COMPACT_ROMS
+    static const char *const k_tags[3] = { "[ALL]", "[FAV]", "[UPD]" };
+    return (flt < 3u) ? k_tags[flt] : "[ALL]";
+#else
     static const char *const k_tags[BL6_FILTER_COUNT] = {
         "[ALL]", "[FAV]", "[UPD]", "[MSE]", "[KBD]", "[RAM]", "[NET]", "[OTH]"
     };
     return (flt < BL6_FILTER_COUNT) ? k_tags[flt] : "[ALL]";
+#endif
 }
 
 static bool rom_matches_filter(const UnBoot6Host *h, uint8_t idx)
@@ -801,11 +953,12 @@ static bool rom_matches_filter(const UnBoot6Host *h, uint8_t idx)
     }
     const UnBoot6RomEntry *re = &h->roms[idx];
     if (h->sd_filter == BL6_FILTER_FAV) {
-        return re->is_fav != 0u;
+        return rom_is_fav(re);
     }
     if (h->sd_filter == BL6_FILTER_UPD) {
-        return re->update_avail != 0u;
+        return rom_is_upd(re);
     }
+#ifndef BL6_COMPACT_ROMS
     if (h->sd_filter >= BL6_FILTER_MOUSE) {
         if (re->is_dir) return false;
         uint8_t m = re->psupport;
@@ -815,6 +968,7 @@ static bool rom_matches_filter(const UnBoot6Host *h, uint8_t idx)
         if (h->sd_filter == BL6_FILTER_NET)   return (m & (BL6_PERIPH_ESP8266 | BL6_PERIPH_ESP8266_AP)) != 0u;
         if (h->sd_filter == BL6_FILTER_OTHER) return (m & (BL6_PERIPH_LIGHTGUN | BL6_PERIPH_MULTITAP)) != 0u;
     }
+#endif
     return true;
 }
 
@@ -902,6 +1056,93 @@ static uint8_t sd_visible_pos_of(const UnBoot6Host *h, uint8_t idx) { return lis
 static uint8_t online_visible_count(const UnBoot6Host *h) { return list_vis_scan(h, true, 0u, 0u); }
 static uint8_t online_nth_visible(const UnBoot6Host *h, uint8_t n) { return list_vis_scan(h, true, 1u, n); }
 static uint8_t online_visible_pos_of(const UnBoot6Host *h, uint8_t idx) { return list_vis_scan(h, true, 2u, idx); }
+
+static void trim_copy(char *dst, size_t dst_cap, const uint8_t *src, size_t src_len);
+
+#ifdef BL6_COMPACT_ROMS
+static const UnBoot6VisMeta * __attribute__((noinline)) vis_meta_find(
+    const UnBoot6Host *h, uint32_t cluster)
+{
+    if (cluster < 2u) return NULL;
+    for (uint8_t i = 0u; i < BL6_LIST_VISIBLE_ROWS; ++i) {
+        if (h->vis_meta[i].cluster == cluster) {
+            return &h->vis_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static bool vis_meta_cluster_visible(const UnBoot6Host *h, uint32_t cluster)
+{
+    for (uint8_t r = 0u; r < BL6_LIST_VISIBLE_ROWS; ++r) {
+        uint8_t idx = sd_nth_visible(h, (uint8_t)(h->scroll_top + r));
+        if (idx == 0xFFu) break;
+        if (!rom_is_dir(&h->roms[idx]) && h->roms[idx].cluster == cluster) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static UnBoot6VisMeta * __attribute__((noinline)) vis_meta_store(
+    UnBoot6Host *h, uint32_t cluster, const uint8_t *sec)
+{
+    if (cluster < 2u) return NULL;
+    uint8_t slot = 0xFFu;
+    uint8_t evict = 0u;
+    for (uint8_t i = 0u; i < BL6_LIST_VISIBLE_ROWS; ++i) {
+        uint32_t c = h->vis_meta[i].cluster;
+        if (c == cluster) { slot = i; break; }
+        if (c == 0u) { if (slot == 0xFFu) slot = i; continue; }
+        if (evict == 0u && !vis_meta_cluster_visible(h, c)) evict = i;
+    }
+    if (slot == 0xFFu) slot = evict;
+    UnBoot6VisMeta *vm = &h->vis_meta[slot];
+    memset(vm, 0, sizeof(*vm));
+    vm->cluster = cluster;
+    if (sec && memcmp(sec, "UZEBOX", 6u) == 0u) {
+        uint32_t kb = (rd_le32(sec + 8u) + 1023u) >> 10;
+        vm->prog_kb = (kb > 255u) ? 255u : (uint8_t)kb;
+        if (sec[14] >= 0x20u && sec[14] <= 0x7Eu) {
+            trim_copy(vm->name, sizeof(vm->name), sec + 14u, 32u);
+        }
+        for (size_t i = 0u; i < 256u; ++i) {
+            if (sec[0x4Eu + i] != 0u) { vm->has_icon = 1u; break; }
+        }
+        vm->psupport = sec[0x152u];
+        vm->pdefault = sec[0x193u];
+    }
+    return vm;
+}
+
+static const char * __attribute__((noinline)) rom_display_name(
+    const UnBoot6Host *h, const UnBoot6RomEntry *re, char tmp[13])
+{
+    if (!rom_is_dir(re)) {
+        const UnBoot6VisMeta *vm = vis_meta_find(h, re->cluster);
+        if (vm && vm->name[0]) {
+            return vm->name;
+        }
+    }
+    /* For dirs or unloaded ROMs, format_fn83_str(..., true) returns clean 8-char stem (or "..") */
+    return format_fn83_str(tmp, re->fn83, true);
+}
+
+static unsigned __attribute__((noinline)) rom_prog_kb_from(const UnBoot6RomEntry *re, const UnBoot6VisMeta *vm)
+{
+    if (vm && vm->prog_kb > 0u) {
+        return (unsigned)vm->prog_kb;
+    }
+    uint32_t est = (re->file_size > 512u) ? (re->file_size - 512u) : re->file_size;
+    return (unsigned)((est + 1023u) >> 10);
+}
+#else
+static const char *rom_display_name(const UnBoot6Host *h, const UnBoot6RomEntry *re, char tmp[13]) { (void)h; (void)tmp; return re->name; }
+static unsigned rom_prog_kb(const UnBoot6Host *h, const UnBoot6RomEntry *re) { (void)h; return (unsigned)((re->prog_size + 1023u) / 1024u); }
+static bool rom_has_icon(const UnBoot6Host *h, const UnBoot6RomEntry *re) { (void)h; return re->has_icon != 0u; }
+static uint8_t rom_psupport(const UnBoot6Host *h, const UnBoot6RomEntry *re) { (void)h; return re->psupport; }
+static uint8_t rom_pdefault(const UnBoot6Host *h, const UnBoot6RomEntry *re) { (void)h; return re->pdefault; }
+#endif
 
 static void online_ensure_valid_sel(UnBoot6Host *h)
 {
@@ -1218,6 +1459,20 @@ static void ui_draw_scrollbar(UnBoot6Host *h, uint8_t top, uint8_t total)
     ui_put_glyph(h, (uint8_t)(2u + BL6_LIST_VISIBLE_ROWS - 1u), 37u, (uint8_t)('v' - 32));
 }
 
+static const char * __attribute__((noinline)) marquee_slice(
+    const UnBoot6Host *h, const char *s, uint8_t vis_w)
+{
+    if (h->marquee_off > 0u) {
+        size_t tl = strlen(s);
+        if (tl > (size_t)vis_w) {
+            uint8_t off = h->marquee_off;
+            if ((size_t)off > tl - (size_t)vis_w) off = (uint8_t)(tl - (size_t)vis_w);
+            s += off;
+        }
+    }
+    return s;
+}
+
 static void ui_render(UnBoot6Host *h)
 {
     memset(h->vram, 0, sizeof(h->vram));
@@ -1363,8 +1618,10 @@ static void ui_render(UnBoot6Host *h)
             unsigned kb = (unsigned)((oe->size + 1023u) / 1024u);
             ui_p30(h, 5, oe->title[0] ? oe->title : oe->filename);
             ui_putf(h, 6, 4, 30, "%-12s %3uK B:%lu", oe->filename, kb > 999u ? 999u : kb, (unsigned long)oe->build);
-            if (oe->local_idx != 0xFFu && oe->local_idx < h->rom_count) {
+            if (oe->local_idx < h->rom_count) {
                 re = &h->roms[oe->local_idx];
+            } else if (oe->local_idx == BL6_LOCAL_IDX_OTHER_PAGE) {
+                ui_p30(h, 8, "ON SD (OTHER PAGE)");
             } else {
                 ui_p30(h, 8, "NOT ON SD (X:SAVE FOR .UZE)");
                 if (oe->size > 512u + (uint32_t)BL6_MAX_FLASH_PAGES * 256u) {
@@ -1372,25 +1629,46 @@ static void ui_render(UnBoot6Host *h)
                 }
             }
         } else if (h->sel_idx < h->rom_count) {
+            char ntmp[13], ftmp[13];
             re = &h->roms[h->sel_idx];
-            unsigned kb = (unsigned)((re->prog_size + 1023u) / 1024u);
-            if (re->year >= 1970u && re->year <= 2100u) {
-                ui_putf(h, 5, 4, 30, "%.23s (%u)", re->name, (unsigned)re->year);
+            const char *rfname = rom_get_filename(re, ftmp);
+#ifdef BL6_COMPACT_ROMS
+            const UnBoot6VisMeta *vm = vis_meta_find(h, re->cluster);
+            unsigned kb = rom_prog_kb_from(re, vm);
+            const char *rname = (vm && vm->name[0]) ? vm->name : format_fn83_str(ntmp, re->fn83, true);
+            uint16_t ryear = (h->icon_loaded_idx == h->sel_idx) ? h->sel_year : 0u;
+            const char *rauth = (h->icon_loaded_idx == h->sel_idx) ? h->sel_author : "";
+#else
+            unsigned kb = rom_prog_kb(h, re);
+            const char *rname = rom_display_name(h, re, ntmp);
+            uint16_t ryear = re->year;
+            const char *rauth = re->author;
+#endif
+            if (ryear >= 1970u && ryear <= 2100u) {
+                ui_putf(h, 5, 4, 30, "%.23s (%u)", rname, (unsigned)ryear);
             } else {
-                ui_p30(h, 5, re->name);
+                ui_p30(h, 5, rname);
             }
-            ui_putf(h, 6, 4, 30, "%-12s %2uK %.13s", re->filename, kb > 99u ? 99u : kb, re->author);
+            ui_putf(h, 6, 4, 30, "%-12s %2uK %.13s", rfname, kb > 99u ? 99u : kb, rauth);
         }
         if (re) {
             bool loaded = (!is_net && h->icon_loaded_idx == h->sel_idx);
             uint8_t banks = loaded ? h->sel_spiram_banks : 0u;
             uint8_t uart  = loaded ? h->sel_uart : 0u;
+#ifdef BL6_COMPACT_ROMS
+            const UnBoot6VisMeta *vm = vis_meta_find(h, re->cluster);
+            uint8_t pd = vm ? vm->pdefault : 0u;
+            uint8_t ps = vm ? vm->psupport : 0u;
+#else
+            uint8_t pd = rom_pdefault(h, re);
+            uint8_t ps = rom_psupport(h, re);
+#endif
             char pbuf[31];
             ui_p30(h, 8, "DEFAULT (REC):");
-            format_periph_list(pbuf, sizeof(pbuf), re->pdefault, banks, (uart & BL6_UART_UZELINK_DEF) != 0u, "JOYPAD");
+            format_periph_list(pbuf, sizeof(pbuf), pd, banks, (uart & BL6_UART_UZELINK_DEF) != 0u, "JOYPAD");
             ui_p30(h, 9, pbuf);
             ui_p30(h, 11, "SUPPORTED:");
-            format_periph_list(pbuf, sizeof(pbuf), re->psupport, banks, (uart & BL6_UART_UZELINK_SUP) != 0u, "JOYPAD ONLY");
+            format_periph_list(pbuf, sizeof(pbuf), ps, banks, (uart & BL6_UART_UZELINK_SUP) != 0u, "JOYPAD ONLY");
             ui_p30(h, 12, pbuf);
             if (loaded && (h->sel_jamma || h->sel_video || h->sel_dep_len)) {
                 ui_putf(h, 14, 4, 30, "JM:%02X VID:%02X DATA:+%luK",
@@ -1473,14 +1751,7 @@ static void ui_render(UnBoot6Host *h)
                 }
                 const UnBoot6OnlineEntry *oe = &h->online[idx];
                 const char *otxt = oe->title[0] ? oe->title : oe->filename;
-                if (idx == h->online_sel_idx && h->marquee_off > 0u) {
-                    size_t tl = strlen(otxt);
-                    if (tl > 25u) {
-                        uint8_t off = h->marquee_off;
-                        if ((size_t)off > tl - 25u) off = (uint8_t)(tl - 25u);
-                        otxt += off;
-                    }
-                }
+                if (idx == h->online_sel_idx) otxt = marquee_slice(h, otxt, 25u);
                 ui_puts(h, vrow, 3, otxt, 25);
                 uint8_t lp = live_players_for_rom_id(h, oe->id);
                 if (lp > 0u && oe->local_idx != 0xFFu && !oe->update_avail) {
@@ -1503,8 +1774,14 @@ static void ui_render(UnBoot6Host *h)
             const char *msg = !h->sd_ok ? "INSERT SD CARD (AUTO-RETRY)"
                                         : (h->sd_filter == BL6_FILTER_FAV ? "NO FAVORITES (X TO STAR)"
                                         : (h->sd_filter == BL6_FILTER_UPD ? "ALL ROMS UP TO DATE"
+#ifndef BL6_COMPACT_ROMS
                                         : (h->sd_filter >= BL6_FILTER_MOUSE ? "NO ROMS MATCH PERIPHERAL"
-                                                                            : "NO .UZE FILES IN FOLDER")));
+#endif
+                                                                            : "NO .UZE FILES IN FOLDER"
+#ifndef BL6_COMPACT_ROMS
+                                        )
+#endif
+                                        ));
             ui_puts(h, 8, 5, msg, 30);
         } else {
             uint8_t spos = sd_visible_pos_of(h, h->sel_idx);
@@ -1521,36 +1798,39 @@ static void ui_render(UnBoot6Host *h)
                 }
                 uint8_t vrow = (uint8_t)(2u + row);
                 const UnBoot6RomEntry *re = &h->roms[idx];
+                char ntmp[13];
                 if (idx == h->sel_idx) {
                     ui_put_glyph(h, vrow, 1, BL6_GLYPH_ARROW_R);
                 }
-                if (re->is_dir) {
+                if (rom_is_dir(re)) {
                     ui_put_glyph(h, vrow, 2, BL6_GLYPH_FOLDER);
-                    ui_puts(h, vrow, 4, re->name, 25);
+                    ui_puts(h, vrow, 4, rom_display_name(h, re, ntmp), 25);
                     ui_puts(h, vrow, 32, "<DIR>", 5);
                 } else {
-                    if (re->is_fav) {
+                    if (rom_is_fav(re)) {
                         ui_put_glyph(h, vrow, 2, BL6_GLYPH_STAR);
                     }
-                    const char *rtxt = re->name;
-                    if (idx == h->sel_idx && h->marquee_off > 0u) {
-                        size_t tl = strlen(rtxt);
-                        if (tl > 26u) {
-                            uint8_t off = h->marquee_off;
-                            if ((size_t)off > tl - 26u) off = (uint8_t)(tl - 26u);
-                            rtxt += off;
-                        }
-                    }
+#ifdef BL6_COMPACT_ROMS
+                    const UnBoot6VisMeta *vm = vis_meta_find(h, re->cluster);
+                    const char *rtxt = (vm && vm->name[0]) ? vm->name : format_fn83_str(ntmp, re->fn83, true);
+                    unsigned kb = rom_prog_kb_from(re, vm);
+#else
+                    const char *rtxt = rom_display_name(h, re, ntmp);
+                    unsigned kb = rom_prog_kb(h, re);
+#endif
+                    if (idx == h->sel_idx) rtxt = marquee_slice(h, rtxt, 26u);
                     ui_puts(h, vrow, 3, rtxt, 26);
-                    if (re->update_avail) {
+                    if (rom_is_upd(re)) {
                         ui_puts(h, vrow, 30, "UPD", 3);
-                    } else if (re->online_idx != 0xFFu && h->online && re->online_idx < h->online_count) {
-                        uint8_t lp = live_players_for_rom_id(h, h->online[re->online_idx].id);
-                        if (lp > 0u) {
-                            ui_putf(h, vrow, 30, 3, "%uP", (unsigned)(lp > 99u ? 99u : lp));
+                    } else {
+                        uint8_t oidx = rom_find_online_idx(h, idx);
+                        if (oidx != 0xFFu && h->online && oidx < h->online_count) {
+                            uint8_t lp = live_players_for_rom_id(h, h->online[oidx].id);
+                            if (lp > 0u) {
+                                ui_putf(h, vrow, 30, 3, "%uP", (unsigned)(lp > 99u ? 99u : lp));
+                            }
                         }
                     }
-                    unsigned kb = (unsigned)((re->prog_size + 1023u) / 1024u);
                     ui_putf(h, vrow, 34, 3, "%2uK", kb > 99u ? 99u : kb);
                 }
             }
@@ -1587,13 +1867,20 @@ static void ui_render(UnBoot6Host *h)
         } else {
             uint8_t vcnt = sd_visible_count(h);
             unsigned cur = vcnt ? (unsigned)(sd_visible_pos_of(h, h->sel_idx) + 1u) : 0u;
+            unsigned tot = (unsigned)vcnt;
+#ifdef BL6_COMPACT_ROMS
+            if (h->sd_filter == BL6_FILTER_ALL && h->sd_total_roms > h->rom_count) {
+                cur = vcnt ? (unsigned)(h->sd_page_start + cur) : 0u;
+                tot = (unsigned)h->sd_total_roms;
+            }
+#endif
             const char *flt = sd_filter_tag(h->sd_filter);
             if (h->dir_depth > 0u && h->cur_dir_name[0]) {
                 snprintf(badge, sizeof(badge), " %u/%u %s /%.10s ",
-                         cur, (unsigned)vcnt, flt, h->cur_dir_name);
+                         cur, tot, flt, h->cur_dir_name);
             } else {
                 snprintf(badge, sizeof(badge), " %u/%u %s %s ",
-                         cur, (unsigned)vcnt, flt, h->sd_theme_found ? "THM" : "STD");
+                         cur, tot, flt, h->sd_theme_found ? "THM" : "STD");
             }
         }
         size_t blen = strlen(badge);
@@ -1621,8 +1908,13 @@ static void ui_render(UnBoot6Host *h)
         ui_p36(h, 18, l1);
         ui_p36(h, 19, l2);
     } else if (h->view_mode == BL6_VIEW_SETTINGS) {
+#ifdef BL6_COMPACT_ROMS
+        unsigned sd_cnt = (h->sd_total_roms > h->rom_count) ? (unsigned)h->sd_total_roms : (unsigned)h->rom_count;
+#else
+        unsigned sd_cnt = (unsigned)h->rom_count;
+#endif
         ui_putf(h, 19, 1, 36, "SD:%u NET:%u ON:%u  %.15s",
-                (unsigned)h->rom_count, (unsigned)h->online_count,
+                sd_cnt, (unsigned)h->online_count,
                 (unsigned)h->live_total, h->lan_ip[0] ? h->lan_ip : theme_preset_name(h));
         if (h->return_rom[0]) {
             ui_putf(h, 20, 1, 36, "RET:%.12s(%s) FAV:%u",
@@ -1651,7 +1943,7 @@ static void ui_render(UnBoot6Host *h)
                 bool is_full = (le->slots > 0u && le->players >= le->slots);
                 uint8_t oi = find_online_by_rom_id(h, le->rom_id);
                 const char *act = is_full ? "ROOM FULL - A:SPECTATE"
-                                  : ((oi != 0xFFu && h->online[oi].local_idx != 0xFFu) ? "A:LAUNCH LOCAL & JOIN"
+                                  : ((oi != 0xFFu && h->online[oi].local_idx < h->rom_count) ? "A:LAUNCH LOCAL & JOIN"
                                   : (oi != 0xFFu ? "A:STREAM ROM & JOIN" : "A:LAUNCH SD ROM"));
                 ui_p36(h, 20, act);
             } else {
@@ -1673,20 +1965,38 @@ static void ui_render(UnBoot6Host *h)
         }
     } else if (h->view_mode == BL6_VIEW_SD && sd_visible_count(h) > 0u) {
         const UnBoot6RomEntry *e = &h->roms[h->sel_idx];
-        if (e->is_dir) {
-            ui_p36(h, 18, e->name);
-            ui_puts(h, 19, 1, (strcmp(e->name, "..") == 0) ? "Return to parent directory"
-                                                           : "SD Card Subdirectory", 36);
+        char ntmp[13];
+        if (rom_is_dir(e)) {
+            ui_p36(h, 18, rom_display_name(h, e, ntmp));
+            ui_puts(h, 19, 1, rom_is_parent_dir(e) ? "Return to parent directory"
+                                                   : "SD Card Subdirectory", 36);
         } else {
-            uint8_t text_col = e->has_icon ? 4u : 1u;
-            uint8_t max_w = e->has_icon ? 28u : 31u;
-            ui_puts(h, 18, text_col, e->name, max_w);
-            if (e->year >= 1970 && e->year <= 2100) {
-                ui_putf(h, 18, 33, 4, "%u", (unsigned)e->year);
+#ifdef BL6_COMPACT_ROMS
+            const UnBoot6VisMeta *vm = vis_meta_find(h, e->cluster);
+            const char *ename = (vm && vm->name[0]) ? vm->name : format_fn83_str(ntmp, e->fn83, true);
+            bool show_icon = (h->icon_loaded_idx == h->sel_idx) && (vm && vm->has_icon != 0u);
+            uint16_t eyear = (h->icon_loaded_idx == h->sel_idx) ? h->sel_year : 0u;
+            const char *eauth = (h->icon_loaded_idx == h->sel_idx) ? h->sel_author : "";
+            uint8_t ps = vm ? vm->psupport : 0u;
+            uint8_t pd = vm ? vm->pdefault : 0u;
+#else
+            const char *ename = rom_display_name(h, e, ntmp);
+            bool show_icon = rom_has_icon(h, e);
+            uint16_t eyear = e->year;
+            const char *eauth = e->author;
+            uint8_t ps = rom_psupport(h, e);
+            uint8_t pd = rom_pdefault(h, e);
+#endif
+            uint8_t text_col = show_icon ? 4u : 1u;
+            uint8_t max_w = show_icon ? 28u : 31u;
+            ui_puts(h, 18, text_col, ename, max_w);
+            if (eyear >= 1970u && eyear <= 2100u) {
+                ui_putf(h, 18, 33, 4, "%u", (unsigned)eyear);
             }
-            ui_puts(h, 19, text_col, e->author[0] ? e->author : "Uzebox ROM", max_w);
-            if (e->online_idx != 0xFFu && h->online && e->online_idx < h->online_count) {
-                uint8_t lp = live_players_for_rom_id(h, h->online[e->online_idx].id);
+            ui_puts(h, 19, text_col, eauth[0] ? eauth : "Uzebox ROM", max_w);
+            uint8_t oidx = rom_find_online_idx(h, h->sel_idx);
+            if (oidx != 0xFFu && h->online && oidx < h->online_count) {
+                uint8_t lp = live_players_for_rom_id(h, h->online[oidx].id);
                 if (lp > 0u) {
                     ui_putf(h, 19, 33, 4, "%uP", (unsigned)(lp > 99u ? 99u : lp));
                 }
@@ -1697,12 +2007,12 @@ static void ui_render(UnBoot6Host *h)
             if (!h->status_msg[0]) {
                 if (h->sel_desc2[0]) {
                     ui_p36(h, 21, h->sel_desc2);
-                } else if (e->psupport || e->pdefault) {
+                } else if (ps || pd) {
                     char pbuf[31];
-                    format_periph_list(pbuf, sizeof(pbuf), e->pdefault ? e->pdefault : e->psupport,
+                    format_periph_list(pbuf, sizeof(pbuf), pd ? pd : ps,
                                        (h->icon_loaded_idx == h->sel_idx) ? h->sel_spiram_banks : 0u,
                                        false, NULL);
-                    ui_putf(h, 21, 1, 36, "%s:%s", e->pdefault ? "REC" : "SUP", pbuf);
+                    ui_putf(h, 21, 1, 36, "%s:%s", pd ? "REC" : "SUP", pbuf);
                 }
             }
         }
@@ -1729,6 +2039,21 @@ static void ui_render(UnBoot6Host *h)
     } else if (h->view_mode == BL6_VIEW_ONLINE) hint = "A:PLAY X:SAVE Y:SYNC L1/R1:FILT";
     ui_p36(h, 22, hint);
 
+    /* Compact 3-row "LAN CONTROL" boxed overlay in bottom-right corner while active */
+    if (h->lan_ctl_ticks > 0u) {
+        ui_put_glyph(h, 18, 22, BL6_GLYPH_BOX_TL);
+        ui_put_glyph(h, 20, 22, BL6_GLYPH_BOX_BL);
+        for (uint8_t c = 23u; c <= 35u; ++c) {
+            ui_put_glyph(h, 18, c, BL6_GLYPH_BOX_H);
+            ui_put_glyph(h, 20, c, BL6_GLYPH_BOX_H);
+        }
+        ui_put_glyph(h, 18, 36, BL6_GLYPH_BOX_TR);
+        ui_put_glyph(h, 20, 36, BL6_GLYPH_BOX_BR);
+        ui_put_glyph(h, 19, 22, BL6_GLYPH_BOX_V);
+        ui_puts(h, 19, 23, " LAN CONTROL ", 13);
+        ui_put_glyph(h, 19, 36, BL6_GLYPH_BOX_V);
+    }
+
     /* Update ui_ctrl highlight & icon placement (200 = BL6_CUR_HIDDEN) */
     uint8_t hl_line = BL6_CUR_HIDDEN;
     uint8_t icon_y = BL6_CUR_HIDDEN;
@@ -1744,15 +2069,23 @@ static void ui_render(UnBoot6Host *h)
         hl_line = (uint8_t)((2u + (online_visible_pos_of(h, h->online_sel_idx) - h->online_scroll_top)) * 8u);
     } else if (h->view_mode == BL6_VIEW_SD && sd_visible_count(h) > 0u) {
         hl_line = (uint8_t)((2u + (sd_visible_pos_of(h, h->sel_idx) - h->scroll_top)) * 8u);
-        if (!h->roms[h->sel_idx].is_dir && h->roms[h->sel_idx].has_icon) {
+#ifdef BL6_COMPACT_ROMS
+        const UnBoot6VisMeta *vm = (h->icon_loaded_idx == h->sel_idx && !rom_is_dir(&h->roms[h->sel_idx]))
+                                       ? vis_meta_find(h, h->roms[h->sel_idx].cluster) : NULL;
+        if (vm && vm->has_icon != 0u) {
+#else
+        if (!rom_is_dir(&h->roms[h->sel_idx]) && rom_has_icon(h, &h->roms[h->sel_idx])) {
+#endif
             icon_y = 144u;
         }
     }
     h->ui_ctrl[BL6_CTRL_HL_LINE] = hl_line;
     h->ui_ctrl[BL6_CTRL_HL_COLOR] = ui_hl_color(h);
     h->ui_ctrl[BL6_CTRL_ICON_Y] = icon_y;
+    if (!h->vram_dirty) {
+        h->vram_send_row = 0u;
+    }
     h->vram_dirty = 1u;
-    h->vram_send_row = 0u;
     h->ctrl_dirty = 1u;
     if (h->mouse_active) {
         h->cur_dirty = 1u;
@@ -1911,7 +2244,8 @@ static uint16_t __attribute__((noinline)) send_mem_try_rle(
     UnBoot6Host *h, uint16_t addr, const uint8_t *src, uint16_t len,
     uint16_t budget, uint16_t reserve, bool allow_raw)
 {
-    size_t max_run = h->pa7_flow_active ? 64u : 129u;
+    size_t max_run = (h->avr_flags & BL6_FLAG_FAST_SD) ? 12u
+                   : (h->pa7_flow_active ? 64u : 129u);
     size_t rlen = rle_encode_bounded(src, len, h->sec_u.tx_scratch, sizeof(h->sec_u.tx_scratch), max_run);
     bool use_rle = (rlen > 0u && (!allow_raw || rlen < (size_t)len));
     if (!use_rle && !allow_raw) return 0u;
@@ -1976,15 +2310,15 @@ static uint16_t send_active_theme(UnBoot6Host *h, uint16_t budget, bool paced)
 
 static void flush_display_updates(UnBoot6Host *h)
 {
-#ifndef __XTENSA__
     const uint16_t vis_vram_bytes = (uint16_t)(BL6_VISIBLE_ROWS * BL6_COLS);
     const uint32_t vis_row_mask = (1u << BL6_VISIBLE_ROWS) - 1u;
-#endif
     bool slow_link = (un_boot6_baud_rate(h->baud_cfg) < 220000u);
-    bool paced = slow_link || (h->pa7_flow_active != 0u);
-    /* Under PA7 110 us/B pacing, cap total per-frame wire bytes to <=104 B (~11.8 ms < 16.7 ms
-     * NTSC frame, strictly <127 B AVR RX ring even if 100% lands in Active Video). */
-    uint16_t budget = slow_link ? 88u : (h->pa7_flow_active ? 104u : 360u);
+    bool fast_pa7 = ((h->avr_flags & BL6_FLAG_FAST_SD) != 0u);
+    bool paced = slow_link || (h->pa7_flow_active != 0u && !fast_pa7);
+    /* Under legacy PA7 110 us/B pacing, cap per-frame wire bytes to <=104 B.
+     * With BL6_FLAG_FAST_SD (AVR hardware PA7 pause before Active Video + VSYNC),
+     * 12 us/B VBlank pacing cleanly delivers >=260 B/frame (~1-2 frame full scroll!). */
+    uint16_t budget = slow_link ? 88u : (fast_pa7 ? 260u : (h->pa7_flow_active ? 104u : 360u));
     if (!slow_link && h->pa7_flow_active != 0u && h->audio_tx_bytes > 0u) {
         budget = (budget > h->audio_tx_bytes) ? (uint16_t)(budget - h->audio_tx_bytes) : 0u;
     }
@@ -1995,9 +2329,8 @@ static void flush_display_updates(UnBoot6Host *h)
         budget = (budget > n) ? (uint16_t)(budget - n) : 0u;
     }
     if (h->vram_dirty && budget > 32u) {
-#ifndef __XTENSA__
         uint8_t dirty_rows = 0u;
-        if (h->vram_send_row == 0u && (h->vram_row_valid & vis_row_mask) == vis_row_mask) {
+        if ((h->vram_row_valid & vis_row_mask) == vis_row_mask) {
             for (uint8_t r = 0u; r < BL6_VISIBLE_ROWS; ++r) {
                 uint16_t hash = un_boot6_crc16(0xFFFFu, h->vram + (size_t)r * BL6_COLS, BL6_COLS);
                 if (h->vram_row_hash[r] != hash) dirty_rows++;
@@ -2006,7 +2339,10 @@ static void flush_display_updates(UnBoot6Host *h)
             dirty_rows = BL6_VISIBLE_ROWS;
         }
 
-        if (h->vram_send_row == 0u && !paced && dirty_rows > 5u) {
+        if (dirty_rows == 0u) {
+            h->vram_dirty = 0u;
+            h->vram_send_row = 0u;
+        } else if (h->vram_send_row == 0u && !paced && dirty_rows > 5u) {
             uint16_t w = send_mem_try_rle(h, BL6_ADDR_VRAM, h->vram, vis_vram_bytes, budget, 0u, false);
             if (w > 0u) {
                 h->vram_dirty = 0u;
@@ -2026,37 +2362,41 @@ static void flush_display_updates(UnBoot6Host *h)
                 h->vram_row_hash[r] = un_boot6_crc16(0xFFFFu, h->vram + (size_t)r * BL6_COLS, BL6_COLS);
                 h->vram_row_valid |= (1u << r);
             }
-            h->vram_send_row = (uint8_t)(h->vram_send_row + rows);
-            if (h->vram_send_row >= BL6_VISIBLE_ROWS) {
-                h->vram_dirty = 0u;
-                h->vram_send_row = 0u;
-            }
+            h->vram_send_row = (uint8_t)((h->vram_send_row + rows) % BL6_VISIBLE_ROWS);
             budget = (budget > n) ? (uint16_t)(budget - n) : 0u;
-        } else
-#endif
-        if (h->vram_dirty) {
-            while (h->vram_send_row < BL6_VISIBLE_ROWS) {
+        } else if (h->vram_dirty) {
+            /* Round-robin sweep across all 23 visible rows: never starves bottom rows on rapid scroll! */
+            uint8_t checked = 0u;
+            while (checked < BL6_VISIBLE_ROWS) {
                 uint8_t r = h->vram_send_row;
                 const uint8_t *row_ptr = h->vram + (size_t)r * BL6_COLS;
                 uint16_t hash = un_boot6_crc16(0xFFFFu, row_ptr, BL6_COLS);
                 if ((h->vram_row_valid & (1u << r)) && h->vram_row_hash[r] == hash) {
-                    h->vram_send_row++;
+                    h->vram_send_row = (uint8_t)((r + 1u) % BL6_VISIBLE_ROWS);
+                    checked++;
                     continue;
                 }
                 if (budget < 43u) break;
                 uint16_t n = send_mem_auto(h, (uint16_t)(BL6_ADDR_VRAM + (uint16_t)r * BL6_COLS), row_ptr, BL6_COLS);
                 h->vram_row_hash[r] = hash;
                 h->vram_row_valid |= (1u << r);
-                h->vram_send_row++;
+                h->vram_send_row = (uint8_t)((r + 1u) % BL6_VISIBLE_ROWS);
+                checked++;
                 budget = (budget > n) ? (uint16_t)(budget - n) : 0u;
             }
-            if (h->vram_send_row >= BL6_VISIBLE_ROWS) {
+            if (checked >= BL6_VISIBLE_ROWS) {
                 h->vram_dirty = 0u;
                 h->vram_send_row = 0u;
             }
         }
     }
-    if (h->icon_dirty) {
+    bool defer_spiram_blit = (h->icon_dirty && h->spiram_ok && h->sel_sp_icon_addr != 0u &&
+                              !h->icon_cur_overlap && h->icon_send_part == 0u && budget >= 8u);
+    if (defer_spiram_blit) {
+        /* Reserve 8 B and defer fire-and-forget OP_SPIRAM_BLIT (~360 us AVR copy) to the
+         * very end of the frame so ONLY 1-byte OP_END_FRAME follows (fits in 2-byte UDR0!). */
+        budget = (uint16_t)(budget - 8u);
+    } else if (h->icon_dirty) {
         if (!slow_link && h->icon_send_part == 0u) {
             uint16_t w = send_mem_try_rle(h, BL6_ADDR_ICON_BUF, h->icon_u.icons.icon_buf, 256u, budget, 0u, true);
             if (w > 0u) {
@@ -2162,6 +2502,12 @@ static void flush_display_updates(UnBoot6Host *h)
         send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, 8u);
         h->ctrl_dirty = 0u;
     }
+    /* Emit deferred fire-and-forget OP_SPIRAM_BLIT last so only 1-byte OP_END_FRAME follows! */
+    if (defer_spiram_blit) {
+        send_spiram_blit(h, h->sel_sp_icon_addr, BL6_ADDR_ICON_BUF, 256u);
+        h->icon_dirty = 0u;
+        h->icon_send_part = 0u;
+    }
 }
 
 static uint32_t cluster_to_lba(const UnBoot6Host *h, uint32_t cluster)
@@ -2203,6 +2549,8 @@ static bool parse_fat_vbr(UnBoot6Host *h, const uint8_t *sec, uint32_t vbr_lba)
     h->data_lba = h->root_lba + root_secs;
     h->is_fat32 = (fsz16 == 0u && root_ents == 0u) ? 1u : 0u;
     h->root_clus = h->is_fat32 ? rd_le32(sec + 44) : 0u;
+    h->sd_vbr_fp16 = un_boot6_crc16(0xFFFFu, sec, 512u);
+    if (h->sd_vbr_fp16 == 0u) h->sd_vbr_fp16 = 1u;
     return true;
 }
 
@@ -2238,19 +2586,32 @@ static int strcasecmp_ascii(const char *a, const char *b)
 
 static int rom_cmp(const UnBoot6RomEntry *a, const UnBoot6RomEntry *b)
 {
-    if (a->is_dir != b->is_dir) {
-        return a->is_dir ? -1 : 1; /* Directories before ROMs */
+    bool ad = rom_is_dir(a);
+    bool bd = rom_is_dir(b);
+    if (ad != bd) {
+        return ad ? -1 : 1; /* Directories before ROMs */
     }
-    if (a->is_dir && b->is_dir) {
-        if (strcmp(a->name, "..") == 0) return -1;
-        if (strcmp(b->name, "..") == 0) return 1;
+    if (ad && bd) {
+        if (rom_is_parent_dir(a)) return -1;
+        if (rom_is_parent_dir(b)) return 1;
     }
+#ifdef BL6_COMPACT_ROMS
+    for (uint8_t i = 0u; i < 11u; ++i) {
+        unsigned char ca = a->fn83[i];
+        unsigned char cb = b->fn83[i];
+        if (ca >= 'a' && ca <= 'z') ca = (unsigned char)(ca - 32u);
+        if (cb >= 'a' && cb <= 'z') cb = (unsigned char)(cb - 32u);
+        if (ca != cb) return (int)ca - (int)cb;
+    }
+    return 0;
+#else
     return strcasecmp_ascii(a->name, b->name);
+#endif
 }
 
 static void sort_roms(UnBoot6Host *h)
 {
-    /* Insertion sort: zero heap, fast for <= 128 entries */
+    /* Insertion sort: zero heap, fast for <= 192 entries */
     for (uint8_t i = 1u; i < h->rom_count; ++i) {
         UnBoot6RomEntry key = h->roms[i];
         int j = (int)i - 1;
@@ -2262,17 +2623,171 @@ static void sort_roms(UnBoot6Host *h)
     }
 }
 
+static bool spiram_cache_pack_slot(uint8_t out[BL6_SPIRAM_CACHE_SLOT_SZ],
+                                   uint32_t cluster, uint32_t file_size, uint16_t fp16,
+                                   const uint8_t sec[512])
+{
+    if (!sec || memcmp(sec, "UZEBOX", 6u) != 0) return false;
+    memset(out, 0, BL6_SPIRAM_CACHE_SLOT_SZ);
+    wr_le32(out + 0u, BL6_SPIRAM_CACHE_MAGIC);
+    wr_le32(out + 4u, cluster);
+    wr_le32(out + 8u, file_size);
+    wr_le16(out + 12u, fp16);
+    wr_le16(out + 14u, rd_le16(sec + 12u)); /* year */
+    uint32_t kb = (rd_le32(sec + 8u) + 1023u) >> 10;
+    out[16] = (kb > 255u) ? 255u : (uint8_t)kb;
+    uint8_t has_ico = 0u;
+    for (size_t i = 0u; i < 256u; ++i) {
+        if (sec[0x4Eu + i] != 0u) { has_ico = 1u; break; }
+    }
+    out[17] = has_ico;
+    out[18] = sec[0x152u]; /* psupport */
+    out[19] = sec[0x193u]; /* pdefault */
+    if (sec[14] >= 0x20u && sec[14] <= 0x7Eu) {
+        trim_copy((char *)(out + 20u), 28u, sec + 14u, 32u);
+    }
+    trim_copy((char *)(out + 48u), 12u, sec + 46u, 32u);
+    memcpy(out + 64u, sec + 0x4Eu, 256u);
+    trim_copy((char *)(out + 320u), 32u, sec + 0x153u, 32u);
+    trim_copy((char *)(out + 352u), 32u, sec + 0x173u, 32u);
+    wr_le16(out + 60u, un_boot6_crc16(0u, out + 64u, BL6_SPIRAM_CACHE_SLOT_SZ - 64u));
+    wr_le16(out + 62u, un_boot6_crc16(0u, out, 62u));
+    return true;
+}
+
+static bool spiram_cache_hdr_valid(const uint8_t *slot, uint32_t cluster,
+                                   uint32_t file_size, uint16_t fp16)
+{
+    return rd_le32(slot + 0u) == BL6_SPIRAM_CACHE_MAGIC &&
+           rd_le32(slot + 4u) == cluster &&
+           rd_le32(slot + 8u) == file_size &&
+           rd_le16(slot + 12u) == fp16 &&
+           rd_le16(slot + 62u) == un_boot6_crc16(0u, slot, 62u);
+}
+
+#ifdef BL6_COMPACT_ROMS
+static bool ntbl_is_known(const UnBoot6Host *h, uint8_t idx)
+{
+    return (idx < 160u) && ((h->ntbl_known[idx >> 3] & (1u << (idx & 7u))) != 0u);
+}
+
+static void ntbl_set_known(UnBoot6Host *h, uint8_t idx)
+{
+    if (idx < 160u) h->ntbl_known[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
+}
+
+static uint8_t ntbl_find_rom_idx(const UnBoot6Host *h, uint32_t cluster)
+{
+    for (uint8_t i = 0u; i < h->rom_count; ++i) {
+        if (!rom_is_dir(&h->roms[i]) && h->roms[i].cluster == cluster) return i;
+    }
+    return 0xFFu;
+}
+
+static void ntbl_pack_from_slot64(uint8_t out[BL6_SPIRAM_NTBL_SLOT], const uint8_t slot[64])
+{
+    memset(out, 0, BL6_SPIRAM_NTBL_SLOT);
+    memcpy(out + 0u, slot + 4u, 4u);    /* cluster */
+    memcpy(out + 4u, slot + 12u, 2u);   /* sd_vbr_fp16 */
+    out[6] = slot[16];                  /* prog_kb */
+    out[7] = (uint8_t)(1u | (slot[17] ? 2u : 0u)); /* bit0=valid, bit1=has_icon */
+    out[8] = slot[18];                  /* psupport */
+    out[9] = slot[19];                  /* pdefault */
+    memcpy(out + 10u, slot + 20u, 22u); /* name[22] */
+}
+
+static bool ntbl_record_valid(const UnBoot6Host *h, uint8_t idx, const uint8_t rec[BL6_SPIRAM_NTBL_SLOT])
+{
+    if (idx >= h->rom_count || rom_is_dir(&h->roms[idx])) return false;
+    return rd_le32(rec + 0u) == h->roms[idx].cluster &&
+           rd_le16(rec + 4u) == h->sd_vbr_fp16 &&
+           (rec[7] & 1u) != 0u;
+}
+
+static void ntbl_store_vis_from_rec(UnBoot6Host *h, uint8_t idx, const uint8_t rec[BL6_SPIRAM_NTBL_SLOT])
+{
+    if (!ntbl_record_valid(h, idx, rec)) return;
+    ntbl_set_known(h, idx);
+    UnBoot6VisMeta *vm = vis_meta_store(h, h->roms[idx].cluster, NULL);
+    if (!vm) return;
+    vm->prog_kb = rec[6];
+    vm->has_icon = (rec[7] & 2u) ? 1u : 0u;
+    vm->psupport = rec[8];
+    vm->pdefault = rec[9];
+    memcpy(vm->name, rec + 10u, 22u);
+    vm->name[22] = '\0';
+}
+
+/* Instant 1-shot SPI RAM batch read (<= 480 B, ~2.5 ms) for all 15 visible rows on scroll/wrap! */
+static bool maybe_batch_load_vis_names(UnBoot6Host *h)
+{
+    if (!h->sd_ok || h->view_mode != BL6_VIEW_SD || h->rom_count == 0u ||
+        !h->spiram_ok || h->sd_vbr_fp16 == 0u || h->sd_filter != BL6_FILTER_ALL) {
+        return false;
+    }
+    sd_ensure_valid_sel(h);
+    if (h->sel_idx < h->scroll_top) {
+        h->scroll_top = h->sel_idx;
+    } else if (h->sel_idx >= (uint8_t)(h->scroll_top + BL6_LIST_VISIBLE_ROWS)) {
+        h->scroll_top = (uint8_t)(h->sel_idx - BL6_LIST_VISIBLE_ROWS + 1u);
+    }
+    uint8_t base = h->scroll_top;
+    uint8_t cnt = (h->rom_count > base) ? (uint8_t)(h->rom_count - base) : 0u;
+    if (cnt > BL6_LIST_VISIBLE_ROWS) cnt = BL6_LIST_VISIBLE_ROWS;
+    if (cnt == 0u) return false;
+    bool need_batch = false;
+    for (uint8_t r = 0u; r < cnt; ++r) {
+        uint8_t idx = (uint8_t)(base + r);
+        const UnBoot6RomEntry *re = &h->roms[idx];
+        if (rom_is_dir(re) || re->cluster < 2u) continue;
+        if (!vis_meta_find(h, re->cluster) && ntbl_is_known(h, idx)) {
+            need_batch = true;
+            break;
+        }
+    }
+    if (!need_batch) return false;
+    h->ntbl_rd_base = base;
+    h->ntbl_rd_cnt = cnt;
+    h->sp_cache_op = 2u;
+    h->phase = BL6_PHASE_SPIRAM_CACHE_RD;
+    send_spiram_read(h, BL6_SPIRAM_NTBL_BASE + (uint32_t)base * BL6_SPIRAM_NTBL_SLOT,
+                     (uint16_t)cnt * BL6_SPIRAM_NTBL_SLOT);
+    return true;
+}
+
+static UnBoot6VisMeta *vis_meta_store_from_cache(UnBoot6Host *h, uint32_t cluster, const uint8_t *slot)
+{
+    UnBoot6VisMeta *vm = vis_meta_store(h, cluster, NULL);
+    if (!vm) return NULL;
+    vm->prog_kb = slot[16];
+    vm->has_icon = slot[17];
+    vm->psupport = slot[18];
+    vm->pdefault = slot[19];
+    memcpy(vm->name, slot + 20u, 28u);
+    vm->name[27] = '\0';
+    return vm;
+}
+#endif
+
 static bool maybe_start_icon_load(UnBoot6Host *h)
 {
     sd_ensure_valid_sel(h);
     if (sd_visible_count(h) > 0u && h->sel_idx < h->rom_count) {
         const UnBoot6RomEntry *e = &h->roms[h->sel_idx];
-        if (e->is_dir) {
+        if (rom_is_dir(e)) {
             h->sel_desc1[0] = '\0';
             h->sel_desc2[0] = '\0';
+            h->sel_sp_icon_addr = 0u;
             return false;
         }
         if (h->icon_loaded_idx != h->sel_idx) {
+            h->sel_sp_icon_addr = 0u;
+            if (h->spiram_ok && h->sd_vbr_fp16 != 0u && e->cluster >= 2u) {
+                h->sp_cache_op = 1u;
+                h->phase = BL6_PHASE_SPIRAM_CACHE_RD;
+                send_spiram_read(h, spiram_cache_slot_addr(e->cluster), BL6_SPIRAM_CACHE_SLOT_SZ);
+                return true;
+            }
             h->phase = BL6_PHASE_LOAD_ICON;
             send_sd_read(h, cluster_to_lba(h, e->cluster));
             return true;
@@ -2280,6 +2795,100 @@ static bool maybe_start_icon_load(UnBoot6Host *h)
     }
     return false;
 }
+
+#ifdef BL6_COMPACT_ROMS
+static bool maybe_start_vis_meta_load(UnBoot6Host *h)
+{
+    if (!h->sd_ok || h->view_mode != BL6_VIEW_SD || h->rom_count == 0u) {
+        return false;
+    }
+    if (maybe_batch_load_vis_names(h)) {
+        return true;
+    }
+    /* Fast warm-boot / post-scan SPI RAM Name Table sweep (16 ROMs/read, 0 SD reads):
+     * completes in ~3 frames (50 ms for 41 ROMs) before falling back to per-row loads! */
+    if (h->spiram_ok && h->sd_vbr_fp16 != 0u && !h->ntbl_scan_done) {
+        if (h->ntbl_warm_idx >= h->rom_count) {
+            h->ntbl_scan_done = 1u;
+            h->ntbl_warm_idx = 0u;
+            if (maybe_batch_load_vis_names(h)) {
+                return true;
+            }
+        } else {
+            uint8_t base = h->ntbl_warm_idx;
+            uint8_t cnt = (uint8_t)(h->rom_count - base);
+            if (cnt > 16u) cnt = 16u;
+            h->ntbl_rd_base = base;
+            h->ntbl_rd_cnt = cnt;
+            h->ntbl_warm_idx = (uint8_t)(base + cnt);
+            h->sp_cache_op = 3u;
+            h->phase = BL6_PHASE_SPIRAM_CACHE_RD;
+            send_spiram_read(h, BL6_SPIRAM_NTBL_BASE + (uint32_t)base * BL6_SPIRAM_NTBL_SLOT,
+                             (uint16_t)cnt * BL6_SPIRAM_NTBL_SLOT);
+            return true;
+        }
+    }
+    for (uint8_t r = 0u; r < BL6_LIST_VISIBLE_ROWS; ++r) {
+        uint8_t idx = sd_nth_visible(h, (uint8_t)(h->scroll_top + r));
+        if (idx == 0xFFu) break;
+        const UnBoot6RomEntry *re = &h->roms[idx];
+        if (rom_is_dir(re) || re->cluster < 2u) continue;
+        if (!vis_meta_find(h, re->cluster)) {
+            h->vis_load_clus = re->cluster;
+            h->ntbl_prewarm_active = 0u;
+            if (h->spiram_ok && h->sd_vbr_fp16 != 0u) {
+                h->sp_cache_op = 0u;
+                h->phase = BL6_PHASE_SPIRAM_CACHE_RD;
+                send_spiram_read(h, spiram_cache_slot_addr(re->cluster), 64u);
+                return true;
+            }
+            h->phase = BL6_PHASE_LOAD_VIS_META;
+            send_sd_read(h, cluster_to_lba(h, re->cluster));
+            return true;
+        }
+    }
+    /* All visible rows cached! Quietly pre-warm any uncached off-screen ROM names in SPI RAM
+     * so subsequent scrolling and wrap-around are 100% instant (1 SPI RAM read, 0 SD reads!). */
+    if (!h->spiram_ok || h->sd_vbr_fp16 == 0u) {
+        return false;
+    }
+    if (h->ntbl_idle_ticks < 90u) {
+        h->ntbl_idle_ticks++;
+        return false;
+    }
+    while (h->ntbl_warm_idx < h->rom_count) {
+        uint8_t idx = h->ntbl_warm_idx++;
+        const UnBoot6RomEntry *re = &h->roms[idx];
+        if (rom_is_dir(re) || re->cluster < 2u || ntbl_is_known(h, idx)) continue;
+        h->vis_load_clus = re->cluster;
+        h->ntbl_prewarm_active = 1u;
+        h->sp_cache_op = 0u;
+        h->phase = BL6_PHASE_SPIRAM_CACHE_RD;
+        send_spiram_read(h, spiram_cache_slot_addr(re->cluster), 64u);
+        return true;
+    }
+    return false;
+}
+
+static void start_net_reconcile_scan(UnBoot6Host *h)
+{
+    h->net_reconcile_pending = 0u;
+    if (!h->sd_ok || !h->online || h->online_count == 0u) {
+        return;
+    }
+    h->net_reconcile_active = 1u;
+    h->scan_sec_idx = 0u;
+    if (h->is_fat32) {
+        h->scan_dir_clus = h->root_clus;
+        h->scan_lba = cluster_to_lba(h, h->root_clus);
+    } else {
+        h->scan_dir_clus = 0u;
+        h->scan_lba = h->root_lba;
+    }
+    h->phase = BL6_PHASE_SCAN_ROOT;
+    send_sd_read(h, h->scan_lba);
+}
+#endif
 
 static void start_read_boot_pref(UnBoot6Host *h)
 {
@@ -2326,6 +2935,17 @@ static void start_dir_scan(UnBoot6Host *h)
     h->icon_loaded_idx = 0xFFu;
     h->sel_desc1[0] = '\0';
     h->sel_desc2[0] = '\0';
+#ifdef BL6_COMPACT_ROMS
+    h->net_reconcile_active = 0u;
+    h->sd_scan_seen = 0u;
+    memset(h->vis_meta, 0, sizeof(h->vis_meta));
+    memset(h->ntbl_known, 0, sizeof(h->ntbl_known));
+    h->ntbl_warm_idx = 0u;
+    h->ntbl_scan_done = 0u;
+    h->ntbl_wr_idx = 0xFFu;
+    h->ntbl_idle_ticks = 0u;
+    h->ntbl_prewarm_active = 0u;
+#endif
     h->scan_sec_idx = 0u;
     if (h->cur_dir_clus >= 2u) {
         h->scan_dir_clus = h->cur_dir_clus;
@@ -2341,13 +2961,35 @@ static void start_dir_scan(UnBoot6Host *h)
     send_sd_read(h, h->scan_lba);
 }
 
+static void ui_commit_frame(UnBoot6Host *h);
+
 static void finish_sd_scan(UnBoot6Host *h)
 {
+#ifdef BL6_COMPACT_ROMS
+    if (h->net_reconcile_active) {
+        h->net_reconcile_active = 0u;
+        h->phase = BL6_PHASE_UI;
+        ui_commit_frame(h);
+        return;
+    }
+    h->sd_total_roms = h->sd_scan_seen;
+#endif
     sort_roms(h);
     sync_rom_fav_flags(h);
     h->icon_loaded_idx = 0xFFu;
     h->sel_desc1[0] = '\0';
     h->sel_desc2[0] = '\0';
+#ifdef BL6_COMPACT_ROMS
+    if (h->sd_page_select_end) {
+        h->sd_page_select_end = 0u;
+        if (h->rom_count > 0u) {
+            h->sel_idx = (uint8_t)(h->rom_count - 1u);
+            if (h->rom_count > BL6_LIST_VISIBLE_ROWS) {
+                h->scroll_top = (uint8_t)(h->rom_count - BL6_LIST_VISIBLE_ROWS);
+            }
+        }
+    }
+#endif
     if (h->sd_ok && h->sd_theme_count > 0u && !h->sd_theme_found && h->sec_per_clus > 0u) {
         if (start_sd_theme_load(h, 0u)) {
             return;
@@ -2359,7 +3001,7 @@ static void finish_sd_scan(UnBoot6Host *h)
 /* Advance directory scan (root or subdir) to next .UZE / .THM / folder entry or finish */
 static void scan_next_dir_entry(UnBoot6Host *h)
 {
-    while (h->roms && h->rom_count < h->max_roms) {
+    while (h->roms) {
         while (h->scan_entry_idx < 16u) {
             const uint8_t *ent = h->sec_u.scan_dir_sec + (size_t)h->scan_entry_idx * 32u;
             h->scan_entry_idx++;
@@ -2374,6 +3016,27 @@ static void scan_next_dir_entry(UnBoot6Host *h)
             uint32_t clus = (uint32_t)rd_le16(ent + 26) |
                             ((uint32_t)rd_le16(ent + 20) << 16);
             uint32_t fsize = rd_le32(ent + 28);
+
+#ifdef BL6_COMPACT_ROMS
+            if (h->net_reconcile_active) {
+                if ((ent[11] & 0x10u) == 0u && clus >= 2u &&
+                    ent[8] == 'U' && ent[9] == 'Z' && ent[10] == 'E') {
+                    char fname[13];
+                    format_fn83_str(fname, ent, false);
+                    for (uint8_t j = 0u; j < h->online_count; ++j) {
+                        UnBoot6OnlineEntry *oe = &h->online[j];
+                        if (oe->local_idx == 0xFFu && strcasecmp_ascii(fname, oe->filename) == 0) {
+                            oe->local_idx = BL6_LOCAL_IDX_OTHER_PAGE;
+                            if (oe->size > 0u && fsize != oe->size) {
+                                oe->update_avail = 1u;
+                            }
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+#endif
 
             /* Subdirectory entry (attr bit 4); skip Hidden/System folders (0x02/0x04) */
             if ((ent[11] & 0x10u) != 0u) {
@@ -2390,6 +3053,25 @@ static void scan_next_dir_entry(UnBoot6Host *h)
                 if (!is_parent && clus < 2u) {
                     continue;
                 }
+#ifdef BL6_COMPACT_ROMS
+                uint16_t seen = h->sd_scan_seen++;
+                if (seen >= h->sd_page_start && h->rom_count < h->max_roms) {
+                    UnBoot6RomEntry *slot = &h->roms[h->rom_count++];
+                    memset(slot, 0, sizeof(*slot));
+                    if (is_parent) {
+                        memset(slot->fn83, ' ', 11u);
+                        slot->fn83[0] = '.';
+                        slot->fn83[1] = '.';
+                    } else {
+                        memcpy(slot->fn83, ent, 11u);
+                    }
+                    slot->cluster = clus;
+                    slot->flags = BL6_RF_DIR;
+                }
+#else
+                if (h->rom_count >= h->max_roms) {
+                    continue;
+                }
                 UnBoot6RomEntry *slot = &h->roms[h->rom_count++];
                 memset(slot, 0, sizeof(*slot));
                 if (is_parent) {
@@ -2402,6 +3084,7 @@ static void scan_next_dir_entry(UnBoot6Host *h)
                 slot->cluster = clus;
                 slot->is_dir = 1u;
                 slot->online_idx = 0xFFu;
+#endif
                 continue;
             }
 
@@ -2416,7 +3099,11 @@ static void scan_next_dir_entry(UnBoot6Host *h)
             }
 
             /* Detect 1024-byte raw *.THM theme files in root directory */
-            if (h->dir_depth == 0u && ent[8] == 'T' && ent[9] == 'H' && ent[10] == 'M' &&
+            if (h->dir_depth == 0u &&
+#ifdef BL6_COMPACT_ROMS
+                !h->sd_theme_found && h->sd_page_start == 0u &&
+#endif
+                ent[8] == 'T' && ent[9] == 'H' && ent[10] == 'M' &&
                 fsize == 1024u && h->sd_theme_count < BL6_MAX_SD_THEMES) {
                 UnBoot6SdTheme *t = &h->sd_themes[h->sd_theme_count++];
                 char base[9];
@@ -2429,7 +3116,11 @@ static void scan_next_dir_entry(UnBoot6Host *h)
 
             if (ent[8] == 'U' && ent[9] == 'Z' && ent[10] == 'E') {
                 /* Detect UZENET.UZE (exact 0xF600 = 62,976 B) for 1:1 theme auto-loading */
-                if (h->dir_depth == 0u && memcmp(ent, "UZENET  UZE", 11u) == 0 && fsize == 0xF600u) {
+                if (h->dir_depth == 0u &&
+#ifdef BL6_COMPACT_ROMS
+                    !h->sd_theme_found && h->sd_page_start == 0u &&
+#endif
+                    memcmp(ent, "UZENET  UZE", 11u) == 0 && fsize == 0xF600u) {
                     h->sd_theme_cluster = clus;
                     /* Place UZENET.UZE at slot 0 of sd_themes[] so it's the primary SD theme */
                     if (h->sd_theme_count < BL6_MAX_SD_THEMES) {
@@ -2441,6 +3132,20 @@ static void scan_next_dir_entry(UnBoot6Host *h)
                     strcpy(h->sd_themes[0].name, "UZENET.UZE");
                     h->sd_themes[0].cluster = clus;
                     h->sd_themes[0].is_uze = 1u;
+                }
+#ifdef BL6_COMPACT_ROMS
+                uint16_t seen = h->sd_scan_seen++;
+                if (seen >= h->sd_page_start && h->rom_count < h->max_roms) {
+                    UnBoot6RomEntry *slot = &h->roms[h->rom_count++];
+                    memset(slot, 0, sizeof(*slot));
+                    memcpy(slot->fn83, ent, 11u);
+                    slot->cluster = clus;
+                    slot->file_size = fsize;
+                }
+                continue;
+#else
+                if (h->rom_count >= h->max_roms) {
+                    continue;
                 }
                 UnBoot6RomEntry *slot = &h->roms[h->rom_count];
                 memset(slot, 0, sizeof(*slot));
@@ -2459,6 +3164,7 @@ static void scan_next_dir_entry(UnBoot6Host *h)
                 h->phase = BL6_PHASE_SCAN_UZE_HDR;
                 send_sd_read(h, cluster_to_lba(h, clus));
                 return;
+#endif
             }
         }
         /* Next sector of current directory */
@@ -2667,8 +3373,10 @@ static void flush_audio_stream(UnBoot6Host *h)
 static void reconcile_online_catalog(UnBoot6Host *h)
 {
     for (uint8_t i = 0u; i < h->rom_count; ++i) {
+#ifndef BL6_COMPACT_ROMS
         h->roms[i].online_idx = 0xFFu;
-        h->roms[i].update_avail = 0u;
+#endif
+        rom_set_upd(&h->roms[i], false);
     }
     for (uint8_t j = 0u; j < h->online_count; ++j) {
         UnBoot6OnlineEntry *oe = &h->online[j];
@@ -2676,19 +3384,38 @@ static void reconcile_online_catalog(UnBoot6Host *h)
         oe->update_avail = 0u;
         for (uint8_t i = 0u; i < h->rom_count; ++i) {
             UnBoot6RomEntry *le = &h->roms[i];
-            if (strcasecmp_ascii(le->filename, oe->filename) == 0 ||
-                (oe->title[0] && strcasecmp_ascii(le->name, oe->title) == 0)) {
+            if (rom_is_dir(le)) continue;
+            char ftmp[13];
+            const char *lfn = rom_get_filename(le, ftmp);
+#ifdef BL6_COMPACT_ROMS
+            if (strcasecmp_ascii(lfn, oe->filename) == 0) {
+#else
+            char ntmp[13];
+            const char *lname = rom_display_name(h, le, ntmp);
+            if (strcasecmp_ascii(lfn, oe->filename) == 0 ||
+                (oe->title[0] && strcasecmp_ascii(lname, oe->title) == 0)) {
+#endif
                 oe->local_idx = i;
+#ifndef BL6_COMPACT_ROMS
                 le->online_idx = j;
+#endif
                 /* Mark update available if file size differs from catalog transfer size */
                 if (oe->size > 0u && le->file_size != oe->size) {
                     oe->update_avail = 1u;
-                    le->update_avail = 1u;
+                    rom_set_upd(le, true);
                 }
                 break;
             }
         }
     }
+#ifdef BL6_COMPACT_ROMS
+    if (h->sd_ok && h->online_count > 0u &&
+        (h->sd_total_roms > h->rom_count || h->dir_depth > 0u)) {
+        h->net_reconcile_pending = 1u;
+    } else {
+        h->net_reconcile_pending = 0u;
+    }
+#endif
 }
 
 static void parse_rucat3_rec(UnBoot6Host *h, const uint8_t *r)
@@ -2711,7 +3438,9 @@ static void parse_rucat3_rec(UnBoot6Host *h, const uint8_t *r)
     oe->build = rd_le32(r + 8u);
     oe->crc32 = rd_le32(r + 12u);
     oe->size = rd_le32(r + 16u);
+#ifndef __XTENSA__
     oe->flags = r[20];
+#endif
     oe->meta = r[21];
     if (oe->meta & BL6_RUCAT_META_VALID) {
         h->online_has_meta = 1u;
@@ -2722,7 +3451,9 @@ static void parse_rucat3_rec(UnBoot6Host *h, const uint8_t *r)
     } else {
         trim_copy(oe->title, sizeof(oe->title), r + 35u, 28u);
     }
+#ifndef __XTENSA__
     oe->source = BL6_NET_SRC_RUCAT3;
+#endif
     oe->local_idx = 0xFFu;
 }
 
@@ -3144,7 +3875,7 @@ static void __attribute__((noinline)) send_flash_page_pkt(
 static void __attribute__((noinline)) ui_commit_frame(UnBoot6Host *h)
 {
     ui_render(h);
-    if (!h->pa7_flow_active) {
+    if (!h->pa7_flow_active || (h->avr_flags & BL6_FLAG_FAST_SD)) {
         flush_audio_stream(h);
         flush_display_updates(h);
     }
@@ -3186,6 +3917,13 @@ static void net_dl_abort(UnBoot6Host *h, const char *reason)
     ui_commit_frame(h);
 }
 
+static void __attribute__((noinline)) net_dl_abort_rc(UnBoot6Host *h, const char *tag, uint8_t rc)
+{
+    char msg[24];
+    snprintf(msg, sizeof(msg), "%s %u", tag, (unsigned)rc);
+    net_dl_abort(h, msg);
+}
+
 static void net_flash_step_block(UnBoot6Host *h);
 static void net_sd_need_next_cluster(UnBoot6Host *h);
 
@@ -3209,9 +3947,11 @@ static void net_flash_finish(UnBoot6Host *h)
         }
     }
     h->net_dl_ok = 1u;
+#ifndef __XTENSA__
     if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
         update_flash_bar_vram(h, 64u);
     }
+#endif
     h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 228u;
     send_mem_write(h, (uint16_t)(BL6_ADDR_UI_CTRL + BL6_CTRL_PROGRESS_PX),
                    &h->ui_ctrl[BL6_CTRL_PROGRESS_PX], 1u);
@@ -3291,6 +4031,25 @@ static void net_flash_step_block(UnBoot6Host *h)
         }
 
         if (h->net_dl_offset >= h->net_dl_total) {
+            if (h->spiram_ok) {
+                uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
+                uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
+                if (expect_crc != 0u && final_crc != expect_crc) {
+                    net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
+                    return;
+                }
+                uint8_t pages = (uint8_t)((h->net_dl_prog_size + 255u) / 256u);
+                if (pages == 0u || pages > BL6_MAX_FLASH_PAGES) {
+                    net_dl_abort(h, "REMOTE ROM SIZE > 60K");
+                    return;
+                }
+                delta_cache_clear(h);
+                h->flash_written = pages;
+                h->flash_unchanged = 0u;
+                h->phase = BL6_PHASE_NET_FLASH_COMMIT;
+                send_flash_spiram(h, BL6_SPIRAM_ROM_BASE, pages);
+                return;
+            }
             net_flash_finish(h);
             return;
         }
@@ -3300,9 +4059,24 @@ static void net_flash_step_block(UnBoot6Host *h)
             net_dl_abort(h, "NET DOWNLOAD FAILED");
             return;
         }
+        uint32_t blk_start = h->net_dl_offset;
         h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
         h->net_dl_buf_fill = (uint16_t)got;
         h->net_dl_offset += (uint32_t)got;
+        if (h->spiram_ok) {
+            uint32_t prog_off = blk_start - 512u;
+            if (prog_off < h->net_dl_prog_size) {
+                uint32_t rem = h->net_dl_prog_size - prog_off;
+                uint16_t wlen = (rem < 512u) ? (uint16_t)((rem + 255u) & ~255u) : 512u;
+                update_prog_ui(h, prog_off, (h->net_dl_prog_size * 5u) / 4u);
+                h->sp_wr_addr = BL6_SPIRAM_ROM_BASE + prog_off;
+                h->sp_wr_len = wlen;
+                h->sp_wr_retries = 0u;
+                send_spiram_write(h, h->sp_wr_addr, h->sec_u.net_dl_buf, wlen);
+                return;
+            }
+            continue;
+        }
         h->net_dl_page_half = 0u;
         if (!net_flash_send_half(h)) {
             return;
@@ -3310,16 +4084,104 @@ static void net_flash_step_block(UnBoot6Host *h)
     }
 }
 
-static void net_sd_send_one_sector(UnBoot6Host *h, uint32_t lba, const uint8_t *sec)
+static void bjmb_stage_step(UnBoot6Host *h)
+{
+    if (h->net_dl_offset < 4096u) {
+        int got = net_dl_fetch_block(h);
+        if (got != 512) {
+            net_dl_abort(h, "BL READ FAILED");
+            return;
+        }
+        if (h->net_dl_offset == 0u &&
+            (h->sec_u.net_dl_buf[2] != 0xB0u || h->sec_u.net_dl_buf[3] != 0x07u ||
+             h->sec_u.net_dl_buf[4] != 0x10u || h->sec_u.net_dl_buf[5] != 0xADu)) {
+            net_dl_abort(h, "INVALID BL SIGNATURE");
+            return;
+        }
+        uint32_t blk_off = h->net_dl_offset;
+        h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, 512u);
+        h->net_dl_offset += 512u;
+        update_prog_ui(h, h->net_dl_offset, 4096u);
+        h->sp_wr_addr = BL6_SPIRAM_BJMB_BASE + 32u + blk_off;
+        h->sp_wr_len = 512u;
+        h->sp_wr_retries = 0u;
+        send_spiram_write(h, h->sp_wr_addr, h->sec_u.net_dl_buf, 512u);
+        return;
+    }
+    if (h->net_dl_offset == 4096u) {
+        uint32_t pcrc = h->net_dl_crc ^ 0xFFFFFFFFu;
+        if (h->lan_crc32 != 0u && pcrc != h->lan_crc32) {
+            net_dl_abort(h, "BL CRC32 MISMATCH");
+            return;
+        }
+        uint8_t *hdr = h->sec_u.net_dl_buf;
+        memset(hdr, 0, 32u);
+        hdr[0] = 'B'; hdr[1] = 'J'; hdr[2] = 'M'; hdr[3] = 'B';
+        hdr[4] = 1u;    /* BJ_MB_VERSION */
+        hdr[5] = 0x05u; /* BJ_MB_FLAG_AUTO_WRITE | BJ_MB_FLAG_REBOOT_MENU */
+        wr_le16(hdr + 6u, 4096u);
+        wr_le32(hdr + 8u, pcrc);
+        wr_le32(hdr + 12u, ~pcrc);
+        wr_le32(hdr + 28u, un_boot6_crc32_update(0xFFFFFFFFu, hdr, 28u) ^ 0xFFFFFFFFu);
+        h->net_dl_offset = 4128u;
+        h->sp_wr_addr = BL6_SPIRAM_BJMB_BASE;
+        h->sp_wr_len = 32u;
+        h->sp_wr_retries = 0u;
+        send_spiram_write(h, h->sp_wr_addr, hdr, 32u);
+        return;
+    }
+    h->bjmb_status = 3u;
+    h->lan_dl_active = 0u;
+    if (h->io.lan_finish) {
+        h->io.lan_finish(h->io.ctx, true, 16u, 0u, NULL);
+    }
+    if (h->net_dl_auto_boot && h->sd_ok && h->roms) {
+        for (uint8_t i = 0u; i < h->rom_count; ++i) {
+            char ftmp[13];
+            if (!rom_is_dir(&h->roms[i]) &&
+                strcasecmp_ascii(rom_get_filename(&h->roms[i], ftmp), "BJTOV5.UZE") == 0 &&
+                h->roms[i].cluster >= 2u) {
+                send_boot_sd(h, h->roms[i].cluster);
+                return;
+            }
+        }
+    }
+    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = 0u;
+    h->ctrl_dirty = 1u;
+    h->theme_sent = 0u;
+    h->theme_send_step = 0u;
+    h->phase = BL6_PHASE_UI;
+    sfx_ok(h);
+    ui_statusf(h, "BL6 STAGED IN SPIRAM (BJMB)");
+    ui_commit_frame(h);
+}
+
+static void net_sd_send_sector_hdr(UnBoot6Host *h, uint32_t lba, uint8_t count, const uint8_t *sec)
 {
     uint8_t hdr[6];
     hdr[0] = BL6_OP_SD_WRITE;
     wr_le32(hdr + 1u, lba);
-    hdr[5] = 1u;
+    hdr[5] = count;
     uint16_t crc = un_boot6_crc16(0u, sec, 512u);
     uint8_t crc_le[2];
     wr_le16(crc_le, crc);
     tx_bytes(h, hdr, sizeof(hdr));
+    tx_bytes(h, sec, 512u);
+    tx_bytes(h, crc_le, sizeof(crc_le));
+    await_rx(h, BL6_STATE_WAIT_SD_WRITE, 2u);
+}
+
+static void net_sd_send_one_sector(UnBoot6Host *h, uint32_t lba, const uint8_t *sec)
+{
+    net_sd_send_sector_hdr(h, lba, 1u, sec);
+}
+
+static void net_sd_send_burst_next(UnBoot6Host *h, const uint8_t *sec, bool bad_crc)
+{
+    uint16_t crc = un_boot6_crc16(0u, sec, 512u);
+    if (bad_crc) crc ^= 0xFFFFu;
+    uint8_t crc_le[2];
+    wr_le16(crc_le, crc);
     tx_bytes(h, sec, 512u);
     tx_bytes(h, crc_le, sizeof(crc_le));
     await_rx(h, BL6_STATE_WAIT_SD_WRITE, 2u);
@@ -3444,6 +4306,10 @@ static void net_sd_finish_commit(UnBoot6Host *h)
     h->rom_count = 0u;
     h->sel_idx = 0u;
     h->scroll_top = 0u;
+#ifdef BL6_COMPACT_ROMS
+    h->sd_page_start = 0u;
+    h->sd_page_select_end = 0u;
+#endif
     start_sd_init(h);
 }
 
@@ -3493,20 +4359,48 @@ static void net_sd_write_data_in_cur_clus(UnBoot6Host *h)
 {
     int got = net_dl_fetch_block(h);
     if (got <= 0) {
+        if (h->sd_inst_burst_left > 0u) {
+            /* AVR is inside CMD25 op_sd_write waiting for next block: send one
+             * bad-CRC block so AVR cleanly executes SD_Write_Multi_Stop (0xFD)
+             * and replies [0xB6][0xFE] before we abort back to UI! */
+            h->sd_inst_burst_abort = 1u;
+            h->sd_inst_burst_left = 0u;
+            h->phase = BL6_PHASE_NET_SD_WRITE_DATA;
+            net_sd_send_burst_next(h, h->sec_u.net_dl_buf, true);
+            return;
+        }
         net_dl_abort(h, "NET SD DOWNLOAD FAILED");
         return;
     }
     h->net_dl_crc = un_boot6_crc32_update(h->net_dl_crc, h->sec_u.net_dl_buf, (size_t)got);
     h->net_dl_offset += (uint32_t)got;
 
-    uint32_t lba = cluster_to_lba(h, h->sd_inst_cur_clus) + (uint32_t)h->sd_inst_sec_in_clus;
+    uint32_t lba = h->sd_inst_run_lba;
     h->sd_inst_last_lba = lba;
+    h->sd_inst_run_lba++;
+    if (h->sd_inst_run_rem > 0u) {
+        h->sd_inst_run_rem--;
+    }
     h->sd_write_retries = 0u;
-    h->sd_inst_sec_in_clus++;
-
-    update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
     h->phase = BL6_PHASE_NET_SD_WRITE_DATA;
-    net_sd_send_one_sector(h, lba, h->sec_u.net_dl_buf);
+
+    if (h->sd_inst_burst_left > 0u) {
+        /* Continuation block inside an already-open CMD25 OP_SD_WRITE burst:
+         * do NOT send OP_MEM_WRITE (progress bar) mid-burst! */
+        net_sd_send_burst_next(h, h->sec_u.net_dl_buf, false);
+        return;
+    }
+
+    /* Starting a new OP_SD_WRITE burst (AVR is in rpc_cmd_loop -> progress update OK!) */
+    uint16_t run_avail = (uint16_t)(h->sd_inst_run_rem + 1u);
+    uint8_t max_burst = (h->avr_flags & BL6_FLAG_FAST_SD)
+                            ? ((h->net_dl_total >= 131072u) ? 64u : 32u)
+                            : 1u;
+    uint8_t burst_cnt = (run_avail > (uint16_t)max_burst) ? max_burst : (uint8_t)run_avail;
+    h->sd_inst_burst_left = burst_cnt;
+    h->sd_inst_burst_abort = 0u;
+    update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
+    net_sd_send_sector_hdr(h, lba, burst_cnt, h->sec_u.net_dl_buf);
 }
 
 static void net_sd_alloc_from_loaded_fat(UnBoot6Host *h)
@@ -3516,12 +4410,39 @@ static void net_sd_alloc_from_loaded_fat(UnBoot6Host *h)
     if (h->sd_inst_fat_sec == 0u && start < 2u) {
         start = 2u;
     }
+    uint32_t rem_bytes = (h->net_dl_total > h->net_dl_offset)
+                             ? (h->net_dl_total - h->net_dl_offset) : 0u;
+    uint32_t rem_secs = (rem_bytes + 511u) / 512u;
+    if (rem_secs == 0u) rem_secs = 1u;
+    uint32_t spc = h->sec_per_clus ? (uint32_t)h->sec_per_clus : 1u;
+    uint32_t need_clus = (rem_secs + spc - 1u) / spc;
+    uint32_t max_clus = (h->avr_flags & BL6_FLAG_FAST_SD) ? need_clus : 1u;
+
     for (uint32_t idx = start; idx < epc; ++idx) {
         if (fat_buf_get(h, idx) == 0u) {
             uint32_t clus = h->sd_inst_fat_sec * epc + idx;
-            h->sd_inst_fat_scan_ent = (uint16_t)(idx + 1u);
-            fat_buf_set(h, idx, fat_eof_val(h));
+            uint32_t run_clus = 1u;
+            while (run_clus < max_clus && (idx + run_clus) < epc &&
+                   ((run_clus + 1u) * spc) <= 32768u &&
+                   fat_buf_get(h, idx + run_clus) == 0u) {
+                run_clus++;
+            }
+            for (uint32_t k = 0u; k + 1u < run_clus; ++k) {
+                fat_buf_set(h, idx + k, clus + k + 1u);
+            }
+            uint32_t end_clus = clus + run_clus - 1u;
+            fat_buf_set(h, idx + run_clus - 1u, fat_eof_val(h));
+            h->sd_inst_fat_scan_ent = (uint16_t)(idx + run_clus);
             h->sd_inst_fat_dirty = 1u;
+
+            uint32_t run_secs = run_clus * spc;
+            if (run_secs > rem_secs) run_secs = rem_secs;
+            h->sd_inst_run_lba = cluster_to_lba(h, clus);
+            h->sd_inst_run_rem = (uint16_t)run_secs;
+            h->sd_inst_run_end_clus = end_clus;
+            h->sd_inst_burst_left = 0u;
+            h->sd_inst_burst_abort = 0u;
+
             if (h->sd_inst_first_clus == 0u) {
                 h->sd_inst_first_clus = clus;
             }
@@ -3529,18 +4450,18 @@ static void net_sd_alloc_from_loaded_fat(UnBoot6Host *h)
                 if (fat_sec_of(h, h->sd_inst_prev_clus) == h->sd_inst_fat_sec) {
                     fat_buf_set(h, fat_idx_of(h, h->sd_inst_prev_clus), clus);
                     h->sd_inst_cur_clus = clus;
-                    h->sd_inst_prev_clus = clus;
+                    h->sd_inst_prev_clus = end_clus;
                     h->sd_inst_sec_in_clus = 0u;
                     net_sd_write_data_in_cur_clus(h);
                     return;
                 }
-                /* Cross-FAT-sector link: flush new cluster EOF first, then patch prev's FAT sector */
+                /* Cross-FAT-sector link: flush new run first, then patch prev's FAT sector */
                 h->sd_inst_cur_clus = clus;
                 net_sd_flush_fat(h, SD_FLUSH_LINK_PREV);
                 return;
             }
             h->sd_inst_cur_clus = clus;
-            h->sd_inst_prev_clus = clus;
+            h->sd_inst_prev_clus = end_clus;
             h->sd_inst_sec_in_clus = 0u;
             net_sd_write_data_in_cur_clus(h);
             return;
@@ -3577,6 +4498,10 @@ static void net_sd_need_next_cluster(UnBoot6Host *h)
 
 static void net_sd_write_next_data_sector(UnBoot6Host *h)
 {
+    if (h->sd_inst_burst_left > 0u) {
+        net_sd_write_data_in_cur_clus(h);
+        return;
+    }
     if (h->net_dl_offset >= h->net_dl_total) {
         uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
         uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
@@ -3591,7 +4516,7 @@ static void net_sd_write_next_data_sector(UnBoot6Host *h)
         net_sd_start_dir_read(h);
         return;
     }
-    if (h->sd_inst_cur_clus == 0u || h->sd_inst_sec_in_clus >= h->sec_per_clus) {
+    if (h->sd_inst_cur_clus == 0u || h->sd_inst_run_rem == 0u) {
         net_sd_need_next_cluster(h);
         return;
     }
@@ -3607,6 +4532,11 @@ static void net_sd_init_writer_state(UnBoot6Host *h, uint8_t existing_rom_idx)
     h->sd_inst_cur_clus = 0u;
     h->sd_inst_prev_clus = 0u;
     h->sd_inst_old_clus = 0u;
+    h->sd_inst_run_lba = 0u;
+    h->sd_inst_run_end_clus = 0u;
+    h->sd_inst_run_rem = 0u;
+    h->sd_inst_burst_left = 0u;
+    h->sd_inst_burst_abort = 0u;
     h->sd_inst_fat_sec = 0u;
     h->sd_inst_fat_scan_sec = 0u;
     h->sd_inst_fat_scan_ent = 2u;
@@ -3619,12 +4549,19 @@ static void net_sd_init_writer_state(UnBoot6Host *h, uint8_t existing_rom_idx)
     h->sd_write_retries = 0u;
     h->sd_read_retries = 0u;
     h->icon_loaded_idx = 0xFFu;
+    h->sd_inst_free_lba = 0u;
+    h->sd_inst_free_slot = 0xFFu;
+#if !defined(__XTENSA__) && !defined(BL6_COMPACT_ROMS)
     if (existing_rom_idx != 0xFFu && existing_rom_idx < h->rom_count &&
         h->roms[existing_rom_idx].cluster >= 2u) {
         h->sd_inst_old_clus = h->roms[existing_rom_idx].cluster;
         h->sd_inst_dir_lba = h->roms[existing_rom_idx].dir_lba;
         h->sd_inst_dir_slot = h->roms[existing_rom_idx].dir_slot;
-    } else {
+    } else
+#else
+    (void)existing_rom_idx;
+#endif
+    {
         h->sd_inst_dir_clus = h->is_fat32 ? h->root_clus : 0u;
         h->sd_inst_dir_sec_idx = 0u;
         h->sd_inst_dir_lba = h->is_fat32 ? cluster_to_lba(h, h->root_clus) : h->root_lba;
@@ -3708,6 +4645,27 @@ static bool start_lan_push(UnBoot6Host *h, const UnBoot6LanReq *req)
         }
         return false;
     }
+    if (req->is_bl_update) {
+        if (!h->spiram_ok || req->size != 4096u) {
+            if (h->io.lan_finish) {
+                h->io.lan_finish(h->io.ctx, false, 0u, 0u, !h->spiram_ok ? "no spiram" : "need 4096B");
+            }
+            return false;
+        }
+        h->lan_dl_active = 1u;
+        h->lan_crc32 = req->crc32;
+        h->lan_filename[0] = '\0';
+        h->net_dl_to_sd = 0u;
+        h->net_dl_auto_boot = req->no_boot ? 0u : 1u;
+        h->net_dl_offset = 0u;
+        h->net_dl_total = 4096u;
+        h->net_dl_crc = 0xFFFFFFFFu;
+        h->net_dl_ok = 0u;
+        h->net_dl_err = 0u;
+        h->phase = BL6_PHASE_BJMB_STAGE;
+        enter_blank_prog_frame(h);
+        return true;
+    }
     bool to_sd = (req->save_name[0] != '\0');
     if (to_sd && (!h->sd_ok || h->sec_per_clus == 0u || h->fat_sz_sectors == 0u)) {
         if (h->io.lan_finish) {
@@ -3753,14 +4711,17 @@ static bool start_lan_push(UnBoot6Host *h, const UnBoot6LanReq *req)
     }
 
     uint8_t existing = 0xFFu;
+#if !defined(__XTENSA__) && !defined(BL6_COMPACT_ROMS)
     if (h->dir_depth == 0u) {
         for (uint8_t i = 0u; i < h->rom_count; ++i) {
-            if (!h->roms[i].is_dir && strcasecmp_ascii(h->roms[i].filename, h->lan_filename) == 0) {
+            char ftmp[13];
+            if (!rom_is_dir(&h->roms[i]) && strcasecmp_ascii(rom_get_filename(&h->roms[i], ftmp), h->lan_filename) == 0) {
                 existing = i;
                 break;
             }
         }
     }
+#endif
     net_sd_init_writer_state(h, existing);
     h->phase = BL6_PHASE_NET_SD_FAT_READ;
     enter_blank_prog_frame(h);
@@ -3824,7 +4785,9 @@ static void unfs_read_next_sector(UnBoot6Host *h, uint8_t next_phase)
 static void unfs_flash_send_half(UnBoot6Host *h)
 {
     if (h->flash_cur_page >= h->flash_total_pages || h->flash_cur_page >= BL6_MAX_FLASH_PAGES) {
+#ifndef __XTENSA__
         update_flash_bar_vram(h, 64u);
+#endif
         h->ui_ctrl[BL6_CTRL_PROGRESS_PX] = 228u;
         send_mem_write(h, BL6_ADDR_UI_CTRL, h->ui_ctrl, sizeof(h->ui_ctrl));
         send_boot_app(h);
@@ -3850,8 +4813,9 @@ static bool unfs_start_boot(UnBoot6Host *h, const char *name)
         return true;
     }
     for (uint8_t i = 0u; i < h->rom_count; ++i) {
-        if (!h->roms[i].is_dir &&
-            strcasecmp_ascii(h->roms[i].filename, "UNOS.UZE") == 0 &&
+        char ftmp[13];
+        if (!rom_is_dir(&h->roms[i]) &&
+            strcasecmp_ascii(rom_get_filename(&h->roms[i], ftmp), "UNOS.UZE") == 0 &&
             h->roms[i].cluster >= 2u) {
             h->unfs_cont_clus = h->roms[i].cluster;
             unfs_seek_start(h, h->unfs_cont_clus, 121u, BL6_PHASE_UNFS_UNPK);
@@ -3877,8 +4841,9 @@ static bool start_pending_boot_target(UnBoot6Host *h, const char *target)
     /* 2. Exact match on SD root .UZE filename */
     if (h->sd_ok && h->dir_depth == 0u) {
         for (uint8_t i = 0u; i < h->rom_count; ++i) {
-            if (!h->roms[i].is_dir &&
-                strcasecmp_ascii(h->roms[i].filename, target) == 0 &&
+            char ftmp[13];
+            if (!rom_is_dir(&h->roms[i]) &&
+                strcasecmp_ascii(rom_get_filename(&h->roms[i], ftmp), target) == 0 &&
                 h->roms[i].cluster >= 2u) {
                 send_boot_sd(h, h->roms[i].cluster);
                 return true;
@@ -3954,10 +4919,10 @@ static void adjust_custom_color(UnBoot6Host *h, uint8_t chan, int delta)
 
 static bool enter_sd_dir(UnBoot6Host *h, const UnBoot6RomEntry *dir)
 {
-    if (!h->sd_ok || !dir || !dir->is_dir) {
+    if (!h->sd_ok || !dir || !rom_is_dir(dir)) {
         return false;
     }
-    if (strcmp(dir->name, "..") == 0) {
+    if (rom_is_parent_dir(dir)) {
         if (h->dir_depth > 0u) {
             h->dir_depth--;
             h->cur_dir_clus = h->dir_stack[h->dir_depth];
@@ -3969,13 +4934,18 @@ static bool enter_sd_dir(UnBoot6Host *h, const UnBoot6RomEntry *dir)
             h->cur_dir_name[0] = '\0';
         }
     } else {
+        char ftmp[13];
         if (h->dir_depth < BL6_MAX_DIR_DEPTH) {
             h->dir_stack[h->dir_depth++] = h->cur_dir_clus;
         }
         h->cur_dir_clus = dir->cluster;
-        str_copy(h->cur_dir_name, sizeof(h->cur_dir_name), dir->name);
+        str_copy(h->cur_dir_name, sizeof(h->cur_dir_name), rom_get_filename(dir, ftmp));
     }
     h->sd_filter = BL6_FILTER_ALL;
+#ifdef BL6_COMPACT_ROMS
+    h->sd_page_start = 0u;
+    h->sd_page_select_end = 0u;
+#endif
     sfx_move(h);
     start_dir_scan(h);
     return true;
@@ -4249,10 +5219,11 @@ static bool jump_list_to_char(UnBoot6Host *h, char ch)
         uint8_t pos = (uint8_t)((cur + step) % cnt);
         uint8_t idx = (mode == BL6_VIEW_SD) ? sd_nth_visible(h, pos) : pos;
         if (idx == 0xFFu) continue;
+        char ntmp[13];
         char first = (mode == BL6_VIEW_LIVE) ? h->live[idx].name[0]
                      : (mode == BL6_VIEW_ONLINE
                         ? (h->online[idx].title[0] ? h->online[idx].title[0] : h->online[idx].filename[0])
-                        : (h->roms[idx].name[0] ? h->roms[idx].name[0] : h->roms[idx].filename[0]));
+                        : rom_display_name(h, &h->roms[idx], ntmp)[0]);
         if (first >= 'a' && first <= 'z') first = (char)(first - 32);
         if (first == ch) {
             if (mode == BL6_VIEW_LIVE) h->live_sel_idx = idx;
@@ -4280,9 +5251,9 @@ static bool live_join_selected(UnBoot6Host *h)
     uint8_t oi = find_online_by_rom_id(h, le->rom_id);
     if (oi != 0xFFu) {
         const UnBoot6OnlineEntry *oe = &h->online[oi];
-        if (oe->local_idx != 0xFFu && oe->local_idx < h->rom_count) {
+        if (oe->local_idx < h->rom_count) {
             const UnBoot6RomEntry *re = &h->roms[oe->local_idx];
-            if (h->auto_update && re->update_avail &&
+            if (h->auto_update && rom_is_upd(re) &&
                 un_boot6_start_online_download(h, oi, true, true)) {
                 enter_blank_prog_frame(h);
                 return true;
@@ -4299,10 +5270,12 @@ static bool live_join_selected(UnBoot6Host *h)
     size_t rlen = strlen(le->rom_id);
     for (uint8_t i = 0u; i < h->rom_count; ++i) {
         const UnBoot6RomEntry *re = &h->roms[i];
-        if (re->is_dir) continue;
-        const char *dot = strchr(re->filename, '.');
-        size_t slen = dot ? (size_t)(dot - re->filename) : strlen(re->filename);
-        if (slen == rlen && strncmp(re->filename, le->rom_id, rlen) == 0) {
+        char ftmp[13];
+        if (rom_is_dir(re)) continue;
+        const char *rfn = rom_get_filename(re, ftmp);
+        const char *dot = strchr(rfn, '.');
+        size_t slen = dot ? (size_t)(dot - rfn) : strlen(rfn);
+        if (slen == rlen && strncmp(rfn, le->rom_id, rlen) == 0) {
             send_boot_sd(h, re->cluster);
             return true;
         }
@@ -4350,12 +5323,16 @@ static void switch_view_tab(UnBoot6Host *h, uint8_t target)
 
 static void cycle_sd_filter(UnBoot6Host *h)
 {
+#ifdef BL6_COMPACT_ROMS
+    h->sd_filter = (uint8_t)((h->sd_filter + 1u) % 3u);
+#else
     for (uint8_t step = 0u; step < BL6_FILTER_COUNT; ++step) {
         h->sd_filter = (uint8_t)((h->sd_filter + 1u) % BL6_FILTER_COUNT);
         if (h->sd_filter < BL6_FILTER_MOUSE || sd_visible_count(h) > 0u) {
             break;
         }
     }
+#endif
     h->scroll_top = 0u;
     sd_ensure_valid_sel(h);
     sfx_move(h);
@@ -4364,12 +5341,13 @@ static void cycle_sd_filter(UnBoot6Host *h)
 static void launch_sd_rom(UnBoot6Host *h, uint8_t idx)
 {
     const UnBoot6RomEntry *re = &h->roms[idx];
-    if (re->is_dir) {
+    if (rom_is_dir(re)) {
         (void)enter_sd_dir(h, re);
         return;
     }
-    if (h->auto_update && re->update_avail && re->online_idx != 0xFFu &&
-        un_boot6_start_online_download(h, re->online_idx, true, true)) {
+    uint8_t oidx = rom_find_online_idx(h, idx);
+    if (h->auto_update && rom_is_upd(re) && oidx != 0xFFu &&
+        un_boot6_start_online_download(h, oidx, true, true)) {
         enter_blank_prog_frame(h);
         return;
     }
@@ -4404,7 +5382,7 @@ static bool __attribute__((noinline)) try_open_rom_info(UnBoot6Host *h, uint8_t 
     if (h->view_mode == BL6_VIEW_SD) {
         uint8_t idx = in_det ? (sd_visible_count(h) > 0u ? h->sel_idx : 0xFFu)
                              : sd_nth_visible(h, (uint8_t)(h->scroll_top + (row - 2u)));
-        if (idx == 0xFFu || h->roms[idx].is_dir) return false;
+        if (idx == 0xFFu || rom_is_dir(&h->roms[idx])) return false;
         h->sel_idx = idx;
     } else if (h->view_mode == BL6_VIEW_ONLINE) {
         uint8_t idx = in_det ? (online_visible_count(h) > 0u ? h->online_sel_idx : 0xFFu)
@@ -4459,6 +5437,11 @@ static void handle_ui_input(UnBoot6Host *h)
             h->nav_hold_mask = dir_mask;
             h->nav_hold_ticks = 0u;
         }
+    } else {
+        /* Clear joypad hold state when Hyperkin mouse frame arrives so nav_hold_mask
+         * never sticks non-zero (which would block idle SPI RAM metadata/pre-warm)! */
+        h->nav_hold_mask = 0u;
+        h->nav_hold_ticks = 0u;
     }
 
     /* SD card hot-plug / hot-swap auto-poll on [SD] (BL5 parity; works with mouse plugged in!) */
@@ -4931,6 +5914,25 @@ static void handle_ui_input(UnBoot6Host *h)
                         : (pressed & BL6_BTN_SR) ? (int)BL6_LIST_VISIBLE_ROWS
                         : (pressed & BL6_BTN_SL) ? -(int)BL6_LIST_VISIBLE_ROWS : 0;
             if (delta != 0 && vcnt > 0u) {
+#ifdef BL6_COMPACT_ROMS
+                if (h->sd_filter == BL6_FILTER_ALL && h->max_roms > 0u &&
+                    h->sd_total_roms > (uint16_t)h->max_roms &&
+                    ((delta > 0 && h->sel_idx + 1u >= h->rom_count) || (delta < 0 && h->sel_idx == 0u))) {
+                    if (delta > 0) {
+                        uint16_t nxt = (uint16_t)(h->sd_page_start + h->max_roms);
+                        h->sd_page_start = (nxt < h->sd_total_roms) ? nxt : 0u;
+                        h->sd_page_select_end = 0u;
+                    } else {
+                        h->sd_page_start = (h->sd_page_start >= (uint16_t)h->max_roms)
+                                               ? (uint16_t)(h->sd_page_start - h->max_roms)
+                                               : (uint16_t)(((h->sd_total_roms - 1u) / h->max_roms) * h->max_roms);
+                        h->sd_page_select_end = 1u;
+                    }
+                    sfx_move(h);
+                    start_dir_scan(h);
+                    return;
+                }
+#endif
                 sd_step_selection(h, delta);
                 sfx_move(h);
                 dirty = true;
@@ -4941,11 +5943,13 @@ static void handle_ui_input(UnBoot6Host *h)
             }
             if ((pressed & BL6_BTN_X) && vcnt > 0u) {
                 const UnBoot6RomEntry *re = &h->roms[h->sel_idx];
-                if (!re->is_dir) {
-                    bool added = fav_toggle(h, re->filename);
+                if (!rom_is_dir(re)) {
+                    char ftmp[13];
+                    const char *rfn = rom_get_filename(re, ftmp);
+                    bool added = fav_toggle(h, rfn);
                     sfx_ok(h);
                     ui_statusf(h, "%s %s",
-                             added ? "FAVORITED:" : "UNFAVORITED:", re->filename);
+                             added ? "FAVORITED:" : "UNFAVORITED:", rfn);
                     sd_ensure_valid_sel(h);
                     dirty = true;
                 }
@@ -4954,8 +5958,15 @@ static void handle_ui_input(UnBoot6Host *h)
                 if (h->dir_depth > 0u) {
                     UnBoot6RomEntry up;
                     memset(&up, 0, sizeof(up));
+#ifdef BL6_COMPACT_ROMS
+                    memset(up.fn83, ' ', 11u);
+                    up.fn83[0] = '.';
+                    up.fn83[1] = '.';
+                    up.flags = BL6_RF_DIR;
+#else
                     strcpy(up.name, "..");
                     up.is_dir = 1u;
+#endif
                     (void)enter_sd_dir(h, &up);
                     return;
                 }
@@ -4991,16 +6002,24 @@ static void handle_ui_input(UnBoot6Host *h)
         }
     }
 
+#ifdef BL6_COMPACT_ROMS
+    if (h->net_reconcile_pending && !h->http_cat_pending && !h->http_live_pending) {
+        start_net_reconcile_scan(h);
+        return;
+    }
+#endif
+
     bool slow_link = (un_boot6_baud_rate(h->baud_cfg) < 220000u);
 
     /* Smooth auto-scrolling marquee on the selected [SD] or [NET] row when title > column width */
     {
+        char mtmp[13];
         const char *mtxt = NULL;
         uint8_t mvis = 0u;
         uint16_t mkey = 0xFFFFu;
         if (h->view_mode == BL6_VIEW_SD && h->rom_count > 0u && h->sel_idx < h->rom_count &&
-            !h->roms[h->sel_idx].is_dir) {
-            mtxt = h->roms[h->sel_idx].name;
+            !rom_is_dir(&h->roms[h->sel_idx])) {
+            mtxt = rom_display_name(h, &h->roms[h->sel_idx], mtmp);
             mvis = 26u;
             mkey = (uint16_t)(((uint16_t)BL6_VIEW_SD << 8) | h->sel_idx);
         } else if (h->view_mode == BL6_VIEW_ONLINE && h->online && h->online_count > 0u &&
@@ -5031,8 +6050,17 @@ static void handle_ui_input(UnBoot6Host *h)
         }
     }
 
+    if (h->lan_ctl_ticks > 0u) {
+        if (--h->lan_ctl_ticks == 0u) {
+            dirty = true;
+        }
+    }
+
     if (dirty) {
         h->icon_dwell_ticks = 0u;
+#ifdef BL6_COMPACT_ROMS
+        h->ntbl_idle_ticks = 0u;
+#endif
     }
 
     /* Paint initial boot theme + font + first full visible screen before SFX;
@@ -5041,8 +6069,15 @@ static void handle_ui_input(UnBoot6Host *h)
     bool initial_paint = (!h->theme_sent || h->font_dirty ||
                           (h->vram_dirty && (h->vram_row_valid & ((1u << BL6_VISIBLE_ROWS) - 1u)) !=
                                             ((1u << BL6_VISIBLE_ROWS) - 1u)));
+    bool dwell_icon = (slow_link || h->pa7_flow_active != 0u);
     if (dirty) {
-        if (!slow_link &&
+#ifdef BL6_COMPACT_ROMS
+        /* Instant 1-shot SPI RAM batch read on scroll/wrap so ALL 15 titles paint on this frame! */
+        if (maybe_batch_load_vis_names(h)) {
+            return;
+        }
+#endif
+        if (!dwell_icon &&
             (h->view_mode == BL6_VIEW_SD ||
              (h->view_mode == BL6_VIEW_ROM_INFO && h->prev_view_mode == BL6_VIEW_SD)) &&
             maybe_start_icon_load(h)) {
@@ -5056,17 +6091,28 @@ static void handle_ui_input(UnBoot6Host *h)
     if (dirty || h->vram_dirty || h->font_dirty || h->icon_dirty ||
         h->cur_dirty || h->ctrl_dirty || !h->theme_sent) {
         flush_display_updates(h);
-    } else if (slow_link && h->view_mode == BL6_VIEW_SD && h->sel_idx < h->rom_count &&
-               !h->roms[h->sel_idx].is_dir && h->icon_loaded_idx != h->sel_idx) {
-        /* On 99.4k ESP8266, a 516B OP_SD_READ takes ~13 frames; wait for brief dwell
-         * so rapid D-pad scrolling updates highlight & list at 60 Hz with zero stalls. */
-        if (++h->icon_dwell_ticks >= 10u) {
+    } else if (dwell_icon &&
+               (h->view_mode == BL6_VIEW_SD ||
+                (h->view_mode == BL6_VIEW_ROM_INFO && h->prev_view_mode == BL6_VIEW_SD)) &&
+               h->sel_idx < h->rom_count &&
+               !rom_is_dir(&h->roms[h->sel_idx]) && h->icon_loaded_idx != h->sel_idx) {
+        /* Brief dwell before loading 256 B icon + description so rapid D-pad scrolling
+         * updates highlight & full ROM list at locked 60 Hz with zero stalls! */
+        uint8_t dwell = slow_link ? 10u : ((h->avr_flags & BL6_FLAG_FAST_SD) ? 4u : 6u);
+        if (h->view_mode == BL6_VIEW_ROM_INFO || ++h->icon_dwell_ticks >= dwell) {
             h->icon_dwell_ticks = 0u;
             if (maybe_start_icon_load(h)) {
                 return;
             }
         }
     }
+#ifdef BL6_COMPACT_ROMS
+    else if (!mouse_moving && pressed == 0u && kb_btns == 0u && h->nav_hold_mask == 0u &&
+             !h->http_cat_pending && !h->http_live_pending &&
+             maybe_start_vis_meta_load(h)) {
+        return;
+    }
+#endif
     send_end_frame(h);
     /* Pump non-blocking async HTTPS catalog sync AFTER OP_END_FRAME (during AVR's
      * 11.7 ms Active Video) so 60 Hz mouse/joypad navigation never stalls! */
@@ -5161,6 +6207,14 @@ static void on_tick_received(UnBoot6Host *h)
         net_sd_need_next_cluster(h);
         return;
     }
+    if (h->phase == BL6_PHASE_BJMB_STAGE) {
+        if (!(h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG)) {
+            enter_blank_prog_frame(h);
+            return;
+        }
+        bjmb_stage_step(h);
+        return;
+    }
 
 #ifndef __XTENSA__
     /* Pending direct ROM flash request */
@@ -5185,6 +6239,14 @@ static void on_tick_received(UnBoot6Host *h)
 #endif
 
     if (h->phase == BL6_PHASE_INIT) {
+        if (!h->spiram_probed && (h->avr_flags & BL6_FLAG_SPIRAM)) {
+            h->spiram_probed = 1u;
+            h->sp_probe_step = 0u;
+            h->sp_probe_pass = 0u;
+            h->phase = BL6_PHASE_SPIRAM_PROBE;
+            send_spiram_read(h, BL6_SPIRAM_PROBE_LO, 1u);
+            return;
+        }
         start_sd_init(h);
         return;
     }
@@ -5208,6 +6270,13 @@ static void begin_root_dir_scan(UnBoot6Host *h)
     h->sd_theme_count = 0u;
     h->sd_theme_found = 0u;
     h->unfs_img_cluster = 0u;
+#ifdef BL6_COMPACT_ROMS
+    h->sd_page_start = 0u;
+    h->sd_total_roms = 0u;
+    h->sd_page_select_end = 0u;
+    h->net_reconcile_pending = 0u;
+    h->net_reconcile_active = 0u;
+#endif
     start_dir_scan(h);
 }
 
@@ -5296,9 +6365,20 @@ static bool on_reply_complete(UnBoot6Host *h)
         }
         if (rc != 0u || crc_bad) {
             if (h->phase == BL6_PHASE_LOAD_ICON) {
+#ifdef BL6_COMPACT_ROMS
+                (void)vis_meta_store(h, h->roms[h->sel_idx].cluster, NULL);
+                h->icon_loaded_idx = h->sel_idx;
+#else
                 h->roms[h->sel_idx].has_icon = 0u;
+#endif
                 h->phase = BL6_PHASE_UI;
                 ui_commit_frame(h);
+#ifdef BL6_COMPACT_ROMS
+            } else if (h->phase == BL6_PHASE_LOAD_VIS_META) {
+                (void)vis_meta_store(h, h->vis_load_clus, NULL);
+                h->phase = BL6_PHASE_UI;
+                ui_commit_frame(h);
+#endif
             } else if (h->phase == BL6_PHASE_LOAD_THEME_FAT ||
                        h->phase == BL6_PHASE_LOAD_THEME_S1 ||
                        h->phase == BL6_PHASE_LOAD_THEME_S2) {
@@ -5315,9 +6395,8 @@ static bool on_reply_complete(UnBoot6Host *h)
                     h->sd_inst_old_clus = 0u;
                     net_sd_finish_commit(h);
                 } else {
-                    char msg[24];
-                    snprintf(msg, sizeof(msg), crc_bad ? "SD RD CRC ERR" : "SD RD ERR %u", (unsigned)rc);
-                    net_dl_abort(h, msg);
+                    if (crc_bad) net_dl_abort(h, "SD RD CRC ERR");
+                    else net_dl_abort_rc(h, "SD RD ERR", rc);
                 }
             } else {
                 if (h->rom_count == 0u) {
@@ -5331,29 +6410,20 @@ static bool on_reply_complete(UnBoot6Host *h)
             break;
         }
 
-        if (h->phase == BL6_PHASE_SCAN_MBR) {
-            if (parse_fat_vbr(h, sec, 0u)) {
+        if (h->phase == BL6_PHASE_SCAN_MBR || h->phase == BL6_PHASE_SCAN_VBR) {
+            if (parse_fat_vbr(h, sec, (h->phase == BL6_PHASE_SCAN_VBR) ? h->part_lba : 0u)) {
                 begin_root_dir_scan(h);
-            } else if (rd_le16(sec + 510) == 0xAA55u) {
+            } else if (h->phase == BL6_PHASE_SCAN_MBR && rd_le16(sec + 510) == 0xAA55u) {
                 uint32_t p_lba = rd_le32(sec + 446u + 8u);
                 if (p_lba > 0u) {
                     h->part_lba = p_lba;
                     h->phase = BL6_PHASE_SCAN_VBR;
                     send_sd_read(h, p_lba);
-                } else {
-                    h->sd_ok = 0u;
-                    ui_statusf(h, "SD FAT NOT FOUND");
-                    finish_sd_scan(h);
+                    break;
                 }
+                goto sd_fat_missing;
             } else {
-                h->sd_ok = 0u;
-                ui_statusf(h, "SD FAT NOT FOUND");
-                finish_sd_scan(h);
-            }
-        } else if (h->phase == BL6_PHASE_SCAN_VBR) {
-            if (parse_fat_vbr(h, sec, h->part_lba)) {
-                begin_root_dir_scan(h);
-            } else {
+sd_fat_missing:
                 h->sd_ok = 0u;
                 ui_statusf(h, "SD FAT NOT FOUND");
                 finish_sd_scan(h);
@@ -5374,6 +6444,7 @@ static bool on_reply_complete(UnBoot6Host *h)
             } else {
                 finish_sd_scan(h);
             }
+#ifndef BL6_COMPACT_ROMS
         } else if (h->phase == BL6_PHASE_SCAN_UZE_HDR) {
             if (memcmp(sec, "UZEBOX", 6u) == 0u) {
                 UnBoot6RomEntry *slot = &h->roms[h->rom_count];
@@ -5397,6 +6468,7 @@ static bool on_reply_complete(UnBoot6Host *h)
                 h->rom_count++;
             }
             scan_next_dir_entry(h);
+#endif
         } else if (h->phase == BL6_PHASE_NET_SD_FAT_READ) {
             memcpy(h->icon_u.fat_sec_buf, sec, 512u);
             h->sd_inst_fat_loaded = 1u;
@@ -5405,7 +6477,7 @@ static bool on_reply_complete(UnBoot6Host *h)
             if (h->sd_inst_fat_op == SD_FAT_OP_LINK_PREV) {
                 fat_buf_set(h, fat_idx_of(h, h->sd_inst_prev_clus), h->sd_inst_cur_clus);
                 h->sd_inst_fat_dirty = 1u;
-                h->sd_inst_prev_clus = h->sd_inst_cur_clus;
+                h->sd_inst_prev_clus = h->sd_inst_run_end_clus;
                 net_sd_flush_fat(h, SD_FLUSH_WRITE_DATA);
             } else if (h->sd_inst_fat_op == SD_FAT_OP_FREE_OLD) {
                 net_sd_free_old_step(h);
@@ -5415,6 +6487,13 @@ static bool on_reply_complete(UnBoot6Host *h)
                     h->sd_inst_dir_clus = nxt;
                     h->sd_inst_dir_sec_idx = 0u;
                     h->sd_inst_dir_lba = cluster_to_lba(h, nxt);
+                    h->phase = BL6_PHASE_NET_SD_DIR_READ;
+                    send_sd_read(h, h->sd_inst_dir_lba);
+                } else if (h->sd_inst_free_slot != 0xFFu) {
+                    /* End of FAT32 root chain: reuse earlier remembered 0xE5 deleted slot */
+                    h->sd_inst_dir_lba = h->sd_inst_free_lba;
+                    h->sd_inst_dir_slot = h->sd_inst_free_slot;
+                    h->sd_read_retries = 0u;
                     h->phase = BL6_PHASE_NET_SD_DIR_READ;
                     send_sd_read(h, h->sd_inst_dir_lba);
                 } else {
@@ -5428,28 +6507,32 @@ static bool on_reply_complete(UnBoot6Host *h)
             memcpy(h->sec_u.sd_inst_dir_buf, sec, 512u);
             const char *fname = h->lan_dl_active ? h->lan_filename : h->online[h->net_dl_idx].filename;
             uint32_t fsize = h->net_dl_total;
+            uint8_t want11[11];
+            format_83_dir_name(want11, fname);
             uint8_t slot = h->sd_inst_dir_slot;
+            bool matched_existing = false;
             if (slot == 0xFFu) {
-                uint8_t want11[11];
-                format_83_dir_name(want11, fname);
-                /* Prefer updating an existing matching 8.3 entry if present, else first free/deleted slot */
-                uint8_t free_slot = 0xFFu;
-                bool matched_existing = false;
+                /* Scan full root dir until exact 8.3 match or 0x00 end-of-dir so an
+                 * earlier 0xE5 deleted slot never creates a duplicate FAT entry! */
+                bool hit_end = false;
                 for (uint8_t i = 0u; i < 16u; ++i) {
                     const uint8_t *e = h->sec_u.sd_inst_dir_buf + (size_t)i * 32u;
                     if (e[0] == 0x00u || e[0] == 0xE5u) {
-                        if (free_slot == 0xFFu) free_slot = i;
-                        if (e[0] == 0x00u) break;
+                        if (h->sd_inst_free_slot == 0xFFu) {
+                            h->sd_inst_free_lba = h->sd_inst_dir_lba;
+                            h->sd_inst_free_slot = i;
+                        }
+                        if (e[0] == 0x00u) {
+                            hit_end = true;
+                            break;
+                        }
                     } else if ((e[11] & 0x18u) == 0u && memcmp(e, want11, 11u) == 0) {
                         slot = i;
                         matched_existing = true;
                         break;
                     }
                 }
-                if (slot == 0xFFu) {
-                    slot = free_slot;
-                }
-                if (slot == 0xFFu) {
+                if (!matched_existing && !hit_end) {
                     /* Advance across multi-sector FAT16 root or multi-cluster FAT32 root */
                     h->sd_inst_dir_sec_idx++;
                     uint32_t max_secs = h->is_fat32 ? (uint32_t)h->sec_per_clus : h->root_sectors;
@@ -5463,27 +6546,36 @@ static bool on_reply_complete(UnBoot6Host *h)
                         net_sd_read_fat_sec(h, fat_sec_of(h, h->sd_inst_dir_clus), SD_FAT_OP_DIR_FAT);
                         break;
                     }
-                    net_dl_abort(h, "ROOT DIR FULL");
-                    break;
+                    hit_end = true;
                 }
+                if (!matched_existing) {
+                    if (h->sd_inst_free_slot == 0xFFu) {
+                        net_dl_abort(h, "ROOT DIR FULL");
+                        break;
+                    }
+                    if (h->sd_inst_free_lba != h->sd_inst_dir_lba) {
+                        h->sd_inst_dir_lba = h->sd_inst_free_lba;
+                        h->sd_inst_dir_slot = h->sd_inst_free_slot;
+                        h->sd_read_retries = 0u;
+                        send_sd_read(h, h->sd_inst_dir_lba);
+                        break;
+                    }
+                    slot = h->sd_inst_free_slot;
+                }
+            }
+            {
                 uint8_t *ent = h->sec_u.sd_inst_dir_buf + (size_t)slot * 32u;
-                if (matched_existing) {
+                bool is_new = (ent[0] == 0x00u || ent[0] == 0xE5u);
+                if (matched_existing || !is_new) {
                     uint32_t prev_c = ((uint32_t)rd_le16(ent + 20u) << 16) | (uint32_t)rd_le16(ent + 26u);
                     if (prev_c >= 2u && prev_c != h->sd_inst_first_clus) {
                         h->sd_inst_old_clus = prev_c;
                     }
                 }
-                memset(ent, 0, 32u);
-                memcpy(ent, want11, 11u);
-                ent[11] = 0x20u; /* Archive attribute */
-                wr_le16(ent + 20u, (uint16_t)(h->sd_inst_first_clus >> 16));
-                wr_le16(ent + 26u, (uint16_t)(h->sd_inst_first_clus & 0xFFFFu));
-                wr_le32(ent + 28u, fsize);
-            } else {
-                uint8_t *ent = h->sec_u.sd_inst_dir_buf + (size_t)slot * 32u;
-                uint32_t prev_c = ((uint32_t)rd_le16(ent + 20u) << 16) | (uint32_t)rd_le16(ent + 26u);
-                if (prev_c >= 2u && prev_c != h->sd_inst_first_clus) {
-                    h->sd_inst_old_clus = prev_c;
+                if (is_new || matched_existing) {
+                    memset(ent, 0, 32u);
+                    memcpy(ent, want11, 11u);
+                    ent[11] = 0x20u; /* Archive attribute */
                 }
                 wr_le16(ent + 20u, (uint16_t)(h->sd_inst_first_clus >> 16));
                 wr_le16(ent + 26u, (uint16_t)(h->sd_inst_first_clus & 0xFFFFu));
@@ -5576,23 +6668,35 @@ static bool on_reply_complete(UnBoot6Host *h)
         } else if (h->phase == BL6_PHASE_LOAD_ICON) {
             h->sel_desc1[0] = '\0';
             h->sel_desc2[0] = '\0';
+#ifdef BL6_COMPACT_ROMS
+            h->sel_year = 0u;
+            h->sel_author[0] = '\0';
+#endif
             h->sel_jamma = 0u;
             h->sel_spiram_banks = 0u;
             h->sel_uart = 0u;
             h->sel_video = 0u;
             h->sel_dep_len = 0u;
             if (memcmp(sec, "UZEBOX", 6u) == 0u) {
+#ifdef BL6_COMPACT_ROMS
+                UnBoot6VisMeta *vm = vis_meta_store(h, h->roms[h->sel_idx].cluster, sec);
+                h->sel_year = rd_le16(sec + 12u);
+                trim_copy(h->sel_author, sizeof(h->sel_author), sec + 46u, 32u);
+                bool has_ico = (vm != NULL && vm->has_icon != 0u);
+#else
+                h->roms[h->sel_idx].psupport = sec[0x152u];
+                h->roms[h->sel_idx].pdefault = sec[0x193u];
+                bool has_ico = (h->roms[h->sel_idx].has_icon != 0u);
+#endif
                 /* Extract BL5 2-line description (0x153..0x172 and 0x173..0x192) & .UZE hints */
                 trim_copy(h->sel_desc1, sizeof(h->sel_desc1), sec + 0x153u, 32u);
                 trim_copy(h->sel_desc2, sizeof(h->sel_desc2), sec + 0x173u, 32u);
-                h->roms[h->sel_idx].psupport = sec[0x152u];
-                h->roms[h->sel_idx].pdefault = sec[0x193u];
                 h->sel_jamma = sec[0x194u];
                 h->sel_dep_len = rd_le32(sec + 0x195u);
                 h->sel_spiram_banks = sec[0x199u];
                 h->sel_uart = sec[0x19Bu];
                 h->sel_video = sec[0x19Cu];
-                if (h->roms[h->sel_idx].has_icon) {
+                if (has_ico) {
                     memcpy(h->icon_u.icons.icon_raw, sec + 0x4Eu, 256u);
                     memcpy(h->icon_u.icons.icon_buf, h->icon_u.icons.icon_raw, 256u);
                     h->icon_dirty = 1u;
@@ -5600,13 +6704,57 @@ static bool on_reply_complete(UnBoot6Host *h)
                     h->icon_cur_overlap = 0u;
                 }
                 h->icon_loaded_idx = h->sel_idx;
+                if (h->spiram_ok && h->sd_vbr_fp16 != 0u &&
+                    h->roms[h->sel_idx].cluster >= 2u &&
+                    spiram_cache_pack_slot(h->sec_u.tx_scratch, h->roms[h->sel_idx].cluster,
+                                           h->roms[h->sel_idx].file_size, h->sd_vbr_fp16, sec)) {
+                    uint32_t saddr = spiram_cache_slot_addr(h->roms[h->sel_idx].cluster);
+                    if (has_ico) h->sel_sp_icon_addr = saddr + 64u;
+                    h->sp_cache_misses++;
+#ifdef BL6_COMPACT_ROMS
+                    ntbl_pack_from_slot64(h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, h->sec_u.tx_scratch);
+                    h->ntbl_wr_idx = h->sel_idx;
+#endif
+                    h->phase = BL6_PHASE_SPIRAM_CACHE_WR;
+                    send_spiram_write(h, saddr, h->sec_u.tx_scratch, BL6_SPIRAM_CACHE_SLOT_SZ);
+                    break;
+                }
             } else {
+#ifdef BL6_COMPACT_ROMS
+                (void)vis_meta_store(h, h->roms[h->sel_idx].cluster, NULL);
+#else
                 h->roms[h->sel_idx].has_icon = 0u;
+#endif
                 h->icon_loaded_idx = h->sel_idx;
             }
             h->phase = BL6_PHASE_UI;
             ui_commit_frame(h);
             poll_sys_info_post_frame(h);
+#ifdef BL6_COMPACT_ROMS
+        } else if (h->phase == BL6_PHASE_LOAD_VIS_META) {
+            uint8_t ridx = ntbl_find_rom_idx(h, h->vis_load_clus);
+            if (!h->ntbl_prewarm_active) {
+                (void)vis_meta_store(h, h->vis_load_clus, sec);
+            }
+            if (h->spiram_ok && h->sd_vbr_fp16 != 0u && ridx < h->rom_count &&
+                memcmp(sec, "UZEBOX", 6u) == 0u) {
+                if (spiram_cache_pack_slot(h->sec_u.tx_scratch, h->vis_load_clus,
+                                           h->roms[ridx].file_size, h->sd_vbr_fp16, sec)) {
+                    h->sp_cache_misses++;
+                    ntbl_pack_from_slot64(h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, h->sec_u.tx_scratch);
+                    h->ntbl_wr_idx = ridx;
+                    h->phase = BL6_PHASE_SPIRAM_CACHE_WR;
+                    send_spiram_write(h, spiram_cache_slot_addr(h->vis_load_clus),
+                                      h->sec_u.tx_scratch, BL6_SPIRAM_CACHE_SLOT_SZ);
+                    break;
+                }
+            } else if (h->ntbl_prewarm_active && ridx < h->rom_count) {
+                ntbl_set_known(h, ridx);
+            }
+            h->ntbl_prewarm_active = 0u;
+            h->phase = BL6_PHASE_UI;
+            ui_commit_frame(h);
+#endif
         } else if (h->phase == BL6_PHASE_UNFS_SEEK_FAT) {
             uint32_t nxt = fat_sec_next_clus(h, sec, h->unfs_cur_clus);
             if (nxt != 0u) {
@@ -5679,20 +6827,27 @@ static bool on_reply_complete(UnBoot6Host *h)
                 if (psz == 0u || psz > (uint32_t)BL6_MAX_FLASH_PAGES * 256u) {
                     unfs_abort(h, "U:/ ROM SIZE > 60K");
                 } else {
-                    char title[29];
-                    title[0] = '\0';
-                    if (sec[14] >= 0x20u && sec[14] <= 0x7Eu) {
-                        trim_copy(title, sizeof(title), sec + 14u, 32u);
-                    }
                     h->flash_total_pages = (uint16_t)((psz + 255u) / 256u);
                     h->flash_cur_page = 0u;
                     h->flash_written = 0u;
                     h->flash_unchanged = 0u;
                     h->flash_err = 0u;
                     h->unfs_page_half = 0u;
+#ifdef __XTENSA__
+                    send_blank_prog_ctrl(h);
+                    h->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] = BL6_VFLAG_BLANK_PROG;
+                    h->vram_dirty = 0u;
+                    h->vram_row_valid = 0u;
+#else
+                    char title[29];
+                    title[0] = '\0';
+                    if (sec[14] >= 0x20u && sec[14] <= 0x7Eu) {
+                        trim_copy(title, sizeof(title), sec + 14u, 32u);
+                    }
                     render_flash_modal(h, " UNOS U:/ FLASH ",
                                        title[0] ? title : h->unfs_target,
                                        h->unfs_target, 0u, false, BL6_VFLAG_BLANK_PROG);
+#endif
                     unfs_read_next_sector(h, BL6_PHASE_UNFS_FLASH);
                 }
             }
@@ -5710,18 +6865,29 @@ static bool on_reply_complete(UnBoot6Host *h)
         uint8_t rc = h->rx_buf[1];
         h->sdw_status = rc;
         if (h->phase == BL6_PHASE_NET_SD_WRITE_DATA) {
+            if (h->sd_inst_burst_abort) {
+                h->sd_inst_burst_abort = 0u;
+                h->sd_inst_burst_left = 0u;
+                net_dl_abort(h, "NET SD DOWNLOAD FAILED");
+                break;
+            }
             if (rc != 0u && h->sd_write_retries < 3u) {
+                /* AVR closed CMD25 (Stop-Tran on 0xFE or CMD12 on SD err) and exited
+                 * op_sd_write: retry just the failed sector as count=1, then resume! */
                 h->sd_write_retries++;
+                h->sd_inst_burst_left = 1u;
                 net_sd_send_one_sector(h, h->sd_inst_last_lba, h->sec_u.net_dl_buf);
                 break;
             }
             if (rc != 0u) {
-                char msg[24];
-                snprintf(msg, sizeof(msg), "SD WRITE ERR %u", (unsigned)rc);
-                net_dl_abort(h, msg);
+                h->sd_inst_burst_left = 0u;
+                net_dl_abort_rc(h, "SD WRITE ERR", rc);
                 break;
             }
             h->sd_write_retries = 0u;
+            if (h->sd_inst_burst_left > 0u) {
+                h->sd_inst_burst_left--;
+            }
             net_sd_write_next_data_sector(h);
             break;
         }
@@ -5738,9 +6904,7 @@ static bool on_reply_complete(UnBoot6Host *h)
                     h->sd_inst_old_clus = 0u;
                     net_sd_finish_commit(h);
                 } else {
-                    char msg[24];
-                    snprintf(msg, sizeof(msg), "FAT WRITE ERR %u", (unsigned)rc);
-                    net_dl_abort(h, msg);
+                    net_dl_abort_rc(h, "FAT WRITE ERR", rc);
                 }
                 break;
             }
@@ -5784,9 +6948,7 @@ static bool on_reply_complete(UnBoot6Host *h)
                 break;
             }
             if (rc != 0u) {
-                char msg[24];
-                snprintf(msg, sizeof(msg), "DIR WRITE ERR %u", (unsigned)rc);
-                net_dl_abort(h, msg);
+                net_dl_abort_rc(h, "DIR WRITE ERR", rc);
                 break;
             }
             h->sd_write_retries = 0u;
@@ -5970,8 +7132,9 @@ static bool on_reply_complete(UnBoot6Host *h)
                 } else if (h->sd_ok && h->dir_depth == 0u) {
                     uint32_t ret_clus = 0u;
                     for (uint8_t i = 0u; i < h->rom_count; ++i) {
-                        if (!h->roms[i].is_dir &&
-                            strcasecmp_ascii(h->roms[i].filename, h->return_rom) == 0 &&
+                        char ftmp[13];
+                        if (!rom_is_dir(&h->roms[i]) &&
+                            strcasecmp_ascii(rom_get_filename(&h->roms[i], ftmp), h->return_rom) == 0 &&
                             h->roms[i].cluster >= 2u) {
                             ret_clus = h->roms[i].cluster;
                             break;
@@ -6006,13 +7169,19 @@ static bool on_reply_complete(UnBoot6Host *h)
                 break;
             }
             /* BL5 single-ROM auto-flash when enabled, in root, and no button held */
-            if (h->auto_flash_single && h->sd_ok && h->dir_depth == 0u && h->joy_cur == 0u) {
+            if (h->auto_flash_single && h->sd_ok && h->dir_depth == 0u && h->joy_cur == 0u
+#ifdef BL6_COMPACT_ROMS
+                && h->sd_total_roms <= (uint16_t)h->rom_count
+#endif
+                ) {
                 uint8_t game_cnt = 0u;
                 uint32_t single_clus = 0u;
                 for (uint8_t i = 0u; i < h->rom_count; ++i) {
-                    if (h->roms[i].is_dir) continue;
-                    if (strcasecmp_ascii(h->roms[i].filename, "UZENET.UZE") == 0 ||
-                        strcasecmp_ascii(h->roms[i].filename, "UN_TOOL.UZE") == 0) {
+                    char ftmp[13];
+                    if (rom_is_dir(&h->roms[i])) continue;
+                    const char *rfn = rom_get_filename(&h->roms[i], ftmp);
+                    if (strcasecmp_ascii(rfn, "UZENET.UZE") == 0 ||
+                        strcasecmp_ascii(rfn, "UN_TOOL.UZE") == 0) {
                         continue;
                     }
                     game_cnt++;
@@ -6045,6 +7214,256 @@ static bool on_reply_complete(UnBoot6Host *h)
         h->phase = BL6_PHASE_UI;
         ui_commit_frame(h);
         poll_sys_info_post_frame(h);
+        break;
+    }
+
+    case BL6_STATE_WAIT_SPIRAM_RD: {
+        uint8_t rc = h->rx_buf[1];
+        const uint8_t *data = h->rx_buf + 2u;
+        uint16_t dlen = h->sp_rd_len;
+        bool bad = (rc != 0u) || (rd_le16(h->rx_buf + 2u + dlen) != un_boot6_crc16(0u, data, dlen));
+        if (h->phase == BL6_PHASE_SPIRAM_PROBE) {
+            if (h->sp_probe_step == 0u) {
+                if (bad) { start_sd_init(h); break; }
+                h->sp_probe_b0 = data[0];
+                h->sp_probe_step = 1u;
+                send_spiram_read(h, BL6_SPIRAM_PROBE_HI, 1u);
+            } else if (h->sp_probe_step == 1u) {
+                if (bad) { start_sd_init(h); break; }
+                h->sp_probe_b1 = data[0];
+                uint8_t v0 = 0xA5u;
+                h->sp_probe_step = 2u;
+                send_spiram_write(h, BL6_SPIRAM_PROBE_LO, &v0, 1u);
+            } else if (h->sp_probe_step == 4u) {
+                h->sp_probe_pass = (!bad && data[0] == 0xA5u) ? 1u : 0u;
+                h->sp_probe_step = 5u;
+                send_spiram_read(h, BL6_SPIRAM_PROBE_HI, 1u);
+            } else if (h->sp_probe_step == 5u) {
+                if (bad || data[0] != 0x5Au) h->sp_probe_pass = 0u;
+                h->sp_probe_step = 6u;
+                send_spiram_write(h, BL6_SPIRAM_PROBE_LO, &h->sp_probe_b0, 1u);
+            } else {
+                /* Step 8: inspect 16-byte BootJacker BJOK/BJER result @ 0x1A000 */
+                if (!bad && dlen == 16u &&
+                    rd_le32(data + 12u) == (un_boot6_crc32_update(0xFFFFFFFFu, data, 12u) ^ 0xFFFFFFFFu)) {
+                    if (memcmp(data, "BJOK", 4u) == 0) {
+                        h->bjmb_status = 1u;
+                        ui_statusf(h, "BL6 AVR UPDATED OK!");
+                    } else if (memcmp(data, "BJER", 4u) == 0) {
+                        h->bjmb_status = 2u;
+                        ui_statusf(h, "BL6 AVR UPDATE ERR %u", (unsigned)data[5]);
+                    }
+                }
+                start_sd_init(h);
+            }
+            break;
+        }
+        if (h->phase == BL6_PHASE_SPIRAM_CACHE_RD) {
+            if (h->sp_cache_op == 1u && h->sel_idx < h->rom_count) {
+                const UnBoot6RomEntry *e = &h->roms[h->sel_idx];
+                if (!bad && dlen == BL6_SPIRAM_CACHE_SLOT_SZ &&
+                    spiram_cache_hdr_valid(data, e->cluster, e->file_size, h->sd_vbr_fp16) &&
+                    rd_le16(data + 60u) == un_boot6_crc16(0u, data + 64u, BL6_SPIRAM_CACHE_SLOT_SZ - 64u)) {
+                    h->sp_cache_hits++;
+#ifdef BL6_COMPACT_ROMS
+                    (void)vis_meta_store_from_cache(h, e->cluster, data);
+                    h->sel_year = rd_le16(data + 14u);
+                    str_copy(h->sel_author, sizeof(h->sel_author), (const char *)(data + 48u));
+#else
+                    h->roms[h->sel_idx].psupport = data[18];
+                    h->roms[h->sel_idx].pdefault = data[19];
+                    h->roms[h->sel_idx].has_icon = data[17];
+#endif
+                    str_copy(h->sel_desc1, sizeof(h->sel_desc1), (const char *)(data + 320u));
+                    str_copy(h->sel_desc2, sizeof(h->sel_desc2), (const char *)(data + 352u));
+                    h->sel_jamma = 0u;
+                    h->sel_spiram_banks = 0u;
+                    h->sel_uart = 0u;
+                    h->sel_video = 0u;
+                    h->sel_dep_len = 0u;
+                    if (data[17] != 0u) {
+                        memcpy(h->icon_u.icons.icon_raw, data + 64u, 256u);
+                        memcpy(h->icon_u.icons.icon_buf, data + 64u, 256u);
+                        h->sel_sp_icon_addr = spiram_cache_slot_addr(e->cluster) + 64u;
+                        h->icon_dirty = 1u;
+                        h->icon_send_part = 0u;
+                        h->icon_cur_overlap = 0u;
+                    }
+                    h->icon_loaded_idx = h->sel_idx;
+#ifdef BL6_COMPACT_ROMS
+                    if (!ntbl_is_known(h, h->sel_idx)) {
+                        ntbl_pack_from_slot64(h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, data);
+                        h->ntbl_wr_idx = 0xFFu;
+                        ntbl_set_known(h, h->sel_idx);
+                        h->phase = BL6_PHASE_SPIRAM_CACHE_WR;
+                        send_spiram_write(h, BL6_SPIRAM_NTBL_BASE + (uint32_t)h->sel_idx * BL6_SPIRAM_NTBL_SLOT,
+                                          h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, BL6_SPIRAM_NTBL_SLOT);
+                        break;
+                    }
+#endif
+                    h->phase = BL6_PHASE_UI;
+                    ui_commit_frame(h);
+                    poll_sys_info_post_frame(h);
+                    break;
+                }
+                /* Cache miss -> read 512 B .UZE header from SD */
+                h->phase = BL6_PHASE_LOAD_ICON;
+                send_sd_read(h, cluster_to_lba(h, e->cluster));
+                break;
+            }
+#ifdef BL6_COMPACT_ROMS
+            if (h->sp_cache_op == 2u) {
+                /* 1-shot batch Name Table load for up to 15 visible rows! */
+                bool ok_len = (!bad && dlen >= (uint16_t)h->ntbl_rd_cnt * BL6_SPIRAM_NTBL_SLOT);
+                for (uint8_t k = 0u; k < h->ntbl_rd_cnt; ++k) {
+                    uint8_t idx = (uint8_t)(h->ntbl_rd_base + k);
+                    if (ok_len && ntbl_record_valid(h, idx, data + (size_t)k * BL6_SPIRAM_NTBL_SLOT)) {
+                        h->sp_cache_hits++;
+                        ntbl_store_vis_from_rec(h, idx, data + (size_t)k * BL6_SPIRAM_NTBL_SLOT);
+                    } else if (idx < (uint8_t)(sizeof(h->ntbl_known) * 8u)) {
+                        /* Clear stale/failed bit so fallback per-row load never spins */
+                        h->ntbl_known[idx >> 3] &= (uint8_t)~(1u << (idx & 7u));
+                    }
+                }
+                h->phase = BL6_PHASE_UI;
+                ui_commit_frame(h);
+                break;
+            }
+            if (h->sp_cache_op == 3u) {
+                /* Background 16-slot Name Table verification sweep (0 SD reads!) */
+                if (!bad && dlen >= (uint16_t)h->ntbl_rd_cnt * BL6_SPIRAM_NTBL_SLOT) {
+                    for (uint8_t k = 0u; k < h->ntbl_rd_cnt; ++k) {
+                        uint8_t idx = (uint8_t)(h->ntbl_rd_base + k);
+                        if (ntbl_record_valid(h, idx, data + (size_t)k * BL6_SPIRAM_NTBL_SLOT)) {
+                            ntbl_set_known(h, idx);
+                        }
+                    }
+                }
+                h->phase = BL6_PHASE_UI;
+                send_end_frame(h);
+                break;
+            }
+            if (h->sp_cache_op == 0u) {
+                uint8_t ridx = ntbl_find_rom_idx(h, h->vis_load_clus);
+                uint32_t fsz = (ridx < h->rom_count) ? h->roms[ridx].file_size : 0u;
+                if (!bad && dlen >= 64u &&
+                    spiram_cache_hdr_valid(data, h->vis_load_clus, fsz, h->sd_vbr_fp16)) {
+                    h->sp_cache_hits++;
+                    if (!h->ntbl_prewarm_active) {
+                        (void)vis_meta_store_from_cache(h, h->vis_load_clus, data);
+                    }
+                    if (ridx < h->rom_count && !ntbl_is_known(h, ridx)) {
+                        ntbl_pack_from_slot64(h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, data);
+                        h->ntbl_wr_idx = 0xFFu;
+                        ntbl_set_known(h, ridx);
+                        h->phase = BL6_PHASE_SPIRAM_CACHE_WR;
+                        send_spiram_write(h, BL6_SPIRAM_NTBL_BASE + (uint32_t)ridx * BL6_SPIRAM_NTBL_SLOT,
+                                          h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, BL6_SPIRAM_NTBL_SLOT);
+                        break;
+                    }
+                    h->ntbl_prewarm_active = 0u;
+                    h->phase = BL6_PHASE_UI;
+                    ui_commit_frame(h);
+                    break;
+                }
+                h->phase = BL6_PHASE_LOAD_VIS_META;
+                send_sd_read(h, cluster_to_lba(h, h->vis_load_clus));
+                break;
+            }
+#endif
+        }
+        h->phase = BL6_PHASE_UI;
+        ui_commit_frame(h);
+        break;
+    }
+
+    case BL6_STATE_WAIT_SPIRAM_WR: {
+        uint8_t rc = h->rx_buf[1];
+        if (h->phase == BL6_PHASE_SPIRAM_PROBE) {
+            if (h->sp_probe_step == 2u) {
+                if (rc != 0u) { start_sd_init(h); break; }
+                uint8_t v1 = 0x5Au;
+                h->sp_probe_step = 3u;
+                send_spiram_write(h, BL6_SPIRAM_PROBE_HI, &v1, 1u);
+            } else if (h->sp_probe_step == 3u) {
+                if (rc != 0u) {
+                    h->sp_probe_pass = 0u;
+                    h->sp_probe_step = 6u;
+                    send_spiram_write(h, BL6_SPIRAM_PROBE_LO, &h->sp_probe_b0, 1u);
+                    break;
+                }
+                h->sp_probe_step = 4u;
+                send_spiram_read(h, BL6_SPIRAM_PROBE_LO, 1u);
+            } else if (h->sp_probe_step == 6u) {
+                h->sp_probe_step = 7u;
+                send_spiram_write(h, BL6_SPIRAM_PROBE_HI, &h->sp_probe_b1, 1u);
+            } else {
+                h->spiram_ok = (rc == 0u && h->sp_probe_pass) ? 1u : 0u;
+                if (h->spiram_ok) {
+                    h->sp_probe_step = 8u;
+                    send_spiram_read(h, BL6_SPIRAM_BJMB_BASE, 16u);
+                } else {
+                    start_sd_init(h);
+                }
+            }
+            break;
+        }
+        if (h->phase == BL6_PHASE_NET_FLASH || h->phase == BL6_PHASE_BJMB_STAGE) {
+            if (rc != 0u) {
+                if (h->sp_wr_retries < 3u) {
+                    h->sp_wr_retries++;
+                    send_spiram_write(h, h->sp_wr_addr, h->sec_u.net_dl_buf, h->sp_wr_len);
+                } else {
+                    net_dl_abort_rc(h, "SPIRAM WR ERR", rc);
+                }
+                break;
+            }
+            h->sp_wr_retries = 0u;
+            if (h->phase == BL6_PHASE_BJMB_STAGE) {
+                bjmb_stage_step(h);
+            } else {
+                net_flash_step_block(h);
+            }
+            break;
+        }
+        if (h->phase == BL6_PHASE_SPIRAM_CACHE_WR) {
+#ifdef BL6_COMPACT_ROMS
+            if (h->ntbl_wr_idx < h->rom_count) {
+                uint8_t widx = h->ntbl_wr_idx;
+                h->ntbl_wr_idx = 0xFFu;
+                ntbl_set_known(h, widx);
+                send_spiram_write(h, BL6_SPIRAM_NTBL_BASE + (uint32_t)widx * BL6_SPIRAM_NTBL_SLOT,
+                                  h->sec_u.tx_scratch + BL6_SPIRAM_CACHE_SLOT_SZ, BL6_SPIRAM_NTBL_SLOT);
+                break;
+            }
+            bool was_prewarm = (h->ntbl_prewarm_active != 0u);
+            h->ntbl_prewarm_active = 0u;
+            h->phase = BL6_PHASE_UI;
+            if (was_prewarm) {
+                send_end_frame(h);
+            } else {
+                ui_commit_frame(h);
+                poll_sys_info_post_frame(h);
+            }
+#else
+            h->phase = BL6_PHASE_UI;
+            ui_commit_frame(h);
+            poll_sys_info_post_frame(h);
+#endif
+            break;
+        }
+        h->phase = BL6_PHASE_UI;
+        ui_commit_frame(h);
+        break;
+    }
+
+    case BL6_STATE_WAIT_FLASH_SPIRAM: {
+        uint8_t rc = h->rx_buf[1];
+        if (rc != 0u) {
+            net_dl_abort_rc(h, "SPIRAM FLASH ERR", rc);
+        } else {
+            net_flash_finish(h);
+        }
         break;
     }
 
@@ -6105,6 +7524,16 @@ void un_boot6_set_pending_boot(UnBoot6Host *h, const char *target)
     }
 }
 
+void un_boot6_notify_lan_ctl(UnBoot6Host *h)
+{
+    if (!h) return;
+    bool was_off = (h->lan_ctl_ticks == 0u);
+    h->lan_ctl_ticks = 180u;
+    if (was_off && h->phase == BL6_PHASE_UI) {
+        ui_render(h);
+    }
+}
+
 void un_boot6_inject_input(UnBoot6Host *h, uint16_t joy_mask, bool is_mouse,
                            uint8_t mx, uint8_t my, uint8_t kb_scan, uint8_t frames)
 {
@@ -6117,11 +7546,15 @@ void un_boot6_inject_input(UnBoot6Host *h, uint16_t joy_mask, bool is_mouse,
     h->inj_my = my;
     h->inj_kb_scan = kb_scan;
     h->inj_frames = (frames > 60u) ? 60u : frames;
+    un_boot6_notify_lan_ctl(h);
 }
 
 void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
 {
     memset(h, 0, sizeof(*h));
+#ifdef BL6_COMPACT_ROMS
+    h->ntbl_wr_idx = 0xFFu;
+#endif
 #ifndef __XTENSA__
     h->max_roms = BL6_MAX_ROMS;
     h->max_online = BL6_MAX_ONLINE;
@@ -6231,6 +7664,8 @@ void un_boot6_feed(UnBoot6Host *h, const uint8_t *data, size_t len)
         /* OP_SD_READ expands from 2 bytes to 516 bytes when rc == 0 */
         if (h->state == BL6_STATE_WAIT_SD_READ && h->rx_len == 2u && h->rx_buf[1] == 0u) {
             h->rx_need = 516u;
+        } else if (h->state == BL6_STATE_WAIT_SPIRAM_RD && h->rx_len == 2u && h->rx_buf[1] == 0u) {
+            h->rx_need = (uint16_t)(2u + h->sp_rd_len + 2u);
         }
 
         if (h->rx_len >= h->rx_need) {

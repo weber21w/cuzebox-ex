@@ -72,17 +72,21 @@ extern "C" {
 
 /* BL6-RPC v1 Opcodes (ESP -> AVR) */
 enum {
-    BL6_OP_END_FRAME  = 0x00u,
-    BL6_OP_MEM_WRITE  = 0x01u,
-    BL6_OP_MEM_RLE    = 0x02u,
-    BL6_OP_SD_INIT    = 0x03u,
-    BL6_OP_SD_READ    = 0x04u,
-    BL6_OP_SD_WRITE   = 0x05u,
-    BL6_OP_FLASH_PAGE = 0x06u,
-    BL6_OP_EEPROM_RW  = 0x07u,
-    BL6_OP_BOOT_SD    = 0x08u,
-    BL6_OP_BOOT_APP   = 0x09u,
-    BL6_OP_SET_BAUD   = 0x0Au
+    BL6_OP_END_FRAME    = 0x00u,
+    BL6_OP_MEM_WRITE    = 0x01u,
+    BL6_OP_MEM_RLE      = 0x02u,
+    BL6_OP_SD_INIT      = 0x03u,
+    BL6_OP_SD_READ      = 0x04u,
+    BL6_OP_SD_WRITE     = 0x05u,
+    BL6_OP_FLASH_PAGE   = 0x06u,
+    BL6_OP_EEPROM_RW    = 0x07u,
+    BL6_OP_BOOT_SD      = 0x08u,
+    BL6_OP_BOOT_APP     = 0x09u,
+    BL6_OP_SET_BAUD     = 0x0Au,
+    BL6_OP_SPIRAM_WRITE = 0x0Bu,
+    BL6_OP_SPIRAM_READ  = 0x0Cu,
+    BL6_OP_FLASH_SPIRAM = 0x0Du,
+    BL6_OP_SPIRAM_BLIT  = 0x0Eu
 };
 
 /* AVR TICK flag bits */
@@ -92,6 +96,20 @@ enum {
 #define BL6_FLAG_KBD           (1u << 3)
 #define BL6_FLAG_PA7_FLOW      (1u << 4) /* AVR supports open-drain PA7 VBlank flow-pause + OP_SET_BAUD */
 #define BL6_FLAG_FAST_PROG     (1u << 5) /* AVR blank_prog VSYNC/bar polls RX (<=37us max blind window) */
+#define BL6_FLAG_SPIRAM        (1u << 6) /* AVR supports SPI RAM RPC opcodes 0x0B..0x0E */
+#define BL6_FLAG_FAST_SD       (1u << 7) /* AVR PA7-gated fast blank_prog + CMD25 multi-block OP_SD_WRITE */
+
+/* 128 KiB SPI RAM non-overlapping BL6 memory map (0x00000..0x1FFFF) */
+#define BL6_SPIRAM_ROM_BASE    0x00000u  /* 60 KiB atomic ROM download staging (240 x 256 B pages) */
+#define BL6_SPIRAM_PROBE_LO    0x0FEFFu  /* Non-destructive Bank 0 probe byte */
+#define BL6_SPIRAM_CACHE_BASE  0x10000u  /* 40 KiB persistent warm-boot .UZE + icon cache */
+#define BL6_SPIRAM_CACHE_SLOTS 103u      /* 103 (prime) x 384 B = 39,552 B (0x10000..0x19A7F) */
+#define BL6_SPIRAM_CACHE_SLOT_SZ 384u    /* 64 B header + 256 B RGB332 icon + 64 B desc1/desc2 */
+#define BL6_SPIRAM_CACHE_MAGIC 0x43533642u /* "B6SC" */
+#define BL6_SPIRAM_BJMB_BASE   0x1A000u  /* BootJacker BJMB v1 auto-flash mailbox (4,128 B) */
+#define BL6_SPIRAM_NTBL_BASE   0x1B100u  /* 160 x 32 B = 5,120 B linear ROM name table (0x1B100..0x1C4FF) */
+#define BL6_SPIRAM_NTBL_SLOT   32u       /* [0..3] clus, [4..5] fp16, [6] kb, [7] fl, [8] ps, [9] pd, [10..31] name */
+#define BL6_SPIRAM_PROBE_HI    0x1FEFFu  /* Non-destructive Bank 1 probe byte (before 0x1FF00 'B','S') */
 
 /* ui_ctrl[16] offsets & flags */
 #define BL6_CTRL_ICON_Y        0u      /* 0..176, or 200 (BL6_CUR_HIDDEN) */
@@ -187,6 +205,9 @@ typedef enum {
     BL6_STATE_WAIT_FLASH_PAGE,
     BL6_STATE_WAIT_EEPROM,
     BL6_STATE_WAIT_BOOT_ACK,
+    BL6_STATE_WAIT_SPIRAM_WR,
+    BL6_STATE_WAIT_SPIRAM_RD,
+    BL6_STATE_WAIT_FLASH_SPIRAM,
     BL6_STATE_RELEASED
 } UnBoot6State;
 
@@ -196,6 +217,7 @@ typedef enum {
 /* High-level host phase */
 typedef enum {
     BL6_PHASE_INIT = 0,
+    BL6_PHASE_SPIRAM_PROBE,
     BL6_PHASE_SCAN_MBR,
     BL6_PHASE_SCAN_VBR,
     BL6_PHASE_SCAN_ROOT,
@@ -209,11 +231,16 @@ typedef enum {
     BL6_PHASE_REINIT_SD,
     BL6_PHASE_SD_POLL,
     BL6_PHASE_LOAD_ICON,
+    BL6_PHASE_LOAD_VIS_META,
+    BL6_PHASE_SPIRAM_CACHE_RD,
+    BL6_PHASE_SPIRAM_CACHE_WR,
     BL6_PHASE_SYNC_ONLINE,
     BL6_PHASE_UI,
     BL6_PHASE_FLASH_ROM,
     BL6_PHASE_SD_WRITE_STREAM,
     BL6_PHASE_NET_FLASH,
+    BL6_PHASE_NET_FLASH_COMMIT,
+    BL6_PHASE_BJMB_STAGE,
     BL6_PHASE_NET_SD_FAT_READ,
     BL6_PHASE_NET_SD_WRITE_DATA,
     BL6_PHASE_NET_SD_WRITE_FAT,
@@ -227,11 +254,17 @@ typedef enum {
     BL6_PHASE_BOOTING
 } UnBoot6Phase;
 
-/* ESP8266 (__XTENSA__) has ~9-12 KiB free heap when SAVETRANSLINK TLS is active;
- * keep UnBoot6Host core < 4.5 KiB on Xtensa by allocating roms/online separately. */
+/* Compact 20-byte ROM index + 15-row lazy .UZE header cache + unlimited paging
+ * (auto-enabled on Xtensa ESP8266; testable on host via -DBL6_COMPACT_ROMS=1). */
+#if defined(__XTENSA__) && !defined(BL6_COMPACT_ROMS)
+#define BL6_COMPACT_ROMS       1
+#endif
+
+/* Keep UnBoot6Host core + roms[160] + online[48] <= 11.0 KiB so all three
+ * fit 100% inside ESP8266's ~11.8 KiB IRAM heap with zero DRAM spillover! */
 #ifndef BL6_MAX_ROMS
-#ifdef __XTENSA__
-#define BL6_MAX_ROMS           32u
+#ifdef BL6_COMPACT_ROMS
+#define BL6_MAX_ROMS           160u
 #else
 #define BL6_MAX_ROMS           128u
 #endif
@@ -424,8 +457,9 @@ typedef struct {
 typedef struct {
     uint32_t size;              /* Total bytes in incoming LAN push */
     uint32_t crc32;             /* Optional IEEE CRC32 (0 = skip check) */
-    uint8_t  no_boot;           /* 0 = auto-boot after save/flash; 1 = save to SD only & stay in BL6 */
-    char     save_name[13];     /* Empty = direct OP_FLASH_PAGE; non-empty = save to SD root */
+    uint8_t  no_boot;           /* 0 = auto-boot after save/flash; 1 = save/stage only & stay in BL6 */
+    uint8_t  is_bl_update;      /* 1 = POST /bl: 4 KiB AVR bootloader image -> SPI RAM BJMB @ 0x1A000 */
+    char     save_name[13];     /* Empty = direct flash; non-empty = save to SD root */
     char     title[29];         /* Optional display title */
 } UnBoot6LanReq;
 
@@ -441,6 +475,29 @@ enum {
     BL6_NET_SRC_TUNNEL5 = 2u
 };
 
+#define BL6_LOCAL_IDX_OTHER_PAGE 0xFEu
+
+#ifdef BL6_COMPACT_ROMS
+#define BL6_RF_DIR             (1u << 0)
+#define BL6_RF_FAV             (1u << 1)
+#define BL6_RF_UPD             (1u << 2)
+
+typedef struct {
+    uint32_t cluster;      /* First cluster on SD */
+    uint32_t file_size;    /* Directory entry size on SD */
+    uint8_t  fn83[11];     /* Raw FAT 8.3 name (11 space-padded uppercase bytes) */
+    uint8_t  flags;        /* BL6_RF_DIR | BL6_RF_FAV | BL6_RF_UPD */
+} UnBoot6RomEntry;         /* 20 B exact: 192 entries = 3,840 B */
+
+typedef struct {
+    uint32_t cluster;      /* 0 = empty slot */
+    uint8_t  prog_kb;      /* Rounded KiB from .UZE header (0 = estimate from file_size) */
+    uint8_t  has_icon;     /* 1 if 16x16 RGB332 icon at 0x4E is non-blank */
+    uint8_t  psupport;     /* .UZE header 0x152 supported peripherals bitmask */
+    uint8_t  pdefault;     /* .UZE header 0x193 recommended peripherals bitmask */
+    char     name[32];     /* Null-terminated .UZE title (40 B exact x 15 = 600 B) */
+} UnBoot6VisMeta;
+#else
 typedef struct {
     uint32_t cluster;      /* First cluster on SD */
     uint32_t prog_size;    /* Executable size in bytes from .uze header */
@@ -459,19 +516,26 @@ typedef struct {
     char     filename[13]; /* 8.3 filename on SD (e.g. "RADIO.UZE") */
     char     author[21];   /* Null-terminated author */
 } UnBoot6RomEntry;
+#endif
 
 typedef struct {
     uint32_t build;
     uint32_t crc32;
     uint32_t size;
+#ifndef __XTENSA__
     uint8_t  flags;
     uint8_t  source;       /* BL6_NET_SRC_RUCAT3 or BL6_NET_SRC_TUNNEL5 */
+#endif
     uint8_t  local_idx;    /* Index into roms[] or 0xFF if not installed on SD */
     uint8_t  update_avail; /* 1 if installed on SD but outdated */
     uint8_t  meta;         /* RUCAT3 r[21]: bit7=valid, bit0=WIP, bits1..2=cat */
     char     id[9];        /* 8-byte Room ROM ID + NUL */
     char     filename[13]; /* 8.3 destination filename + NUL */
+#ifdef __XTENSA__
+    char     title[27];    /* 26-char title + NUL (64 B exact -> slli 6 on Xtensa) */
+#else
     char     title[41];    /* Display title + NUL (auto-scrolls when >25 cols) */
+#endif
 } UnBoot6OnlineEntry;
 
 typedef struct {
@@ -604,6 +668,18 @@ typedef struct {
     uint8_t            icon_loaded_idx;
     char               sel_desc1[33];  /* 2-line .UZE description (0x153..0x172) */
     char               sel_desc2[33];  /* 2-line .UZE description (0x173..0x192) */
+#ifdef BL6_COMPACT_ROMS
+    uint16_t           sel_year;       /* Selected ROM .UZE year (loaded on demand) */
+    char               sel_author[21]; /* Selected ROM .UZE author (loaded on demand) */
+    uint16_t           sd_page_start;  /* Global index of roms[0] in current directory */
+    uint16_t           sd_total_roms;  /* Total dir + .UZE entries discovered in current dir */
+    uint16_t           sd_scan_seen;   /* Running entry counter during directory scan */
+    uint8_t            sd_page_select_end;    /* 1 = land on last row after page-up scan */
+    uint8_t            net_reconcile_pending; /* 1 = run FAT-only root sweep for [NET] OK/UPD */
+    uint8_t            net_reconcile_active;  /* 1 = BL6_PHASE_SCAN_ROOT/DIR_FAT in reconcile mode */
+    uint32_t           vis_load_clus;  /* Cluster currently being fetched by LOAD_VIS_META */
+    UnBoot6VisMeta     vis_meta[BL6_LIST_VISIBLE_ROWS];
+#endif
     uint8_t            sel_jamma;      /* .UZE header 0x194 JAMMA rotation/flip */
     uint8_t            sel_spiram_banks;/* .UZE header 0x199 SPI RAM 64K bank count */
     uint8_t            sel_uart;       /* .UZE header 0x19B UzeLink support/default */
@@ -685,9 +761,16 @@ typedef struct {
     uint32_t           sd_inst_dir_clus;     /* Current FAT32 root cluster while scanning dir */
     uint16_t           sd_inst_dir_sec_idx;  /* Sector index within FAT16 root or FAT32 cluster */
     uint32_t           sd_inst_dir_lba;
+    uint32_t           sd_inst_free_lba;     /* First deleted (0xE5) root dir sector seen */
     uint32_t           sd_inst_last_lba;     /* Last data LBA written (for CRC/SPI retry) */
     uint32_t           sd_inst_old_clus;     /* Replaced file's old cluster chain (freed after dir commit) */
+    uint32_t           sd_inst_run_lba;      /* Next LBA in current contiguous allocated cluster run */
+    uint32_t           sd_inst_run_end_clus; /* Final cluster of current contiguous allocated run */
+    uint16_t           sd_inst_run_rem;      /* Remaining sectors in current contiguous allocated run */
+    uint8_t            sd_inst_burst_left;   /* Remaining ACKs in currently-open CMD25 OP_SD_WRITE burst */
+    uint8_t            sd_inst_burst_abort;  /* 1 = sent bad-CRC block to close open CMD25 before abort */
     uint8_t            sd_inst_dir_slot;
+    uint8_t            sd_inst_free_slot;    /* First deleted (0xE5) slot in sd_inst_free_lba (0xFF=none) */
     uint8_t            sd_inst_sec_in_clus;
     uint8_t            sd_inst_fat_loaded;   /* 1 when fat_sec_buf holds sd_inst_fat_sec */
     uint8_t            sd_inst_fat_dirty;    /* 1 when fat_sec_buf has uncommitted writes */
@@ -808,6 +891,34 @@ typedef struct {
     uint8_t      lan_dl_active;
     char         lan_filename[13];
     uint32_t     lan_crc32;
+    /* 128 KiB SPI RAM RPC state (probe, atomic flash, warm-boot cache, BJMB) */
+    uint8_t      spiram_ok;        /* 1 after non-destructive 128 KiB SPI RAM probe passes */
+    uint8_t      spiram_probed;    /* 1 once startup probe ran */
+    uint8_t      sp_probe_step;    /* 0..8 startup probe + BJMB result read step */
+    uint8_t      sp_probe_b0;      /* Saved byte @ 0x0FEFF */
+    uint8_t      sp_probe_b1;      /* Saved byte @ 0x1FEFF */
+    uint8_t      sp_probe_pass;    /* 1 if Bank 0 + Bank 1 verified distinct */
+    uint8_t      sp_cache_op;      /* 0=vis_meta lookup, 1=sel_icon lookup */
+    uint8_t      sp_wr_retries;
+    uint8_t      bjmb_status;      /* 0=none, 1=BJOK, 2=BJER, 3=staged */
+    uint16_t     sp_rd_len;        /* Expected data bytes in BL6_STATE_WAIT_SPIRAM_RD (1..512) */
+    uint16_t     sd_vbr_fp16;      /* 16-bit SD VBR CRC16 for O(1) SPI RAM cache invalidation */
+    uint32_t     sel_sp_icon_addr; /* SPI RAM addr of selected ROM's 256 B icon (0 = none) */
+    uint32_t     sp_wr_addr;       /* Pending SPI RAM write address (retry/cache fill) */
+    uint16_t     sp_wr_len;        /* Pending SPI RAM write len */
+    uint16_t     sp_cache_hits;    /* Warm-boot SPI RAM cache hits */
+    uint16_t     sp_cache_misses;  /* SD .UZE header reads populated into SPI RAM cache */
+#ifdef BL6_COMPACT_ROMS
+    uint8_t      ntbl_known[20];   /* 160-bit mask: ROM index verified present in SPI RAM Name Table */
+    uint8_t      ntbl_warm_idx;    /* Background Name Table scan/pre-warm cursor (0..rom_count) */
+    uint8_t      ntbl_scan_done;   /* 1 once initial SPI RAM Name Table scan completed */
+    uint8_t      ntbl_wr_idx;      /* Pending 32 B Name Table write index (0xFF = none) */
+    uint8_t      ntbl_rd_base;     /* Starting ROM index of in-flight batch Name Table read */
+    uint8_t      ntbl_rd_cnt;      /* Count (1..16) of in-flight batch Name Table read */
+    uint8_t      ntbl_idle_ticks;  /* Idle frame counter before background off-screen SD pre-warm */
+    uint8_t      ntbl_prewarm_active; /* 1 when current SD read is off-screen background pre-warm */
+#endif
+    uint8_t      lan_ctl_ticks;    /* >0 while remote LAN control overlay ("LAN CONTROL") is active */
     /* Opt-in LAN remote input injection (active only when lan_push=1) */
     uint16_t     inj_joy_mask;
     uint8_t      inj_mouse;
@@ -890,6 +1001,9 @@ void un_boot6_set_pending_boot(UnBoot6Host *h, const char *target);
 /* Inject synthetic joypad / mouse / keyboard input for N frames (requires lan_push=1) */
 void un_boot6_inject_input(UnBoot6Host *h, uint16_t joy_mask, bool is_mouse,
                            uint8_t mx, uint8_t my, uint8_t kb_scan, uint8_t frames);
+
+/* Show compact "LAN CONTROL" overlay badge for ~3 seconds when remote LAN control is active */
+void un_boot6_notify_lan_ctl(UnBoot6Host *h);
 
 #ifdef __cplusplus
 }

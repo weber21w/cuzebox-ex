@@ -52,7 +52,7 @@ boole cu_uzenet_uart_write(uint8 byte, auint cycle);
 boole cu_uzenet_stock_write(const char *bytes, auint length);
 auint cu_uzenet_stock_capacity(void);
 boole cu_uzenet_coproc_active(void);
-boole cu_uzenet_coproc_tx_active(void);
+boole cu_uzenet_coproc_fast_tick(void);
 void cu_uzenet_coproc_exit(void);
 void cu_uzenet_unroom_reset(void);
 int cu_uzenet_unroom_set(auint mode, auint slot);
@@ -60,6 +60,8 @@ void cu_uzenet_unroom_query(auint *out_mode, auint *out_slot, auint *out_seats, 
 void cu_uzenet_unmux_reset(void);
 void cu_uzenet_unreturn_query(char *out_rom, auint out_cap, auint *out_sticky);
 int cu_uzenet_unreturn_set(const char *rom, auint sticky);
+void cu_uzenet_set_net_rtt_ms(auint ms);
+auint cu_uzenet_get_net_rtt_ms(void);
 auint cu_esp_set_baud_rate(auint baud);
 void cu_uzenet_wifi_event(auint event, auint reason);
 void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result);
@@ -87,7 +89,7 @@ static inline boole cu_uzenet_uart_write(uint8 byte,auint cycle){(void)byte;(voi
 static inline boole cu_uzenet_stock_write(const char *bytes,auint length){(void)bytes;(void)length;return FALSE;}
 static inline auint cu_uzenet_stock_capacity(void){return 4096;}
 static inline boole cu_uzenet_coproc_active(void){return FALSE;}
-static inline boole cu_uzenet_coproc_tx_active(void){return FALSE;}
+static inline boole cu_uzenet_coproc_fast_tick(void){return FALSE;}
 static inline void cu_uzenet_coproc_exit(void){}
 static inline void cu_uzenet_unroom_reset(void){}
 static inline int cu_uzenet_unroom_set(auint mode,auint slot){(void)mode;(void)slot;return -1;}
@@ -95,6 +97,8 @@ static inline void cu_uzenet_unroom_query(auint *m,auint *s,auint *p,auint *pt){
 static inline void cu_uzenet_unmux_reset(void){}
 static inline void cu_uzenet_unreturn_query(char *r,auint c,auint *st){if(r&&c)r[0]=0;if(st)*st=0;}
 static inline int cu_uzenet_unreturn_set(const char *r,auint st){(void)r;(void)st;return -1;}
+static inline void cu_uzenet_set_net_rtt_ms(auint ms){(void)ms;}
+static inline auint cu_uzenet_get_net_rtt_ms(void){return 0U;}
 #endif
 /* ESP UART baud-switch timing.
  * firmware un_uart_switch_baud(): uart_wait_tx_done(), then
