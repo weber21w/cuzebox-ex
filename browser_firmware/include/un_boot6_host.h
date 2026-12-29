@@ -235,6 +235,7 @@ typedef enum {
     BL6_PHASE_SPIRAM_CACHE_RD,
     BL6_PHASE_SPIRAM_CACHE_WR,
     BL6_PHASE_SYNC_ONLINE,
+    BL6_PHASE_NET_CRC_CHECK,
     BL6_PHASE_UI,
     BL6_PHASE_FLASH_ROM,
     BL6_PHASE_SD_WRITE_STREAM,
@@ -320,8 +321,9 @@ enum {
 #define BL6_T5_CHECK_UPDATE    2u
 #define BL6_T5_CHECK_NEWER     3u
 
-/* RUCAT3 record byte 21 (meta): tier + category bits (0 = legacy unpopulated) */
+/* RUCAT3 record byte 21 (meta): tier + category + CRC kind bits (0 = legacy unpopulated) */
 #define BL6_RUCAT_META_VALID   0x80u
+#define BL6_RUCAT_META_HDR_CRC 0x08u   /* oe->crc32 holds .UZE header CRC32 (@0x14E), not full-file CRC32 */
 #define BL6_RUCAT_META_EXP     0x01u   /* 0 = Official, 1 = WIP/Experimental */
 #define BL6_RUCAT_META_CAT_SH  1u
 #define BL6_RUCAT_META_CAT_MSK 0x03u   /* 0 = Games, 1 = Apps, 2 = Emulators */
@@ -502,6 +504,7 @@ typedef struct {
     uint32_t cluster;      /* First cluster on SD */
     uint32_t prog_size;    /* Executable size in bytes from .uze header */
     uint32_t file_size;    /* Directory entry size on SD */
+    uint32_t hdr_crc32;    /* .UZE header CRC32 @ offset 0x14E (0 if absent) */
     uint32_t dir_lba;      /* LBA of root directory sector holding this entry */
     uint16_t year;
     uint8_t  dir_slot;     /* Entry index 0..15 inside dir_lba */
@@ -709,6 +712,9 @@ typedef struct {
     uint8_t            online_has_meta;   /* 1 if RUCAT3 r[21] tier/category metadata present */
     uint8_t            online_tier_filter;/* BL6_TIER_* */
     uint8_t            online_cat_filter; /* BL6_CAT_* */
+    uint8_t            net_crc_idx;       /* Background .UZE header CRC32 reconcile cursor */
+    uint8_t            net_crc_check_idx; /* Active online[] index in BL6_PHASE_NET_CRC_CHECK */
+    uint8_t            net_crc_boot_idx;  /* 0xFF=none; else launch online[idx] after CRC check */
     uint8_t            net_dl_from_cache; /* 1 when streaming [ONLINE] ROM from UZFC cache */
     uint8_t            net_dl_cache_wr;   /* 1 when mirroring HTTP ROM into UZFC cache */
     uint8_t            view_mode;         /* BL6_VIEW_* */
