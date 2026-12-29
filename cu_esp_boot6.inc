@@ -701,11 +701,11 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
         }
         smsg[mo] = '\0';
         char body[280];
-        /* Heap figures (h/l) are ESP-only; the emulator reports 0. */
+        /* Heap figures (h/l) and UART nudge count (ndg) are ESP-only; the emulator reports 0. */
         snprintf(body, sizeof(body),
                  "{\"ok\":1,\"sd\":%u,\"ip\":\"%s\",\"lz4\":%u,\"fw\":\"%08lX\",\"h\":%lu,\"l\":%lu"
                  ",\"v\":%u,\"ph\":%u,\"st\":%u,\"sel\":%u,\"top\":%u,\"roms\":%u,\"net\":%u,"
-                 "\"mx\":%d,\"my\":%d,\"cat\":%u,\"msg\":\"%s\"}\n",
+                 "\"mx\":%d,\"my\":%d,\"cat\":%u,\"ndg\":0,\"msg\":\"%s\"}\n",
                  bh->sd_ok ? 1u : 0u, bh->lan_ip,
                  cu_uzenet_has(CU_UN_FEAT_COPROC) ? 1u : 0u,
                  (unsigned long)ucp_fw_current_build_id(), 0ul, 0ul,

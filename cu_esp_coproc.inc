@@ -724,8 +724,9 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     plat.set_baud_fn = ucp_host_set_baud;
     /* Same hook set as firmware un_coproc.inc ucp_ensure_ctx: the flash cache
      * and NET_FETCH only on the ESP8266 (UN_COPROC_FLASH_CACHE_ESP8266), UMX
-     * and voice only in builds that include them, and no OTA hook (the
-     * firmware leaves fw_ota_fn unset, so FW_OTA answers OTA_ST_UNSUPPORTED). */
+     * and voice only in builds that include them. Real ESP8266 firmware wires
+     * fw_ota_fn (stream + COPROC_OTA_OP_FETCH_URL); the emulator leaves it
+     * unset so FW_OTA returns OTA_ST_UNSUPPORTED. */
     /* ...and only when the chip leaves >= 3 sectors above 0x200000, i.e.
      * not on 1/2 MiB parts (CUZEBOX_ESP_FLASH_MB), where firmware keeps the
      * hooks unset and CAP_FLASH_CACHE is not advertised. */

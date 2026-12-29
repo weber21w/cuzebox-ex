@@ -3,9 +3,10 @@
  * emulate identically, so the lobby pairs them across release names.
  * The id was kept across these changes (--same-emulation):
  *   b23986fb: BL6 [ONLINE] local SD boot and .UZE header CRC32 check run only in bootloader menu, not during gameplay
+ *   62398686: BL6 self-healing bootloader, OP_RECONNECT/OTA header constants, and GET /s ndg field do not alter gameplay emulation
  */
 #ifndef NETPLAY_COMPAT_H
 #define NETPLAY_COMPAT_H
 #define NETPLAY_COMPAT_ID "dbc89492"
-#define NETPLAY_COMPAT_SOURCE "b23986fbe5efa54c"
+#define NETPLAY_COMPAT_SOURCE "62398686dac256a1"
 #endif

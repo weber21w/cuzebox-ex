@@ -86,7 +86,8 @@ enum {
     BL6_OP_SPIRAM_WRITE = 0x0Bu,
     BL6_OP_SPIRAM_READ  = 0x0Cu,
     BL6_OP_FLASH_SPIRAM = 0x0Du,
-    BL6_OP_SPIRAM_BLIT  = 0x0Eu
+    BL6_OP_SPIRAM_BLIT  = 0x0Eu,
+    BL6_OP_RECONNECT    = 0x0Fu
 };
 
 /* AVR TICK flag bits */

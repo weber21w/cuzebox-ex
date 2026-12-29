@@ -2487,11 +2487,14 @@ typedef struct COPROC_PACKED {
 
 /* Firmware identity & dual-slot 2/4 MiB OTA stream (0x56 / 0x57 -> 0xD6 / 0xD7) */
 enum {
-    COPROC_OTA_OP_BEGIN  = 0, /* arg0=expected_build, arg1=total_bytes */
-    COPROC_OTA_OP_WRITE  = 1, /* arg0=byte_offset, followed by chunk bytes */
-    COPROC_OTA_OP_FINISH = 2, /* arg0=expected_crc32 (verifies, flips slot, reboots) */
-    COPROC_OTA_OP_ABORT  = 3
+    COPROC_OTA_OP_BEGIN     = 0, /* arg0=expected_build, arg1=total_bytes */
+    COPROC_OTA_OP_WRITE     = 1, /* arg0=byte_offset, followed by chunk bytes */
+    COPROC_OTA_OP_FINISH    = 2, /* arg0=expected_crc32 (verifies, flips slot, reboots) */
+    COPROC_OTA_OP_ABORT     = 3,
+    COPROC_OTA_OP_FETCH_URL = 4  /* payload=HTTP/HTTPS URL (replaces text AT+USEROTA) */
 };
+
+#define COPROC_OTA_FLAG_NO_REBOOT (1u << 0) /* Skip automatic esp_restart() after FINISH/FETCH_URL */
 
 enum {
     COPROC_OTA_ST_OK           = 0,
@@ -2501,7 +2504,8 @@ enum {
     COPROC_OTA_ST_BAD_OFFSET   = 4,
     COPROC_OTA_ST_CRC_MISMATCH = 5,
     COPROC_OTA_ST_BAD_MAGIC    = 6,
-    COPROC_OTA_ST_WRITE_ERR    = 7
+    COPROC_OTA_ST_WRITE_ERR    = 7,
+    COPROC_OTA_ST_NET_ERR      = 8  /* HTTP/HTTPS URL fetch failed */
 };
 
 typedef struct COPROC_PACKED {
