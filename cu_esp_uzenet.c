@@ -36,7 +36,7 @@ static const struct { const char *name; auint mask; } un_feature_names[] = {
  {"relay",CU_UN_FEAT_RELAY},{"boot-stream",CU_UN_FEAT_BOOT_STREAM},
  {"coproc",CU_UN_FEAT_COPROC},{"voice",CU_UN_FEAT_VOICE},{"unmux",CU_UN_FEAT_UNMUX},
  {"boot6",CU_UN_FEAT_BOOT6},{"lan-room",CU_UN_FEAT_LAN_ROOM},
- {"lan-terminal",CU_UN_FEAT_LAN_TERMINAL},{"deferred-link",CU_UN_FEAT_DEFERRED_LINK},
+ {"deferred-link",CU_UN_FEAT_DEFERRED_LINK},
  {"uart0-fast",CU_UN_FEAT_UART0_FAST},
  {"stock",CU_UN_FEAT_STOCK},{"full",CU_UN_FEAT_FULL},
 };
@@ -427,6 +427,7 @@ void cu_uzenet_tick(auint cycle)
   }
   cu_uzenet_unmux_tick();
   cu_uzenet_unroom_tick(); /* un_esp.inc: LAN room also ticks during coproc */
+  cu_boot6_app_dbg_tick(); /* un_esp.inc: :6060 App Debug also ticks during coproc */
   if(!(un_session.active && ucp_ctx))ucp_ntp_tick(); /* un_esp.inc worker loop */
   un_servicing=false;return;
  }

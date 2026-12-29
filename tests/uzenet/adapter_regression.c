@@ -1308,11 +1308,28 @@ static void coproc_services(void)
  cu_uzenet_set_features(CU_UN_FEAT_STOCK|CU_UN_FEAT_COPROC);
  assert(svc_sys(COPROC_SYS_CRASH_GET,0,NULL,0,raw,&l)==COPROC_SYS_ST_UNSUPPORTED && !l);
  assert(svc_sys(COPROC_SYS_CRASH_CLEAR,0,NULL,0,raw,&l)==COPROC_SYS_ST_UNSUPPORTED);
- cu_uzenet_set_features(CU_UN_FEAT_FULL|CU_UN_FEAT_LAN_TERMINAL);
- uint16_t lt=8078;assert(svc_sys(COPROC_SYS_LAN_START,0,&lt,2,NULL,&l)==COPROC_SYS_ST_BAD_ARG);
- lt=8077;assert(svc_sys(COPROC_SYS_LAN_START,0,&lt,2,NULL,&l)==COPROC_SYS_ST_OK && ucp_post_action==UCP_POST_LAN_START);
- ucp_post_action=UCP_POST_NONE;
+ /* Retired :8077 COPROC_SYS_LAN_START stays reserved and unsupported. */
  cu_uzenet_set_features(CU_UN_FEAT_FULL);
+ uint16_t lt=8077;assert(svc_sys(COPROC_SYS_LAN_START,0,&lt,2,NULL,&l)==COPROC_SYS_ST_UNSUPPORTED);
+ /* Opt-in :6060 App Debug (COPROC_SYS_APP_DBG) requires BOOT6. */
+ cu_uzenet_set_features(CU_UN_FEAT_STOCK|CU_UN_FEAT_COPROC);
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_POLL,NULL,0,raw,&l)==COPROC_SYS_ST_UNSUPPORTED);
+ cu_uzenet_set_features(CU_UN_FEAT_FULL);
+ coproc_sys_app_dbg_t ad;
+ uint8_t dims[2]={40,20};
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_ENABLE,dims,2,raw,&l)==COPROC_SYS_ST_OK && l==sizeof ad);
+ memcpy(&ad,raw,sizeof ad);assert(ad.enabled==1 && ad.scr_req==0 && ad.btn==0 && ad.key==0);
+ boot6_app_dbg_btn=0x0100;boot6_app_dbg_key='A';boot6_app_dbg_scr_req=1;
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_POLL,NULL,0,raw,&l)==COPROC_SYS_ST_OK && l==sizeof ad);
+ memcpy(&ad,raw,sizeof ad);assert(ad.enabled==1 && ad.scr_req==1 && ad.btn==0x0100 && ad.key=='A');
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_POLL,NULL,0,raw,&l)==COPROC_SYS_ST_OK && l==sizeof ad);
+ memcpy(&ad,raw,sizeof ad);assert(ad.btn==0 && ad.key==0);
+ uint8_t scr_chunk[2+8]={0,0,'H','I',0,0,0,0,0,0};
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_SCR,scr_chunk,4,NULL,&l)==COPROC_SYS_ST_OK);
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_MSG,"UNTool",6,NULL,&l)==COPROC_SYS_ST_OK);
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_DISABLE,NULL,0,NULL,&l)==COPROC_SYS_ST_OK);
+ assert(svc_sys(COPROC_SYS_APP_DBG,COPROC_APP_DBG_POLL,NULL,0,raw,&l)==COPROC_SYS_ST_OK && l==sizeof ad);
+ memcpy(&ad,raw,sizeof ad);assert(ad.enabled==0);
  /* SSL_INFO: patched esp_tls stage marks + failure ring */
  coproc_sys_ssl_info_t si;
  assert(svc_sys(COPROC_SYS_SSL_INFO,0,NULL,0,raw,&l)==COPROC_SYS_ST_OK && l==sizeof si);

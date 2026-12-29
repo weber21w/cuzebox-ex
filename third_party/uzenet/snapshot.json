@@ -20,7 +20,7 @@
     "src/un_session.c": "ebf4f726c7260108659b09a6b4b8686cbca6bb80a9ef5186bbcae69ab1e92126",
     "src/un_voice_core.c": "dd6fef42a3b619e5933d269249f64e6df5ad7b9195f431fb9fb5042fc5f0466f",
     "src/un_wire.c": "f0d49c00e9167a00d17d3644b6505d5f0faaff23f9e1b724379446051ba47840",
-    "src/uzenet_coproc.c": "236c4780930f1615fc0207cb9aab0a0a55405577e40a514f33aa0b16f1dc01c2",
+    "src/uzenet_coproc.c": "b258cffe115d70490aa7d065185439826d5630b84855aafd6aaaa2303a098575",
     "src/uzenet_coproc_cpu.c": "1eefd6edaf7bebe5c71d24a679d702925e7c136259e4154255d4fc7ba7edead7",
     "include/un_boot6_host.h": "1a122e40111115d4cb0bb24d6a538acefdd6db9aaf1939a65f96286cf68c82fe",
     "include/un_boot_pace.h": "a9887b4972a1fdcbed5db22774969b04d7fbc3af5e92f2e7b69043bd9de752ac",
@@ -46,8 +46,8 @@
     "include/un_snapshot.h": "b5d9f28e775bc1f2b9647165e6769cfbaaee45f1a072d54d57c5617a730ac3b6",
     "include/un_voice_core.h": "7a8ca50723f2cfc2f4afc4b959e40252aca0ef3a8559efdb71e2ba6455b268e4",
     "include/un_wire.h": "3a42ecc6a0e1ab0b2b3b530348afc84bafb8ab816765b7a45105244b67f19a99",
-    "include/uzenet_coproc.h": "16314e4f873458f6a9942bce28f7c2ecc00d4720d53c72444ba64c8a6bb96c42"
+    "include/uzenet_coproc.h": "afa79fc1f07ed55ab9132c4f7970381905dae8b24819eebcc206ff17824ffbe2"
   },
   "hash_format": "sha256-lf",
-  "source_commit": "c110ed3d363ee0315653390e76fe35e89dcd6726"
+  "source_commit": "53870dcddd23a1737565c930e3f33a4987df3a80"
 }

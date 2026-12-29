@@ -1118,7 +1118,7 @@ static int web_ucp_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
         break;
     }
     default:
-        /* BL6 (CONFIG_UN_BOOT6_HOST), LAN_START, ROOM_CTL, FAULT_SET: not in
+        /* BL6 (CONFIG_UN_BOOT6_HOST), APP_DBG, ROOM_CTL, FAULT_SET: not in
          * the browser image. */
         st = COPROC_SYS_ST_UNSUPPORTED;
         break;

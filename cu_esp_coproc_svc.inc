@@ -1349,8 +1349,6 @@ static boole cu_boot6_sys_ctl(uint8_t op, uint8_t flags, const uint8_t *data, ui
                               uint8_t *out_status, uint8_t *out_buf, uint16_t out_cap,
                               uint16_t *out_len);
 
-#define UCP_LT_PORT 8077u /* uzenet-common lan_terminal.h LT_PORT */
-
 static void ucp_parse_mac_str(const char *s, uint8_t out[6]) {
     memset(out, 0, 6);
     if (!s || !s[0]) return;
@@ -1542,21 +1540,12 @@ static int ucp_host_sys_ctl(void *user, const coproc_cmd_sys_ctl_t *cmd,
         case COPROC_SYS_BL6_SET_PRESENCE:
         case COPROC_SYS_BL6_SET_THEME:
         case COPROC_SYS_BL6_SET_PUSH:
+        case COPROC_SYS_APP_DBG:
             /* CONFIG_UN_BOOT6_HOST only. */
             if (!cu_uzenet_has(CU_UN_FEAT_BOOT6)) { st = COPROC_SYS_ST_UNSUPPORTED; break; }
             (void)cu_boot6_sys_ctl(cmd->op, cmd->flags, data, data_len,
                                    out_status, out_buf, out_cap, out_len);
             return *out_status == COPROC_SYS_ST_OK ? 0 : -1;
-        case COPROC_SYS_LAN_START: {
-            /* CONFIG_UN_LAN_TERMINAL only. The emulator has no LAN terminal
-             * task (ul_*), so the post-exit start has nothing to run. */
-            if (!cu_uzenet_has(CU_UN_FEAT_LAN_TERMINAL)) { st = COPROC_SYS_ST_UNSUPPORTED; break; }
-            uint16_t port = data_len >= 2u ? (uint16_t)(data[0] | (data[1] << 8)) : (uint16_t)UCP_LT_PORT;
-            if (port != UCP_LT_PORT) { st = COPROC_SYS_ST_BAD_ARG; break; }
-            if (!ucp_un_ready() || un_session.active || un_boot_owned()) { st = COPROC_SYS_ST_BUSY; break; }
-            ucp_post_action = UCP_POST_LAN_START;
-            break;
-        }
         case COPROC_SYS_ROOM_CTL: {
             if (!cu_uzenet_has(CU_UN_FEAT_LAN_ROOM)) { st = COPROC_SYS_ST_UNSUPPORTED; break; }
             if (cmd->flags != 0xFFu) {

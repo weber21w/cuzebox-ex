@@ -256,7 +256,7 @@ static bool un_link_connecting(void) {
 }
 /* COPROC_SYS_LINK_START only claims the held link; the start itself runs
  * after the coprocessor exits (ucp_run_post_exit_action, un_sys_ctl.inc). */
-enum { UCP_POST_NONE=0, UCP_POST_LINK_START=1, UCP_POST_LAN_START=2 };
+enum { UCP_POST_NONE=0, UCP_POST_LINK_START=1 };
 static uint8_t ucp_post_action;
 static bool un_link_claim(void) {
     cu_state_esp_t *es=cu_esp_get_state();
