@@ -1523,6 +1523,40 @@ boole cu_spisd_replay_load(char const* path)
 ** Resets SD card peripheral. Cycle is the CPU cycle when it happens which
 ** might be used for emulating timing constraints.
 */
+/* Card type. The default card (and any image up to 2 GiB) is an SDSC card with
+** byte addressing. With CUZEBOX_SD_SDHC=1, or a CUZEBOX_SD_IMAGE larger than
+** 2 GiB (see cu_vfat.c), the card is SDHC: OCR reports CCS, ACMD41 only
+** completes when the host sets HCS, and read/write arguments are block
+** numbers. Both address at most 2^23 blocks (4 GiB). */
+static boole sd_sdhc;
+
+static boole cu_spisd_detect_sdhc(void)
+{
+ char const* v = getenv("CUZEBOX_SD_SDHC");
+ char const* img;
+ FILE* f;
+ boole big = FALSE;
+ if ((v != NULL) && (v[0] != 0)){ return (strcmp(v, "0") != 0) ? TRUE : FALSE; }
+ img = getenv("CUZEBOX_SD_IMAGE");
+ if ((img == NULL) || (img[0] == 0)){ return FALSE; }
+ f = fopen(img, "rb");
+ if (f == NULL){ return FALSE; }
+ /* More than 2 GiB: is there a byte at offset 2^31? */
+#if defined(_WIN32)
+ if (_fseeki64(f, (__int64)0x80000000LL, SEEK_SET) == 0){ big = (fgetc(f) != EOF) ? TRUE : FALSE; }
+#else
+ if (fseeko(f, (off_t)0x80000000LL, SEEK_SET) == 0){ big = (fgetc(f) != EOF) ? TRUE : FALSE; }
+#endif
+ fclose(f);
+ return big;
+}
+
+/* Read/write command argument to a 512-byte block number. */
+static auint cu_spisd_arg_block(auint arg)
+{
+ return sd_sdhc ? (arg & 0x007FFFFFU) : (arg >> 9);
+}
+
 void  cu_spisd_reset(auint cycle)
 {
 #ifdef ENABLE_SD_REPLAY
@@ -1544,6 +1578,7 @@ void  cu_spisd_reset(auint cycle)
  sd_state.r1    = 0U;
  sd_state.data  = 0xFFU;
  sd_state.pstat = PSTAT_IDLE;
+ sd_sdhc = cu_spisd_detect_sdhc();
 
  /* Generate CRC7 table */
 
@@ -2027,7 +2062,13 @@ void  cu_spisd_send(auint data, auint cycle)
        break;
 
       case (41U | SCMD_A): /* Initiate initialization */
-       if ( (sd_state.state == STAT_VERIFIED) &&
+       if (sd_sdhc && (sd_state.state == STAT_VERIFIED) &&
+           ((sd_state.crarg & 0xBF00FFFFU) == 0U) && ((sd_state.crarg & 0x40000000U) == 0U)){
+        /* An SDHC card stays busy (idle) for a host that does not set HCS. */
+        sd_state.crarg = 0x00FF0000U;
+        sd_state.cmd   = SCMD_X;
+        sd_state.evcnt = 0U;
+       }else if ( (sd_state.state == STAT_VERIFIED) &&
             ((sd_state.crarg & 0xBF00FFFFU) == 0U) ){
         sd_state.state = STAT_IINIT;
         sd_state.next  = WRAP32(cycle + (SPI_1MS * sd_model.init_ms));
@@ -2131,32 +2172,32 @@ void  cu_spisd_send(auint data, auint cycle)
       sd_state.state = STAT_CMD17;
       sd_state.ppos  = 0U;
       sd_state.pstat = PSTAT_RPREP;
-      sd_state.paddr = sd_state.crarg >> 9; /* SDSC card, byte argument */
+      sd_state.paddr = cu_spisd_arg_block(sd_state.crarg); /* SDSC: byte, SDHC: block argument */
       break;
 
      case 18U: /* Read multiple blocks */
       sd_state.state = STAT_CMD18;
       sd_state.ppos  = 0U;
       sd_state.pstat = PSTAT_RPREP;
-      sd_state.paddr = sd_state.crarg >> 9; /* SDSC card, byte argument */
+      sd_state.paddr = cu_spisd_arg_block(sd_state.crarg); /* SDSC: byte, SDHC: block argument */
       break;
 
      case 24U: /* Write block */
       sd_state.state = STAT_CMD24;
       sd_state.ppos  = 0U;
       sd_state.pstat = PSTAT_W24PREP;
-      sd_state.paddr = sd_state.crarg >> 9; /* SDSC card, byte argument */
+      sd_state.paddr = cu_spisd_arg_block(sd_state.crarg); /* SDSC: byte, SDHC: block argument */
       break;
 
      case 25U: /* Write multiple blocks */
       sd_state.state = STAT_CMD25;
       sd_state.ppos  = 0U;
       sd_state.pstat = PSTAT_W25PREP;
-      sd_state.paddr = sd_state.crarg >> 9; /* SDSC card, byte argument */
+      sd_state.paddr = cu_spisd_arg_block(sd_state.crarg); /* SDSC: byte, SDHC: block argument */
       break;
 
      case 58U: /* Read OCR */
-      sd_state.crarg = 0x80FF0000U; /* Report as an SDSC card & Finished power up */
+      sd_state.crarg = sd_sdhc ? 0xC0FF0000U : 0x80FF0000U; /* Finished power up; CCS for SDHC */
       sd_state.cmd   = SCMD_X;
       sd_state.evcnt = 0U;
       break;

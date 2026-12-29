@@ -4,11 +4,18 @@
 #include "un_endpoint.h"
 #include "un_flow.h"
 #include "un_recovery.h"
+#include "un_session.h"
+#include "un_flow.h"
 
 static UnEndpoint endpoint;
 static UrGame game;
 static UrClient client;
-static UnRx rx;
+/* Same session core as the firmware (src/un_session.c): CAPS, STATUS,
+ * FLOW_INFO, EXIT, PULL, SET_BAUD, SET_FEATURES, LINK_CTRL and UN_ERROR for
+ * anything unknown; the endpoint below is its un_session_extension(). */
+static UnSession session;
+static uint32_t session_entry_baud;
+static uint16_t session_features;
 static uint8_t incoming[UV3_PACKET_MAX];
 static unsigned connected, serviced, ready_waiting_roster, cancel_state;
 static uint32_t cancel_at;
@@ -20,7 +27,14 @@ extern unsigned web_uart_is_paused(void);
 #ifdef __EMSCRIPTEN__
 extern int web_coproc_mux_byte(uint8_t value, unsigned idle_boundary);
 #endif
-void web_endpoint_uart_delivered(void){client.metrics.uart_tx++;}
+extern void web_coproc_session_exit(void);
+extern int web_uzenet_diag_fill(uint8_t page, uint8_t out[24]);
+extern uint32_t web_uzenet_build_id(void);
+extern void web_uart_push_nodrop(uint8_t value);
+/* COPROC_OPEN_FLAG_BORROW_NET: the coprocessor arena is un_client itself
+ * (firmware ucp_ensure_ctx). While borrowed nothing may touch the client. */
+static unsigned client_borrowed;
+void web_endpoint_uart_delivered(void){if(!client_borrowed)client.metrics.uart_tx++;}
 
 EM_JS(void, web_packet_send, (unsigned kind,const uint8_t *p,unsigned n), {
     if(Module.uzenetPacket) Module.uzenetPacket(kind,HEAPU8.slice(p,p+n));
@@ -62,6 +76,26 @@ void un_put(uint8_t value){
     if(web_uart_queued()>client.metrics.uart_peak)client.metrics.uart_peak=web_uart_queued();
     web_uart_reply(value);
 }
+/* Coprocessor frames in a PA7 session (firmware ucp_send_raw): never dropped. */
+void web_endpoint_coproc_put(uint8_t value){
+    web_uart_push_nodrop(value);
+    if(web_uart_queued()>client.metrics.uart_peak)client.metrics.uart_peak=web_uart_queued();
+    web_uart_reply(value);
+}
+uint8_t *web_endpoint_borrow_client(uint32_t *size){
+    memset(&client,0,sizeof(client));
+    client_borrowed=1;
+    if(size)*size=(uint32_t)sizeof(client);
+    return (uint8_t *)&client;
+}
+void web_endpoint_return_client(void){
+    uc_reset(&client);
+    client_borrowed=0;
+}
+/* firmware ucp_set_baud: a PA7 session re-derives its TX burst batch. */
+void web_endpoint_set_tx_batch(uint32_t baud){
+    if(session.active)session.tx_batch=(uint8_t)UN_PA7_TX_BATCH_FOR_BAUD(baud);
+}
 uint8_t ue_start(const uint8_t config[19],uint32_t now){
     uint8_t request[UR_REQUEST],nonce[4];web_nonce(nonce);
     if(!uc_begin(&client,config,nonce,now,request))return UE_BAD_REQUEST;
@@ -75,10 +109,83 @@ uint8_t ue_stop(UrClient *c,uint8_t begin,uint32_t now){
     return 0;
 }
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void);
+extern void web_uart_session_exit(unsigned mode);
+static uint8_t session_exit_mode;
 void web_endpoint_connect(unsigned enabled){
+    uint16_t generation=session.generation;
     connected=enabled;serviced=0;cancel_state=0;ready_waiting_roster=0;
-    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);memset(&rx,0,sizeof(rx));
+    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);
+    memset(&session,0,sizeof(session));session.generation=generation;
+    session_features=0;session_exit_mode=0;
     memset(incoming,0,sizeof(incoming));
+}
+/* PA7 entry accepted: firmware un_session_enter() emits UN_ENTERED. */
+void web_endpoint_enter(unsigned batch,unsigned baud){
+    session.capabilities=UN_CAPABILITIES|UN_CAP_RELAY|UN_CAP_DIRECT|UN_CAP_GAME|UN_CAP_OOB;
+    session.tx_batch=(uint8_t)batch;session_entry_baud=baud;session_exit_mode=0;
+    /* A BREAK/reset dropped the previous session without UN_EXIT. */
+    if(session.active){session.active=0;un_session_rx_reset(&session);}
+    un_session_enter(&session);
+}
+uint8_t un_session_set_baud(uint32_t baud,uint32_t *actual){
+    uint32_t target=baud?baud:session_entry_baud;
+    if(target<9600u || target>2000000u)return 0;
+    if(actual)*actual=target;
+    return 1;
+}
+uint8_t un_session_set_baud_cap(uint8_t max_batch){return max_batch<=UN_ENCODED_MAX;}
+/* un_rx_filter_set_mask(): the browser has no radio, so every supported
+ * policy bit is accepted and simply reported back. */
+uint8_t un_session_set_features(uint16_t mask,uint16_t *actual){
+    if(mask&~0x3fffu)return 0;
+    session_features=mask;
+    if(actual)*actual=session_features;
+    return 1;
+}
+/* No saved UzeNet link in the browser: [saved=0,state=NONE,wifi,tls,build].
+ * The authenticated gateway connection stands in for Wi-Fi + TLS; the
+ * coprocessor's SYS_CTL LINK_STATUS reports the same saved=0/NONE. */
+uint8_t un_session_link_ctrl(uint8_t action,uint8_t out[8]){
+    uint32_t build=web_uzenet_build_id();
+    (void)action;memset(out,0,8);
+    out[2]=connected?1u:0u;out[3]=connected?1u:0u;
+    for(unsigned i=0;i<4;i++)out[4+i]=(uint8_t)(build>>(8*i));
+    return 1;
+}
+void un_session_set_exit_mode(uint8_t mode){session_exit_mode=mode?1u:0u;}
+/* un_diagnostics.inc: same 11-page filler as the coprocessor DIAG command. */
+static uint8_t web_diag_control(uint8_t type,const uint8_t *p,uint8_t n){
+    if(type==UN_DIAGNOSTIC && n==1){
+        uint8_t page[24];memset(page,0,sizeof page);
+        if(web_uzenet_diag_fill(p[0],page))un_send(UN_DIAGNOSTIC_REPLY,page,sizeof page);
+        else{uint8_t error=p[0];un_send(UN_ERROR,&error,1);}
+        return 1;
+    }
+    if(type==UN_ECHO){un_send(UN_ECHO_REPLY,p,n);return 1;}
+    return 0;
+}
+uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n){
+    uint32_t now=now_ms();
+    if(web_diag_control(type,p,n))return 1;
+    if(type==UN_CANCEL && !n){ue_cancel_control(&endpoint,&game,&client,now);return 1;}
+    if(type==UE_REQUEST){ue_command(&endpoint,&game,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_SNAPSHOT_WRITE){ue_snapshot_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_INPUT_WRITE){ue_input_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_INPUT_SLIM_WRITE){ue_input_slim_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_JOIN_WRITE){ue_join_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_TIMED_WRITE){ue_timed_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_VOICE_WRITE){ue_voice_write(&endpoint,&client,p,n,now);web_net_tick();return 1;}
+    if(type==UN_CHECK_WRITE){ue_check_write(&endpoint,&client,p,n);web_net_tick();return 1;}
+    return 0;
+}
+/* un_exit(): close the match (un_net_close) and release the session. */
+static void web_session_exit(void){
+    if(client.state!=UC_IDLE)web_packet_send(3,0,0);
+    ue_reset(&endpoint);ug_reset(&game);uc_restart(&client);
+    cancel_state=0;ready_waiting_roster=0;
+    session.active=0;un_session_rx_reset(&session);
+    web_coproc_session_exit(); /* un_exit_locked -> ucp_exit_locked */
+    web_uart_session_exit(session_exit_mode);session_exit_mode=0;
 }
 int web_endpoint_voice_active(void){
     return connected && client.state>=UC_BINDING && client.state<=UC_READY;
@@ -104,44 +211,10 @@ int web_endpoint_voice_queue(const uint8_t *rec,uint8_t len){
 void web_endpoint_byte(uint8_t value){
     if(!connected)return;
 #ifdef __EMSCRIPTEN__
-    if(web_coproc_mux_byte(value, rx.count == 0u && !(rx.flags & 2u)))return;
+    if(web_coproc_mux_byte(value, session.rx.count == 0u && !(session.rx.flags & 2u)))return;
 #endif
     client.metrics.uart_rx++;
-    unsigned n=un_receive(&rx,value);
-    if(n==1 && rx.data[0]==UN_CANCEL){ue_cancel_control(&endpoint,&game,&client,now_ms());}
-    else if(n && rx.data[0]==UN_SET_BAUD){
-        if(n==5 || (n==6 && rx.data[5]>=1u && rx.data[5]<=UN_ENCODED_MAX) ||
-           (n==7 && rx.data[5]<=UN_ENCODED_MAX)){
-            uint32_t baud=(uint32_t)rx.data[1]|((uint32_t)rx.data[2]<<8)|
-                          ((uint32_t)rx.data[3]<<16)|((uint32_t)rx.data[4]<<24);
-            uint8_t cap=(n>=6)?rx.data[5]:0u;
-            if(baud>=9600u && baud<=2000000u){
-                uint8_t batch=(uint8_t)UN_PA7_TX_BATCH_FOR_BAUD(baud);
-                if(cap && cap<batch)batch=cap;
-                uint8_t reply[5]={(uint8_t)baud,(uint8_t)(baud>>8),(uint8_t)(baud>>16),(uint8_t)(baud>>24),batch};
-                un_send(UN_SET_BAUD_REPLY,reply,5);
-            }else{
-                uint8_t err[2]={UN_SET_BAUD,1};
-                un_send(UN_ERROR,err,2);
-            }
-        }else{
-            uint8_t err[2]={UN_SET_BAUD,1};
-            un_send(UN_ERROR,err,2);
-        }
-    }
-    else if(n && rx.data[0]==UE_REQUEST){
-        ue_command(&endpoint,&game,&client,rx.data+1,n-1,now_ms());
-        web_net_tick();
-    }
-    else if(n && rx.data[0]==UN_SNAPSHOT_WRITE){
-        ue_snapshot_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();
-    }
-    else if(n && rx.data[0]==UN_INPUT_WRITE){ue_input_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
-    else if(n && rx.data[0]==UN_INPUT_SLIM_WRITE){ue_input_slim_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
-    else if(n && rx.data[0]==UN_JOIN_WRITE){ue_join_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
-    else if(n && rx.data[0]==UN_TIMED_WRITE){ue_timed_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
-    else if(n && rx.data[0]==UN_VOICE_WRITE){ue_voice_write(&endpoint,&client,rx.data+1,n-1,now_ms());web_net_tick();}
-    else if(n && rx.data[0]==UN_CHECK_WRITE){ue_check_write(&endpoint,&client,rx.data+1,n-1);web_net_tick();}
+    if(un_session_byte(&session,value))web_session_exit();
 }
 static void web_rtc_mirror(const uint8_t *pkt, int pkt_len){
     if(client.state!=UC_READY || !client.history.local ||
@@ -168,7 +241,7 @@ static void web_rtc_mirror(const uint8_t *pkt, int pkt_len){
 }
 EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
     uint32_t now=now_ms();
-    if(!connected || endpoint.cancelling)return;
+    if(!connected || endpoint.cancelling || client_borrowed)return;
     uc_uart_metrics(&client,now,0,0,web_uart_queued(),web_uart_queued() && web_uart_is_paused());
     if(!serviced || now!=last_service){
         serviced=1;last_service=now;
@@ -191,6 +264,7 @@ EMSCRIPTEN_KEEPALIVE void web_net_tick(void){
 EMSCRIPTEN_KEEPALIVE uint8_t *web_net_buffer(void){return incoming;}
 EMSCRIPTEN_KEEPALIVE int web_net_receive(unsigned kind,unsigned n){
     if(!connected)return 0;
+    if(client_borrowed)return 1; /* the worker does not service the net while coproc owns it */
     if(kind==3 && n==1 && cancel_state==1){cancel_state=3;return 1;}
     if(kind==3 && !n && cancel_state==1){uc_restart(&client);cancel_state=2;return 1;}
     if(cancel_state==1)return 1; /* old in-flight traffic precedes CLOSE fence */

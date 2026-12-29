@@ -38,7 +38,8 @@ static char const *names[DIAG_KIND_COUNT]={
  "spi_write_collision","spi_unread_receive","uart_overrun",
  "stack_high_write_with_interrupts","unusual_sync_interval","watchdog_reset",
  "guarded_memory_access","replay_failure","assertion_failure",
- "spi_interrupt_mid_transfer","stack_below_floor"
+ "spi_interrupt_mid_transfer","stack_below_floor",
+ "spi_dual_cs","open_drain_driven_high","mouse_timing_violation","esp_resource_leak"
 };
 boole diagnostics_gate,diagnostics_recording;
 static boole enabled,pending,spi_unread,sync_valid;

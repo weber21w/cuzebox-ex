@@ -87,6 +87,7 @@ boole cu_vfat_debug_sector_snapshot(auint sector, boole backing, cu_vfat_debug_s
 cu_state_vfat_t* cu_vfat_get_state(void){return &g_vfat_state;}
 
 void mainui_system_message(char const* fmt, ...){ (void)fmt; }
+void cu_ctr_set_mouse_strict(boole enable){(void)enable;}
 void cu_ctr_setsnes(auint player, auint buttons){ (void)player; (void)buttons; }
 
 void cu_avr_profiler_enable(boole enable){ (void)enable; }

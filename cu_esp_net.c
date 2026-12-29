@@ -333,6 +333,231 @@ uint32 cu_esp_now_ms(void)
 #endif
 }
 
+/* ------------------------------------------------------------------------- */
+/* Emulated time and hardware-measured network timing                         */
+/* ------------------------------------------------------------------------- */
+
+/* Milliseconds of emulated AVR time. esp_state.last_cycle_tick follows the
+ * AVR cycle counter each time the UART/ESP timers are serviced; accumulate
+ * its 32-bit deltas so the clock survives wraps (about every 150 s). A
+ * backwards step (savestate load, reset of the counter) is ignored. Timers a
+ * game can observe through the UART use this clock, so they stretch with a
+ * slow or paused emulator and shrink under fast-forward exactly as the AVR
+ * sees time. Host socket timeouts still use cu_esp_now_ms(). */
+uint32 cu_esp_emu_ms(void);
+uint8 cu_esp_fast_net(void);
+void cu_esp_wifi_join_cycles(uint8 boot, auint *connect_cycles, auint *gotip_cycles);
+
+static uint64_t cu_esp_emu_cycles;
+static auint cu_esp_emu_last_tick;
+static uint8 cu_esp_emu_seen;
+
+uint32 cu_esp_emu_ms(void)
+{
+	auint t = esp_state.last_cycle_tick;
+	if(!cu_esp_emu_seen){
+		cu_esp_emu_seen = 1u;
+		cu_esp_emu_last_tick = t;
+	}else{
+		auint d = WRAP32(t - cu_esp_emu_last_tick);
+		if(d < 0x80000000u)
+			cu_esp_emu_cycles += d;
+		cu_esp_emu_last_tick = t;
+	}
+	return (uint32)(cu_esp_emu_cycles / ESP_AT_MS_DELAY);
+}
+
+/* Defaults come from the custom-firmware hardware measurements
+ * (um/custom-firmware/README.md, 2026-11-23 startup investigation):
+ *   Wi-Fi association 1.0..5.5 s          -> WIFI CONNECTED 2500 ms after boot
+ *   address acquisition 1.04..14.555 s    -> WIFI GOT IP 1500 ms later (4.0 s)
+ *   TCP connect median 39-40 ms           -> 40 ms
+ *   TLS median 3.444 s incl. 2.434 s RSA  -> 3400 ms full handshake with a
+ *     client-certificate signature        client certificate
+ *   the same minus signing                -> 1000 ms without client cert, and
+ *                                            for a resumed saved UzeNet link
+ *                                            (un_tls_session.inc skips signing)
+ * Every value has an environment override in milliseconds:
+ *   CUZEBOX_ESP_WIFI_CONNECT_MS, CUZEBOX_ESP_WIFI_GOTIP_MS,
+ *   CUZEBOX_ESP_TCP_CONNECT_MS, CUZEBOX_ESP_UDP_OPEN_MS,
+ *   CUZEBOX_ESP_TLS_MS, CUZEBOX_ESP_TLS_NOCERT_MS, CUZEBOX_ESP_TLS_RESUME_MS
+ * CUZEBOX_ESP_FAST_NET=1 restores the earlier fast timings (GOT IP 0.1..0.6 s
+ * after boot, 50..250 ms connect jitter, no TLS hold) for development. */
+#define CU_ESP_WIFI_CONNECT_MS_DEFAULT	2500u
+#define CU_ESP_WIFI_GOTIP_MS_DEFAULT	1500u
+#define CU_ESP_TCP_CONNECT_MS_DEFAULT	40u
+#define CU_ESP_UDP_OPEN_MS_DEFAULT	5u
+#define CU_ESP_TLS_MS_DEFAULT		3400u
+#define CU_ESP_TLS_NOCERT_MS_DEFAULT	1000u
+#define CU_ESP_TLS_RESUME_MS_DEFAULT	1000u
+#define CU_ESP_TIMING_MS_MAX		60000u
+
+uint8 cu_esp_fast_net(void)
+{
+	static sint8 cached = -1;
+	if(cached < 0){
+		const char *v = getenv("CUZEBOX_ESP_FAST_NET");
+		cached = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+	}
+	return (uint8)cached;
+}
+
+static uint32 cu_esp_timing_env(const char *name, uint32 def)
+{
+	const char *v = getenv(name);
+	char *end = NULL;
+	unsigned long n;
+	if(v == NULL || v[0] == '\0')
+		return def;
+	n = strtoul(v, &end, 10);
+	if(end == v || (end != NULL && *end != '\0'))
+		return def;
+	return (n > CU_ESP_TIMING_MS_MAX) ? CU_ESP_TIMING_MS_MAX : (uint32)n;
+}
+
+/* Station association timing in emulated AVR cycles. On success the module
+ * prints WIFI CONNECTED after *connect_cycles and WIFI GOT IP after
+ * *gotip_cycles (always later). boot: 1 reset auto-connect, 0 AT+CWJAP,
+ * 2 join of a locally hosted overlay AP; they differ only in fast mode. */
+void cu_esp_wifi_join_cycles(uint8 boot, auint *connect_cycles, auint *gotip_cycles)
+{
+	auint c, g;
+	if(cu_esp_fast_net()){
+		if(boot == 1u){
+			g = ESP_AT_IP_DELAY + ((auint)(rand() % 500) * ESP_AT_MS_DELAY);
+			c = g / 2u;
+		}else{
+			c = ESP_AT_CWJAP_DELAY;
+			if(boot == 0u)	/* AT+CWJAP; 2 = local overlay AP join */
+				c += (auint)(rand() % 1000) * ESP_AT_MS_DELAY;
+			g = c + ESP_AT_CWJAP_DELAY;
+		}
+	}else{
+		c = cu_esp_timing_env("CUZEBOX_ESP_WIFI_CONNECT_MS", CU_ESP_WIFI_CONNECT_MS_DEFAULT) * ESP_AT_MS_DELAY;
+		g = c + cu_esp_timing_env("CUZEBOX_ESP_WIFI_GOTIP_MS", CU_ESP_WIFI_GOTIP_MS_DEFAULT) * ESP_AT_MS_DELAY;
+	}
+	if(c == 0u) c = 1u;	/* 0 means "not pending" to the join timer */
+	if(g <= c) g = c + 1u;
+	if(connect_cycles) *connect_cycles = c;
+	if(gotip_cycles) *gotip_cycles = g;
+}
+
+static uint32 cu_esp_connect_hold_ms(uint32 type)
+{
+#ifdef CU_ESP_AT_CAPTURE_PROFILE
+	/* The hardware timing profile queues measured AT readiness itself. */
+	(void)type;
+	return 0u;
+#else
+	if(cu_esp_fast_net())
+		return ((type & ESP_PROTO_SSL) != 0u) ? 0u : 50u + (uint32)(rand() % 200u);
+	if((type & ESP_PROTO_UDP) != 0u)
+		return cu_esp_timing_env("CUZEBOX_ESP_UDP_OPEN_MS", CU_ESP_UDP_OPEN_MS_DEFAULT);
+	return cu_esp_timing_env("CUZEBOX_ESP_TCP_CONNECT_MS", CU_ESP_TCP_CONNECT_MS_DEFAULT);
+#endif
+}
+
+/* UzeNet saved-link TLS session cache (un_tls_session.inc). The firmware keeps
+ * the ticket in RAM and NVS keyed by host/port/auth/pki/ca and drops it on a
+ * handshake error or link deletion. Here it lives for the emulator process,
+ * i.e. it survives ESP resets like the NVS copy, but not an emulator restart. */
+static uint8 cu_tls_ticket_valid;
+static uint8 cu_tls_hold_phase[ESP_MAX_LINKS];	/* 0 idle, 1 handshaking, 2 done */
+static uint8 cu_tls_hold_saved_link[ESP_MAX_LINKS];
+
+#if defined(ENABLE_OPENSSL) && !defined(__EMSCRIPTEN__)
+static uint32 cu_tls_ticket_hash;
+
+static uint32 cu_tls_saved_link_hash(void)
+{
+	uint32 h = 2166136261u;
+	const uint8 *p = (const uint8 *)esp_state.uzenet_link_host;
+	uint8 tail[5];
+	unsigned i;
+	for(i = 0u; i < sizeof(esp_state.uzenet_link_host) && p[i]; i++){ h ^= p[i]; h *= 16777619u; }
+	tail[0] = (uint8)esp_state.uzenet_link_port; tail[1] = (uint8)(esp_state.uzenet_link_port >> 8);
+	tail[2] = esp_state.uzenet_link_auth; tail[3] = esp_state.uzenet_link_pki; tail[4] = esp_state.uzenet_link_ca;
+	for(i = 0u; i < sizeof(tail); i++){ h ^= tail[i]; h *= 16777619u; }
+	return h;
+}
+
+static uint8 cu_tls_is_saved_link(uint32 sock)
+{
+	return (esp_state.uzenet_link_active && sock == 0u) ? 1u : 0u;
+}
+
+static uint32 cu_esp_tls_hold_ms(uint32 sock)
+{
+	uint8 auth;
+	if(cu_esp_fast_net())
+		return 0u;
+	if(cu_tls_is_saved_link(sock) && cu_tls_ticket_valid && cu_tls_ticket_hash == cu_tls_saved_link_hash())
+		return cu_esp_timing_env("CUZEBOX_ESP_TLS_RESUME_MS", CU_ESP_TLS_RESUME_MS_DEFAULT);
+	auth = cu_tls_is_saved_link(sock) ? esp_state.uzenet_link_auth : esp_state.ssl_auth_mode[sock];
+	/* CIPSSLCCONF auth bit 0: the client presents a certificate and signs. */
+	if((auth & 1u) != 0u)
+		return cu_esp_timing_env("CUZEBOX_ESP_TLS_MS", CU_ESP_TLS_MS_DEFAULT);
+	return cu_esp_timing_env("CUZEBOX_ESP_TLS_NOCERT_MS", CU_ESP_TLS_NOCERT_MS_DEFAULT);
+}
+
+/* Handshake result for TLS timing: ok=1 stores/refreshes the saved-link
+ * ticket, ok=0 drops it so the next attempt is a full handshake. */
+static void cu_tls_hold_note_result(uint32 sock, uint8 ok)
+{
+	if(sock >= ESP_MAX_LINKS || !cu_tls_hold_saved_link[sock])
+		return;
+	if(ok){
+		cu_tls_ticket_valid = 1u;
+		cu_tls_ticket_hash = cu_tls_saved_link_hash();
+	}else{
+		cu_tls_ticket_valid = 0u;
+	}
+}
+
+/* A link entered the TLS state: start the emulated handshake clock. */
+static void cu_tls_hold_begin(uint32 sock, uint32 now_emu)
+{
+	if(sock >= ESP_MAX_LINKS)
+		return;
+	cu_tls_hold_phase[sock] = 1u;
+	cu_tls_hold_saved_link[sock] = cu_tls_is_saved_link(sock);
+	esp_state.link_ready_ms[sock] = now_emu + cu_esp_tls_hold_ms(sock);
+}
+#endif
+
+static void cu_tls_hold_reset(uint32 sock)
+{
+	if(sock < ESP_MAX_LINKS){
+		cu_tls_hold_phase[sock] = 0u;
+		cu_tls_hold_saved_link[sock] = 0u;
+	}
+}
+
+/* Mirror un_link_service()/un_link_go(): the UzeNet TLS name, auth and session
+ * override applies only while the saved link owns link 0 in transparent mode.
+ * It ends when the link leaves transparent mode (+++, CIPMODE=0, AT command
+ * mode) or when the saved link is deleted; a failed UNLINK never sets it. */
+static void cu_esp_uzenet_link_scope_tick(void)
+{
+	if(!esp_state.uzenet_link_enabled){
+		cu_tls_ticket_valid = 0u;	/* un_tls_session_clear() on delete */
+		esp_state.uzenet_link_active = 0u;
+		return;
+	}
+	if(!esp_state.uzenet_link_active)
+		return;
+	if(esp_state.translink_boot_pending == 0u &&
+	   (esp_state.user_input_mode == ESP_USER_MODE_AT || esp_state.user_input_mode == ESP_USER_MODE_SEND))
+		esp_state.uzenet_link_active = 0u;
+}
+
+/* un_tls_session_clear(): COPROC SYS_CTL LINK_SAVE / LINK_DEL drop the saved
+ * link's TLS session so the next handshake is a full one. */
+void cu_esp_tls_session_clear(void)
+{
+	cu_tls_ticket_valid = 0u;
+}
+
 
 /* ------------------------------------------------------------------------- */
 /* TCP serial transport diagnostics                                           */
@@ -1039,6 +1264,17 @@ static void cu_esp_tcp_serial_handle_async_connect_done(const cu_async_evt_t *e)
 }
 
 #ifndef __EMSCRIPTEN__
+/* Worker results carry a host-clock "report after" time (real work plus the
+ * synthetic module delay). Keep the remaining delay but count it in emulated
+ * time, which is what the AVR can observe. */
+static uint32 cu_esp_rebase_ready_ms(uint32 wall_ready_ms)
+{
+	uint32 wall_now = cu_esp_now_ms();
+	uint32 left = ((sint32)(wall_ready_ms - wall_now) > 0) ? (wall_ready_ms - wall_now) : 0u;
+	uint32 r = cu_esp_emu_ms() + left;
+	return r ? r : 1u;
+}
+
 static void cu_esp_async_dispatch_event(const cu_async_evt_t *e)
 {
 	if(e->kind == CU_EVT_CONNECT_DONE){
@@ -1060,24 +1296,27 @@ static void cu_esp_async_dispatch_event(const cu_async_evt_t *e)
 				}
 				esp_state.link_state[e->sock] = CU_ESP_LS_DELAY;
 				esp_state.link_pending_sock[e->sock] = e->new_sock;
-				esp_state.link_ready_ms[e->sock] = e->ready_ms;
+				/* link_ready_ms keeps the emulated deadline set by
+				 * cu_esp_net_connect_ex(); e->ready_ms is host time. */
 			}else{
 				esp_state.link_state[e->sock] = CU_ESP_LS_ERROR;
 				esp_state.link_err[e->sock] = e->err;
 				esp_state.link_notice_err[e->sock] = 1u;
+				if((esp_state.link_type[e->sock] & ESP_PROTO_SSL) != 0u)
+					cu_uzenet_ssl_mark(e->sock + 1u, 3u, -1);
 			}
 		}
 	}else if(e->kind == CU_EVT_PING_DONE){
 		esp_state.ping_rtt = e->rtt_ms;
 		esp_state.ping_err = e->err;
-		esp_state.ping_ready_ms = e->ready_ms;
+		esp_state.ping_ready_ms = cu_esp_rebase_ready_ms(e->ready_ms);
 		esp_state.ping_pending = 0u;
 		esp_state.ping_ready = 1u;
 	}else if(e->kind == CU_EVT_DNS_DONE){
 		esp_state.dns_err = e->err;
 		esp_state.dns_ipv4_be = e->ipv4_be;
 		snprintf(esp_state.dns_result_text, sizeof(esp_state.dns_result_text), "%s", e->ip_text);
-		esp_state.dns_ready_ms = e->ready_ms;
+		esp_state.dns_ready_ms = cu_esp_rebase_ready_ms(e->ready_ms);
 		esp_state.dns_pending = 0u;
 		esp_state.dns_ready = 1u;
 	}else if(e->kind == CU_EVT_UDP_SEND_RESOLVE_DONE){
@@ -2678,7 +2917,12 @@ void cu_esp_reset_network(void)
 	memset(&esp_state.udp_send_resolve_info, 0, sizeof(esp_state.udp_send_resolve_info));
 
 	srand((unsigned int)cu_esp_get_time_seconds());
-	esp_state.ip_delay_timer = ESP_AT_IP_DELAY + ((rand() % 500) * ESP_AT_MS_DELAY);
+	/* Saved-credential auto-connect: WIFI CONNECTED, then WIFI GOT IP, at the
+	 * measured hardware times (see cu_esp_wifi_join_cycles). The AT layer
+	 * cancels both by clearing ip_delay_timer when auto-connect is off. */
+	for(uint32 i = 0u; i < ESP_MAX_LINKS; i++)
+		cu_tls_hold_reset(i);
+	cu_esp_wifi_join_cycles(1u, &esp_state.join_delay_timer, &esp_state.ip_delay_timer);
 
 	cu_esp_lan_init(&esp_state);
 	/* Stock AT+SAVETRANSLINK always starts at boot. Separate UzeNet saved link
@@ -2731,7 +2975,13 @@ void cu_esp_net_tick(void)
 #endif
 
 	{
-		uint32 now = cu_esp_now_ms();
+		uint32 wall_now = cu_esp_now_ms();
+		/* Link opening, TLS and saved-link retry delays are seen by the game,
+		 * so they run on emulated time. The LAN overlay talks to other
+		 * emulator processes and keeps the host clock. */
+		uint32 now = cu_esp_emu_ms();
+
+		cu_esp_uzenet_link_scope_tick();
 
 		/* SAVETRANSLINK / UzeNet saved link: after station association, open link 0
 		 * and enter transparent mode.  USB/host scheduling never participates in socket timing. */
@@ -2752,7 +3002,7 @@ void cu_esp_net_tick(void)
 
 		/* virtual LAN overlay service */
 		if(esp_state.lan.enable)
-			cu_esp_lan_tick(&esp_state, now);
+			cu_esp_lan_tick(&esp_state, wall_now);
 
 		/* CIPSERVER accept */
 		cu_srv_accept_tick();
@@ -2767,12 +3017,17 @@ void cu_esp_net_tick(void)
 					esp_state.link_state[s] = CU_ESP_LS_ERROR;
 					esp_state.link_err[s] = -11;
 					esp_state.link_notice_err[s] = 1u;
+					if((esp_state.link_type[s] & ESP_PROTO_SSL) != 0u)
+						cu_uzenet_ssl_mark(s + 1u, 3u, -1);
 					continue;
 				}
 
 #if defined(ENABLE_OPENSSL) && !defined(__EMSCRIPTEN__)
 				if(esp_state.link_type[s] & ESP_PROTO_SSL){
 					esp_state.link_state[s] = CU_ESP_LS_TLS;
+					cu_uzenet_ssl_mark(s + 1u, 1u, 0); /* resolved */
+					cu_uzenet_ssl_mark(s + 1u, 2u, 0); /* TCP up: handshake */
+					cu_tls_hold_begin(s, now);
 					continue;
 				}
 #elif !defined(__EMSCRIPTEN__)
@@ -2794,6 +3049,7 @@ void cu_esp_net_tick(void)
 					esp_state.link_state[s] = CU_ESP_LS_ERROR;
 					esp_state.link_err[s] = -12;
 					esp_state.link_notice_err[s] = 1u;
+					cu_uzenet_ssl_mark(s + 1u, 3u, -1);
 					continue;
 				}
 #endif
@@ -2812,8 +3068,28 @@ void cu_esp_net_tick(void)
 
 #if defined(ENABLE_OPENSSL) && !defined(__EMSCRIPTEN__)
 			if(esp_state.link_state[s] == CU_ESP_LS_TLS){
-				sint32 tr = cu_tls_step(s);
+				sint32 tr;
+				/* Virtual LAN links enter TLS directly from the overlay. */
+				if(cu_tls_hold_phase[s] == 0u){
+					if(cu_tls_uses_virtual(s)){
+						cu_uzenet_ssl_mark(s + 1u, 0u, 0);
+						cu_uzenet_ssl_mark(s + 1u, 1u, 0);
+						cu_uzenet_ssl_mark(s + 1u, 2u, 0);
+					}
+					cu_tls_hold_begin(s, now);
+				}
+				/* The host handshake completes in host time; the module
+				 * reports the link only once the ESP8266's own handshake
+				 * time has elapsed in emulated time. */
+				tr = (cu_tls_hold_phase[s] == 2u) ? 0 : cu_tls_step(s);
+				if(tr == 0 && cu_tls_hold_phase[s] != 2u){
+					cu_tls_hold_phase[s] = 2u;
+					cu_tls_hold_note_result(s, 1u);
+				}
+				if(tr == 0 && now < esp_state.link_ready_ms[s])
+					continue;
 				if(tr == 0){
+					cu_tls_hold_reset(s);
 					esp_state.socks[s] = esp_state.link_pending_sock[s];
 					esp_state.proto[s] = esp_state.link_type[s];
 					esp_state.protocol[s] = esp_state.link_type[s];
@@ -2824,7 +3100,11 @@ void cu_esp_net_tick(void)
 					cu_esp_net_reapply_tcp_options(s);
 					esp_state.link_state[s] = CU_ESP_LS_OPEN;
 					esp_state.link_notice_ok[s] = 1u;
+					cu_uzenet_ssl_mark(s + 1u, 3u, 1);
 				}else if(tr < 0){
+					cu_uzenet_ssl_mark(s + 1u, 3u, -1);
+					cu_tls_hold_note_result(s, 0u);
+					cu_tls_hold_reset(s);
 					esp_state.link_state[s] = CU_ESP_LS_ERROR;
 					esp_state.link_err[s] = tr;
 					esp_state.link_notice_err[s] = 1u;
@@ -2886,10 +3166,16 @@ sint32 cu_esp_net_connect_ex(sint8 *hostname, uint32 sock, uint32 port, uint32 t
 		return (cu_esp_lan_virtual_open(&esp_state, sock, (const char *)hostname, port, type, local_port, udp_mode) == 0) ? 0 : -1;
 
 	esp_state.link_state[sock] = CU_ESP_LS_DNS;
+	/* Patched esp_tls_conn_new_sync() timing marks (un_ssl_timing). */
+	if((type & ESP_PROTO_SSL) != 0u)
+		cu_uzenet_ssl_mark(sock + 1u, 0u, 0);
 	esp_state.link_err[sock] = 0;
 	esp_state.link_notice_ok[sock] = 0u;
 	esp_state.link_notice_err[sock] = 0u;
-	esp_state.link_ready_ms[sock] = 0u;
+	/* Earliest emulated time the module reports the TCP/UDP link (then TLS
+	 * starts). Counted from the request: the host connect runs meanwhile. */
+	esp_state.link_ready_ms[sock] = cu_esp_emu_ms() + cu_esp_connect_hold_ms(type);
+	cu_tls_hold_reset(sock);
 	esp_state.link_pending_sock[sock] = ESP_INVALID_SOCKET;
 	esp_state.link_type[sock] = type;
 	esp_state.link_port[sock] = port;
@@ -3074,6 +3360,7 @@ void cu_esp_close_socket(uint32 sock)
 	esp_state.link_notice_ok[sock] = 0u;
 	esp_state.link_notice_err[sock] = 0u;
 	esp_state.link_ready_ms[sock] = 0u;
+	cu_tls_hold_reset(sock);
 	esp_state.link_type[sock] = 0u;
 	esp_state.link_port[sock] = 0u;	esp_state.udp_local_port[sock] = 0u;
 	esp_state.udp_mode[sock] = 0u;
@@ -3123,7 +3410,7 @@ sint32 cu_esp_ping_async_poll(sint16 *rtt_ms)
 	if(!esp_state.ping_ready)
 		return 0;
 
-	if(esp_state.ping_ready_ms && cu_esp_now_ms() < esp_state.ping_ready_ms)
+	if(esp_state.ping_ready_ms && cu_esp_emu_ms() < esp_state.ping_ready_ms)
 		return 0;
 
 	esp_state.ping_ready = 0u;
@@ -3160,7 +3447,7 @@ sint32 cu_esp_dns_async_poll(uint32 *ipv4_be)
 	if(!esp_state.dns_ready)
 		return 0;
 
-	if(esp_state.dns_ready_ms && cu_esp_now_ms() < esp_state.dns_ready_ms)
+	if(esp_state.dns_ready_ms && cu_esp_emu_ms() < esp_state.dns_ready_ms)
 		return 0;
 
 	esp_state.dns_ready = 0u;
@@ -3178,7 +3465,7 @@ sint32 cu_esp_dns_async_poll(uint32 *ipv4_be)
 sint32 cu_esp_dns_async_poll_text(char *out, auint out_sz)
 {
 	if(!esp_state.dns_ready) return 0;
-	if(esp_state.dns_ready_ms && cu_esp_now_ms() < esp_state.dns_ready_ms) return 0;
+	if(esp_state.dns_ready_ms && cu_esp_emu_ms() < esp_state.dns_ready_ms) return 0;
 	esp_state.dns_ready=0u;esp_state.dns_ready_ms=0u;
 	if(esp_state.dns_err!=0) return -1;
 	if(out && out_sz){snprintf(out,(size_t)out_sz,"%s",esp_state.dns_result_text[0]?esp_state.dns_result_text:"0.0.0.0");}

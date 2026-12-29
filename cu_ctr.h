@@ -151,6 +151,10 @@ typedef boole (*cu_ctr_latch_hook_t)(auint port, auint slot, auint cycle,
  boole before, uint64_t* packet, auint* bits, auint* probe);
 void cu_ctr_set_latch_hook(cu_ctr_latch_hook_t hook);
 
+/* Optional strict Hyperkin optical SNES mouse timing corruption mode (default FALSE: diagnostic only). */
+void  cu_ctr_set_mouse_strict(boole enable);
+boole cu_ctr_get_mouse_strict(void);
+
 
 
 #ifdef ENABLE_ICAP

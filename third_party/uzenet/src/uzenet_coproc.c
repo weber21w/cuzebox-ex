@@ -17,6 +17,14 @@
 #  endif
 #endif
 
+#ifndef COPROC_NOINLINE
+#  if defined(__XTENSA__) && defined(__GNUC__)
+#    define COPROC_NOINLINE __attribute__((noinline))
+#  else
+#    define COPROC_NOINLINE
+#  endif
+#endif
+
 /* =========================================================================
  * Default Allocators & Safe Little-Endian Helpers
  * ========================================================================= */
@@ -1587,6 +1595,8 @@ static void fb_clear_all(coproc_ctx_t *ctx, uint8_t color) {
     memset(ctx->fb_pixels, fill, ctx->fb_bytes);
     if (ctx->fb_zbuf) memset(ctx->fb_zbuf, 0xFF, ctx->fb_bytes);
     memset(ctx->fb_dirty_rows, 0xFF, sizeof(ctx->fb_dirty_rows));
+    ctx->fb_dirty_x0 = 0u;
+    ctx->fb_dirty_x1 = 0xFFu;
 }
 
 static void fb_set_clip(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uint16_t h) {
@@ -1594,6 +1604,8 @@ static void fb_set_clip(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uin
         ctx->clip_x0 = 0; ctx->clip_y0 = 0;
         ctx->clip_x1 = (int16_t)ctx->fb_w;
         ctx->clip_y1 = (int16_t)ctx->fb_h;
+        ctx->fb_dirty_x0 = 0u;
+        ctx->fb_dirty_x1 = 0xFFu;
         return;
     }
     int32_t x0 = x, y0 = y;
@@ -1607,6 +1619,13 @@ static void fb_set_clip(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uin
     if (y1 < y0) y1 = y0;
     ctx->clip_x0 = (int16_t)x0; ctx->clip_y0 = (int16_t)y0;
     ctx->clip_x1 = (int16_t)x1; ctx->clip_y1 = (int16_t)y1;
+    if (x1 > x0 && y1 > y0) {
+        uint8_t sh = fb_is_2bpp(ctx) ? 2u : (fb_is_4bpp(ctx) ? 1u : 0u);
+        uint16_t b0 = (uint16_t)x0 >> sh, b1 = (uint16_t)(x1 - 1) >> sh;
+        if (b0 < ctx->fb_dirty_x0) ctx->fb_dirty_x0 = (uint8_t)b0;
+        if (b1 > 255u) b1 = 255u;
+        if ((uint8_t)b1 > ctx->fb_dirty_x1) ctx->fb_dirty_x1 = (uint8_t)b1;
+    }
 }
 
 static void fb_rect(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uint16_t h, uint8_t c) {
@@ -3089,6 +3108,20 @@ static COPROC_HOT uint16_t rle_encode_line(const uint8_t *src, uint16_t len, uin
     return op;
 }
 
+static void fb_ensure_prev(coproc_ctx_t *ctx, uint32_t need) {
+    if ((!ctx->fb_prev && !(ctx->fb_flags & COPROC_FB_FLAG_KEEP_PREV)) ||
+        (ctx->fb_prev && ctx->fb_prev_cap < need)) {
+        cp_free(ctx, ctx->fb_prev);
+        ctx->fb_prev = (uint8_t *)cp_alloc(ctx, need);
+        if (ctx->fb_prev) {
+            memset(ctx->fb_prev, 0, need);
+            ctx->fb_prev_cap = need;
+        } else {
+            ctx->fb_prev_cap = 0;
+        }
+    }
+}
+
 /* Shared scanline/sub-rect/span readback helper used by FB_READ_LINES,
  * FB_READ_RECT, and FB_READ_STREAM. Returns lines_done (>= 0) or -1 on error. */
 static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
@@ -3123,7 +3156,12 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
         mode = COPROC_FB_PACK_DIRTY_RLE;
     }
 
-    uint8_t *out = ensure_scratch(ctx, COPROC_MAX_PAYLOAD);
+    uint32_t max_out = (uint32_t)sizeof(coproc_rsp_fb_lines_t) + avail;
+    if (line_count > 0u && line_count <= 16u && w_bytes <= 256u) {
+        uint32_t est = (uint32_t)sizeof(coproc_rsp_fb_lines_t) + (uint32_t)line_count * ((uint32_t)w_bytes * 2u + 8u) + 16u;
+        if (est < max_out) max_out = est;
+    }
+    uint8_t *out = ensure_scratch(ctx, max_out);
     if (!out) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, st); return -1; }
     uint8_t *dst = out + sizeof(coproc_rsp_fb_lines_t);
 
@@ -3143,17 +3181,9 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
 
     if (mode == COPROC_FB_PACK_XOR_RLE || mode == COPROC_FB_PACK_DIRTY_XOR ||
         mode == COPROC_FB_PACK_SPAN_RLE) {
-        uint32_t need = (uint32_t)st * ctx->fb_h;
-        if (!ctx->fb_prev || ctx->fb_prev_cap < need) {
-            cp_free(ctx, ctx->fb_prev);
-            ctx->fb_prev = (uint8_t *)cp_alloc(ctx, need);
-            if (ctx->fb_prev) {
-                memset(ctx->fb_prev, 0, need);
-                ctx->fb_prev_cap = need;
-            } else {
-                ctx->fb_prev_cap = 0;
-                if (mode != COPROC_FB_PACK_SPAN_RLE) mode = COPROC_FB_PACK_RLE;
-            }
+        fb_ensure_prev(ctx, (uint32_t)st * ctx->fb_h);
+        if (!ctx->fb_prev && mode != COPROC_FB_PACK_SPAN_RLE) {
+            mode = COPROC_FB_PACK_RLE;
         }
     }
 
@@ -4862,6 +4892,7 @@ static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
         out_res->sp = ctx->exec.cpu6809.s;
         out_res->a  = ctx->exec.cpu6809.a;
         out_res->flags = ctx->exec.cpu6809.cc;
+#if COPROC_ENABLE_68K
     } else {
         out_res->cpu_kind = COPROC_CPU_68000;
         cyc = coproc_68k_step(&ctx->exec.cpu68k, &bus, cycle_budget);
@@ -4872,6 +4903,7 @@ static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
         out_res->sp = (uint16_t)(ctx->exec.cpu68k.a[7] & 0xFFFFu);
         out_res->a = (uint8_t)(ctx->exec.cpu68k.d[0] & 0xFFu);
         out_res->flags = (uint8_t)(ctx->exec.cpu68k.sr & 0xFFu);
+#endif
     }
     if (bm && tbase) {
         uint16_t fline = bm->cyc_per_line
@@ -4898,9 +4930,11 @@ static int coproc_apply_cpu_irq(coproc_ctx_t *ctx, uint8_t irq_type, uint8_t vec
     } else if (ctx->engine_kind == COPROC_ENGINE_Z80) {
         if (irq_type == COPROC_CPU_IRQ_NMI) ctx->exec.cpuz80.nmi_pending = 1;
         else { ctx->exec.cpuz80.irq_pending = 1; ctx->exec.cpuz80.irq_vec = vector; }
+#if COPROC_ENABLE_68K
     } else if (ctx->engine_kind == COPROC_ENGINE_68000) {
         if (irq_type == COPROC_CPU_IRQ_NMI) ctx->exec.cpu68k.nmi_pending = 1;
         else { ctx->exec.cpu68k.irq_pending = 1; ctx->exec.cpu68k.irq_level = vector ? (uint8_t)(vector & 7u) : 1u; }
+#endif
     } else if (ctx->engine_kind == COPROC_ENGINE_CP1610) {
         ctx->exec.cp1610.int_pending = 1u;
     } else if (ctx->engine_kind == COPROC_ENGINE_6809) {
@@ -5471,6 +5505,12 @@ static void chain_bundle_sink(void *user, uint8_t opcode, uint8_t seq,
 
 /* Shared multi-strip dirty RLE batch packer used by both
  * COPROC_CMD_FB_READ_DIRTY_BATCH and COPROC_CMD_FRAME_SYNC. */
+static inline const uint8_t *fb_get_packed_row(const coproc_ctx_t *ctx, uint16_t y, uint8_t *line_buf) {
+    if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) return ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride;
+    (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
+    return line_buf;
+}
+
 static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
                                         uint8_t strip_lines, uint8_t mode,
                                         uint8_t start_strip, uint8_t bflags,
@@ -5489,17 +5529,7 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
     uint16_t st = fb_stride(ctx->fb_w, ctx->fb_fmt);
     if (mode == COPROC_FB_PACK_SPAN_RLE && st > 255u) mode = COPROC_FB_PACK_DIRTY_RLE;
     if (mode == COPROC_FB_PACK_SPAN_RLE) {
-        uint32_t need = (uint32_t)st * ctx->fb_h;
-        if (!ctx->fb_prev || ctx->fb_prev_cap < need) {
-            cp_free(ctx, ctx->fb_prev);
-            ctx->fb_prev = (uint8_t *)cp_alloc(ctx, need);
-            if (ctx->fb_prev) {
-                memset(ctx->fb_prev, 0, need);
-                ctx->fb_prev_cap = need;
-            } else {
-                ctx->fb_prev_cap = 0;
-            }
-        }
+        fb_ensure_prev(ctx, (uint32_t)st * ctx->fb_h);
     }
     uint16_t total_strips = (uint16_t)((ctx->fb_h + sl - 1u) / sl);
     if (total_strips > 64u) total_strips = 64u;
@@ -5547,13 +5577,7 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
         uint8_t span_dirty = 0u;
         for (uint8_t li = 0u; fits && li < lc; li++) {
             uint16_t y = (uint16_t)(y0 + li);
-            const uint8_t *row;
-            if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
-                row = ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride;
-            } else {
-                (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
-                row = line_buf;
-            }
+            const uint8_t *row = fb_get_packed_row(ctx, y, line_buf);
             if (mode == COPROC_FB_PACK_RAW) {
                 if (swr + st > savail) { fits = 0; break; }
                 memcpy(sbody + swr, row, st);
@@ -5578,6 +5602,10 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
                     int is_dirty = !(bflags & COPROC_FB_BATCH_AUTO_DIRTY) ||
                                    (y < 256u && (ctx->fb_dirty_rows[y >> 3] & (uint8_t)(1u << (y & 7u))));
                     if (!is_dirty) continue;
+                    if (ctx->fb_dirty_x0 <= ctx->fb_dirty_x1 && ctx->fb_dirty_x0 < st) {
+                        first_k = ctx->fb_dirty_x0;
+                        last_k  = (ctx->fb_dirty_x1 < st) ? ctx->fb_dirty_x1 : (uint16_t)(st - 1u);
+                    }
                 }
                 uint16_t slen = (uint16_t)(last_k - first_k + 1u);
                 if (swr + 2u > savail) { fits = 0; break; }
@@ -5616,13 +5644,7 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
                     if (!(sbody[li >> 3] & (uint8_t)(1u << (li & 7u)))) continue;
                     uint16_t y = (uint16_t)(y0 + li);
                     if ((uint32_t)(y + 1u) * st > ctx->fb_prev_cap) continue;
-                    const uint8_t *row;
-                    if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
-                        row = ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride;
-                    } else {
-                        (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
-                        row = line_buf;
-                    }
+                    const uint8_t *row = fb_get_packed_row(ctx, y, line_buf);
                     memcpy(ctx->fb_prev + (uint32_t)y * st, row, st);
                 }
             }
@@ -5632,6 +5654,10 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
             uint16_t y = (uint16_t)(y0 + li);
             if (y < 256u) ctx->fb_dirty_rows[y >> 3] &= (uint8_t)~(1u << (y & 7u));
         }
+    }
+    if (!more) {
+        ctx->fb_dirty_x0 = 0xFFu;
+        ctx->fb_dirty_x1 = 0u;
     }
     cp_free(ctx, line_buf);
     if (out_bytes) *out_bytes = pos;
@@ -6029,6 +6055,8 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                     uint32_t r1 = (start_off + (uint32_t)out_n - 1u) / ctx->fb_row_stride;
                     for (uint32_t ry = r0; ry <= r1 && ry < 256u; ry++)
                         ctx->fb_dirty_rows[ry >> 3] |= (uint8_t)(1u << (ry & 7u));
+                    ctx->fb_dirty_x0 = 0u;
+                    ctx->fb_dirty_x1 = 0xFFu;
                 }
                 if (!(hdr->flags & COPROC_FLAG_NO_ACK)) send_fn(u, COPROC_RSP_ACK, seq, NULL, 0);
             } else if (cmd.dst_slot == 0xFFu) {
@@ -6083,10 +6111,6 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                 if (ctx->fb_prev) { memset(ctx->fb_prev, 0, need); ctx->fb_prev_cap = need; }
             }
             cp_free(ctx, ctx->fb_zbuf);
-            cp_free(ctx, ctx->col_clip);
-            ctx->col_clip = NULL;
-            ctx->light_slot = 0xFFu;
-            ctx->light_count = 0u;
             ctx->fb_zbuf = NULL;
             if (!packed2 && !packed4 && (cfg.flags & COPROC_FB_FLAG_ZBUFFER)) {
                 ctx->fb_zbuf = (uint8_t *)cp_alloc(ctx, bytes);
@@ -6704,7 +6728,9 @@ btc_done:
             uint8_t next_eng = 0;
             if (cfg.cpu_kind == COPROC_CPU_6502) next_eng = COPROC_ENGINE_6502;
             else if (cfg.cpu_kind == COPROC_CPU_Z80) next_eng = COPROC_ENGINE_Z80;
+#if COPROC_ENABLE_68K
             else if (cfg.cpu_kind == COPROC_CPU_68000) next_eng = COPROC_ENGINE_68000;
+#endif
             else if (cfg.cpu_kind == COPROC_CPU_CP1610) next_eng = COPROC_ENGINE_CP1610;
             else if (cfg.cpu_kind == COPROC_CPU_6809) next_eng = COPROC_ENGINE_6809;
             else { send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, cfg.cpu_kind); return; }
@@ -6735,7 +6761,9 @@ btc_done:
                 else if (next_eng == COPROC_ENGINE_Z80) coproc_z80_reset(&ctx->exec.cpuz80, cfg.init_pc, cfg.init_sp);
                 else if (next_eng == COPROC_ENGINE_CP1610) coproc_cp1610_reset(&ctx->exec.cp1610, cfg.init_pc, cfg.init_sp);
                 else if (next_eng == COPROC_ENGINE_6809) coproc_6809_reset(&ctx->exec.cpu6809, &bus, cfg.init_pc, cfg.init_sp);
+#if COPROC_ENABLE_68K
                 else coproc_68k_reset(&ctx->exec.cpu68k, &bus, cfg.init_pc, cfg.init_sp);
+#endif
             }
             if (next_eng == COPROC_ENGINE_Z80) {
                 ctx->exec.cpuz80.sm83_mode = (cfg.flags & COPROC_CPU_CFG_SM83) ? 1u : 0u;

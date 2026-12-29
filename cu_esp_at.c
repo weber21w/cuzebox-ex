@@ -885,6 +885,9 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 		}
 
 		cu_esp_reset_network();
+		/* Firmware boot record (un_diagnostics.inc): the first boot is a
+		 * power-on, later reset-pin releases are ESP_RST_EXT. */
+		cu_uzenet_esp_boot(CU_UN_BOOT_EXT);
 		if(!(esp_state.state & ESP_AUTOCONNECT) || esp_state.wifi_mode == ESP_WIFI_MODE_SOFTAP)
 			esp_state.ip_delay_timer = 0u;
 		esp_state.state |= ESP_READY;
@@ -1407,6 +1410,8 @@ void cu_esp_at_cwmode(sint8 *cmd_buf){
 	 * one restored when the flag is cleared. */
 	if(cu_esp_un_disabled(CU_UN_F_NO_SOFTAP) && (mode & ESP_WIFI_MODE_SOFTAP)){cu_esp_txp_error();return;}
 	if(esp_state.un_mode_saved)esp_state.un_saved_mode=(uint8)mode;
+	/* esp_wifi_set_mode() from off restarts Wi-Fi: UART0 masked meanwhile. */
+	if(mode && !esp_state.wifi_mode)cu_uzenet_esp_wifi_start();
 	esp_state.wifi_mode=(uint8)mode;
 	esp_state.wifi_autoconn=(uint8)auto_conn;
 	if(auto_conn)esp_state.state|=ESP_AUTOCONNECT;else esp_state.state&=~ESP_AUTOCONNECT;
@@ -3377,6 +3382,7 @@ void cu_esp_at_rst(void){
 	esp_state.translink_retry_ms = 0u;
 	cu_esp_lan_on_cwmode_change(&esp_state);
 	cu_esp_txp_ok();
+	cu_uzenet_esp_boot(CU_UN_BOOT_SW); /* esp_restart(): ESP_RST_SW */
 	/* The module reboots: it prints its banner again, with echo back on. */
 	esp_state.state |= ESP_ECHO;
 	cu_esp_txp(start_up_string);
@@ -3450,6 +3456,12 @@ int cu_esp_unlink_start(void){
 	esp_state.translink_retry_ms = 0u;
 	return 1;
 }
+/* The UzeNet firmware no longer registers any AT+UN* command (un_esp.inc
+ * registers only +UZFW, +F and +FD; everything else moved to binary
+ * COPROC SYS_CTL), so these handlers are not in the dispatch table. They are
+ * compiled only for tests/esp_at, which drives the saved-link logic through
+ * them directly. */
+#ifdef CU_ESP_AT_LEGACY_UN
 static void cu_esp_at_unlink(sint8 *cmd){
 	const char *suffix=(const char *)cmd+9;
 	char line[40];
@@ -3547,6 +3559,7 @@ static void cu_esp_at_unlinkdel(sint8 *cmd){
 	cu_esp_save_config();
 	cu_esp_txp_ok();
 }
+#endif /* CU_ESP_AT_LEGACY_UN */
 /* AT+F: the UzeNet firmware's receive filter and feature policy
  * (un_rx_filter.inc, un_rx_filter.c, un_feature_policy.c). The mask is RAM
  * only; reset clears it and AT+F never writes flash.
@@ -3630,6 +3643,7 @@ static void cu_esp_at_fd(sint8 *cmd){
 	}
 	cu_esp_txp_ok();
 }
+#ifdef CU_ESP_AT_LEGACY_UN
 /* AT+UNCRASH?: the emulator has no RTC memory, so nothing is ever recorded:
  * power-on reset, no crash. AT+UNCRASH clears the (empty) record. */
 static void cu_esp_at_uncrash(sint8 *cmd){
@@ -3640,6 +3654,7 @@ static void cu_esp_at_uncrash(sint8 *cmd){
 	else if(strspn(suffix,"\r\n")==strlen(suffix))cu_esp_txp_ok();
 	else cu_esp_txp_error();
 }
+#endif
 
 static void cu_esp_at_uzfw(sint8 *cmd){
 	const char *suffix=(const char *)cmd+7;
@@ -3651,77 +3666,7 @@ static void cu_esp_at_uzfw(sint8 *cmd){
 
 auint cu_esp_set_baud_rate(auint baud);
 
-static void cu_esp_at_unmux(sint8 *cmd){
-	const char *suffix=(const char *)cmd+8; /* "AT+UNMUX" */
-	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
-	if(suffix[0]=='?' && strspn(suffix+1,"\r\n")==strlen(suffix+1)){
-		auint en=0, conn=0, port=0, open_n=0;
-		char line[48];
-		cu_uzenet_unmux_query(&en, &conn, &port, &open_n);
-		snprintf(line, sizeof(line), "+UNMUX:%u,%u,%u,%u\r\n\r\nOK\r\n",
-		         (unsigned)en, (unsigned)conn, (unsigned)port, (unsigned)open_n);
-		cu_esp_txp(line);
-		return;
-	}
-	if(suffix[0]=='='){
-		char buf[160];
-		size_t slen = strlen(suffix + 1);
-		while(slen && (suffix[1 + slen - 1]=='\r' || suffix[1 + slen - 1]=='\n')) slen--;
-		if(slen == 0 || slen >= sizeof(buf)){cu_esp_txp_error();return;}
-		memcpy(buf, suffix + 1, slen); buf[slen] = '\0';
-		/* Split up to 5 comma-separated fields (unquote optional "..." strings) */
-		char *tok[5] = {0};
-		int nt = 0;
-		char *p = buf;
-		while(nt < 5){
-			if(*p == '"'){
-				p++; tok[nt++] = p;
-				while(*p && *p != '"') p++;
-				if(*p == '"') *p++ = '\0';
-				if(*p == ',') p++; else break;
-			} else {
-				tok[nt++] = p;
-				while(*p && *p != ',') p++;
-				if(*p == ',') *p++ = '\0'; else break;
-			}
-		}
-		if(nt == 1 && strcmp(tok[0], "0") == 0){
-			cu_uzenet_unmux_reset();
-			cu_esp_txp("\r\nOK\r\n");
-			return;
-		}
-		if(nt == 5 && strcmp(tok[0], "1") == 0){
-			unsigned long port = strtoul(tok[4], NULL, 10);
-			if(cu_uzenet_unmux_start(tok[1], tok[2], tok[3], (auint)port) == 0){
-				cu_esp_txp("\r\nOK\r\n");
-				return;
-			}
-		} else if((nt == 3 || nt == 4) && strcmp(tok[0], "2") == 0){
-			unsigned long sid = strtoul(tok[1], NULL, 10);
-			unsigned long svc = strtoul(tok[2], NULL, 10);
-			if(cu_uzenet_unmux_open((auint)sid, (auint)svc, nt == 4 ? tok[3] : NULL) == 0){
-				cu_esp_txp("\r\nOK\r\n");
-				return;
-			}
-		} else if((nt == 2 || nt == 3) && strcmp(tok[0], "3") == 0){
-			unsigned long sid = strtoul(tok[1], NULL, 10);
-			unsigned long err = nt == 3 ? strtoul(tok[2], NULL, 10) : 0;
-			if(cu_uzenet_unmux_close((auint)sid, nt == 3 ? TRUE : FALSE, (auint)err) == 0){
-				cu_esp_txp("\r\nOK\r\n");
-				return;
-			}
-		} else if((nt == 3 || nt == 4) && strcmp(tok[0], "4") == 0){
-			unsigned long sid = strtoul(tok[1], NULL, 10);
-			unsigned long fl  = nt == 4 ? strtoul(tok[3], NULL, 10) : 0;
-			if(cu_uzenet_unmux_send((auint)sid, tok[2], (auint)fl) == 0){
-				cu_esp_txp("\r\nOK\r\n");
-				return;
-			}
-		}
-	}
-	cu_esp_txp_error();
-}
-
+#ifdef CU_ESP_AT_LEGACY_UN
 static void cu_esp_at_unroom(sint8 *cmd){
 	const char *suffix=(const char *)cmd+9;
 	if(esp_state.at_firmware_profile != CU_ESP_AT_FW_UZENET){cu_esp_txp_error();return;}
@@ -3789,6 +3734,7 @@ static void cu_esp_at_unreturn(sint8 *cmd){
 	}
 	cu_esp_txp_error();
 }
+#endif /* CU_ESP_AT_LEGACY_UN */
 
 
 /* ------------------------------------------------------------------------- */
@@ -3819,12 +3765,28 @@ auint cu_esp_set_baud_rate(auint baud){
 	esp_state.baud_rate = baud;
 	esp_state.baud_divisor = ubrr;
 	esp_state.uart_baud_bits_module = ubrr;
-	if(!esp_state.uart_synchronous &&
-	   esp_state.uart_baud_bits == esp_state.uart_baud_bits_module &&
-	   esp_state.uart_data_bits == 8u &&
-	   esp_state.uart_stop_bits == 1u &&
-	   esp_state.uart_parity == 0u)
-		esp_state.uart_scramble = 0u;
+	{
+		/* Clean only when the actual rates agree within 2.5%, as in
+		 * cu_uart_esp_baud_clean(): AVR F/(factor*(UBRR+1)) against the
+		 * ESP8266's 80 MHz/round(80 MHz/baud). The nearest-UBRR match
+		 * alone would accept rates no AVR divisor reaches. A mismatch is
+		 * not scrambled here: the reply to this command still leaves at
+		 * the old rate, and the AVR re-evaluates when it reprograms UBRR. */
+		uint64_t avr_den = (uint64_t)factor * (uint64_t)((esp_state.uart_baud_bits & 0x0FFFu) + 1u);
+		uint64_t esp_div = (80000000ull + (uint64_t)baud / 2u) / (uint64_t)baud;
+		uint64_t lhs, rhs;
+		if(!esp_div)
+			esp_div = 1u;
+		lhs = (uint64_t)ESP_UZEBOX_CORE_FREQUENCY * esp_div;
+		rhs = 80000000ull * avr_den;
+		lhs = (lhs > rhs) ? lhs - rhs : rhs - lhs;
+		if(!esp_state.uart_synchronous &&
+		   lhs * 1000u <= rhs * 25u &&
+		   esp_state.uart_data_bits == 8u &&
+		   esp_state.uart_stop_bits == 1u &&
+		   esp_state.uart_parity == 0u)
+			esp_state.uart_scramble = 0u;
+	}
 	return 0;
 }
 
@@ -4207,13 +4169,6 @@ typedef enum{
 	CU_AT_ID_GMR,
 	CU_AT_ID_F,
 	CU_AT_ID_FD,
-	CU_AT_ID_UNCRASH,
-	CU_AT_ID_UNLINK,
-	CU_AT_ID_UNLINKDEL,
-	CU_AT_ID_UNLINKSAVE,
-	CU_AT_ID_UNMUX,
-	CU_AT_ID_UNROOM,
-	CU_AT_ID_UNRETURN,
 	CU_AT_ID_UZFW,
 	CU_AT_ID_GSLP,
 	CU_AT_ID_IPR,
@@ -4367,13 +4322,6 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("UART", CU_AT_ID_UART),
 	CU_AT_ENTRY("UART_CUR", CU_AT_ID_UART_CUR),
 	CU_AT_ENTRY("UART_DEF", CU_AT_ID_UART_DEF),
-	CU_AT_ENTRY("UNCRASH", CU_AT_ID_UNCRASH),
-	CU_AT_ENTRY("UNLINK", CU_AT_ID_UNLINK),
-	CU_AT_ENTRY("UNLINKDEL", CU_AT_ID_UNLINKDEL),
-	CU_AT_ENTRY("UNLINKSAVE", CU_AT_ID_UNLINKSAVE),
-	CU_AT_ENTRY("UNMUX", CU_AT_ID_UNMUX),
-	CU_AT_ENTRY("UNRETURN", CU_AT_ID_UNRETURN),
-	CU_AT_ENTRY("UNROOM", CU_AT_ID_UNROOM),
 	CU_AT_ENTRY("UZFW", CU_AT_ID_UZFW),
 	CU_AT_ENTRY("WPS", CU_AT_ID_WPS),
 };
@@ -4464,13 +4412,6 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_GMR: cu_esp_at_gmr(); return;
 		case CU_AT_ID_F: cu_esp_at_f(cmd_buf); return;
 		case CU_AT_ID_FD: cu_esp_at_fd(cmd_buf); return;
-		case CU_AT_ID_UNCRASH: cu_esp_at_uncrash(cmd_buf); return;
-		case CU_AT_ID_UNLINK: cu_esp_at_unlink(cmd_buf); return;
-		case CU_AT_ID_UNLINKDEL: cu_esp_at_unlinkdel(cmd_buf); return;
-		case CU_AT_ID_UNLINKSAVE: cu_esp_at_unlinksave(cmd_buf); return;
-		case CU_AT_ID_UNMUX: cu_esp_at_unmux(cmd_buf); return;
-		case CU_AT_ID_UNROOM: cu_esp_at_unroom(cmd_buf); return;
-		case CU_AT_ID_UNRETURN: cu_esp_at_unreturn(cmd_buf); return;
 		case CU_AT_ID_UZFW: cu_esp_at_uzfw(cmd_buf); return;
 		case CU_AT_ID_GSLP: cu_esp_at_gslp(cmd_buf); return;
 		case CU_AT_ID_IPR: cu_esp_at_ipr(cmd_buf); return;

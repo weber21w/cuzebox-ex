@@ -19,6 +19,7 @@
 #include "savestate.h"
 #include "update_check.h"
 #include "cu_ctr.h"
+#include "cu_esp_uzenet.h"
 #include "cu_avr.h"
 #include "cu_ufile.h"
 #include "frame.h"
@@ -5558,7 +5559,7 @@ static void api_handle_emu_set(char* rest)
     KNUM("log_verbosity",mainui_set_log_verbosity)
     KBOOL("gui_gamepad",mainui_set_gui_gamepad_enable) KNUM("gui_gamepad_speed",mainui_set_gui_gamepad_speed_pct) KBOOL("gui_pause",mainui_set_gui_pause_while_open) KBOOL("hover_help",mainui_set_gui_hover_help) KBOOL("virtual_keyboard",mainui_set_gui_virtual_keyboard)
     KBOOL("area_weighted",mainui_set_area_weighted) KNUM("area_weighted_mode",mainui_set_area_weighted_mode) KBOOL("frame_limiter",mainui_set_frame_rate_limiter) KBOOL("frame_merge",mainui_set_frame_merge) KNUM("interlace_mode",mainui_set_interlace_mode) KNUM("interlace_presentation",mainui_set_interlace_presentation) KBOOL("tv_sync_pll",mainui_set_tv_sync_pll) KNUM("tv_sync_recovery",mainui_set_tv_sync_recovery) KNUM("tv_sync_strength",mainui_set_tv_sync_strength) KNUM("render_path",mainui_set_render_path) KNUM("filter_pre",mainui_set_filter_pre_mode) KNUM("filter_scale",mainui_set_filter_scale_mode) KNUM("filter_crt",mainui_set_filter_crt_mode)
-    KBOOL("input_kbuzem",mainui_set_input_kbuzem) KBOOL("player2_alloc",mainui_set_input_player2alloc) KBOOL("mouse",mainui_set_mouse_enable) KNUM("mouse_scale",mainui_set_mouse_scale) KBOOL("mouse_hide_cursor",mainui_set_mouse_hide_cursor) KBOOL("mouse_trap_cursor",mainui_set_mouse_trap_cursor)
+    KBOOL("input_kbuzem",mainui_set_input_kbuzem) KBOOL("player2_alloc",mainui_set_input_player2alloc) KBOOL("mouse",mainui_set_mouse_enable) KNUM("mouse_scale",mainui_set_mouse_scale) KBOOL("mouse_hide_cursor",mainui_set_mouse_hide_cursor) KBOOL("mouse_trap_cursor",mainui_set_mouse_trap_cursor) KBOOL("mouse_strict",cu_ctr_set_mouse_strict) KNUM("esp_net_rtt_ms",cu_uzenet_set_net_rtt_ms)
     KBOOL("audio_freqscale",mainui_set_audio_freqscale) KBOOL("audio_s16",mainui_set_audio_s16) KNUM("audio_rate",mainui_set_audio_output_rate) KNUM("audio_latency",mainui_set_audio_latency) KNUM("audio_resampler",mainui_set_audio_resampler) KBOOL("audio_dcblock",mainui_set_audio_dcblock) KNUM("audio_lowpass",mainui_set_audio_lowpass) KNUM("audio_lowpass_quality",mainui_set_audio_lowpass_quality) KNUM("audio_monitor",mainui_set_audio_monitor_mode) KNUM("audio_monitor_width",mainui_set_audio_monitor_width) KNUM("audio_reverb",mainui_set_audio_reverb) KNUM("audio_volume",mainui_set_audio_master_volume)
     KNUM("spiram_pages",mainui_set_spiram_pages_mode) KBOOL("sd_allow_new_files",mainui_set_sd_allow_new_files) KBOOL("resident_bootloader",mainui_set_resident_bootloader_enable) KNUM("resident_bootloader_version",mainui_set_resident_bootloader_version) KBOOL("fast_flash",mainui_set_fast_flash)
     KSTR("rom_dir",mainui_set_rom_path) KSTR("save_path",mainui_set_save_path) KSTR("screenshot_path",mainui_set_screenshot_path) KSTR("controllerdb_path",mainui_set_controllerdb_path) KSTR("resident_bootloader_file",mainui_set_resident_bootloader_file) KSTR("remote_roms_host",mainui_set_remote_roms_host)

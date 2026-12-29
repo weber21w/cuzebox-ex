@@ -32,6 +32,10 @@
 #if (FLAG_SELFCONT == 0)
 #include "cu_spisd.h"
 #endif
+#include "diagnostics.h"
+
+static boole spi_cs_sd_active = FALSE;
+static boole spi_cs_ram_active = FALSE;
 
 
 
@@ -41,6 +45,8 @@
 */
 void  cu_spi_reset(auint cycle)
 {
+ spi_cs_sd_active = FALSE;
+ spi_cs_ram_active = FALSE;
 #if (FLAG_SELFCONT == 0)
  cu_spisd_reset(cycle);
 #endif
@@ -58,11 +64,13 @@ void  cu_spi_cs_set(auint id, boole ena, auint cycle)
 
 #if (FLAG_SELFCONT == 0)
   case CU_SPI_CS_SD:
+   spi_cs_sd_active = ena ? TRUE : FALSE;
    cu_spisd_cs_set(ena, cycle);
    break;
 #endif
 
   case CU_SPI_CS_RAM:
+   spi_cs_ram_active = ena ? TRUE : FALSE;
    cu_spir_cs_set(ena, cycle);
    break;
 
@@ -79,6 +87,7 @@ void  cu_spi_cs_set(auint id, boole ena, auint cycle)
 */
 void  cu_spi_send(auint data, auint cycle)
 {
+ DIAG_CALL(if (spi_cs_sd_active && spi_cs_ram_active) diagnostics_event(DIAG_SPI_DUAL_CS, data));
 #if (FLAG_SELFCONT == 0)
  cu_spisd_send(data, cycle);
 #endif

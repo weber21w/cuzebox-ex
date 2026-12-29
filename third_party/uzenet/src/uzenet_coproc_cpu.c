@@ -611,6 +611,7 @@ static inline void mem_wr16(coproc_cpu_bus_t *b, uint32_t addr, uint16_t v) {
     mem_wr(b, addr, (uint8_t)(v & 0xFFu));
     mem_wr(b, addr + 1u, (uint8_t)(v >> 8));
 }
+#if COPROC_ENABLE_68K
 static inline uint16_t mem_rd16_be(coproc_cpu_bus_t *b, uint32_t addr) {
     uint8_t hi = mem_rd(b, addr);
     uint8_t lo = mem_rd(b, addr + 1u);
@@ -629,6 +630,7 @@ static inline void mem_wr32_be(coproc_cpu_bus_t *b, uint32_t addr, uint32_t v) {
     mem_wr16_be(b, addr, (uint16_t)(v >> 16));
     mem_wr16_be(b, addr + 2u, (uint16_t)(v & 0xFFFFu));
 }
+#endif
 static inline int bus_missed(const coproc_cpu_bus_t *b) {
     return (b->pager && b->pager->page_miss) ||
            (b->ext && b->ext->stop_reason == COPROC_CPU_STATUS_IO_READ);
@@ -1799,6 +1801,7 @@ z80_done:
     return used;
 }
 
+#if COPROC_ENABLE_68K
 /* =========================================================================
  * Motorola 68000 Cycle-Budgeted Core (Big-Endian)
  * SR: T(15) S(13) I2..0(10..8) X(4) N(3) Z(2) V(1) C(0)
@@ -2328,6 +2331,8 @@ uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
     }
     return used;
 }
+
+#endif /* COPROC_ENABLE_68K */
 
 /* =========================================================================
  * General Instrument CP1610 16-bit Word-Addressed Core (Mattel Intellivision)

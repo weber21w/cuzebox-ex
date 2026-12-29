@@ -2,9 +2,14 @@
  * Room tickets, UDP scheduling and exit fencing follow that adapter.
  * Host sockets, OpenSSL and a local profile file replace ESP platform APIs.
  */
+#include "third_party/uzenet/include/un_scores.h"
+#include "third_party/uzenet/include/un_room_core.h"
 static UrClient un_client;
 static UrGame un_game;
 static UnEndpoint un_endpoint;
+/* un_net.inc: online scores ride the same control TLS link as Room tickets. */
+static UnScores un_scores;
+static bool un_score_mode;
 /* Preserve the historical path unless a process-specific config is selected. */
 static char un_profiles_path[512] = "uzenet-profiles.bin";
 void cu_uzenet_set_config_path(const char *path)
@@ -42,14 +47,29 @@ static bool un_power_end(void){return true;}
 static ESP_SOCKET un_socket=ESP_INVALID_SOCKET;
 static volatile bool un_transparent;
 static uint8_t un_inject[25],un_open_req[25],un_inject_pos,un_inject_count;
-static uint8_t un_control[68],un_control_used;
+/* 'UNCS' score records are 5+len (len<=255) bytes; tickets/offers are 68. */
+static uint8_t un_control[260];
+static uint16_t un_control_used;
 static bool un_capture,un_ticket_pending;
 static uint8_t un_peer_query,un_open_retries;
 static uint32_t un_peer_query_at,un_direct_at,un_open_sent_at;
 static uint8_t un_cancelling;
 static uint32_t un_cancel_at;
 
+/* LAN room hooks (cu_esp_lan_room.inc, un_lan_room.inc). They report an
+ * inactive room unless the build has CU_UN_FEAT_LAN_ROOM. */
+static uint8_t cu_uzenet_unroom_mode(void);
+static bool    un_lan_room_active(void);
+static bool    un_lan_room_is_host_endpoint(const uint8_t address[6]);
+static void    un_lan_room_local_tx(const uint8_t *pkt, size_t len);
+static int     un_lan_room_local_rx(uint8_t *out, size_t cap);
+static int     un_lan_room_begin(const uint8_t cfg[19], const uint8_t req[25],
+                                 uint8_t tkt_out[68], uint32_t now);
+static int     un_lan_room_take_ticket(uint8_t tkt_out[68]);
+static void    un_lan_room_on_close(void);
 static void un_net_send(const uint8_t *packet,size_t len,const uint8_t address[6]) {
+    /* Zero-copy path to this console's own LAN room host (un_net_send_raw). */
+    if(un_lan_room_is_host_endpoint(address)){un_lan_room_local_tx(packet,len);return;}
     struct sockaddr_in endpoint={0};endpoint.sin_family=AF_INET;
     memcpy(&endpoint.sin_addr.s_addr,address,4);endpoint.sin_port=htons((uint16_t)address[4]|((uint16_t)address[5]<<8));
     if(sendto(un_socket,(const char *)packet,(int)len,0,(struct sockaddr*)&endpoint,sizeof(endpoint))!=(int)len &&
@@ -151,7 +171,9 @@ static void un_net_disconnect(void) {
     un_socket_close();
     (void)un_power_end();
 }
+static void cu_uzenet_voice_reset(void);
 static void un_net_close(void) {
+    un_score_mode=false;
     un_cancelling=0;
     /* The TLS CLOSE acknowledgement fences all ticket bytes, even if EXIT
      * happens halfway through a ticket. Keep filtering until that fence. */
@@ -161,13 +183,20 @@ static void un_net_close(void) {
         int out_n=uv3_seal_fields(packet,un_client.key,0u,un_client.match,un_client.peer,UR_LEAVE,++un_client.seq,0,0,un_client.history.width,0,NULL,0);
         if(out_n>0)un_net_send(packet,(size_t)out_n,un_client.endpoint);
     }
-    un_net_disconnect();uc_restart(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
+    un_net_disconnect();
+    /* firmware un_net.inc: CONFIG_UN_COPROC && CONFIG_UN_VOICE (and
+     * un_net_close itself exists only with CONFIG_UN_RELAY). */
+    if(cu_uzenet_has(CU_UN_FEAT_COPROC|CU_UN_FEAT_VOICE|CU_UN_FEAT_RELAY))cu_uzenet_voice_reset();
+    un_lan_room_on_close();
+    uc_restart(&un_client);ug_reset(&un_game);ue_reset(&un_endpoint);
 }
 static uint8_t un_cancel_step(uint32_t now) {
     un_discard_ready_beacons(&un_session);
     if(un_cancelling==1 && !un_inject_count){un_net_close();un_endpoint.cancelling=1;un_cancelling=2;}
+    /* An active LAN room has no control TLS fence; treat it as link-ready. */
+    bool link_ready=un_transparent || un_lan_room_active();
     if(un_cancelling==2 && !un_capture && !un_ticket_pending && !un_control_used &&
-       !un_inject_count && un_transparent && un_power_end())un_cancelling=3;
+       !un_inject_count && link_ready && un_power_end())un_cancelling=3;
     if(un_cancelling<3 && (un_io_failed || now-un_cancel_at>=3000)){
         uc_note_failure(&un_client,5,UE_SESSION_TIMEOUT,0);un_cancelling=4;
     }
@@ -196,9 +225,9 @@ static bool un_net_tap(uint8_t byte) {
         return true;
     }
     if(un_control_used==3 && byte=='X'){
-        memset(un_control,0,sizeof(un_control));un_control_used=0;un_capture=un_ticket_pending=false;return true;
+        memset(un_control,0,sizeof(un_control));un_control_used=0;un_capture=un_ticket_pending=false;un_score_mode=false;return true;
     }
-    if(un_control_used==3 && byte!='T' && byte!='P'){
+    if(un_control_used==3 && byte!='T' && byte!='P' && byte!='S'){
         for(unsigned i=0;i<3;i++)if(!un_net_emit(un_control[i]))un_io_failed=true;
         un_control_used=0;
         if(byte=='U')un_control[un_control_used++]=byte;
@@ -206,41 +235,112 @@ static bool un_net_tap(uint8_t byte) {
         return true;
     }
     un_control[un_control_used++]=byte;
-    if(un_control_used==sizeof(un_control)){
-        if(un_control[3]=='P')(void)ud_offer(&un_client,un_control,un_now());
+    unsigned expected=un_control[3]=='S'?(un_control_used>=5?5u+un_control[4]:5u):68u;
+    if(un_control_used==expected){
+        if(un_control[3]=='S')(void)uscores_receive(&un_scores,un_control+5,un_control[4]);
+        else if(un_control[3]=='P')(void)ud_offer(&un_client,un_control,un_now());
         else (void)uc_ticket(&un_client,un_control,un_now());
-        un_ticket_pending=false;
+        if(un_control[3]!='S')un_ticket_pending=false;
         /* A stale nonce's ticket is also secret; never forward it to AVR. */
         memset(un_control,0,sizeof(un_control));un_control_used=0;
     }
     return true;
 }
-static uint8_t cu_uzenet_unroom_mode(void);
-static int     cu_uzenet_unroom_open(const uint8_t req[UR_REQUEST], uint8_t reply[UR_TICKET]);
+/* ---- Deferred saved link (un_saved_link.inc / un_sys_ctl.inc) ---- */
+/* un_link_connecting(): saved link held, claimed or started. */
+static bool un_link_connecting(void) {
+    cu_state_esp_t *es=cu_esp_get_state();
+    return cu_uzenet_has(CU_UN_FEAT_DEFERRED_LINK) && es->uzenet_link_enabled &&
+           (es->translink_state==UNSL_HELD || es->translink_state==UNSL_STARTING ||
+            es->translink_state==UNSL_STARTED);
+}
+/* COPROC_SYS_LINK_START only claims the held link; the start itself runs
+ * after the coprocessor exits (ucp_run_post_exit_action, un_sys_ctl.inc). */
+enum { UCP_POST_NONE=0, UCP_POST_LINK_START=1, UCP_POST_LAN_START=2 };
+static uint8_t ucp_post_action;
+static bool un_link_claim(void) {
+    cu_state_esp_t *es=cu_esp_get_state();
+    if(es->translink_state!=UNSL_HELD || !es->uzenet_link_enabled)return false;
+    es->translink_state=UNSL_STARTING;
+    return true;
+}
+static void ucp_run_post_exit_action(void) {
+    uint8_t act=ucp_post_action;
+    ucp_post_action=UCP_POST_NONE;
+    if(act==UCP_POST_LINK_START){
+        cu_state_esp_t *es=cu_esp_get_state();
+        /* un_link_spawn(): a failed start returns the link to HELD. */
+        if(es->translink_state==UNSL_STARTING)es->translink_state=UNSL_HELD;
+        if(cu_uzenet_has(CU_UN_FEAT_DEFERRED_LINK) && !cu_esp_unlink_start())
+            es->translink_state=es->uzenet_link_enabled?UNSL_HELD:UNSL_NONE;
+    }
+}
+/* ESP reset (cu_uzenet_reset): firmware boots with empty score jobs and no
+ * pending post-coprocessor action; a claim that never ran returns to HELD. */
+static void un_net_host_reset(void) {
+    cu_state_esp_t *es=cu_esp_get_state();
+    if(ucp_post_action==UCP_POST_LINK_START && es->translink_state==UNSL_STARTING)
+        es->translink_state=UNSL_HELD;
+    ucp_post_action=UCP_POST_NONE;
+    memset(&un_scores,0,sizeof(un_scores));un_score_mode=false;
+}
 
+/* ---- un_diagnostics.inc: UN_ECHO / UN_DIAGNOSTIC ----
+ * Pages come from the shared diag source (cu_esp_coproc.inc, also behind
+ * COPROC DIAG): firmware 11-page layout, false past the last page. */
+static bool cu_uzenet_diag_fill(uint8_t page, uint8_t out[24]);
+static uint8_t un_diag_control(uint8_t type,const uint8_t *p,uint8_t n) {
+    uint8_t page[24];
+    if(type==UN_DIAGNOSTIC && n==1){
+        if(cu_uzenet_diag_fill(p[0],page))un_send(UN_DIAGNOSTIC_REPLY,page,sizeof page);
+        else{uint8_t error=p[0];un_send(UN_ERROR,&error,1);}return 1;
+    }
+    if(type==UN_ECHO){un_send(UN_ECHO_REPLY,p,n);return 1;}
+    return 0;
+}
+
+uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]) {
+    if(n){
+        uint8_t op=(p[0]&USCORE_SUBMIT24)?p[0]:(uint8_t)(p[0]&(uint8_t)~USCORE_WAIT);
+        if((op==USCORE_SUBMIT || op==USCORE_TOP || (op&USCORE_SUBMIT24)) && (!un_transparent || un_io_failed)){
+            if(cu_uzenet_has(CU_UN_FEAT_DEFERRED_LINK) && !un_io_failed && !(p[0]&USCORE_SUBMIT24) &&
+               (p[0]&USCORE_WAIT) && un_link_connecting()){
+                out[0]=USCORE_PENDING;return 1;
+            }
+            out[0]=USCORE_ERROR;return 1;
+        }
+    }
+    if(un_cancelling==3)un_cancelling=0;
+    return uscores_command(&un_scores,p,n,now,out);
+}
 uint8_t ue_start(const uint8_t p[19],uint32_t now) {
     if(cu_uzenet_unroom_mode()!=0){
         if(un_client.state!=UC_IDLE)return UE_NOT_READY;
         uint32_t nonce=0;
         if(!un_random(&nonce) || !nonce)nonce=now^0x9E3779B9u;
         if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
-        if(!un_power_begin()){uc_restart(&un_client);return UE_BACKEND;}
+        if(!un_power_begin()){uc_note_failure(&un_client,5,UE_BACKEND,0);uc_restart(&un_client);return UE_BACKEND;}
         uint8_t tkt[UR_TICKET];
-        if(cu_uzenet_unroom_open(un_inject,tkt)!=0 || !uc_ticket(&un_client,tkt,now)){uc_restart(&un_client);return UE_BACKEND;}
-        un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=0;
+        /* 0: host ticket now; 1: async discovery (un_lan_room_take_ticket); <0: failed. */
+        int rc=un_lan_room_begin(p,un_inject,tkt,now);
+        if(rc<0){uc_restart(&un_client);return UE_BACKEND;}
+        if(rc==0 && !uc_ticket(&un_client,tkt,now)){uc_restart(&un_client);return UE_BACKEND;}
+        un_score_mode=false;un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=0;
         un_capture=un_ticket_pending=false;un_peer_query_at=now;un_peer_query=0;return 0;
     }
-    if(!un_transparent || un_capture || un_inject_count || un_client.state!=UC_IDLE)return UE_NOT_READY;
+    if(!un_transparent || (un_capture && !un_score_mode) || un_control_used || un_inject_count || un_client.state!=UC_IDLE)return UE_NOT_READY;
     uint32_t nonce;
     if(!un_random(&nonce))return UE_BACKEND;
     if(!uc_begin(&un_client,p,(uint8_t*)&nonce,now,un_inject))return UE_BAD_REQUEST;
-    if(!un_power_begin()){uc_restart(&un_client);return UE_BACKEND;}
+    if(!un_power_begin()){uc_note_failure(&un_client,5,UE_BACKEND,0);uc_restart(&un_client);return UE_BACKEND;}
+    uint8_t score_open[9]={USCORE_OPEN},score_reply[22];memcpy(score_open+1,p,8);
+    (void)uscores_command(&un_scores,score_open,9,now,score_reply);
     memcpy(un_open_req,un_inject,25);
-    un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
+    un_score_mode=false;un_cancelling=0;ug_reset(&un_game);un_inject_pos=0;un_inject_count=25;
     un_open_sent_at=now;un_open_retries=0;
     un_capture=un_ticket_pending=true;un_peer_query_at=now;un_peer_query=0;return 0;
 }
-uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
+static uint8_t un_net_extension(uint8_t type,const uint8_t *p,uint8_t n) {
     if(type==UN_CANCEL && !n){ue_cancel_control(&un_endpoint,&un_game,&un_client,un_now());return 1;}
     if(type==UN_SNAPSHOT_WRITE){ue_snapshot_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
     if(type==UN_INPUT_WRITE){ue_input_write(&un_endpoint,&un_client,p,n,un_now());return 1;}
@@ -252,26 +352,48 @@ uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
     if(type!=UE_REQUEST)return 0;
     ue_command(&un_endpoint,&un_game,&un_client,p,n,un_now());return 1;
 }
+/* un_esp.inc: diagnostics first, then the relay backend. */
+uint8_t un_session_extension(uint8_t type,const uint8_t *p,uint8_t n) {
+    if(un_diag_control(type,p,n))return 1;
+    return un_net_extension(type,p,n);
+}
 static void un_net_poll(void) {
     uint8_t packet[UV3_PACKET_MAX+1],direct[UV3_PACKET_MAX],address[6];uint32_t now=un_now();
     cu_state_esp_t *es=cu_esp_get_state();
     un_transparent=es->user_input_mode==ESP_USER_MODE_UNVARNISHED && es->link_state[0]==CU_ESP_LS_OPEN;
+    /* Hardware AT/TCP callbacks run independently of the firmware worker:
+     * service that transport before the firmware's own poll order below. */
     if(un_inject_count && un_transparent){
         sint32 sent=cu_esp_net_send(0,(sint8 *)un_inject+un_inject_pos,un_inject_count,0);
         if(sent>0 && sent<=un_inject_count){un_inject_pos+=(uint8_t)sent;un_inject_count-=(uint8_t)sent;}
     }
     /* TCP tickets and UDP recovery keep progressing while AVR RX is paused. */
     if(un_capture && cu_uzenet_stock_capacity())(void)cu_esp_process_ipd();
+    if(un_cancelling){if(un_cancelling<3)(void)un_cancel_step(now);return;}
+    if(un_io_failed)uc_note_failure(&un_client,6,1,0); /* UART queue/driver failure */
+    if(un_ticket_pending && (un_client.config[18]&UR_DROPIN))un_discard_ready_beacons(&un_session);
+    uscores_tick(&un_scores,now);
     if(!un_transparent){
-        if(un_client.state==UC_TICKET)uc_fail(&un_client,12);
+        uscores_disconnect(&un_scores);
+        if(un_client.state==UC_TICKET && !un_lan_room_active())uc_fail(&un_client,12);
         un_inject_count=un_inject_pos=0;
         /* An established UDP lease survives control-TCP loss. Only a ticket
          * still in flight must remain filtered until its close fence/reset. */
         if(!un_ticket_pending && !un_control_used)un_capture=false;
     }
-    /* Hardware AT/TCP callbacks run independently of the firmware worker.
-     * This adapter services that transport above before waiting for CLOSE. */
-    if(un_cancelling){if(un_cancelling<3)(void)un_cancel_step(un_now());return;}
+    if(un_lan_room_active() && un_client.state==UC_TICKET){
+        uint8_t tkt[UR_TICKET];
+        int tr=un_lan_room_take_ticket(tkt);
+        if(tr>0){if(!uc_ticket(&un_client,tkt,now))uc_fail(&un_client,6);}
+        else if(tr<0)uc_fail(&un_client,13);
+    }
+    if(un_client.state>=UC_BINDING && un_client.state<=UC_READY){
+        for(unsigned budget=0;budget<8;budget++){
+            int ln=un_lan_room_local_rx(packet,sizeof(packet));
+            if(ln<=0)break;
+            (void)uc_receive(&un_client,packet,(size_t)ln,now);
+        }
+    }
     if(un_client.state>=UC_BINDING && un_client.state<=UC_READY && un_socket==ESP_INVALID_SOCKET){
         un_socket=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
         if(un_socket==ESP_INVALID_SOCKET){uc_fail(&un_client,13);return;}
@@ -315,11 +437,16 @@ static void un_net_poll(void) {
         }
     }
     if(un_socket!=ESP_INVALID_SOCKET && (pkt_len=up_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
-    /* OOB gets idle scheduling slots only, after inputs/recovery and control.
-     * It continues buffering while PA7 is paused, never pushes UART text. */
-    else if(un_socket!=ESP_INVALID_SOCKET && now-un_client.last_tx>=2 && now-un_direct_at>=2 &&
-        (pkt_len=uo_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
+    /* un_net.inc: OOB has its own aggregate budget and class scheduler; an idle
+     * gap here could starve control/state behind a continuous input stream. */
+    if(un_socket!=ESP_INVALID_SOCKET && (pkt_len=uo_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
     if(un_socket!=ESP_INVALID_SOCKET && (pkt_len=uc_voice_next(&un_client,now,packet,address))>0)un_net_send(packet,(size_t)pkt_len,address);
+    /* Score requests share the control link's inject slot with Room requests. */
+    if(un_session.active && un_transparent && !un_inject_count && !un_ticket_pending && !un_control_used &&
+       uscores_next(&un_scores,now,un_inject)){
+        if(un_client.state==UC_IDLE)un_score_mode=true;
+        un_inject_pos=0;un_inject_count=USCORE_REQUEST_BYTES;un_capture=true;
+    }
     /* Mirror un_net.inc: retry UR_OPEN with the same nonce after 1 s (up to 4
      * times) if it was dropped or unacknowledged while entering passthrough. */
     if(un_session.active && un_transparent && un_client.state==UC_TICKET && un_ticket_pending &&

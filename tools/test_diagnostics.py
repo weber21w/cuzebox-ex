@@ -37,6 +37,12 @@ def main():
             return path
         collision = rom('collision', [ldi(0x50), out(0x2c), ldi(1), out(0x2d),
                                       ldi(0x55), out(0x2e), out(0x2e), 0xcfff])
+        wcol16 = rom('wcol16', [ldi(0x50), out(0x2c), ldi(1), out(0x2d),
+                                ldi(0x55), out(0x2e), *([0]*16), out(0x2e), 0xcfff])
+        wcol17 = rom('wcol17', [ldi(0x50), out(0x2c), ldi(1), out(0x2d),
+                                ldi(0x55), out(0x2e), *([0]*17), out(0x2e), 0xcfff])
+        in16_out17 = rom('in16_out17', [ldi(0x50), out(0x2c), ldi(1), out(0x2d),
+                                        ldi(0x55), out(0x2e), *([0]*16), 0xb50e, out(0x2e), 0xcfff])
         unread = rom('unread', [ldi(0x50), out(0x2c), ldi(1), out(0x2d),
                                 out(0x2e), *([0]*40), out(0x2e), 0xcfff])
         stack = rom('stack', [0x9478, ldi(0x10), out(0x3e), 0xcfff])  # SEI; SPH
@@ -44,6 +50,13 @@ def main():
                                        ldi(0x80), out(0x3f), ldi(0xff), out(0x3d), 0xcfff])
         sync = rom('sync', [ldi(1), out(4), out(5), ldi(0), out(5),
                             ldi(1), out(5), ldi(0), out(5), 0xcfff])
+        # Dual SPI CS (PA4=0 & PD6=0 during SPDR write): DDRA=0x10,PORTA=0,DDRD=0x40,PORTD=0,SPCR=0x50,SPDR=0x55
+        dual_cs = rom('dual_cs', [ldi(0x10), out(1), ldi(0), out(2), ldi(0x40), out(10), ldi(0), out(11),
+                                  ldi(0x50), out(0x2c), ldi(0x55), out(0x2e), 0xcfff])
+        # Open-drain PA7 driven HIGH (DDRA=0x80, PORTA=0x80)
+        od_high = rom('od_high', [ldi(0x80), out(1), out(2), 0xcfff])
+        # Fast mouse latch (<12 us): DDRA=0x0C, PORTA=0x0C (LATCH+CLK HI), PORTA=0x08 (LATCH LO after 1 cyc!)
+        fast_mouse = rom('fast_mouse', [ldi(0x0c), out(1), out(2), ldi(0x08), out(2), ldi(0x00), out(2), ldi(0x08), out(2), 0xcfff])
         # Controller latch pulses; gives exact serialized packets without replacing movie hooks.
         pad = rom('pad', [ldi(4), out(1), out(2), ldi(0), out(2), 0xcffa])
         counter = rom('counter', [0x9503, 0x9300, 0x0100, 0xcffc])
@@ -91,12 +104,32 @@ def main():
             event = next(r for r in records() if r['kind'] == 'spi_write_collision')
             assert event['pc_word'] == 6, event
             assert cmd('DIAGNOSTICS STATUS')['instructions'] == 0
+            load(wcol16); run()
+            event16 = next(r for r in records() if r['kind'] == 'spi_write_collision')
+            assert event16['pc_word'] == 22, event16
+            load(wcol17); run()
+            assert not any(r['kind'] == 'spi_write_collision' for r in records()), records()
+            load(in16_out17); run()
+            assert not any(r['kind'] in ('spi_write_collision', 'spi_unread_receive') for r in records()), records()
             for path, kind in [(unread, 'spi_unread_receive'), (stack, 'stack_high_write_with_interrupts'),
                                (sync, 'unusual_sync_interval')]:
                 load(path); run()
                 assert any(r['kind'] == kind for r in records()), (kind, records())
             load(safe_stack); run()
             assert not any(r['kind'] == 'stack_high_write_with_interrupts' for r in records())
+            load(dual_cs); run()
+            assert any(r['kind'] == 'spi_dual_cs' and r['detail'] == 0x55 for r in records()), records()
+            load(od_high); run()
+            assert any(r['kind'] == 'open_drain_driven_high' and r['detail'] == 0xA7 for r in records()), records()
+            load(fast_mouse)
+            cmd('PACKET_INPUT 0 0x00008000 32')
+            run()
+            assert any(r['kind'] == 'mouse_timing_violation' and r['detail'] == 1 for r in records()), records()
+            cmd('PACKET_INPUT 0 OFF')
+            cmd('EMU_SET esp_net_rtt_ms 15')
+            cmd('EMU_SET esp_net_rtt_ms 0')
+            cmd('EMU_SET mouse_strict 1')
+            cmd('EMU_SET mouse_strict 0')
             load(uart)
             cmd('SERIAL_SET route 6'); cmd('SERIAL_SET uart_profile 2')
             run()
@@ -161,7 +194,7 @@ def main():
             cmd('DIAGNOSTICS TRIGGER 9')
             assert 'incomplete' in cmd('DIAGNOSTICS STATUS')['status']
             assert cmd('GET_STATE')['paused']
-            for value in ['-1', '2048', 'garbage', '0x100000000']:
+            for value in ['-1', '32768', 'garbage', '0x100000000']:
                 assert not api.command('DIAGNOSTICS MASK '+value)['ok']
             assert not api.command('DIAGNOSTICS READ 999999')['ok']
             cmd('DIAGNOSTICS DISARM'); cmd('DIAGNOSTICS CLEAR')

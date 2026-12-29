@@ -72,6 +72,7 @@ extern auint cu_kbd_clock;
 extern auint cu_kbd_data_in;
 extern auint cu_kbd_data_out;
 extern auint cu_kbd_enabled;
+#define CU_KBD_ENABLED_BOOT_AUTO 2U /* Auto-enabled by resident bootloader probe; released on handoff to ROM */
 extern auint cu_kbd_bypassed; /* don't check for start condition, allows user to break out of keyboard passthrough mode and use emulator controls */
 
 extern auint cu_kbd_queue_in;

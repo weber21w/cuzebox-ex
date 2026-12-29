@@ -44,6 +44,72 @@ busy or has paused UART reception. Four local profile slots persist in
 `PATH.uzenet-profiles.bin`. This isolates player names when instances share a
 working directory. Other per-ROM files retain their normal directory rules.
 
+### Baud switches
+
+The ESP changes rate only after its reply has left the wire, and keeps the
+old rate a little longer. Until then it sends nothing and reads nothing, and
+AVR bytes sent at the new rate arrive garbled, as on hardware:
+
+| Switch | Extra time at the old rate after the reply drains |
+|---|---|
+| `UN_SET_BAUD` (PA7 session) | 2 ms when leaving 9600–19200 baud, 250 µs above (`un_uart_switch_baud` guard) |
+| BL6 `set_baud` | 3 ms when leaving 9600–19200 baud, 2 ms above (`un_boot6_io_set_baud`) |
+| Coprocessor `SET_BAUD`, `CONFIG` baud, `PING` open with a baud | 15 ms |
+
+The coprocessor figure is the slow end of the 5–15 ms measured on an ESP-12F
+(uzenet-main `custom-firmware/docs/esp8266-blobs/HARDWARE_TIMING_REFERENCE.md`,
+UNOS 1.79M baud-switch race). A ROM that changes `UBRR0` and transmits sooner
+fails here as it can on hardware; wait at least that long, or retry the first
+command at the new rate. `CUZEBOX_ESP_BAUD_SETTLE_US` (0–1000000) overrides
+the coprocessor figure; the firmware guard above is always the minimum. The
+browser build uses the same timing.
+
+EXIT (coprocessor `COPROC_CMD_EXIT` and session `UN_EXIT(0)`) restores the
+saved rate the same way the firmware's `un_exit_locked` does: the EXIT reply
+drains, the `un_uart_switch_baud` guard above runs at the session rate, the
+saved rate returns, and only then is the deferred stock output (for example
+`AT\r\n`) written. AVR bytes sent during the guard are held and reach the
+stock AT parser afterwards.
+
+### UART0 receive FIFO and interrupt lockouts
+
+The ESP8266 has a 128-byte UART0 RX FIFO, emptied by an interrupt into the
+1024-byte driver ring. Bytes the AVR sends while the FIFO is full are lost,
+and the firmware sees the hardware `RXFIFO_OVF` flag. The emulator models the
+FIFO with the drain timing measured on hardware
+(`HARDWARE_TIMING_REFERENCE.md`, `HIGH_BAUD_AUDIT.md`). The default build is
+the qualified image with the fast driver; `CUZEBOX_UZENET_FEATURES=stock` or
+`full,-uart0-fast` selects the stock driver:
+
+| | Stock IDF driver (`stock` feature preset) | `CONFIG_UN_UART0_FAST` (`uart0-fast`, in `full`) |
+|---|---|---|
+| FIFO-full interrupt threshold | 100 bytes | 32 bytes |
+| RX timeout interrupt | 10 byte times | 4 byte times |
+| Interrupt service time | 125 µs (flash-resident handler) | 24 µs (IRAM handler) |
+| RF wake (`phy_wakeup_rf`) lockout, at boot | 234 µs | 41 µs |
+| Continuous 1.79M uplink | no loss | no loss |
+| Continuous 3.58M uplink | loses bytes | no loss |
+
+Starting Wi-Fi (`esp_wifi_start`: `AT+CWMODE` from 0, a coprocessor EXIT that
+restarts a stopped radio, or boot with Wi-Fi on) masks UART0 interrupts for at
+least 357 µs while it reads SPI flash. At 3.58M a burst that is already about
+20 bytes deep when it starts overflows; at 1.79M the FIFO absorbs it. NVS
+flash writes also lock out the interrupt, but have no measured duration and
+are not modelled. The model only decides which bytes are lost: bytes that
+survive reach the firmware at their wire time.
+
+`COPROC_CMD_PERF` reports the FIFO model: `uart_rx_hwm` is the deepest FIFO
+fill seen and `uart_rx_ovf` counts the latched overflows, as the firmware's
+`ucp_sample_uart_hw` does (the flag is sampled and cleared on each
+coprocessor tick and on PERF, and `COPROC_PERF_FLAG_RESET` zeroes both).
+
+In the other direction the ATmega644 USART keeps two received bytes in UDR0
+and a third in its shift register. At 1.79M (160 clocks a frame) the ROM must
+read UDR0 within 336 clocks of the first byte arriving, or `DOR0` latches and
+the byte in the shift register is lost. The native emulator applies this at
+every rate. The browser build applies it in coprocessor and PA7-session modes;
+stock AT, Radio and UNMUX keep the lenient wire there.
+
 ## Network prerequisites and current validation limits
 
 Room matchmaking uses the existing provisioned transparent TLS connection.

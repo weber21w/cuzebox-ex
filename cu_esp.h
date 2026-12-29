@@ -611,8 +611,8 @@ typedef struct{
 
 	/* Station / WiFi */
 	sint8	wifi_name[64];
-	sint8	wifi_pass[64];
-	sint8	wifi_mac[32];
+	sint8	wifi_pass[65];	/* 64-byte raw PSK + NUL (WIFI_JOIN / CWJAP) */
+	sint8	wifi_mac[31];	/* keeps the following field offsets */
 	sint8	wifi_ip[24];
 	uint8	wifi_channel;
 	uint8	wifi_mode;
@@ -996,6 +996,7 @@ sint32	cu_esp_process_ipd(void);
 void	cu_esp_save_config(void);
 /* Startup-only path override; the caller retains this string for the process. */
 void cu_esp_set_config_path(const char *path);
+void cu_esp_tls_session_clear(void);
 const char *cu_esp_validate_identity(const char *cert, const char *key, const char *ca);
 auint	cu_esp_load_config(void);
 auint	cu_esp_reload_config_runtime(void);
