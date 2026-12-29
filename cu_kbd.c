@@ -224,7 +224,9 @@ const auint cu_kbd_ext_codes[][2] = {
  {0x7a,SDLK_PAGEDOWN},
  {0x7c,SDLK_PRINTSCREEN},//SDLK_PRINT
  {0x7d,SDLK_PAGEUP},
- {0x7e,SDLK_STOP},//SDLK_BREAK
+ /* 0x7e, Ctrl+Break, is not here: it needs the Ctrl state, so it is handled as a
+ ** special case in cu_kbd_queue_route_event(). It was {0x7e,SDLK_STOP} -- a
+ ** multimedia "Stop" key no PC keyboard produces -- so Break never reached a ROM. */
  {0,0}
 };
 
@@ -419,6 +421,25 @@ static void cu_kbd_queue_route_event(SDL_Event const* ev)
 		route_port[1U] = TRUE;
 	}
 	if (!route_port[0U] && !route_port[1U]){
+		return;
+	}
+
+	/* Ctrl+Pause is Break: a set 2 keyboard sends E0 7E for it. Plain Pause is the
+	** E1 14 77 sequence, which no Uzebox ROM decodes, so it stays silent, and why
+	** this cannot live in the table: one SDL key, two meanings. The tracked Ctrl
+	** state is used as well as the event's, as injected keys carry no modifier. */
+	if ( ((ev->key.keysym.sym == SDLK_PAUSE)
+#ifndef USE_SDL1
+	      || (ev->key.keysym.scancode == SDL_SCANCODE_PAUSE)
+#endif
+	     ) && ((cu_kbd_held_lctrl != 0U) || ((ev->key.keysym.mod & KMOD_CTRL) != 0)) ){
+		for (port = 0U; port < CU_KBD_PORTS; ++port){
+			if (!route_port[port]){ continue; }
+			(void)cu_kbd_queue_push_or_hook(port, 0xE0U);
+			if (ev->type == SDL_KEYUP){ (void)cu_kbd_queue_push_or_hook(port, 0xF0U); }
+			(void)cu_kbd_queue_push_or_hook(port, 0x7EU);
+		}
+		cu_kbd_sync_legacy_queue();
 		return;
 	}
 

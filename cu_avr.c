@@ -207,6 +207,7 @@ int cu_avr_get_tv_sync_offset(void)
 {
  return video_tv_sync ? tv_sync_scale(video_tv_row_offset, video_tv_strength) : 0;
 }
+#include "cu_gdbbrk.h" /* GDB stub hooks; all of them compile away without CU_GDB */
 
 extern auint cu_kbd_enabled;
 extern auint cu_hap_process(auint prev, auint curr);
@@ -1409,6 +1410,7 @@ static void  cu_avr_write_io(auint port, auint val)
  ** The usual CLI / SPH / saved-SREG / SPL sequence is intentionally allowed. */
  DIAG_CALL(if(port==CU_IO_SPH && (cpu_state.iors[CU_IO_SREG]&0x80U))
   diagnostics_event(DIAG_STACK_IRQ,cval));
+ CU_GDB_WATCH_W(port);
 #ifdef ENABLE_DEBUGGER
  if (cu_debug_mem_active){ cu_avr_debug_mem_event(CU_AVR_WATCH_REGION_IO, CU_AVR_WATCH_WRITE, port & 0x00FFU, cval); }
 #endif
@@ -1979,6 +1981,7 @@ static void  cu_avr_write_io(auint port, auint val)
  case 0x3A: /* Purposely printf, so it works with -DHEADLESS=1 */
 #if FLAG_PRINTF_WHISPER || HEADLESS
    printf("%c", cval);
+   fflush(stdout); /* So a script or an IDE terminal reading the pipe sees it at once */
 #endif
    break;
 
@@ -2056,6 +2059,7 @@ static auint cu_avr_read_io(auint port)
  auint ret = 0U;
 
  access_io[port] |= CU_MEM_R;
+ CU_GDB_WATCH_R(port);
 
  switch (port){
 
@@ -2525,6 +2529,9 @@ auint cu_avr_run(void)
  video_rowflag = FALSE;
 
  while (video_cycle < VIDEO_CY_MAX){ /* Also signals proper row end */
+  /* The GDB stub's breakpoints, steps and halts: one test while no client is
+  ** attached. It stops the same way the debugger below does, mid-scanline. */
+  if (CU_GDB_EXEC_HOOK(cpu_state.pc)){ return CU_BREAK; }
 #ifdef ENABLE_DEBUGGER
   auint curpc = cpu_state.pc & 0x7FFFU;
   if (temp_break_active && (curpc == temp_break_addr)){

@@ -28,6 +28,7 @@
 
 
 #include "frame.h"
+#include "cu_gdb.h" /* Whose stop a CU_BREAK is; nothing without CU_GDB */
 #include "guicore.h"
 #include "filters.h"
 #include "textgui.h"
@@ -235,6 +236,19 @@ boole frame_capture_cycle_pixels(uint32** pixels,auint* width,auint* height)
 {return frame_capture_cycle_pixels_ex(pixels,width,height,1440U,5U,0U);}
 
 void frame_invalidate_merge(void) { frame_pmerge = FALSE; guicore_reset_fields(); }
+/* The last frame_run() was halted (CU_BREAK) before its frame's end */
+static boole  frame_cut = FALSE;
+
+/* The rows the passes cut before this one made of the frame in hand. A frame is
+** MAX_ROWS rows at most, however many halts it took: counted from each halt, a
+** machine that gives no frame end (the first rows after a reset) ended its
+** frame a halt's worth of rows later than it does run freely, so an input
+** replay halted there ran an entry late from then on. */
+static auint  frame_rows_cut = 0U;
+
+/* The halted passes already cleared the picture and drew into it, so the pass
+** that goes on with the frame must not clear those rows away. */
+static boole  frame_cut_drawn = FALSE;
 
 
 /* Sync: Good signal marker */
@@ -717,6 +731,8 @@ auint frame_run(boole drop, boole merge)
  int             tv_offset;
  auint           field_parity;
  boole           field_complete = FALSE;
+ uint32*         pixb = pix;   /* Before the one row shift below */
+ boole           clrd;         /* The picture was cleared for this frame */
  cu_row_t const* erowd;
  cu_frameinfo_t const* finfo;
 
@@ -730,17 +746,19 @@ auint frame_run(boole drop, boole merge)
   frame_prepare_classic_palette(pal_classic, pal);
  }
 
- /* Clear buffer. Maybe later will implement some more optimal solution here
- ** to avoid this full clear, but it is not known which lines the emulator
- ** would produce. */
-
- if (!drop){
-  if (!gonly){
-   frame_clear(pix, ptc,  0U,  0U, 640U, 280U, pal[0]);
-  }else{
-   frame_clear(pix, ptc, 10U, 18U, 620U, 230U, pal[0]);
-  }
- }
+ /* The buffer is cleared below, immediately before the first row of actual
+ ** picture is drawn, rather than here. Maybe later will implement some more
+ ** optimal solution than a full clear, but it is not known which lines the
+ ** emulator would produce.
+ **
+ ** Deferring it only matters when a call draws no picture at all, and under a
+ ** debugger that is the common case rather than a corner one: the CPU spends
+ ** the whole blanking interval in the game's own code, so that is where
+ ** breakpoints land and where a pause or a single step stops. Clearing on
+ ** entry wiped the finished frame those halts should be showing. Waiting
+ ** until there is a picture to replace it with keeps it on screen, while a
+ ** halt inside the video kernel still leaves the partial frame it had
+ ** rendered up to that scanline. */
 
  /* Shift whole display a little down to give more clearance to the text info
  ** on the top */
@@ -754,19 +772,32 @@ auint frame_run(boole drop, boole merge)
  frame_break_addr = 0U;
 #endif
  row = 0U;
+ if (!frame_cut){ frame_rows_cut = 0U; frame_cut_drawn = FALSE; }
+ clrd = drop || frame_cut_drawn; /* A dropped frame renders nothing, so never clears */
+ frame_cut = FALSE;
  cu_avr_audio_begin();
 
- while (row < MAX_ROWS){
+ while ((frame_rows_cut + row) < MAX_ROWS){
 
   ret = cu_avr_run();
 
-#ifdef ENABLE_DEBUGGER
   if ((ret & CU_BREAK) != 0U){
-   frame_break_hit = TRUE;
-   frame_break_addr = cu_avr_get_state()->pc & 0x7FFFU;
+   /* A halt before the frame's end: the next call goes on with this frame */
+   if ( ((ret & CU_GET_FRAME) == 0U) &&
+        ((frame_rows_cut + row) < MAX_ROWS) ){
+    frame_cut = TRUE;
+    frame_rows_cut += row;
+    frame_cut_drawn = clrd && (!drop);
+   }
+#ifdef ENABLE_DEBUGGER
+   if (!cu_gdb_ownsbreak()){   /* The GDB stub's stops are its own to report */
+    frame_break_hit = TRUE;
+    frame_break_addr = cu_avr_get_state()->pc & 0x7FFFU;
+    cu_gdb_foreignstop();      /* ...and this one is news to its client */
+   }
+#endif
    break;
   }
-#endif
 
   if ((ret & CU_GET_ROW) != 0U){
 
@@ -776,6 +807,15 @@ auint frame_run(boole drop, boole merge)
    frame_audio[row] = (uint8)(erowd->sample);
    if ( ((erowd->pno) >=  (RPULSE_START            )) &&
         ((erowd->pno) <   (RPULSE_START + RPULSE_NO)) ){
+
+    if (!clrd){
+     if (!gonly){
+      frame_clear(pixb, ptc,  0U,  0U, 640U, 280U, pal[0]);
+     }else{
+      frame_clear(pixb, ptc, 10U, 18U, 620U, 230U, pal[0]);
+     }
+     clrd = TRUE;
+    }
 
     if (!merge){
 
@@ -879,6 +919,16 @@ auint frame_run(boole drop, boole merge)
 
   if ((ret & CU_GET_FRAME) != 0U){ field_complete=TRUE; break; }
 
+ }
+
+ /* A whole frame without one picture row still shows as blank; only a halt
+ ** keeps the finished frame on screen. */
+ if ((!clrd) && ((ret & CU_BREAK) == 0U)){
+  if (!gonly){
+   frame_clear(pixb, ptc,  0U,  0U, 640U, 280U, pal[0]);
+  }else{
+   frame_clear(pixb, ptc, 10U, 18U, 620U, 230U, pal[0]);
+  }
  }
 
  ret = row;
@@ -1017,7 +1067,7 @@ auint frame_run(boole drop, boole merge)
  if(field_complete){
   boole interlaced=cu_avr_interlace_field(&field_parity);
   frame_capture_commit(interlaced,field_parity);
- }else if(!frame_breakpoint_hit(FALSE,NULL)){
+ }else if(!frame_cut && !frame_breakpoint_hit(FALSE,NULL)){
   /* Like the on-screen renderer, retain bounded output from imperfect-sync
   ** programs too. A debugger stop is different: keep its last complete image. */
   if(ret)frame_capture_commit(FALSE,0U);
@@ -1049,6 +1099,30 @@ boole frame_breakpoint_hit(boole clear, auint* out_word_addr)
  return FALSE;
 #endif
 }
+
+
+/*
+** Whether the last frame_run() was halted before its frame's end, so the next
+** call goes on with that frame.
+*/
+boole frame_iscut(void)
+{
+ return frame_cut;
+}
+
+
+
+/*
+** The next frame_run() starts a frame whatever the last did (the emulator's
+** state was replaced by a frame's start).
+*/
+void  frame_setnew(void)
+{
+ frame_cut = FALSE;
+ frame_cut_drawn = FALSE;
+ frame_rows_cut = 0U;
+}
+
 
 
 /*
