@@ -2487,11 +2487,14 @@ typedef struct COPROC_PACKED {
 
 /* Firmware identity & dual-slot 2/4 MiB OTA stream (0x56 / 0x57 -> 0xD6 / 0xD7) */
 enum {
-    COPROC_OTA_OP_BEGIN  = 0, /* arg0=expected_build, arg1=total_bytes */
-    COPROC_OTA_OP_WRITE  = 1, /* arg0=byte_offset, followed by chunk bytes */
-    COPROC_OTA_OP_FINISH = 2, /* arg0=expected_crc32 (verifies, flips slot, reboots) */
-    COPROC_OTA_OP_ABORT  = 3
+    COPROC_OTA_OP_BEGIN     = 0, /* arg0=expected_build, arg1=total_bytes */
+    COPROC_OTA_OP_WRITE     = 1, /* arg0=byte_offset, followed by chunk bytes */
+    COPROC_OTA_OP_FINISH    = 2, /* arg0=expected_crc32 (verifies, flips slot, reboots) */
+    COPROC_OTA_OP_ABORT     = 3,
+    COPROC_OTA_OP_FETCH_URL = 4  /* payload=HTTP/HTTPS URL (replaces text AT+USEROTA) */
 };
+
+#define COPROC_OTA_FLAG_NO_REBOOT (1u << 0) /* Skip automatic esp_restart() after FINISH/FETCH_URL */
 
 enum {
     COPROC_OTA_ST_OK           = 0,
@@ -2501,7 +2504,8 @@ enum {
     COPROC_OTA_ST_BAD_OFFSET   = 4,
     COPROC_OTA_ST_CRC_MISMATCH = 5,
     COPROC_OTA_ST_BAD_MAGIC    = 6,
-    COPROC_OTA_ST_WRITE_ERR    = 7
+    COPROC_OTA_ST_WRITE_ERR    = 7,
+    COPROC_OTA_ST_NET_ERR      = 8  /* HTTP/HTTPS URL fetch failed */
 };
 
 typedef struct COPROC_PACKED {
@@ -2576,7 +2580,7 @@ enum {
     COPROC_SYS_BL6_SET_PRESENCE = 10, /* Set presence visibility (flags=0 hide, 1 show) */
     COPROC_SYS_BL6_SET_THEME    = 11, /* Set custom BL6 theme (3 bytes: fg, bg, accent RGB332) */
     COPROC_SYS_BL6_SET_PUSH     = 12, /* Set LAN Dev Push :6060 enable (flags=0|1) */
-    COPROC_SYS_LAN_START        = 13, /* Exit coproc & start LAN UART terminal (uint16 port) */
+    COPROC_SYS_LAN_START        = 13, /* Reserved (retired :8077 LAN UART terminal) */
     COPROC_SYS_ROOM_CTL         = 14, /* Query (flags=0xFF) or set SoftAP LAN room (flags=mode, data[0]=slot) */
     COPROC_SYS_FAULT_SET        = 15, /* Configure UDP fault injection when compiled in */
     COPROC_SYS_PKI_INFO         = 16, /* Validate PKI partition (flags=0:ca,1:cert,2:key): hdr+mbedTLS+CRC32 */
@@ -2585,8 +2589,25 @@ enum {
     COPROC_SYS_ENROLL           = 19, /* Autonomous on-ESP TLS enrollment (:34568/:34569) -> direct PKI flash */
     COPROC_SYS_WIFI_INFO        = 20, /* Binary Wi-Fi STA status (connected, RSSI, ch, IPv4, GW, MAC, SSID, NTP) */
     COPROC_SYS_WIFI_JOIN        = 21, /* Binary Wi-Fi STA join (flags bit0=persist; payload: ssid_len,pass_len,ssid,pass) */
-    COPROC_SYS_NET_BUF_CTL      = 22  /* Query (flags=0xFF) or tune runtime lwIP TCP_WND & OTA timeout (0=def,1=heap,2=fast,3=custom) */
+    COPROC_SYS_NET_BUF_CTL      = 22, /* Query (flags=0xFF) or tune runtime lwIP TCP_WND & OTA timeout (0=def,1=heap,2=fast,3=custom) */
+    COPROC_SYS_APP_DBG          = 23  /* Opt-in :6060 App Debug bridge (flags=COPROC_APP_DBG_*) */
 };
+
+enum {
+    COPROC_APP_DBG_ENABLE  = 0, /* Start/keep :6060 outside BL6; opt payload [cols, rows] */
+    COPROC_APP_DBG_POLL    = 1, /* Poll state + pop queued button/key + check scr_req */
+    COPROC_APP_DBG_DISABLE = 2, /* Disable :6060 App Debug, close socket & free scr buf */
+    COPROC_APP_DBG_SCR     = 3, /* Upload screen chunk: [u16 offset_le, bytes...] */
+    COPROC_APP_DBG_MSG     = 4  /* Set status message string (up to 47 ASCII bytes) */
+};
+
+typedef struct COPROC_PACKED {
+    uint8_t  enabled;  /* 1 if :6060 App Debug is active */
+    uint8_t  ip[4];    /* Local STA IPv4 (0.0.0.0 if disconnected) */
+    uint8_t  scr_req;  /* 1 if a LAN client requested GET /scr */
+    uint16_t btn;      /* Queued joypad bitmask (consumed on POLL) */
+    uint8_t  key;      /* Queued ASCII key byte (consumed on POLL) */
+} coproc_sys_app_dbg_t; /* 9 B */
 
 enum {
     COPROC_NET_BUF_DEFAULT    = 0,    /* Compile-time baseline (4320 B = 3 MSS) + smart BL6 auto-tuning */

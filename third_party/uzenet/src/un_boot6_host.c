@@ -3370,6 +3370,40 @@ static void flush_audio_stream(UnBoot6Host *h)
 /* -------------------------------------------------------------------------
  * Online Catalog & Auto-Updater (RUCAT3 HTTPS + UzeNet Room Tunnel 5)
  * ------------------------------------------------------------------------- */
+static uint32_t online_full_crc32(const UnBoot6OnlineEntry *oe)
+{
+    return (oe->meta & BL6_RUCAT_META_HDR_CRC) ? 0u : oe->crc32;
+}
+
+static uint32_t online_hdr_crc32(const UnBoot6OnlineEntry *oe)
+{
+    return (oe->meta & BL6_RUCAT_META_HDR_CRC) ? oe->crc32 : 0u;
+}
+
+static bool maybe_start_net_crc_check(UnBoot6Host *h)
+{
+    if (!h->sd_ok || !h->online || h->online_count == 0u || h->net_crc_idx >= h->online_count) {
+        return false;
+    }
+    while (h->net_crc_idx < h->online_count) {
+        uint8_t j = h->net_crc_idx++;
+        const UnBoot6OnlineEntry *oe = &h->online[j];
+        if (oe->local_idx >= h->rom_count || oe->update_avail || online_hdr_crc32(oe) == 0u) {
+            continue;
+        }
+        const UnBoot6RomEntry *re = &h->roms[oe->local_idx];
+        if (rom_is_dir(re) || re->cluster < 2u) {
+            continue;
+        }
+        h->net_crc_check_idx = j;
+        h->net_crc_boot_idx = 0xFFu;
+        h->phase = BL6_PHASE_NET_CRC_CHECK;
+        send_sd_read(h, cluster_to_lba(h, re->cluster));
+        return true;
+    }
+    return false;
+}
+
 static void reconcile_online_catalog(UnBoot6Host *h)
 {
     for (uint8_t i = 0u; i < h->rom_count; ++i) {
@@ -3399,8 +3433,13 @@ static void reconcile_online_catalog(UnBoot6Host *h)
 #ifndef BL6_COMPACT_ROMS
                 le->online_idx = j;
 #endif
-                /* Mark update available if file size differs from catalog transfer size */
-                if (oe->size > 0u && le->file_size != oe->size) {
+                /* Mark update available if file size or .UZE header CRC32 differs */
+                if ((oe->size > 0u && le->file_size != oe->size)
+#ifndef BL6_COMPACT_ROMS
+                    || (online_hdr_crc32(oe) != 0u && le->hdr_crc32 != 0u &&
+                        le->hdr_crc32 != online_hdr_crc32(oe))
+#endif
+                ) {
                     oe->update_avail = 1u;
                     rom_set_upd(le, true);
                 }
@@ -3408,13 +3447,18 @@ static void reconcile_online_catalog(UnBoot6Host *h)
             }
         }
     }
+    h->net_crc_boot_idx = 0xFFu;
 #ifdef BL6_COMPACT_ROMS
+    /* Queue lightweight 1-sector/frame .UZE header CRC32 verification for matched SD ROMs */
+    h->net_crc_idx = 0u;
     if (h->sd_ok && h->online_count > 0u &&
         (h->sd_total_roms > h->rom_count || h->dir_depth > 0u)) {
         h->net_reconcile_pending = 1u;
     } else {
         h->net_reconcile_pending = 0u;
     }
+#else
+    h->net_crc_idx = h->online_count;
 #endif
 }
 
@@ -3930,7 +3974,7 @@ static void net_sd_need_next_cluster(UnBoot6Host *h);
 static void net_flash_finish(UnBoot6Host *h)
 {
     uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
-    uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
+    uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : online_full_crc32(&h->online[h->net_dl_idx]);
     if (expect_crc != 0u && final_crc != expect_crc) {
         net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
         return;
@@ -4033,7 +4077,7 @@ static void net_flash_step_block(UnBoot6Host *h)
         if (h->net_dl_offset >= h->net_dl_total) {
             if (h->spiram_ok) {
                 uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
-                uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
+                uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : online_full_crc32(&h->online[h->net_dl_idx]);
                 if (expect_crc != 0u && final_crc != expect_crc) {
                     net_dl_abort(h, "CRC32 MISMATCH - ABORTED");
                     return;
@@ -4504,7 +4548,7 @@ static void net_sd_write_next_data_sector(UnBoot6Host *h)
     }
     if (h->net_dl_offset >= h->net_dl_total) {
         uint32_t final_crc = h->net_dl_crc ^ 0xFFFFFFFFu;
-        uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : h->online[h->net_dl_idx].crc32;
+        uint32_t expect_crc = h->lan_dl_active ? h->lan_crc32 : online_full_crc32(&h->online[h->net_dl_idx]);
         if (expect_crc != 0u && final_crc != expect_crc) {
             net_dl_abort(h, "SD DL CRC32 MISMATCH");
             return;
@@ -4619,10 +4663,11 @@ bool un_boot6_start_online_download(UnBoot6Host *h, uint8_t online_idx,
     h->flash_retries = 0u;
 
     if (!to_sd) {
-        if (oe->crc32 != 0u && h->io.cache_lookup && h->io.cache_read) {
+        uint32_t full_crc = online_full_crc32(oe);
+        if (full_crc != 0u && h->io.cache_lookup && h->io.cache_read) {
             uint8_t tag[8];
             build_rom_cache_tag(oe, tag);
-            if (h->io.cache_lookup(h->io.ctx, tag, oe->crc32, oe->size)) {
+            if (h->io.cache_lookup(h->io.ctx, tag, full_crc, oe->size)) {
                 h->net_dl_from_cache = 1u;
             } else if (h->io.cache_begin && h->io.cache_write && h->io.cache_commit &&
                        h->io.cache_begin(h->io.ctx, tag, oe->size)) {
@@ -5369,6 +5414,24 @@ static void __attribute__((noinline)) online_cycle_filter(UnBoot6Host *h, bool i
 static bool __attribute__((noinline)) start_online_dl_frame(
     UnBoot6Host *h, uint8_t idx, bool to_sd, bool auto_boot)
 {
+    if (!to_sd && auto_boot && h->online && idx < h->online_count) {
+        const UnBoot6OnlineEntry *oe = &h->online[idx];
+        if (h->sd_ok && oe->local_idx < h->rom_count && !oe->update_avail) {
+            const UnBoot6RomEntry *re = &h->roms[oe->local_idx];
+            if (!rom_is_dir(re) && re->cluster >= 2u) {
+                if (online_hdr_crc32(oe) != 0u && h->net_crc_idx <= idx) {
+                    /* Verify local .UZE header CRC32 in 1 frame before deciding local boot vs update */
+                    h->net_crc_check_idx = idx;
+                    h->net_crc_boot_idx = idx;
+                    h->phase = BL6_PHASE_NET_CRC_CHECK;
+                    send_sd_read(h, cluster_to_lba(h, re->cluster));
+                    return true;
+                }
+                send_boot_sd(h, re->cluster);
+                return true;
+            }
+        }
+    }
     if (!un_boot6_start_online_download(h, idx, to_sd, auto_boot)) return false;
     enter_blank_prog_frame(h);
     return true;
@@ -6105,14 +6168,17 @@ static void handle_ui_input(UnBoot6Host *h)
                 return;
             }
         }
-    }
+    } else if (!mouse_moving && pressed == 0u && kb_btns == 0u && h->nav_hold_mask == 0u &&
+               !h->http_cat_pending && !h->http_live_pending) {
+        if (maybe_start_net_crc_check(h)) {
+            return;
+        }
 #ifdef BL6_COMPACT_ROMS
-    else if (!mouse_moving && pressed == 0u && kb_btns == 0u && h->nav_hold_mask == 0u &&
-             !h->http_cat_pending && !h->http_live_pending &&
-             maybe_start_vis_meta_load(h)) {
-        return;
-    }
+        if (maybe_start_vis_meta_load(h)) {
+            return;
+        }
 #endif
+    }
     send_end_frame(h);
     /* Pump non-blocking async HTTPS catalog sync AFTER OP_END_FRAME (during AVR's
      * 11.7 ms Active Video) so 60 Hz mouse/joypad navigation never stalls! */
@@ -6379,6 +6445,16 @@ static bool on_reply_complete(UnBoot6Host *h)
                 h->phase = BL6_PHASE_UI;
                 ui_commit_frame(h);
 #endif
+            } else if (h->phase == BL6_PHASE_NET_CRC_CHECK) {
+                uint8_t bidx = h->net_crc_boot_idx;
+                h->net_crc_boot_idx = 0xFFu;
+                if (bidx < h->online_count &&
+                    un_boot6_start_online_download(h, bidx, false, true)) {
+                    enter_blank_prog_frame(h);
+                } else {
+                    h->phase = BL6_PHASE_UI;
+                    send_end_frame(h);
+                }
             } else if (h->phase == BL6_PHASE_LOAD_THEME_FAT ||
                        h->phase == BL6_PHASE_LOAD_THEME_S1 ||
                        h->phase == BL6_PHASE_LOAD_THEME_S2) {
@@ -6450,6 +6526,7 @@ sd_fat_missing:
                 UnBoot6RomEntry *slot = &h->roms[h->rom_count];
                 slot->prog_size = rd_le32(sec + 8u);
                 slot->year = rd_le16(sec + 12u);
+                slot->hdr_crc32 = rd_le32(sec + 0x14Eu);
                 if (sec[14] >= 0x20u && sec[14] <= 0x7Eu) {
                     trim_copy(slot->name, sizeof(slot->name), sec + 14u, 32u);
                 }
@@ -6755,6 +6832,43 @@ sd_fat_missing:
             h->phase = BL6_PHASE_UI;
             ui_commit_frame(h);
 #endif
+        } else if (h->phase == BL6_PHASE_NET_CRC_CHECK) {
+            bool changed = false;
+            if (h->online && h->net_crc_check_idx < h->online_count) {
+                UnBoot6OnlineEntry *oe = &h->online[h->net_crc_check_idx];
+                uint32_t ohdr = online_hdr_crc32(oe);
+                uint32_t lhdr = (memcmp(sec, "UZEBOX", 6u) == 0u) ? rd_le32(sec + 0x14Eu) : 0u;
+                if (ohdr != 0u && lhdr != 0u && lhdr != ohdr && !oe->update_avail) {
+                    oe->update_avail = 1u;
+                    if (oe->local_idx < h->rom_count) {
+                        rom_set_upd(&h->roms[oe->local_idx], true);
+                    }
+                    changed = true;
+                }
+            }
+            if (h->net_crc_boot_idx != 0xFFu) {
+                uint8_t bidx = h->net_crc_boot_idx;
+                h->net_crc_boot_idx = 0xFFu;
+                if (h->online && bidx < h->online_count) {
+                    const UnBoot6OnlineEntry *boe = &h->online[bidx];
+                    if (boe->local_idx < h->rom_count && !boe->update_avail &&
+                        !rom_is_dir(&h->roms[boe->local_idx]) &&
+                        h->roms[boe->local_idx].cluster >= 2u) {
+                        send_boot_sd(h, h->roms[boe->local_idx].cluster);
+                        break;
+                    }
+                    if (un_boot6_start_online_download(h, bidx, false, true)) {
+                        enter_blank_prog_frame(h);
+                        break;
+                    }
+                }
+            }
+            h->phase = BL6_PHASE_UI;
+            if (changed) {
+                ui_commit_frame(h);
+            } else {
+                send_end_frame(h);
+            }
         } else if (h->phase == BL6_PHASE_UNFS_SEEK_FAT) {
             uint32_t nxt = fat_sec_next_clus(h, sec, h->unfs_cur_clus);
             if (nxt != 0u) {
@@ -7566,6 +7680,7 @@ void un_boot6_init(UnBoot6Host *h, const UnBoot6Io *io, uint8_t baud_cfg)
     h->state = BL6_STATE_PROBE;
     h->phase = BL6_PHASE_INIT;
     h->icon_loaded_idx = 0xFFu;
+    h->net_crc_boot_idx = 0xFFu;
     h->ui_ctrl[BL6_CTRL_ICON_Y] = BL6_CUR_HIDDEN;
     h->ui_ctrl[BL6_CTRL_CUR_COL_P1] = 1u;
     h->ui_ctrl[BL6_CTRL_HL_LINE] = BL6_CUR_HIDDEN;

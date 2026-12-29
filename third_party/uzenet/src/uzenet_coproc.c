@@ -7364,8 +7364,7 @@ btc_done:
             }
             memcpy(out_frame, &rsp, sizeof(rsp));
             send_fn(u, COPROC_RSP_SYS_CTL, seq, out_frame, (uint16_t)(sizeof(rsp) + out_len));
-            if (rsp.status == COPROC_SYS_ST_OK &&
-                (cmd.op == COPROC_SYS_LINK_START || cmd.op == COPROC_SYS_LAN_START)) {
+            if (rsp.status == COPROC_SYS_ST_OK && cmd.op == COPROC_SYS_LINK_START) {
                 ctx->exit_requested = 1u;
             }
             break;

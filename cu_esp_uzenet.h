@@ -17,7 +17,7 @@
 #define CU_UN_FEAT_UNMUX         0x0010u /* --unmux         CONFIG_UN_MUX            */
 #define CU_UN_FEAT_BOOT6         0x0020u /* --boot6         CONFIG_UN_BOOT6_HOST     */
 #define CU_UN_FEAT_LAN_ROOM      0x0040u /* --lan-room      CONFIG_UN_LAN_ROOM       */
-#define CU_UN_FEAT_LAN_TERMINAL  0x0080u /* --lan-terminal  CONFIG_UN_LAN_TERMINAL   */
+/* 0x0080u reserved (retired --lan-terminal / :8077 LAN UART terminal) */
 #define CU_UN_FEAT_DEFERRED_LINK 0x0100u /* --deferred-link CONFIG_UN_DEFERRED_LINK  */
 #define CU_UN_FEAT_UART0_FAST    0x0200u /* --uart0-fast    CONFIG_UN_UART0_FAST     */
 #define CU_UN_FEAT_STOCK (CU_UN_FEAT_RELAY | CU_UN_FEAT_BOOT_STREAM)
