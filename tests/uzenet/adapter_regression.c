@@ -1085,6 +1085,21 @@ static void boot6_pa7_pacing(void)
  cu_uzenet_reset();drain();output_n=0;
  puts("PASS: BL6 PA7-gated 16/110 us byte pacing, pause/40 ms cap, Settings actions run SYS_CTL");
 }
+/* firmware un_boot6_service: END_FRAME after 250 ms of silence in the menu */
+static void boot6_nudge(void)
+{
+ auint model=es.emulation_model;es.emulation_model=1u;
+ boot_fixture(CU_UN_FEAT_FULL);
+ avr(0x1b,TRUE);avr('B',TRUE);avr('L',TRUE);avr('6',TRUE);assert(boot6_ctx);
+ boot6_pending_baud=0;boot6_tx_q_len=0;boot6_ctx->phase=BL6_PHASE_UI;boot6_ctx->state=BL6_STATE_WAIT_TICK;boot6_ctx->rx_len=2u;
+ drain();output_n=0;
+ pump(200);assert(!output_n && !boot6_nudge_cnt && boot6_ctx->rx_len==2u);
+ pump(80);assert(boot6_nudge_cnt==1 && !boot6_ctx->rx_len);
+ pump(190);assert(boot6_nudge_cnt==1);pump(60);assert(boot6_nudge_cnt==2);
+ boot6_ctx->state=BL6_STATE_RELEASED;pump(600);assert(boot6_nudge_cnt==2);
+ cu_uzenet_reset();drain();output_n=0;es.emulation_model=model;
+ puts("PASS: BL6 menu nudge after 250 ms of silence, only while waiting for a TICK");
+}
 /* firmware un_worker: UART RX notifications wake the worker at once, so a
  * coprocessor session does not wait for the next 1 ms service tick. */
 static void coproc_rx_wake(void)
@@ -1128,6 +1143,7 @@ static void boot6_lan_push(void)
  int fd=lan_client("GET /s HTTP/1.1\r\n\r\n");
  assert(!cu_boot6_lan_poll(NULL,&req));lan_reply(fd,buf,sizeof buf);
  assert(strstr(buf,"200 OK") && strstr(buf,"\"ok\":1") && strstr(buf,"\"ip\":\"127.0.0.1\""));
+ assert(strstr(buf,"\"cat\":0,\"ts\":0,\"wnd\":") && strstr(buf,"\"sp\":0,\"sph\":0,\"spm\":0,\"bj\":") && strstr(buf,"\"ndg\":0,\"dbg\":"));
  fd=lan_client("GET /nope HTTP/1.1\r\n\r\n");
  assert(!cu_boot6_lan_poll(NULL,&req));lan_reply(fd,buf,sizeof buf);assert(strstr(buf,"404"));
  fd=lan_client("POST /p HTTP/1.1\r\n\r\n");
@@ -1637,7 +1653,7 @@ int main(int argc,char **argv)
 #ifdef ENABLE_ESP_ROM
  coproc_pki();
 #endif
- boot_stream_filter();boot6_probe_replay();boot6_pa7_pacing();coproc_rx_wake();
+ boot_stream_filter();boot6_probe_replay();boot6_pa7_pacing();boot6_nudge();coproc_rx_wake();
 #ifndef _WIN32
  boot6_lan_push();
 #endif

@@ -366,6 +366,7 @@ enum { CU_B6_CAT_IDLE = 0, CU_B6_CAT_BUSY = 1 };
 enum { CU_B6_LIVE_IDLE = 0, CU_B6_LIVE_WAIT_CAT = 1, CU_B6_LIVE_BUSY = 2, CU_B6_LIVE_DONE = 3 };
 
 static CURLM *b6_multi;
+static uint8_t b6_tls_step; /* /s "ts": 1 connecting, 6 response received */
 
 static struct {
     CURL    *e;
@@ -603,9 +604,16 @@ static size_t cu_b6_cat_write(char *p, size_t sz, size_t n, void *u)
     b6_cat.last_rx = cu_b6_now();
     if (cu_b6_http_status(b6_cat.e) == 200 && boot6_ctx) {
         b6_cat.read += (uint32_t)t;
+        b6_tls_step = 6u;
         un_boot6_jp_feed(&b6_cat.jp, (const uint8_t *)p, t, boot6_ctx->online, b6_cat.cap, &b6_cat.cnt);
     }
     return t;
+}
+
+/* UN_B6_CAT_*: 0 idle, 1 connecting, 3 streaming. */
+static unsigned cu_b6_cat_stage_num(void)
+{
+    return (b6_cat.stage == CU_B6_CAT_IDLE) ? 0u : (b6_cat.read ? 3u : 1u);
 }
 
 static void cu_b6_dl_close(void);
@@ -630,6 +638,7 @@ static int cu_b6_cat_start(void)
     if (!b6_cat.e) return -1;
     b6_cat.last_rx = cu_b6_now();
     b6_cat.stage = CU_B6_CAT_BUSY;
+    b6_tls_step = 1u;
     cu_b6_set_status("CONNECTING UZENET.US...");
     return 0;
 }

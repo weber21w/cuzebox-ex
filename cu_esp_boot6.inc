@@ -17,6 +17,8 @@ static uint8_t boot6_probe_pos;
 #define CU_BOOT6_INIT_IDLE_MS 1800u
 #define CU_BOOT6_IDLE_TIMEOUT_MS 15000u
 static uint32_t boot6_last_rx_cyc;
+static uint32_t boot6_last_nudge_cyc;
+static uint32_t boot6_nudge_cnt;
 /* RAM-only one-shot handoffs (un_boot6_ram_return / un_boot6_ram_boot):
  * survive AVR resets, consumed at the next BL6 init, never persisted. */
 static char boot6_ram_return[13];
@@ -756,19 +758,28 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
             smsg[mo++] = ch;
         }
         smsg[mo] = '\0';
-        char body[296];
-        /* Heap figures (h/l) and UART nudge count (ndg) are ESP-only; the emulator reports 0. */
+        char body[432];
+        unsigned cat = 0u, ts = 0u;
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL)
+        cat = cu_b6_cat_stage_num();
+        ts = b6_tls_step;
+#endif
+        unsigned long heap = (unsigned long)ucp_heap_free_now();
         snprintf(body, sizeof(body),
                  "{\"ok\":1,\"sd\":%u,\"ip\":\"%s\",\"lz4\":%u,\"fw\":\"%08lX\",\"h\":%lu,\"l\":%lu"
                  ",\"v\":%u,\"ph\":%u,\"st\":%u,\"sel\":%u,\"top\":%u,\"roms\":%u,\"net\":%u,"
-                 "\"mx\":%d,\"my\":%d,\"cat\":%u,\"ndg\":0,\"dbg\":%u,\"msg\":\"%s\"}\n",
+                 "\"mx\":%d,\"my\":%d,\"cat\":%u,\"ts\":%u,\"wnd\":%u,\"nbp\":%u,\"otams\":%u,"
+                 "\"sp\":%u,\"sph\":%u,\"spm\":%u,\"bj\":%u,\"af\":%u,\"ndg\":%lu,\"dbg\":%u,\"msg\":\"%s\"}\n",
                  bh->sd_ok ? 1u : 0u, bh->lan_ip,
                  cu_uzenet_has(CU_UN_FEAT_COPROC) ? 1u : 0u,
-                 (unsigned long)ucp_fw_current_build_id(), 0ul, 0ul,
+                 (unsigned long)ucp_fw_current_build_id(), heap, heap,
                  (unsigned)bh->view_mode, (unsigned)bh->phase, (unsigned)bh->state,
                  (unsigned)cur_sel, (unsigned)cur_top,
                  (unsigned)bh->rom_count, (unsigned)bh->online_count,
-                 (int)bh->mouse_x, (int)bh->mouse_y, 0u,
+                 (int)bh->mouse_x, (int)bh->mouse_y, cat, ts,
+                 (unsigned)ucp_net_buf_tcp_wnd, (unsigned)ucp_net_buf_profile, (unsigned)ucp_net_buf_ota_ms,
+                 (unsigned)bh->spiram_ok, (unsigned)bh->sp_cache_hits, (unsigned)bh->sp_cache_misses,
+                 (unsigned)bh->bjmb_status, (unsigned)bh->avr_flags, (unsigned long)boot6_nudge_cnt,
                  boot6_app_dbg_enabled ? 1u : 0u, smsg);
         cu_boot6_lan_send_http(cli, "200 OK", body);
         cu_boot6_lan_finish_cli(cli);
@@ -970,6 +981,12 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
     }
     /* Under the AVR's 17.1 s bl6_uart_rx watchdog, so a stall ends cleanly. */
     cu_boot6_lan_timeouts(cli, 14000u, 5000u);
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL)
+    if (b6_cat.stage != CU_B6_CAT_IDLE) {
+        cu_b6_cat_abort();
+        if (boot6_ctx) boot6_ctx->http_cat_pending = 0u;
+    }
+#endif
     out_req->size = use_lz4 ? ulen : clen;
     boot6_lan_cli = cli;
     boot6_lan_pre_pos = (uint16_t)hdr_end;
@@ -1394,6 +1411,24 @@ static void cu_uzenet_boot6_tick(void)
             boot6_pending_baud = (cu_esp_get_state()->baud_rate != BL6_BAUD_PROBE) ? BL6_BAUD_PROBE : 0u;
             boot6_release_pending = true;
         } else {
+            /* Self-healing nudge (ESP8266): one lost UART byte can leave the AVR
+             * waiting for END_FRAME while this side waits for a TICK. After 250 ms
+             * of silence in the menu, drop the partial TICK and send END_FRAME. */
+            const uint32_t nudge_cyc = cu_uzenet_us_to_cycles(250000u);
+            if (boot6_esp8266_timing && boot6_ctx->phase == BL6_PHASE_UI &&
+                boot6_ctx->state == BL6_STATE_WAIT_TICK && !boot6_ctx->lan_dl_active &&
+                (uint32_t)(now_cyc - boot6_last_rx_cyc) >= nudge_cyc &&
+                (uint32_t)(now_cyc - boot6_last_nudge_cyc) >= nudge_cyc) {
+                const uint8_t eof = BL6_OP_END_FRAME;
+                boot6_ctx->rx_len = 0u;
+                cu_boot6_io_tx(NULL, &eof, 1u);
+                boot6_last_nudge_cyc = now_cyc;
+                if (++boot6_nudge_cnt <= 8u) cu_boot6_log_append("BL6 NUDGE");
+            }
+#if defined(ENABLE_REMOTE_ROMS_LIBCURL)
+            /* A download which ended or was given up: close its connection. */
+            if (boot6_ctx->phase == BL6_PHASE_UI && b6_dl.e) cu_b6_dl_close();
+#endif
             /* Lazily attach the delta-push cache only while LAN Push is on. */
             if (boot6_ctx->lan_push && !boot6_ctx->io.delta_cache) {
                 boot6_ctx->io.delta_cache = &boot6_delta_cache;
@@ -1527,6 +1562,8 @@ static boole cu_uzenet_boot6_rx_byte(uint8_t byte)
             }
             cu_boot6_lan_refresh_ip(boot6_ctx);
             boot6_last_rx_cyc = (uint32_t)cu_avr_get_state()->cycle;
+            boot6_last_nudge_cyc = boot6_last_rx_cyc;
+            boot6_nudge_cnt = 0u;
             un_boot6_feed(boot6_ctx, k_probe, sizeof(k_probe));
         }
         return TRUE;
