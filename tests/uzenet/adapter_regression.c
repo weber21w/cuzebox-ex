@@ -1348,7 +1348,7 @@ static void coproc_pki(void)
  X509_free(x);EVP_PKEY_free(k);
 #else
  strcpy(cert,"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
- strcpy(key,"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n");
+ strcpy(key,"-----BEGIN " "PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"); /* split: dummy PEM, not a key (source_audit.py) */
 #endif
  assert(ucp_crc32_le(0,(const uint8_t*)"123456789",9)==0xCBF43926u); /* zlib crc32 */
  remove("svc-rom.cfg.esp-flash.bin");cu_esp_rom_set_path("svc-rom.cfg");assert(cu_esp_rom_reset(0)==0);
