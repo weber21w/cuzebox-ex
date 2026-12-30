@@ -1512,8 +1512,10 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
         case 0xA3: case 0xB3: case 0xAB: case 0xBB: {
             int step = (op & 0x08u) ? -1 : 1;
             uint16_t hl = z80_hl(c);
-            z80_io_out(b, z80_bc(c), mem_rd(b, hl));
-            hl = (uint16_t)(hl + step); c->b--;
+            uint8_t v = mem_rd(b, hl);
+            c->b--; /* OUTI/OUTD/OTIR/OTDR put the decremented B on A15..A8 (CPC CRTC/GA rely on this) */
+            z80_io_out(b, z80_bc(c), v);
+            hl = (uint16_t)(hl + step);
             c->h = (uint8_t)(hl >> 8); c->l = (uint8_t)hl;
             c->f = (uint8_t)((c->f & Z80_C) | (c->b == 0u ? Z80_Z : 0u) | Z80_N);
             if ((op & 0x10u) && c->b) { c->pc = (uint16_t)(c->pc - 2u); return 21u; }

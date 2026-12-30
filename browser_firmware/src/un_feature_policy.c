@@ -33,6 +33,8 @@ esp_err_t __wrap_esp_wifi_set_storage(wifi_storage_t value)
     if(e==ESP_OK)storage=value;
     return e;
 }
+/* Current Wi-Fi driver persistence, so a temporary change can be undone. */
+wifi_storage_t un_wifi_storage(void){return storage;}
 esp_err_t __wrap_esp_wifi_set_mode(wifi_mode_t mode)
 {
     if(un_feature_disabled(UN_FEATURE_NO_SOFTAP) && (mode&WIFI_MODE_AP))return ESP_ERR_INVALID_STATE;

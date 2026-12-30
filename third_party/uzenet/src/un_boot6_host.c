@@ -10,10 +10,8 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <string.h>
-#ifdef __XTENSA__
 #include <stdlib.h>
-#endif
+#include <string.h>
 
 /* Built-in RGB332 themes (UzeNet Blue + CUzeBox-EX presets: Bootloader, Chill, Rave, Snow,
  * D3thAdd3r, CRT Amber, Uzebox Classic, Neutral) quantized to Uzebox BBGGGRRR (slots 0..5). */
@@ -1536,7 +1534,7 @@ static void ui_render(UnBoot6Host *h)
         ui_put_glyph(h, (uint8_t)(5u + h->wifi_field * 2u), 3, BL6_GLYPH_ARROW_R);
         ui_putf(h, 5, 5, 29, "SSID: %.22s_", h->wifi_ssid);
         ui_putf(h, 7, 5, 29, "PASS: %.22s_", h->wifi_pass);
-        ui_puts(h, 9, 5, "[ CONNECT & SAVE TO FLASH ]", 29);
+        ui_puts(h, 9, 5, "[ SAVE & CONNECT ]", 29);
         size_t clen = sizeof(k_wifi_osk_chars) - 1u;
         char strip[28];
         for (int k = -4; k <= 4; ++k) {
@@ -1623,9 +1621,9 @@ static void ui_render(UnBoot6Host *h)
             } else if (oe->local_idx == BL6_LOCAL_IDX_OTHER_PAGE) {
                 ui_p30(h, 8, "ON SD (OTHER PAGE)");
             } else {
-                ui_p30(h, 8, "NOT ON SD (X:SAVE FOR .UZE)");
+                ui_p30(h, 8, "NOT ON SD (X:SAVE)");
                 if (oe->size > 512u + (uint32_t)BL6_MAX_FLASH_PAGES * 256u) {
-                    ui_p30(h, 10, "EXTRA DATA: AUTO-SAVES TO SD");
+                    ui_p30(h, 10, "EXTRA DATA: SAVES TO SD");
                 }
             }
         } else if (h->sel_idx < h->rom_count) {
@@ -1679,7 +1677,7 @@ static void ui_render(UnBoot6Host *h)
     } else if (h->view_mode == BL6_VIEW_LIVE) {
         /* Rows 2..16: Live UzeNet players & active rooms (RULIV1) */
         if (h->live_count == 0u) {
-            const char *msg = h->http_live_pending ? "SYNCING UZENET LIVE..."
+            const char *msg = h->http_live_pending ? "SYNCING LIVE..."
                               : (h->live_synced ? "NO PLAYERS ONLINE (Y:REFRESH)"
                                                 : "PRESS Y TO CHECK UZENET LIVE");
             ui_puts(h, 8, 4, msg, 32);
@@ -1728,7 +1726,7 @@ static void ui_render(UnBoot6Host *h)
         uint8_t ovcnt = online_visible_count(h);
         if (h->online_count == 0u) {
             const char *msg = (h->t5_catalog_active || h->http_cat_pending)
-                                  ? "SYNCING UZENET CATALOG..."
+                                  ? "SYNCING..."
                                   : "NO ONLINE CATALOG (Y:SYNC)";
             ui_puts(h, 8, 5, msg, 30);
         } else if (ovcnt == 0u) {
@@ -1896,15 +1894,15 @@ static void ui_render(UnBoot6Host *h)
             ui_p36(h, 18, h->sel_desc1);
             if (h->sel_desc2[0]) ui_p36(h, 19, h->sel_desc2);
         } else {
-            ui_p36(h, 18, ".UZE PERIPHERAL FLAGS");
+            ui_p36(h, 18, ".UZE FLAGS");
             ui_p36(h, 19, "CLICK OR B TO CLOSE");
         }
     } else if (h->view_mode == BL6_VIEW_DIAG || h->view_mode == BL6_VIEW_WIFI ||
                h->view_mode == BL6_VIEW_COLORS) {
-        const char *l1 = (h->view_mode == BL6_VIEW_DIAG) ? "HARDWARE & LINK DIAGNOSTICS"
+        const char *l1 = (h->view_mode == BL6_VIEW_DIAG) ? "DIAGNOSTICS"
                          : (h->view_mode == BL6_VIEW_WIFI ? "WI-FI SETUP" : "RGB332 PALETTE EDITOR");
         const char *l2 = (h->view_mode == BL6_VIEW_DIAG) ? "TLS TEST, PKI & CRASH LOG"
-                         : (h->view_mode == BL6_VIEW_WIFI ? "SAVES TO FLASH & CONNECTS" : "SAVED AUTOMATICALLY");
+                         : (h->view_mode == BL6_VIEW_WIFI ? "SAVE & CONNECT" : "SAVED AUTOMATICALLY");
         ui_p36(h, 18, l1);
         ui_p36(h, 19, l2);
     } else if (h->view_mode == BL6_VIEW_SETTINGS) {
@@ -1968,8 +1966,8 @@ static void ui_render(UnBoot6Host *h)
         char ntmp[13];
         if (rom_is_dir(e)) {
             ui_p36(h, 18, rom_display_name(h, e, ntmp));
-            ui_puts(h, 19, 1, rom_is_parent_dir(e) ? "Return to parent directory"
-                                                   : "SD Card Subdirectory", 36);
+            ui_puts(h, 19, 1, rom_is_parent_dir(e) ? "Parent directory"
+                                                   : "SD directory", 36);
         } else {
 #ifdef BL6_COMPACT_ROMS
             const UnBoot6VisMeta *vm = vis_meta_find(h, e->cluster);
@@ -3565,7 +3563,7 @@ static bool sync_online_rucat3_http(UnBoot6Host *h)
         /* Non-blocking async catalog sync started / still running in background */
         h->http_cat_pending = 1u;
         if (!h->status_msg[0]) {
-            ui_statusf(h, "SYNCING UZENET CATALOG...");
+            ui_statusf(h, "SYNCING...");
         }
         return true;
     }
@@ -3820,19 +3818,19 @@ bool un_boot6_sync_live(UnBoot6Host *h)
     return sync_live_http(h, false);
 }
 
-/* Fetch next 512-byte (or tail) block at h->net_dl_offset into h->sec_u.net_dl_buf.
+/* Fetch next 512-byte (or tail) block at h->net_dl_offset into dst.
  * Returns bytes fetched (>0), 0 on EOF, or <0 on network error. */
-static int net_dl_fetch_block(UnBoot6Host *h)
+static int net_dl_fetch_block_into(UnBoot6Host *h, uint8_t *dst)
 {
     if (h->net_dl_offset >= h->net_dl_total) {
         return 0;
     }
     uint32_t rem = h->net_dl_total - h->net_dl_offset;
     size_t want = rem < 512u ? (size_t)rem : 512u;
-    memset(h->sec_u.net_dl_buf, 0xFFu, sizeof(h->sec_u.net_dl_buf));
+    memset(dst, 0xFFu, 512u);
 
     if (h->net_dl_from_cache && h->io.cache_read) {
-        int n = h->io.cache_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
+        int n = h->io.cache_read(h->io.ctx, h->net_dl_offset, dst, want);
         return (n == (int)want) ? n : -1;
     }
 
@@ -3840,7 +3838,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
         if (!h->io.lan_read) {
             return -1;
         }
-        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
+        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, dst, want);
         return (n == (int)want) ? n : -1;
     }
 
@@ -3877,7 +3875,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
                     got + (size_t)clen > want) {
                     return -1;
                 }
-                memcpy(h->sec_u.net_dl_buf + got, msg + 6u, clen);
+                memcpy(dst + got, msg + 6u, clen);
                 got += clen;
             } else if (msg[0] == BL6_T5_MSG_WINDOW) {
                 h->net_t5_win_active = 0u;
@@ -3893,15 +3891,30 @@ static int net_dl_fetch_block(UnBoot6Host *h)
 #endif
     if (h->io.http_get_range) {
         int n = h->io.http_get_range(h->io.ctx, oe->filename, h->net_dl_offset,
-                                     h->sec_u.net_dl_buf, want, NULL);
+                                     dst, want, NULL);
         got_net = (n == (int)want) ? n : -1;
     }
     if (got_net > 0 && h->net_dl_cache_wr && h->io.cache_write) {
-        if (!h->io.cache_write(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, (size_t)got_net)) {
+        if (!h->io.cache_write(h->io.ctx, h->net_dl_offset, dst, (size_t)got_net)) {
             h->net_dl_cache_wr = 0u;
         }
     }
     return got_net;
+}
+
+static int net_dl_fetch_block(UnBoot6Host *h)
+{
+    return net_dl_fetch_block_into(h, h->sec_u.net_dl_buf);
+}
+
+static void sd_prefetch_free(UnBoot6Host *h)
+{
+    if (h->sd_prefetch_buf) {
+        free(h->sd_prefetch_buf);
+        h->sd_prefetch_buf = NULL;
+    }
+    h->sd_prefetch_len = 0u;
+    h->sd_prefetch_err = 0u;
 }
 
 static void __attribute__((noinline)) send_flash_page_pkt(
@@ -3928,6 +3941,7 @@ static void __attribute__((noinline)) ui_commit_frame(UnBoot6Host *h)
 
 static void net_dl_abort(UnBoot6Host *h, const char *reason)
 {
+    sd_prefetch_free(h);
     if (h->io.log_event) {
         char lmsg[88];
         snprintf(lmsg, sizeof(lmsg), "DL ABORT:%.24s (%.24s %lu/%lu)",
@@ -4068,7 +4082,7 @@ static void net_flash_step_block(UnBoot6Host *h)
                         return;
                     }
                 }
-                net_dl_abort(h, "HAS EXTRA DATA - USE SAVE-SD");
+                net_dl_abort(h, "EXTRA DATA: USE X:SAVE");
                 return;
             }
             h->net_dl_prog_size = psz;
@@ -4139,7 +4153,7 @@ static void bjmb_stage_step(UnBoot6Host *h)
         if (h->net_dl_offset == 0u &&
             (h->sec_u.net_dl_buf[2] != 0xB0u || h->sec_u.net_dl_buf[3] != 0x07u ||
              h->sec_u.net_dl_buf[4] != 0x10u || h->sec_u.net_dl_buf[5] != 0xADu)) {
-            net_dl_abort(h, "INVALID BL SIGNATURE");
+            net_dl_abort(h, "BAD BL SIGNATURE");
             return;
         }
         uint32_t blk_off = h->net_dl_offset;
@@ -4196,7 +4210,7 @@ static void bjmb_stage_step(UnBoot6Host *h)
     h->theme_send_step = 0u;
     h->phase = BL6_PHASE_UI;
     sfx_ok(h);
-    ui_statusf(h, "BL6 STAGED IN SPIRAM (BJMB)");
+    ui_statusf(h, "BL6 STAGED");
     ui_commit_frame(h);
 }
 
@@ -4327,6 +4341,7 @@ static void net_sd_start_dir_read(UnBoot6Host *h)
 
 static void net_sd_finish_commit(UnBoot6Host *h)
 {
+    sd_prefetch_free(h);
     const char *saved_name = h->lan_dl_active ? h->lan_filename : h->online[h->net_dl_idx].filename;
     if (h->lan_dl_active) {
         h->lan_dl_active = 0u;
@@ -4401,7 +4416,17 @@ static void net_sd_free_old_step(UnBoot6Host *h)
 
 static void net_sd_write_data_in_cur_clus(UnBoot6Host *h)
 {
-    int got = net_dl_fetch_block(h);
+    int got;
+    if (h->sd_prefetch_len > 0u && h->sd_prefetch_buf) {
+        memcpy(h->sec_u.net_dl_buf, h->sd_prefetch_buf, 512u);
+        got = (int)h->sd_prefetch_len;
+        h->sd_prefetch_len = 0u;
+    } else if (h->sd_prefetch_err) {
+        h->sd_prefetch_err = 0u;
+        got = -1;
+    } else {
+        got = net_dl_fetch_block(h);
+    }
     if (got <= 0) {
         if (h->sd_inst_burst_left > 0u) {
             /* AVR is inside CMD25 op_sd_write waiting for next block: send one
@@ -4432,19 +4457,30 @@ static void net_sd_write_data_in_cur_clus(UnBoot6Host *h)
         /* Continuation block inside an already-open CMD25 OP_SD_WRITE burst:
          * do NOT send OP_MEM_WRITE (progress bar) mid-burst! */
         net_sd_send_burst_next(h, h->sec_u.net_dl_buf, false);
-        return;
+    } else {
+        /* Starting a new OP_SD_WRITE burst (AVR is in rpc_cmd_loop -> progress update OK!) */
+        uint16_t run_avail = (uint16_t)(h->sd_inst_run_rem + 1u);
+        uint8_t max_burst = (h->avr_flags & BL6_FLAG_FAST_SD)
+                                ? ((h->net_dl_total >= 131072u) ? 128u : 32u)
+                                : 1u;
+        uint8_t burst_cnt = (run_avail > (uint16_t)max_burst) ? max_burst : (uint8_t)run_avail;
+        h->sd_inst_burst_left = burst_cnt;
+        h->sd_inst_burst_abort = 0u;
+        update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
+        net_sd_send_sector_hdr(h, lba, burst_cnt, h->sec_u.net_dl_buf);
     }
 
-    /* Starting a new OP_SD_WRITE burst (AVR is in rpc_cmd_loop -> progress update OK!) */
-    uint16_t run_avail = (uint16_t)(h->sd_inst_run_rem + 1u);
-    uint8_t max_burst = (h->avr_flags & BL6_FLAG_FAST_SD)
-                            ? ((h->net_dl_total >= 131072u) ? 64u : 32u)
-                            : 1u;
-    uint8_t burst_cnt = (run_avail > (uint16_t)max_burst) ? max_burst : (uint8_t)run_avail;
-    h->sd_inst_burst_left = burst_cnt;
-    h->sd_inst_burst_abort = 0u;
-    update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
-    net_sd_send_sector_hdr(h, lba, burst_cnt, h->sec_u.net_dl_buf);
+    /* Overlap TCP/TLS/LZ4 fetch of sector N+1 while AVR writes sector N to SD!
+     * Keep h->sec_u.net_dl_buf intact for sector N retries on SD error. */
+    if (h->sd_prefetch_buf && h->sd_prefetch_len == 0u && !h->sd_prefetch_err &&
+        h->net_dl_offset < h->net_dl_total && h->sd_inst_run_rem > 0u) {
+        int pg = net_dl_fetch_block_into(h, h->sd_prefetch_buf);
+        if (pg > 0) {
+            h->sd_prefetch_len = (uint16_t)pg;
+        } else {
+            h->sd_prefetch_err = 1u;
+        }
+    }
 }
 
 static void net_sd_alloc_from_loaded_fat(UnBoot6Host *h)
@@ -4592,6 +4628,12 @@ static void net_sd_init_writer_state(UnBoot6Host *h, uint8_t existing_rom_idx)
     h->sd_inst_fat_after = SD_FLUSH_WRITE_DATA;
     h->sd_write_retries = 0u;
     h->sd_read_retries = 0u;
+    h->sd_retry_total = 0u;
+    h->sd_prefetch_len = 0u;
+    h->sd_prefetch_err = 0u;
+    if (!h->sd_prefetch_buf) {
+        h->sd_prefetch_buf = (uint8_t *)malloc(512u);
+    }
     h->icon_loaded_idx = 0xFFu;
     h->sd_inst_free_lba = 0u;
     h->sd_inst_free_slot = 0xFFu;
@@ -4867,7 +4909,7 @@ static bool unfs_start_boot(UnBoot6Host *h, const char *name)
             return true;
         }
     }
-    ui_statusf(h, "UNOSFS NOT FOUND ON SD");
+    ui_statusf(h, "NO UNOSFS ON SD");
     return false;
 }
 
@@ -5111,7 +5153,7 @@ static bool activate_setting(UnBoot6Host *h, int dir)
                                        h->status_msg, sizeof(h->status_msg));
             refresh_sys_info(h, false);
         } else {
-            ui_statusf(h, "LAN ROOM: ESP8266 ONLY");
+            ui_statusf(h, "ESP8266 ONLY");
         }
         break;
     case 13u:
@@ -5802,7 +5844,7 @@ static void handle_ui_input(UnBoot6Host *h)
                 (void)h->io.run_sys_action(h->io.ctx, BL6_SYS_ACT_LINK_TEST, NULL, NULL,
                                            h->status_msg, sizeof(h->status_msg));
             } else {
-                ui_statusf(h, "LINK TEST: ESP8266 ONLY");
+                ui_statusf(h, "ESP8266 ONLY");
             }
             sfx_ok(h);
             dirty = true;
@@ -5843,7 +5885,7 @@ static void handle_ui_input(UnBoot6Host *h)
                                            h->status_msg, sizeof(h->status_msg));
                 sfx_ok(h);
             } else {
-                ui_statusf(h, "WIFI JOIN: ESP8266 ONLY");
+                ui_statusf(h, "ESP8266 ONLY");
             }
             dirty = true;
         } else if (pressed & BL6_BTN_UP) {
@@ -6885,7 +6927,7 @@ sd_fat_missing:
                 uint16_t save_sec = rd_le16(sec + 6u);
                 uint16_t save_secs = rd_le16(sec + 8u);
                 if (save_sec < 122u || save_secs < 40u) {
-                    unfs_abort(h, "INVALID UNOS SAVE");
+                    unfs_abort(h, "BAD UNOS SAVE");
                 } else {
                     h->unfs_base_sec = (uint16_t)(save_sec + 32u);
                     h->unfs_super_sec = 0u;
@@ -6989,6 +7031,7 @@ sd_fat_missing:
                 /* AVR closed CMD25 (Stop-Tran on 0xFE or CMD12 on SD err) and exited
                  * op_sd_write: retry just the failed sector as count=1, then resume! */
                 h->sd_write_retries++;
+                h->sd_retry_total++;
                 h->sd_inst_burst_left = 1u;
                 net_sd_send_one_sector(h, h->sd_inst_last_lba, h->sec_u.net_dl_buf);
                 break;
@@ -7120,7 +7163,7 @@ sd_fat_missing:
                 (void)net_flash_send_half(h);
                 break;
             } else {
-                net_dl_abort(h, "NET FLASH PAGE FAILED");
+                net_dl_abort(h, "NET FLASH FAIL");
                 break;
             }
             if (h->net_dl_page_half == 0u) {
@@ -7139,7 +7182,7 @@ sd_fat_missing:
             } else if (rc == 3u) {
                 h->flash_unchanged++;
             } else {
-                unfs_abort(h, "U:/ FLASH PAGE FAILED");
+                unfs_abort(h, "U:/ FLASH FAIL");
                 break;
             }
             h->flash_cur_page++;
@@ -7228,7 +7271,7 @@ sd_fat_missing:
                 h->pending_boot_target[0] = '\0';
                 bool cancelled = ((h->joy_cur & BL6_BTN_SELECT) != 0u) || (h->kb_scan == 0x76u);
                 if (cancelled) {
-                    ui_statusf(h, "BOOT HANDOFF CANCELLED");
+                    ui_statusf(h, "BOOT CANCELLED");
                 } else if (start_pending_boot_target(h, tgt)) {
                     break;
                 }

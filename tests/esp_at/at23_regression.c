@@ -47,6 +47,9 @@ void cu_esp_ap_scan_emit(cu_state_esp_t *s, const cu_esp_cwlap_query_t *q){(void
 static unsigned close_socket_calls;
 void cu_esp_close_socket(uint32 sock){(void)sock;close_socket_calls++;}
 const char start_up_string[]="ready\r\n";
+void cu_esp_restore_flash(void){ esp_state.baud_rate=ESP_FACTORY_BAUD_RATE; esp_state.uart_baud_rate_default=ESP_FACTORY_BAUD_RATE; }
+sint32 cu_esp_ap_query_join(cu_state_esp_t *s, sint8 *b, auint n){ (void)s;(void)b;(void)n;return -1; }
+sint32 cu_esp_ap_start_join(cu_state_esp_t *s, const char *a, const char *b, const char *c){ (void)s;(void)a;(void)b;(void)c;return -1; }
 
 static void out_clear(void){ esp_state.read_buf_pos_in=0; esp_state.read_buf_pos_out=0; memset(esp_state.read_buf,0,sizeof(esp_state.read_buf)); }
 static const char *out_text(void){ auint n=esp_state.read_buf_pos_in; if(n>=sizeof(esp_state.read_buf)) n=sizeof(esp_state.read_buf)-1; esp_state.read_buf[n]=0; return (const char*)esp_state.read_buf; }
@@ -312,6 +315,65 @@ int main(void){
     out_clear(); { sint8 c[]="AT+F=800\r\n"; cu_esp_at_f(c); }
     cu_esp_at_rst();
     CHECK(esp_state.un_rx_mask==0u && esp_state.wifi_mode==ESP_WIFI_MODE_SOFTAP_STATION,"RST clears the mask and restores the mode");
+
+    /* AT 1.7 _CUR/_DEF compatibility (PR #60: AT17_COMPAT.md). */
+    save_count=0; esp_state.sysstore_mode=0; esp_state.wifi_mode=1;
+    out_clear(); { sint8 c[]="AT+CWMODE_CUR?\r\n"; cu_esp_at_cwmode(c); }
+    CHECK(has("+CWMODE_CUR:1\r\n"),"CWMODE_CUR query echoes suffix");
+    out_clear(); { sint8 c[]="AT+CWMODE_DEF=3\r\n"; cu_esp_at_cwmode(c); }
+    CHECK(has("OK") && esp_state.wifi_mode==3 && save_count==1,"CWMODE_DEF saves even when SYSSTORE=0");
+    out_clear(); { sint8 c[]="AT+CWMODE_DEF?\r\n"; cu_esp_at_cwmode(c); }
+    CHECK(has("+CWMODE_DEF:3\r\n"),"CWMODE_DEF query echoes suffix");
+    save_count=0; esp_state.sysstore_mode=1;
+    out_clear(); { sint8 c[]="AT+SYSMSG_CUR=3\r\n"; cu_esp_at_sysmsg(c); }
+    CHECK(has("OK") && esp_state.sysmsg_flags==3 && save_count==0,"SYSMSG_CUR does not save when SYSSTORE=1");
+    out_clear(); { sint8 c[]="AT+SYSMSG_CUR?\r\n"; cu_esp_at_sysmsg(c); }
+    CHECK(has("+SYSMSG_CUR:3\r\n"),"SYSMSG_CUR query echoes suffix");
+    esp_state.sysstore_mode=0;
+    out_clear(); { sint8 c[]="AT+SYSMSG_DEF=2\r\n"; cu_esp_at_sysmsg(c); }
+    CHECK(has("OK") && esp_state.sysmsg_flags==2 && save_count==1,"SYSMSG_DEF saves when SYSSTORE=0");
+    out_clear(); { sint8 c[]="AT+SYSMSG_DEF?\r\n"; cu_esp_at_sysmsg(c); }
+    CHECK(has("+SYSMSG_DEF:2\r\n"),"SYSMSG_DEF query echoes suffix");
+    esp_state.lan.dhcp_enable_ap=0; esp_state.lan.dhcp_enable_sta=0;
+    out_clear(); { sint8 c[]="AT+CWDHCP_CUR=0,1\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("OK") && esp_state.lan.dhcp_enable_ap==1 && esp_state.lan.dhcp_enable_sta==0,"CWDHCP_CUR mode 0 enables AP");
+    out_clear(); { sint8 c[]="AT+CWDHCP_CUR?\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("+CWDHCP_CUR:1\r\n"),"CWDHCP_CUR reports AP in bit 0");
+    out_clear(); { sint8 c[]="AT+CWDHCP?\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("+CWDHCP:2\r\n"),"plain CWDHCP reports AP in bit 1");
+    out_clear(); { sint8 c[]="AT+CWDHCP_DEF=1,1\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("OK") && esp_state.lan.dhcp_enable_sta==1,"CWDHCP_DEF mode 1 enables STA");
+    out_clear(); { sint8 c[]="AT+CWDHCP_DEF?\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("+CWDHCP_DEF:3\r\n"),"CWDHCP_DEF reports both bits");
+    out_clear(); { sint8 c[]="AT+CWDHCP_DEF=3,1\r\n"; cu_esp_at_cwdhcp(c); }
+    CHECK(has("ERROR"),"CWDHCP_DEF rejects out-of-range 1.7 mode");
+    out_clear(); { sint8 c[]="AT+CWDHCPS_CUR?\r\n"; cu_esp_at_cwdhcps(c); }
+    CHECK(has("+CWDHCPS_CUR:"),"CWDHCPS_CUR query echoes suffix");
+    snprintf((char*)esp_state.dns_server[0],sizeof(esp_state.dns_server[0]),"1.1.1.1");
+    snprintf((char*)esp_state.dns_server[1],sizeof(esp_state.dns_server[1]),"8.8.8.8");
+    out_clear(); { sint8 c[]="AT+CIPDNS_CUR?\r\n"; cu_esp_at_cipdns(c); }
+    CHECK(has("+CIPDNS_CUR:1.1.1.1\r\n+CIPDNS_CUR:8.8.8.8\r\n"),"CIPDNS_CUR prints one server per line");
+    out_clear(); { sint8 c[]="AT+CIPDNS?\r\n"; cu_esp_at_cipdns(c); }
+    CHECK(has("+CIPDNS:"),"plain CIPDNS retains combined 2.3 reply");
+    esp_state.state|=ESP_AP_CONNECTED;
+    snprintf((char*)esp_state.wifi_name,sizeof(esp_state.wifi_name),"home");
+    snprintf((char*)esp_state.wifi_mac,sizeof(esp_state.wifi_mac),"18:fe:35:98:d3:7b");
+    esp_state.wifi_channel=11; esp_state.wifi_rssi=-52; esp_state.wifi_pci_en=0;
+    out_clear(); { sint8 c[]="AT+CWJAP_CUR?\r\n"; cu_esp_at_cwjap(c); }
+    CHECK(has("+CWJAP_CUR:\"home\",\"18:fe:35:98:d3:7b\",11,-52,0\r\nOK\r\n"),"CWJAP_CUR ends at pci_en");
+    CHECK(cu_esp_at_dispatch_find("CWCOUNTRY",9u)!=NULL,"dispatch table includes CWCOUNTRY");
+    out_clear(); { sint8 c[]="AT+CWCOUNTRY_CUR=1,\"US\",1,11\r\n"; cu_esp_at_cwcountry(c); }
+    CHECK(has("OK") && esp_state.country_policy==1 && !strcmp((char*)esp_state.country_code,"US") && esp_state.country_count==11,"CWCOUNTRY_CUR sets country");
+    out_clear(); { sint8 c[]="AT+CWCOUNTRY_CUR?\r\n"; cu_esp_at_cwcountry(c); }
+    CHECK(has("+CWCOUNTRY_CUR:1,\"US\",1,11\r\n"),"CWCOUNTRY_CUR query echoes suffix");
+    out_clear(); { sint8 c[]="AT+CWCOUNTRY_DEF=1,\"US\",1,11\r\n"; cu_esp_at_cwcountry(c); }
+    CHECK(has("ERROR"),"CWCOUNTRY_DEF answers ERROR");
+    /* AT+RESTORE runs the single following boot at 115200 while keeping saved 9600. */
+    esp_state.baud_rate=57600; esp_state.uart_baud_rate_default=57600;
+    out_clear(); { sint8 c[]="AT+RESTORE\r\n"; cu_esp_at_restore(c); }
+    CHECK(has("OK") && has("ready\r\n") && esp_state.baud_rate==115200 && esp_state.uart_baud_rate_default==9600,"RESTORE boots once at 115200 with saved 9600");
+    out_clear(); cu_esp_at_rst();
+    CHECK(esp_state.baud_rate==9600 && esp_state.uart_baud_rate_default==9600,"subsequent RST returns to saved 9600");
 
     esp_state.at_firmware_profile=CU_ESP_AT_FW_ESPAT_230;
     out_clear(); { sint8 c[]="AT+UNLINK?\r\n"; cu_esp_at_unlink(c); }

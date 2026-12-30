@@ -142,6 +142,8 @@ static uint8_t boot6_tx_q[2048];
 static uint16_t boot6_tx_q_head;
 static uint16_t boot6_tx_q_len;
 static uint32_t boot6_tx_ready_cyc;
+static uint8_t boot6_tx_fifo_cap = 0u;
+static uint8_t boot6_tx_pace_us = 7u;
 static bool boot6_esp8266_timing;
 static bool boot6_pa7_gate;
 static bool boot6_need_pace_gap;
@@ -758,7 +760,7 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
             smsg[mo++] = ch;
         }
         smsg[mo] = '\0';
-        char body[432];
+        char body[480];
         unsigned cat = 0u, ts = 0u;
 #if defined(ENABLE_REMOTE_ROMS_LIBCURL)
         cat = cu_b6_cat_stage_num();
@@ -769,7 +771,7 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
                  "{\"ok\":1,\"sd\":%u,\"ip\":\"%s\",\"lz4\":%u,\"fw\":\"%08lX\",\"h\":%lu,\"l\":%lu"
                  ",\"v\":%u,\"ph\":%u,\"st\":%u,\"sel\":%u,\"top\":%u,\"roms\":%u,\"net\":%u,"
                  "\"mx\":%d,\"my\":%d,\"cat\":%u,\"ts\":%u,\"wnd\":%u,\"nbp\":%u,\"otams\":%u,"
-                 "\"sp\":%u,\"sph\":%u,\"spm\":%u,\"bj\":%u,\"af\":%u,\"ndg\":%lu,\"dbg\":%u,\"msg\":\"%s\"}\n",
+                 "\"sp\":%u,\"sph\":%u,\"spm\":%u,\"bj\":%u,\"af\":%u,\"ndg\":%lu,\"dbg\":%u,\"txf\":%u,\"txp\":%u,\"sdr\":%u,\"msg\":\"%s\"}\n",
                  bh->sd_ok ? 1u : 0u, bh->lan_ip,
                  cu_uzenet_has(CU_UN_FEAT_COPROC) ? 1u : 0u,
                  (unsigned long)ucp_fw_current_build_id(), heap, heap,
@@ -780,7 +782,9 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
                  (unsigned)ucp_net_buf_tcp_wnd, (unsigned)ucp_net_buf_profile, (unsigned)ucp_net_buf_ota_ms,
                  (unsigned)bh->spiram_ok, (unsigned)bh->sp_cache_hits, (unsigned)bh->sp_cache_misses,
                  (unsigned)bh->bjmb_status, (unsigned)bh->avr_flags, (unsigned long)boot6_nudge_cnt,
-                 boot6_app_dbg_enabled ? 1u : 0u, smsg);
+                 boot6_app_dbg_enabled ? 1u : 0u,
+                 (unsigned)boot6_tx_fifo_cap, (unsigned)boot6_tx_pace_us,
+                 (unsigned)bh->sd_retry_total, smsg);
         cu_boot6_lan_send_http(cli, "200 OK", body);
         cu_boot6_lan_finish_cli(cli);
         return false;
@@ -845,6 +849,45 @@ static bool cu_boot6_lan_poll(void *ctx, UnBoot6LanReq *out_req)
         cu_boot6_lan_send_hdr(cli, "200 OK", llen);
         if (llen > 0u) (void)cu_boot6_lan_write_all(cli, boot6_log_buf, llen);
         if (do_clr) boot6_log_len = 0u;
+        cu_boot6_lan_finish_cli(cli);
+        return false;
+    }
+
+    if (strncmp(hdr, "GET /buf", 8u) == 0 && (hdr[8] == ' ' || hdr[8] == '?')) {
+        if (hdr[8] == '?') {
+            uint8_t prof = ucp_net_buf_profile;
+            uint16_t cw = 0u, om = 0u;
+            bool has_p = false, has_buf = false;
+            char *sp = strchr(hdr + 9u, ' ');
+            char *q = hdr + 9u;
+            while (sp && q < sp) {
+                char *amp = q;
+                while (amp < sp && *amp != '&') amp++;
+                if ((size_t)(amp - q) > 2u && q[1] == '=') {
+                    unsigned long v = strtoul(q + 2u, NULL, 10);
+                    if (q[0] == 'p') { prof = (uint8_t)v; has_p = true; has_buf = true; }
+                    else if (q[0] == 'w') { cw = (uint16_t)v; if (!has_p) prof = COPROC_NET_BUF_CUSTOM; has_buf = true; }
+                    else if (q[0] == 't') { om = (uint16_t)v; has_buf = true; }
+                    else if (q[0] == 'f') { boot6_tx_fifo_cap = (v > 8u) ? 8u : (uint8_t)v; }
+                    else if (q[0] == 'g') { boot6_tx_pace_us = (v > 30u) ? 30u : (uint8_t)v; }
+                }
+                q = (amp < sp) ? (amp + 1u) : sp;
+            }
+            if (has_buf) {
+                (void)ucp_net_buf_set(prof, cw, om);
+            }
+        }
+        unsigned long heap = (unsigned long)ucp_heap_free_now();
+        char body[192];
+        snprintf(body, sizeof(body),
+                 "{\"ok\":1,\"p\":%u,\"wnd\":%u,\"def\":%u,\"rxcap\":%u,\"otams\":%u,\"txf\":%u,\"txp\":%u,\"sdr\":%u,\"h\":%lu,\"l\":%lu}\n",
+                 (unsigned)ucp_net_buf_profile, (unsigned)ucp_net_buf_tcp_wnd,
+                 (unsigned)CU_NET_BUF_WND_DEFAULT, 6u,
+                 (unsigned)ucp_net_buf_ota_ms,
+                 (unsigned)boot6_tx_fifo_cap, (unsigned)boot6_tx_pace_us,
+                 boot6_ctx ? (unsigned)boot6_ctx->sd_retry_total : 0u,
+                 heap, heap);
+        cu_boot6_lan_send_http(cli, "200 OK", body);
         cu_boot6_lan_finish_cli(cli);
         return false;
     }
@@ -1106,7 +1149,7 @@ static uint32_t cu_boot6_pace_cyc(void)
                        (boot6_ctx->ui_ctrl[BL6_CTRL_VIDEO_FLAGS] & BL6_VFLAG_BLANK_PROG) != 0u);
     uint32_t pace_us;
     if (boot6_ctx != NULL && (boot6_ctx->avr_flags & BL6_FLAG_FAST_SD)) {
-        pace_us = blank_prog ? 11u : 16u;
+        pace_us = blank_prog ? (uint32_t)boot6_tx_pace_us : 16u;
     } else if (blank_prog) {
         pace_us = (boot6_ctx != NULL && (boot6_ctx->avr_flags & BL6_FLAG_FAST_PROG)) ? 52u : 80u;
     } else {
@@ -1327,9 +1370,12 @@ static void cu_uzenet_boot6_release_inner(bool full_reset)
         boot6_app_dbg_btn = 0u;
         boot6_app_dbg_key = 0u;
         boot6_app_dbg_msg[0] = '\0';
+        boot6_tx_fifo_cap = 0u;
+        boot6_tx_pace_us = 7u;
         cu_app_dbg_free_scr();
     }
     if (boot6_ctx) {
+        free(boot6_ctx->sd_prefetch_buf);
         free(boot6_ctx);
         boot6_ctx = NULL;
     }
