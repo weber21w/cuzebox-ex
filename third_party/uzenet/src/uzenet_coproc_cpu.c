@@ -657,12 +657,12 @@ static inline void p65_set_zn(coproc_6502_t *c, uint8_t v) {
     c->p = (uint8_t)((c->p & ~(P65_Z | P65_N)) | (v == 0 ? P65_Z : 0u) | (v & 0x80u));
 }
 static inline void p65_push(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t v) {
-    mem_wr(b, 0x0100u + c->sp, v);
+    mem_wr(b, c->zb + 0x0100u + c->sp, v);
     c->sp--;
 }
 static inline uint8_t p65_pop(coproc_6502_t *c, coproc_cpu_bus_t *b) {
     c->sp++;
-    return mem_rd(b, 0x0100u + c->sp);
+    return mem_rd(b, c->zb + 0x0100u + c->sp);
 }
 static inline void p65_push16(coproc_6502_t *c, coproc_cpu_bus_t *b, uint16_t v) {
     p65_push(c, b, (uint8_t)(v >> 8));
@@ -764,8 +764,203 @@ static void p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m) {
     }
 }
 
+/* A pointer in the zero page at zb */
+static __attribute__((noinline)) uint16_t p65_ptr(coproc_cpu_bus_t *b, uint32_t zb, uint8_t zp) {
+    uint8_t lo = mem_rd(b, zb + zp);
+    return (uint16_t)(lo | (uint16_t)((uint16_t)mem_rd(b, zb + (uint8_t)(zp + 1u)) << 8));
+}
+
+static void p65_bit(coproc_6502_t *c, uint8_t a, uint8_t v) {
+    c->p = (uint8_t)((c->p & ~(P65_Z | P65_V | P65_N)) | ((a & v) == 0 ? P65_Z : 0u) | (v & (P65_V | P65_N)));
+}
+
+/* The address of modes 1, 3, 5, 7: zp, abs, zp+i, abs+i. Adds to *cyc what a read takes. */
+static uint32_t p65_ea(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t op, uint8_t i, uint32_t *cyc) {
+    if (!(op & 0x08u)) {
+        uint8_t z = p65_fetch(c, b);
+        *cyc = 3u;
+        if (op & 0x10u) { z = (uint8_t)(z + i); *cyc = 4u; }
+        return c->zb + z;
+    }
+    uint16_t base = p65_fetch16(c, b), a = base;
+    *cyc = 4u;
+    if (op & 0x10u) {
+        a = (uint16_t)(base + i);
+        if ((base ^ a) & 0xFF00u) *cyc = 5u;
+    }
+    return a;
+}
+
+/* Everything in modes 1, 3, 5, 7 that is not in the ORA..SBC block */
+static uint32_t p65_mem_op(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t op) {
+    uint8_t kind = (uint8_t)((op & 3u) << 3 | op >> 5); /* column, row */
+    uint32_t cyc;
+    /* X and A+X are loaded and stored with Y as their index */
+    uint32_t a = p65_ea(c, b, op, (op & 2u) && (op & 0xC0u) == 0x80u ? c->y : c->x, &cyc);
+    if ((kind & 7u) == 4u) { /* stores */
+        mem_wr(b, a, kind == 4u ? c->y : kind == 20u ? c->x : (uint8_t)(c->a & c->x));
+        return cyc;
+    }
+    uint8_t v = mem_rd(b, a), out;
+    uint8_t ci = c->p & P65_C;
+    switch (kind) {
+        case 5: c->y = v; p65_set_zn(c, v); return cyc;
+        case 29: c->a = v; /* fall through */
+        case 21: c->x = v; p65_set_zn(c, v); return cyc;
+        case 6: if (!(op & 0x10u)) p65_cmp(c, c->y, v); return cyc;
+        case 7: if (!(op & 0x10u)) p65_cmp(c, c->x, v); return cyc;
+        case 1: if (!(op & 0x10u)) p65_bit(c, c->a, v); return cyc;
+        case 16: case 17: out = v >> 7; v = (uint8_t)(v << 1); if (kind == 17u) v |= ci; break;
+        case 18: case 19: out = v & 1u; v >>= 1; if (kind == 19u && ci) v |= 0x80u; break;
+        case 22: case 30: v--; out = ci; break;
+        case 23: v++; out = ci; break;
+        default: return cyc; /* the NOPs */
+    }
+    mem_wr(b, a, v);
+    if (kind == 30u) p65_cmp(c, c->a, v);
+    else {
+        c->p = (uint8_t)((c->p & ~P65_C) | out);
+        p65_set_zn(c, v);
+    }
+    return (op & 0x18u) == 0x18u ? 7u : cyc + 2u;
+}
+
+/* =========================================================================
+ * HuC6280 (PC Engine): what it has beyond the 6502
+ *
+ * Its bank registers belong to the I/O hook program, which knows what is where:
+ * TAM calls it with op 5 (addr = the mask, val = A), TMA with op 6. ST0-ST2 are
+ * writes to addresses 0, 2, 3. An interrupt is ctl bit 0 for IRQ1 ($FFF8), bit 4
+ * for the timer ($FFFA).
+ * ========================================================================= */
+static uint8_t p65_huc_io(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v, uint32_t op) {
+    return b->ext && b->ext->io_mode == COPROC_IO_HOOK_VM ? io_hook_run_vm(b->ext, addr, v, op) : 0u;
+}
+
+/* An instruction the 6502 has too: from its clocks to the HuC6280's */
+static uint32_t p65_huc_cyc(uint8_t op, uint32_t cyc) {
+    uint8_t col = op & 0x0Fu;
+    if (col == 1u) return 7u;
+    if (col == 0u) return (op & 0x1Fu) == 0x10u ? (cyc > 2u ? 4u : 2u) : (op & 0x80u) ? 2u : 7u;
+    if (col >= 12u) return !(op & 0x10u) ? cyc + 1u : cyc == 7u ? 7u : 5u;
+    if (col == 9u) return (op & 0x10u) ? 5u : 2u;
+    return col >= 4u && col <= 6u && !(op & 0x10u) ? cyc + 1u : cyc;
+}
+
+/* The instructions that change nothing but registers, a bit each */
+static const uint32_t k_huc_reads[8] = {
+    0xA227A222u, 0xB237B232u, 0xA227B222u, 0xA227A226u,
+    0x8009820Du, 0xF27FF27Fu, 0xA227B237u, 0xA227B633u,
+};
+
+/* Returns the clocks taken, or 0 for an instruction that works as on the 6502. */
+static __attribute__((noinline)) uint32_t p65_huc(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t op) {
+    uint32_t zb = c->zb, a, cyc;
+    uint8_t v, m = (uint8_t)(1u << ((op >> 4) & 7u)), col = op & 0x0Fu;
+    if (col == 7u) { /* RMB, SMB */
+        a = zb + p65_fetch(c, b);
+        v = mem_rd(b, a);
+        mem_wr(b, a, (op & 0x80u) ? v | m : (uint8_t)(v & ~m));
+        return 7u;
+    }
+    if (col == 15u) { /* BBR, BBS */
+        v = mem_rd(b, zb + p65_fetch(c, b));
+        a = (uint32_t)(int32_t)(int8_t)p65_fetch(c, b);
+        if (((v & m) != 0u) != (op >> 7)) return 6u;
+        c->pc = (uint16_t)(c->pc + a);
+        return 8u;
+    }
+    if (col == 11u) return 2u;
+    if ((op & 0x1Fu) == 0x12u) { /* ORA..SBC (zp) */
+        a = p65_ptr(b, zb, p65_fetch(c, b));
+        if (op == 0x92u) mem_wr(b, a, c->a);
+        else p65_alu_rd(c, op >> 5, mem_rd(b, a));
+        return 7u;
+    }
+    switch (op) {
+        case 0x00:
+            p65_push16(c, b, (uint16_t)(c->pc + 1u));
+            p65_push(c, b, (uint8_t)(c->p | P65_B | P65_U));
+            c->p = (uint8_t)((c->p | P65_I) & ~P65_D);
+            c->pc = mem_rd16(b, 0xFFF6u);
+            return 8u;
+        case 0x02: v = c->x; c->x = c->y; c->y = v; return 3u;
+        case 0x22: v = c->a; c->a = c->x; c->x = v; return 3u;
+        case 0x42: v = c->a; c->a = c->y; c->y = v; return 3u;
+        case 0x62: c->a = 0u; return 2u;
+        case 0x82: c->x = 0u; return 2u;
+        case 0xC2: c->y = 0u; return 2u;
+        case 0x03: case 0x13: case 0x23:
+            a = op >> 4;
+            (void)p65_huc_io(b, a ? a + 1u : 0u, p65_fetch(c, b), 1u);
+            return 4u;
+        case 0x43: v = p65_huc_io(b, p65_fetch(c, b), 0u, 6u); c->a = v; return 4u;
+        case 0x53: (void)p65_huc_io(b, p65_fetch(c, b), c->a, 5u); return 5u;
+        case 0x73: case 0xC3: case 0xD3: case 0xE3: case 0xF3: { /* TII TDD TIN TIA TAI */
+            uint16_t src = p65_fetch16(c, b), dst = p65_fetch16(c, b), n = p65_fetch16(c, b);
+            uint32_t k = 0u, len = n ? n : 0x10000u;
+            int d = op == 0xC3u ? -1 : 1;
+            do {
+                mem_wr(b, dst, mem_rd(b, src));
+                k++;
+                src = (uint16_t)(op == 0xF3u ? src + ((k & 1u) ? 1 : -1) : src + d);
+                if (op == 0xE3u) dst = (uint16_t)(dst + ((k & 1u) ? 1 : -1));
+                else if (op != 0xD3u) dst = (uint16_t)(dst + d);
+            } while (k < len);
+            return 17u + 6u * len;
+        }
+        case 0x83: case 0x93: case 0xA3: case 0xB3: /* TST #m,zp / abs / zp,X / abs,X */
+            m = p65_fetch(c, b);
+            a = p65_ea(c, b, (uint8_t)(((op & 0x10u) >> 1) | ((op & 0x20u) >> 1)), c->x, &cyc);
+            p65_bit(c, m, mem_rd(b, a));
+            return (op & 0x10u) ? 8u : 7u;
+        case 0x04: case 0x0C: case 0x14: case 0x1C: /* TSB, TRB */
+            a = p65_ea(c, b, op & 0x0Fu, 0u, &cyc);
+            v = mem_rd(b, a);
+            mem_wr(b, a, (op & 0x10u) ? (uint8_t)(v & ~c->a) : (uint8_t)(v | c->a));
+            p65_bit(c, c->a, v);
+            return (op & 0x08u) ? 7u : 6u;
+        case 0x34: case 0x3C: /* BIT */
+            a = p65_ea(c, b, op, c->x, &cyc);
+            p65_bit(c, c->a, mem_rd(b, a));
+            return (op & 0x08u) ? 5u : 4u;
+        case 0x89: p65_bit(c, c->a, p65_fetch(c, b)); return 2u;
+        case 0x64: case 0x74: case 0x9C: case 0x9E: /* STZ */
+            mem_wr(b, p65_ea(c, b, op == 0x9Cu ? 0x0Cu : op, c->x, &cyc), 0u);
+            return (op & 0x08u) ? 5u : 4u;
+        case 0x44: p65_push16(c, b, c->pc); cyc = 8u; goto bra; /* BSR: the address before its end */
+        case 0x80: cyc = 4u;
+        bra:
+            a = (uint32_t)(int32_t)(int8_t)p65_fetch(c, b);
+            c->pc = (uint16_t)(c->pc + a);
+            return cyc;
+        case 0x54: case 0xD4: return 3u; /* CSL, CSH: the clock is the caller's business */
+        case 0x1A: c->a++; p65_set_zn(c, c->a); return 2u;
+        case 0x3A: c->a--; p65_set_zn(c, c->a); return 2u;
+        case 0x5A: p65_push(c, b, c->y); return 3u;
+        case 0xDA: p65_push(c, b, c->x); return 3u;
+        case 0x7A: c->y = p65_pop(c, b); p65_set_zn(c, c->y); return 4u;
+        case 0xFA: c->x = p65_pop(c, b); p65_set_zn(c, c->x); return 4u;
+        case 0x6C: case 0x7C:
+            a = p65_fetch16(c, b);
+            c->pc = mem_rd16(b, (uint16_t)(op == 0x7Cu ? a + c->x : a));
+            return 7u;
+        case 0xF4: /* SET: the next ORA, AND, EOR or ADC works on the zero page at X */
+            v = mem_rd(b, c->pc);
+            if (!(v & 0x80u) && ((v & 3u) == 1u || (v & 0x1Fu) == 0x12u)) {
+                c->t = 2u; c->t_a = c->a;
+                c->a = mem_rd(b, zb + c->x);
+            }
+            return 2u;
+        case 0x33: case 0x63: case 0x5C: case 0xDC: case 0xE2: case 0xFC: return 2u; /* nothing */
+        default: return 0u;
+    }
+}
+
 uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0;
+    const uint32_t zb = c->zb;
+    uint32_t idle_pc = 0x10000u, idle_sig = 0u;
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled)) || c->halted) return 0;
 
@@ -807,23 +1002,24 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
                 break;
             }
         }
+        uint32_t vec = 0u;
         if (c->nmi_pending) {
             c->nmi_pending = 0;
-            p65_push16(c, b, c->pc);
-            p65_push(c, b, (uint8_t)((c->p & ~P65_B) | P65_U));
-            c->p |= P65_I;
-            c->pc = mem_rd16(b, 0xFFFAu);
-            if (bus_missed(b)) { *c = snap; break; }
-            used += 7u;
-            if (ext) ext->total_cycles += 7u;
-            continue;
+            vec = zb ? 0xFFFCu : 0xFFFAu;
+        } else if (!(c->p & P65_I) && !c->t) {
+            if (zb && ext && ext->io_firq_level) {
+                vec = 0xFFFAu; /* HuC6280: the timer */
+            } else if (c->irq_pending || c->irq_level || (ext && ext->io_irq_level)) {
+                c->irq_pending = 0;
+                vec = zb ? 0xFFF8u : 0xFFFEu;
+            }
         }
-        if ((c->irq_pending || c->irq_level || (ext && ext->io_irq_level)) && !(c->p & P65_I)) {
-            c->irq_pending = 0;
+        if (vec) {
             p65_push16(c, b, c->pc);
             p65_push(c, b, (uint8_t)((c->p & ~P65_B) | P65_U));
             c->p |= P65_I;
-            c->pc = mem_rd16(b, 0xFFFEu);
+            if (zb) c->p &= (uint8_t)~P65_D;
+            c->pc = mem_rd16(b, vec);
             if (bus_missed(b)) { *c = snap; break; }
             used += 7u;
             if (ext) ext->total_cycles += 7u;
@@ -849,6 +1045,11 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
         uint8_t op = p65_fetch(c, b);
         if (bus_missed(b)) { *c = snap; break; }
         uint32_t cyc = 2u;
+        if (zb) {
+            cyc = p65_huc(c, b, op);
+            if (cyc) goto finish_huc;
+            cyc = 2u;
+        }
 
         switch (op) {
             case 0x10: cyc = p65_branch(c, b, !(c->p & P65_N)); goto finish_ins;
@@ -870,20 +1071,20 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             switch (bbb) {
                 case 0: {
                     uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x);
-                    addr = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8);
+                    addr = p65_ptr(b, zb, zp);
                     cyc = 6u; break;
                 }
-                case 1: addr = p65_fetch(c, b); cyc = 3u; break;
+                case 1: addr = (uint16_t)(zb + p65_fetch(c, b)); cyc = 3u; break;
                 case 2: val = p65_fetch(c, b); cyc = 2u; break;
                 case 3: addr = p65_fetch16(c, b); cyc = 4u; break;
                 case 4: {
                     uint8_t zp = p65_fetch(c, b);
-                    uint16_t base = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8);
+                    uint16_t base = p65_ptr(b, zb, zp);
                     addr = (uint16_t)(base + c->y);
                     cyc = ((base & 0xFF00u) != (addr & 0xFF00u) || aaa == 4u) ? 6u : 5u;
                     break;
                 }
-                case 5: addr = (uint8_t)(p65_fetch(c, b) + c->x); cyc = 4u; break;
+                case 5: addr = (uint16_t)(zb + (uint8_t)(p65_fetch(c, b) + c->x)); cyc = 4u; break;
                 case 6: {
                     uint16_t base = p65_fetch16(c, b);
                     addr = (uint16_t)(base + c->y);
@@ -956,107 +1157,35 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
                 cyc = 5u; break;
             }
             case 0xA2: c->x = p65_fetch(c, b); p65_set_zn(c, c->x); break;
-            case 0xA6: c->x = mem_rd(b, p65_fetch(c, b)); p65_set_zn(c, c->x); cyc = 3u; break;
-            case 0xB6: c->x = mem_rd(b, (uint8_t)(p65_fetch(c, b) + c->y)); p65_set_zn(c, c->x); cyc = 4u; break;
-            case 0xAE: c->x = mem_rd(b, p65_fetch16(c, b)); p65_set_zn(c, c->x); cyc = 4u; break;
-            case 0xBE: {
-                uint16_t base = p65_fetch16(c, b);
-                uint16_t a = (uint16_t)(base + c->y);
-                c->x = mem_rd(b, a); p65_set_zn(c, c->x);
-                cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u;
-                break;
-            }
             case 0xA0: c->y = p65_fetch(c, b); p65_set_zn(c, c->y); break;
-            case 0xA4: c->y = mem_rd(b, p65_fetch(c, b)); p65_set_zn(c, c->y); cyc = 3u; break;
-            case 0xB4: c->y = mem_rd(b, (uint8_t)(p65_fetch(c, b) + c->x)); p65_set_zn(c, c->y); cyc = 4u; break;
-            case 0xAC: c->y = mem_rd(b, p65_fetch16(c, b)); p65_set_zn(c, c->y); cyc = 4u; break;
-            case 0xBC: {
-                uint16_t base = p65_fetch16(c, b);
-                uint16_t a = (uint16_t)(base + c->x);
-                c->y = mem_rd(b, a); p65_set_zn(c, c->y);
-                cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u;
-                break;
-            }
-            case 0x86: mem_wr(b, p65_fetch(c, b), c->x); cyc = 3u; break;
-            case 0x96: mem_wr(b, (uint8_t)(p65_fetch(c, b) + c->y), c->x); cyc = 4u; break;
-            case 0x8E: mem_wr(b, p65_fetch16(c, b), c->x); cyc = 4u; break;
-            case 0x84: mem_wr(b, p65_fetch(c, b), c->y); cyc = 3u; break;
-            case 0x94: mem_wr(b, (uint8_t)(p65_fetch(c, b) + c->x), c->y); cyc = 4u; break;
-            case 0x8C: mem_wr(b, p65_fetch16(c, b), c->y); cyc = 4u; break;
             case 0xE0: p65_cmp(c, c->x, p65_fetch(c, b)); break;
-            case 0xE4: p65_cmp(c, c->x, mem_rd(b, p65_fetch(c, b))); cyc = 3u; break;
-            case 0xEC: p65_cmp(c, c->x, mem_rd(b, p65_fetch16(c, b))); cyc = 4u; break;
             case 0xC0: p65_cmp(c, c->y, p65_fetch(c, b)); break;
-            case 0xC4: p65_cmp(c, c->y, mem_rd(b, p65_fetch(c, b))); cyc = 3u; break;
-            case 0xCC: p65_cmp(c, c->y, mem_rd(b, p65_fetch16(c, b))); cyc = 4u; break;
-            case 0x24: {
-                uint8_t v = mem_rd(b, p65_fetch(c, b));
-                c->p = (uint8_t)((c->p & ~(P65_Z | P65_V | P65_N)) | ((c->a & v) == 0 ? P65_Z : 0u) | (v & (P65_V | P65_N)));
-                cyc = 3u; break;
-            }
-            case 0x2C: {
-                uint8_t v = mem_rd(b, p65_fetch16(c, b));
-                c->p = (uint8_t)((c->p & ~(P65_Z | P65_V | P65_N)) | ((c->a & v) == 0 ? P65_Z : 0u) | (v & (P65_V | P65_N)));
-                cyc = 4u; break;
-            }
-            case 0xE6: { uint16_t a = p65_fetch(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) + 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 5u; break; }
-            case 0xF6: { uint16_t a = (uint8_t)(p65_fetch(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) + 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 6u; break; }
-            case 0xEE: { uint16_t a = p65_fetch16(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) + 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 6u; break; }
-            case 0xFE: { uint16_t a = (uint16_t)(p65_fetch16(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) + 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 7u; break; }
-            case 0xC6: { uint16_t a = p65_fetch(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 5u; break; }
-            case 0xD6: { uint16_t a = (uint8_t)(p65_fetch(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 6u; break; }
-            case 0xCE: { uint16_t a = p65_fetch16(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 6u; break; }
-            case 0xDE: { uint16_t a = (uint16_t)(p65_fetch16(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_set_zn(c, v); cyc = 7u; break; }
-            case 0x06: case 0x16: case 0x0E: case 0x1E:
-            case 0x26: case 0x36: case 0x2E: case 0x3E:
-            case 0x46: case 0x56: case 0x4E: case 0x5E:
-            case 0x66: case 0x76: case 0x6E: case 0x7E: {
-                uint16_t a;
-                uint8_t mode = (uint8_t)((op >> 2) & 0x07u);
-                if (mode == 1u) { a = p65_fetch(c, b); cyc = 5u; }
-                else if (mode == 5u) { a = (uint8_t)(p65_fetch(c, b) + c->x); cyc = 6u; }
-                else if (mode == 3u) { a = p65_fetch16(c, b); cyc = 6u; }
-                else { a = (uint16_t)(p65_fetch16(c, b) + c->x); cyc = 7u; }
-                uint8_t v = mem_rd(b, a);
-                uint8_t ci = (c->p & P65_C) ? 1u : 0u;
-                switch (op >> 5) {
-                    case 0: c->p = (uint8_t)((c->p & ~P65_C) | ((v & 0x80u) ? P65_C : 0u)); v <<= 1; break;
-                    case 1: c->p = (uint8_t)((c->p & ~P65_C) | ((v & 0x80u) ? P65_C : 0u)); v = (uint8_t)((v << 1) | ci); break;
-                    case 2: c->p = (uint8_t)((c->p & ~P65_C) | (v & 1u)); v >>= 1; break;
-                    case 3: c->p = (uint8_t)((c->p & ~P65_C) | (v & 1u)); v = (uint8_t)((v >> 1) | (ci ? 0x80u : 0u)); break;
-                }
-                mem_wr(b, a, v);
-                p65_set_zn(c, v);
-                break;
-            }
+            case 0xA6: case 0xB6: case 0xAE: case 0xBE: /* LDX */
+            case 0xA4: case 0xB4: case 0xAC: case 0xBC: /* LDY */
+            case 0x86: case 0x96: case 0x8E: case 0x84: case 0x94: case 0x8C: /* STX, STY */
+            case 0xE4: case 0xEC: case 0xC4: case 0xCC: /* CPX, CPY */
+            case 0x24: case 0x2C: /* BIT */
+            case 0x06: case 0x16: case 0x0E: case 0x1E: /* ASL */
+            case 0x26: case 0x36: case 0x2E: case 0x3E: /* ROL */
+            case 0x46: case 0x56: case 0x4E: case 0x5E: /* LSR */
+            case 0x66: case 0x76: case 0x6E: case 0x7E: /* ROR */
+            case 0xC6: case 0xD6: case 0xCE: case 0xDE: /* DEC */
+            case 0xE6: case 0xF6: case 0xEE: case 0xFE: /* INC */
             /* Common unofficial NMOS 6502/6507 opcodes used by Atari 2600 carts */
-            case 0x04: case 0x44: case 0x64: (void)mem_rd(b, p65_fetch(c, b)); cyc = 3u; break; /* NOP zp */
-            case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4:
-                (void)mem_rd(b, (uint8_t)(p65_fetch(c, b) + c->x)); cyc = 4u; break; /* NOP zp,X */
+            case 0x04: case 0x44: case 0x64: /* NOP zp */
+            case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4: /* NOP zp,X */
+            case 0x0C: /* NOP abs (triggers hotspots!) */
+            case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: /* NOP abs,X */
+            case 0xA7: case 0xB7: case 0xAF: case 0xBF: /* LAX */
+            case 0x87: case 0x97: case 0x8F: /* SAX */
+            case 0xC7: case 0xD7: case 0xCF: case 0xDF: /* DCP */
+                cyc = p65_mem_op(c, b, op);
+                break;
             case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
                 (void)p65_fetch(c, b); cyc = 2u; break; /* NOP #imm */
-            case 0x0C: (void)mem_rd(b, p65_fetch16(c, b)); cyc = 4u; break; /* NOP abs (triggers hotspots!) */
-            case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: {
-                uint16_t base = p65_fetch16(c, b);
-                uint16_t a = (uint16_t)(base + c->x);
-                (void)mem_rd(b, a);
-                cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u;
-                break; /* NOP abs,X */
-            }
-            case 0xA7: { uint8_t v = mem_rd(b, p65_fetch(c, b)); c->a = c->x = v; p65_set_zn(c, v); cyc = 3u; break; } /* LAX zp */
-            case 0xB7: { uint8_t v = mem_rd(b, (uint8_t)(p65_fetch(c, b) + c->y)); c->a = c->x = v; p65_set_zn(c, v); cyc = 4u; break; }
-            case 0xAF: { uint8_t v = mem_rd(b, p65_fetch16(c, b)); c->a = c->x = v; p65_set_zn(c, v); cyc = 4u; break; }
-            case 0xBF: { uint16_t base = p65_fetch16(c, b); uint16_t a = (uint16_t)(base + c->y); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 5u : 4u; break; }
-            case 0xA3: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = 6u; break; }
-            case 0xB3: { uint8_t zp = p65_fetch(c, b); uint16_t base = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); uint16_t a = (uint16_t)(base + c->y); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 6u : 5u; break; }
-            case 0x87: mem_wr(b, p65_fetch(c, b), (uint8_t)(c->a & c->x)); cyc = 3u; break; /* SAX zp */
-            case 0x97: mem_wr(b, (uint8_t)(p65_fetch(c, b) + c->y), (uint8_t)(c->a & c->x)); cyc = 4u; break;
-            case 0x8F: mem_wr(b, p65_fetch16(c, b), (uint8_t)(c->a & c->x)); cyc = 4u; break;
-            case 0x83: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = (uint16_t)mem_rd(b, zp) | (uint16_t)((uint16_t)mem_rd(b, (uint8_t)(zp + 1u)) << 8); mem_wr(b, a, (uint8_t)(c->a & c->x)); cyc = 6u; break; }
-            case 0xC7: { uint16_t a = p65_fetch(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 5u; break; } /* DCP zp */
-            case 0xD7: { uint16_t a = (uint8_t)(p65_fetch(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 6u; break; }
-            case 0xCF: { uint16_t a = p65_fetch16(c, b); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 6u; break; }
-            case 0xDF: { uint16_t a = (uint16_t)(p65_fetch16(c, b) + c->x); uint8_t v = (uint8_t)(mem_rd(b, a) - 1u); mem_wr(b, a, v); p65_cmp(c, c->a, v); cyc = 7u; break; }
+            case 0xA3: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = p65_ptr(b, 0u, zp); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = 6u; break; }
+            case 0xB3: { uint8_t zp = p65_fetch(c, b); uint16_t base = p65_ptr(b, 0u, zp); uint16_t a = (uint16_t)(base + c->y); uint8_t v = mem_rd(b, a); c->a = c->x = v; p65_set_zn(c, v); cyc = ((base & 0xFF00u) != (a & 0xFF00u)) ? 6u : 5u; break; }
+            case 0x83: { uint8_t zp = (uint8_t)(p65_fetch(c, b) + c->x); uint16_t a = p65_ptr(b, 0u, zp); mem_wr(b, a, (uint8_t)(c->a & c->x)); cyc = 6u; break; }
             case 0xCB: { uint8_t imm = p65_fetch(c, b); uint8_t ax = (uint8_t)(c->a & c->x); c->p = (uint8_t)((c->p & ~P65_C) | (ax >= imm ? P65_C : 0u)); c->x = (uint8_t)(ax - imm); p65_set_zn(c, c->x); cyc = 2u; break; } /* SBX #imm */
             case 0x4B: { c->a &= p65_fetch(c, b); c->p = (uint8_t)((c->p & ~P65_C) | (c->a & 1u)); c->a >>= 1; p65_set_zn(c, c->a); cyc = 2u; break; } /* ALR #imm */
             case 0x0B: case 0x2B: { c->a &= p65_fetch(c, b); p65_set_zn(c, c->a); c->p = (uint8_t)((c->p & ~P65_C) | ((c->a & 0x80u) ? P65_C : 0u)); cyc = 2u; break; } /* ANC #imm */
@@ -1064,6 +1193,28 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             default: cyc = 2u; break;
         }
 finish_ins:
+        if (zb) {
+            cyc = p65_huc_cyc(op, cyc);
+        finish_huc:
+            if (c->t && --c->t == 0u) { /* the operation after SET worked on memory */
+                mem_wr(b, zb + c->x, c->a);
+                c->a = c->t_a;
+                cyc += 3u;
+            }
+            /* A short loop that only reads, back with the same registers: it waits, for the
+             * next event at the earliest. That is what music programs do most of the time. */
+            if (!((k_huc_reads[op >> 5] >> (op & 31u)) & 1u)) idle_pc = 0x10000u;
+            else if ((uint16_t)(snap.pc - c->pc) < 16u) {
+                uint32_t sig = c->a | ((uint32_t)c->x << 8) | ((uint32_t)c->y << 16) | ((uint32_t)c->p << 24);
+                if (idle_pc == snap.pc && idle_sig == sig && ext) {
+                    uint32_t skip = budget - used, left = ext->io_next_event - ext->total_cycles;
+                    if (ext->io_next_event && left < skip) skip = left;
+                    if (cyc < skip) cyc = skip;
+                }
+                idle_pc = snap.pc;
+                idle_sig = sig;
+            }
+        }
         if (bus_missed(b) || (b->beam && (b->beam->sync_hit || b->beam->tape_full))) {
             *c = snap;
             if (b->beam) {

@@ -200,6 +200,7 @@ enum {
     COPROC_CMD_CLOCK         = 0x58, /* Firmware NTP/RTC UTC clock + local timezone offset */
     COPROC_CMD_DIAG          = 0x59, /* Binary diagnostics page query (replaces AT+UNDIAG?) */
     COPROC_CMD_SYS_CTL       = 0x5A, /* Binary system/admin control (replaces all AT+UN*) */
+    COPROC_CMD_INFLATE_STREAM = 0x5B, /* Deflate/zlib/gzip of any length, a packet at a time */
     COPROC_CMD_UMX_IO        = 0x60,
     COPROC_CMD_VOICE_OPEN    = 0x70,
     COPROC_CMD_VOICE_CLOSE   = 0x71,
@@ -245,6 +246,7 @@ enum {
     COPROC_RSP_STATE_SNAP    = 0x94, /* Save-state snapshot save/restore status & CRC32 */
     COPROC_RSP_CHAIN_BUNDLE  = 0x95, /* Bundled sub-replies from EXEC_CHAIN | BUNDLE_RSP */
     COPROC_RSP_LOCKSTEP      = 0x96, /* State/frame reply from COPROC_CMD_LOCKSTEP */
+    COPROC_RSP_INFLATE       = 0x97, /* Status + output from COPROC_CMD_INFLATE_STREAM */
     COPROC_RSP_FB_LINES      = 0xA0,
     COPROC_RSP_FB_SAMPLES    = 0xA1,
     COPROC_RSP_FB_BATCH      = 0xA2, /* Multi-strip dirty batch reply */
@@ -300,6 +302,12 @@ typedef struct COPROC_PACKED {
 #define COPROC_OPEN_FLAG_AUTO_BORROW (1u << 2) /* Fall back to borrow_net if heap fails */
 #define COPROC_OPEN_FLAG_SHORT_ACK   (1u << 3) /* Reply 3B [0xA6,0x81,0x00] / 4B [0xA6,0xFE,0x01,err] */
 #define COPROC_OPEN_FLAG_OFFLINE_MAX_DRAM (1u << 4) /* Stop Wi-Fi radio on ESP8266 for up to 48 KiB offline arena */
+/* With OFFLINE_MAX_DRAM: restart the ESP8266 without Wi-Fi and AT first, which
+ * leaves room for a 42..48 KiB arena. It takes a moment, and that PING gets no
+ * reply: repeat it for up to 3 s. The ESP restarts normally when there has been
+ * no session for 2.5 s, or on a BL6 probe or a PING without this flag. Firmware
+ * without this feature ignores the flag. */
+#define COPROC_OPEN_FLAG_OFFLINE_RESTART (1u << 5)
 #define COPROC_OPEN_ARENA_RANGE(min_kb, max_kb) \
     ((uint16_t)(((uint16_t)(min_kb) & 0xFFu) | (((uint16_t)(max_kb) & 0xFFu) << 8)))
 
@@ -942,6 +950,74 @@ typedef struct COPROC_PACKED {
     uint8_t  buf_type;
     uint16_t uncompressed_len;
 } coproc_cmd_decompress_t;
+
+/* Streaming inflate (COPROC_CMD_INFLATE_STREAM = 0x5B -> COPROC_RSP_INFLATE = 0x97).
+ *
+ * BEGIN once, then FEED compressed bytes until the reply says DONE. A reply that
+ * says MORE has filled its output: FEED again, starting at the first byte that
+ * was not consumed (with no data if all were). Every operation gets a reply.
+ * Older firmware answers COPROC_ERR_BAD_OPCODE, which is how to detect it.
+ * The decoder holds about 1.7 KiB of heap from BEGIN to END. */
+enum {
+    COPROC_INFS_OP_BEGIN = 0, /* coproc_cmd_infs_begin_t; drops a stream already open */
+    COPROC_INFS_OP_FEED  = 1, /* coproc_cmd_infs_feed_t, then compressed bytes */
+    COPROC_INFS_OP_END   = 2  /* free the decoder */
+};
+enum {
+    COPROC_INFS_FMT_RAW  = 0, /* bare deflate, as inside a ZIP member */
+    COPROC_INFS_FMT_ZLIB = 1,
+    COPROC_INFS_FMT_GZIP = 2  /* .gz, .vgz */
+};
+enum {
+    /* Output comes back in the replies. Needs a window slot of 2^window_bits. */
+    COPROC_INFS_SINK_HOST = 0,
+    /* Output goes to an arena slot from slot_off on; the slot is the window. */
+    COPROC_INFS_SINK_SLOT = 1,
+    /* No window at all: replies carry literals and "copy n bytes from d back" for
+     * the host to apply to the output it already holds. Bytes 0x00..0x7F: that
+     * many plus one literals follow. 0x80..0xFF: copy (byte & 0x7F) + 3 bytes
+     * from the distance that follows as uint16_t. */
+    COPROC_INFS_SINK_OPS  = 2
+};
+enum {
+    COPROC_INFS_ST_NEED     = 0x00, /* all input used: send the next piece */
+    COPROC_INFS_ST_MORE     = 0x01, /* output full: call again */
+    COPROC_INFS_ST_DONE     = 0x02, /* end of the stream, lengths and checksum good */
+    COPROC_INFS_ST_DATA     = 0x80, /* not valid deflate data, or a wrong header */
+    COPROC_INFS_ST_WINDOW   = 0x81, /* reaches back further than window_bits */
+    COPROC_INFS_ST_CHECK    = 0x82, /* wrong length or checksum at the end */
+    COPROC_INFS_ST_FULL     = 0x83, /* longer than the slot or than limit */
+    COPROC_INFS_ST_NOSTREAM = 0x84  /* FEED without BEGIN, or its slot has gone */
+};
+#define COPROC_INFS_FLAG_CHECKED (1u << 0) /* DONE: the firmware checked the checksum itself */
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_INFS_OP_BEGIN */
+    uint8_t  format;      /* COPROC_INFS_FMT_* */
+    uint8_t  sink;        /* COPROC_INFS_SINK_* */
+    uint8_t  slot;        /* window (HOST) or destination (SLOT); an existing arena slot */
+    uint16_t slot_off;
+    uint8_t  window_bits; /* HOST: 8..15; 15 suits any stream */
+    uint8_t  reserved;
+    uint32_t limit;       /* refuse output beyond this many bytes; 0 = no limit */
+} coproc_cmd_infs_begin_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_INFS_OP_FEED */
+    uint8_t  reserved;
+    uint16_t max_out;     /* most data bytes in the reply, 16 up; 0 = as many as fit.
+                           * SLOT: most output bytes before MORE, 0 = no limit */
+    /* Followed by compressed bytes */
+} coproc_cmd_infs_feed_t;
+
+typedef struct COPROC_PACKED {
+    uint8_t  status;      /* COPROC_INFS_ST_* */
+    uint8_t  flags;       /* COPROC_INFS_FLAG_* */
+    uint16_t consumed;    /* input bytes of this packet that need not be sent again */
+    uint32_t total_out;   /* uncompressed bytes so far */
+    uint32_t check;       /* DONE: the CRC-32 (gzip) or Adler-32 (zlib) from the stream */
+    /* Followed by output bytes (HOST) or literals and copies (OPS) */
+} coproc_rsp_inflate_t;
 
 /* =========================================================================
  * 4. UART Baud Switch & Programmable PA7/GPIO0 Mux
@@ -1915,6 +1991,12 @@ typedef struct COPROC_PACKED {
     uint16_t tick_pc;   /* Optional entry PC auto-stepped on COPROC_APU_RENDER_VM_TICK (0 = off) */
 } coproc_cmd_vm_config_t;
 
+/* May follow coproc_cmd_vm_config_t. Older firmware ignores it. */
+typedef struct COPROC_PACKED {
+    uint16_t tick_fuel; /* most VM steps per tick (0 = COPROC_VM_TICK_FUEL) */
+} coproc_vm_config_tail_t;
+#define COPROC_VM_TICK_FUEL 8192u
+
 typedef struct COPROC_PACKED {
     uint16_t fuel_limit;
     uint16_t in_offset;
@@ -1965,6 +2047,7 @@ typedef struct COPROC_PACKED {
 
 #define COPROC_CPU_CFG_RESET   (1u << 0)
 #define COPROC_CPU_CFG_SM83    (1u << 1) /* SM83 opcodes & flags on Z80 core */
+#define COPROC_CPU_CFG_HUC6280 (1u << 2) /* HuC6280 on the 6502 core (feature level 1). Give init_pc; banks: IO_HOOK_VM ops 5, 6 */
 
 #define COPROC_BANK_FLAG_ENABLE     (1u << 0)
 #define COPROC_BANK_FLAG_ZERO_IS_1  (1u << 1) /* MBC1-style bank 0 -> 1 quirk */
@@ -2254,7 +2337,7 @@ typedef struct COPROC_PACKED {
 typedef struct COPROC_PACKED {
     uint32_t addr;           /* +0:  in: guest addr (0 on timer tick) */
     uint32_t val;            /* +4:  in: write byte; out: read byte */
-    uint32_t op;             /* +8:  in: 0=READ, 1=WRITE, 2=TICK */
+    uint32_t op;             /* +8:  in: 0=READ, 1=WRITE, 2=TICK; HuC6280: 5=TAM (addr=mask), 6=TMA */
     uint32_t total_cycles;   /* +12: in: monotonic guest cycle counter */
     uint32_t ctl_flags;      /* +16: out: bit0=irq_level, bit1=nmi_edge, bit2=trap_host, bits8..15=trap_code */
     uint32_t next_event_cyc; /* +20: out: next guest cycle for op=2 TICK (0=none) */
@@ -2563,8 +2646,22 @@ typedef struct COPROC_PACKED {
     uint8_t  ota_capable; /* 1 on 2/4 MiB dual-slot chips, 0 on 1 MiB */
     uint8_t  ota_active;  /* 1 while an OTA session is open */
     uint8_t  ota_slot;    /* Running OTA slot (0 or 1) */
-    uint8_t  reserved;
+    union {
+        uint8_t feature_level; /* COPROC_FEATURE_LEVEL of the running firmware */
+        uint8_t reserved;      /* its name when it was always 0 */
+    };
 } coproc_rsp_fw_info_t;
+
+/* One number for everything the coprocessor can do, so that a program asks once
+ * instead of trying commands out. Each level includes the ones before it.
+ * 0: firmware from before this number, and the 1 MiB build.
+ * 1: INFLATE_STREAM; APU: W_AT, W_SVF, 64 voices, ADPCM4_TAB, BLEP, MOD_AND, MOD_LATCH_XOR,
+ *    sine shapes 4..7, LFSR steps, own LFO depths, LFO B, VM tick fuel. */
+#ifdef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+#define COPROC_FEATURE_LEVEL 0u
+#else
+#define COPROC_FEATURE_LEVEL 1u
+#endif
 
 typedef struct COPROC_PACKED {
     uint8_t  op;          /* COPROC_OTA_OP_* */
@@ -2932,6 +3029,7 @@ typedef void (*coproc_send_fn_t)(void *user, uint8_t opcode, uint8_t seq,
 typedef struct {
     void    *user;
     void    *(*alloc_fn)(void *user, size_t bytes);
+    void    *(*alloc32_fn)(void *user, size_t bytes); /* optional: for what is mostly used 32 bits at a time */
     void     (*free_fn)(void *user, void *ptr);
     uint32_t (*trng_fn)(void *user);
     /* Optional flash store backend (return 0 on success). */
@@ -3015,6 +3113,8 @@ typedef struct {
     uint8_t  a, x, y, sp, p;
     uint16_t pc;
     uint8_t  halted, irq_pending, nmi_pending, irq_level;
+    uint16_t zb;     /* where the zero page and stack are: 0x2000 makes it a HuC6280 */
+    uint8_t  t, t_a; /* HuC6280: instructions until SET is done, A meanwhile */
 } coproc_6502_t;
 
 typedef struct {
@@ -3304,6 +3404,9 @@ typedef struct {
     uint16_t            vm_tick_pc; /* Auto-tick entry PC for COPROC_APU_RENDER_VM_TICK (0 = off) */
     uint8_t             vm_xip_lru; /* 1-bit MRU way per set (4 sets) */
     uint8_t             vm_tick_pad;
+    uint16_t            vm_tick_fuel; /* VM steps per tick (0 = COPROC_VM_TICK_FUEL) */
+    uint16_t            vm_tick_pad2;
+    struct coproc_infs_s *infs; /* open COPROC_CMD_INFLATE_STREAM decoder (0 B when closed) */
     uint32_t            vm_ro_flash_base;  /* Optional RO Flash window mapped at >= 0x8000 */
     uint32_t            vm_ro_flash_bytes;
 
@@ -3446,7 +3549,7 @@ typedef struct COPROC_PACKED {
 /* =========================================================================
  * Generic APU / Synth Engine (0x78..0x7D / 0xF0, VM SYS 0x03)
  * ========================================================================= */
-#define COPROC_APU_MAX_VOICES     32u /* dynamically allocated 1..32 */
+#define COPROC_APU_MAX_VOICES     64u /* dynamically allocated 1..64 */
 #define COPROC_APU_MAX_SAMPLES    64u
 #define COPROC_APU_MAX_MMIO_RULES 16u
 #define COPROC_APU_CACHE_BYTES    128u
@@ -3464,14 +3567,16 @@ enum {
     COPROC_APU_SRC_ADPCM4_PREC  = 8, /* dconvert transform 7 (4-bit prec.) */
     COPROC_APU_SRC_ADPCM4_FAST16 = 9, /* DoomNew/Amoebax 16-state 4-bit LUT */
     COPROC_APU_SRC_BRR4         = 10, /* SNES SPC700 9-byte 16-sample blocks */
-    COPROC_APU_SRC_SINE         = 11, /* OPL2 waveforms 0..3 via duty_shape&3 */
+    COPROC_APU_SRC_SINE         = 11, /* OPL2/OPL3 waveforms 0..7 via duty_shape&7 */
+    COPROC_APU_SRC_ADPCM4_TAB   = 13, /* 4-bit ADPCM, rules and deltas in an arena slot */
     COPROC_APU_SRC_SID_COMBO    = 12  /* duty_shape: lo4=wave mask, hi4=PW */
 };
 
 enum {
     COPROC_APU_INTERP_NEAREST = 0,
     COPROC_APU_INTERP_LINEAR  = 1,
-    COPROC_APU_INTERP_GAUSS4  = 2
+    COPROC_APU_INTERP_GAUSS4  = 2,
+    COPROC_APU_INTERP_BLEP    = 3  /* PULSE, and TRI_SAW at shape 255: band-limited edges */
 };
 
 enum {
@@ -3490,7 +3595,10 @@ enum {
     COPROC_APU_MOD_RING_MOD   = 2,
     COPROC_APU_MOD_PHASE_MOD  = 3, /* 2-op FM / PCE LFO */
     COPROC_APU_MOD_PITCH_MOD  = 4, /* SPC700 PMON */
-    COPROC_APU_MOD_CLK_GATE   = 5  /* advance phase only when mod_src > 0 (TIA POLY5->POLY4) */
+    COPROC_APU_MOD_CLK_GATE   = 5, /* advance phase only when mod_src > 0 (TIA POLY5->POLY4) */
+    COPROC_APU_MOD_AND        = 6, /* low unless mod_src is high (AY tone & noise); depth bit 0: unless low */
+    COPROC_APU_MOD_LATCH_XOR  = 7  /* 1-bit: XOR with own level latched when mod_src wraps (POKEY
+                                    * high-pass); depth bit 0: also at mod_src's half turn */
 };
 
 /* LFSR mode flags in duty_shape when src_mode == COPROC_APU_SRC_LFSR (or shared LFSR voice=0xFF) */
@@ -3516,7 +3624,7 @@ enum {
 
 /* coproc_cmd_apu_render_t.flags bits */
 #define COPROC_APU_RENDER_DECIM2   0x01u /* step stream 2x per output sample (exact pitch, half UART) */
-#define COPROC_APU_RENDER_VM_TICK  0x02u /* run VM tick_pc (fuel 8192) before synthesizing audio */
+#define COPROC_APU_RENDER_VM_TICK  0x02u /* run VM tick_pc (fuel: coproc_vm_config_tail_t) before synthesizing audio */
 
 /* Combined VOICE_TICK + APU_RENDER request/response (0x7E -> 0xF1) */
 #define COPROC_VA_FLAG_PREMIX_IMA4 (1u << 4) /* PREMIX: voice_rx is 4-bit IMA-ADPCM (else signed PCM8) */
@@ -3552,7 +3660,8 @@ enum {
     COPROC_APU_FILT_LP1_HP1 = 3,
     COPROC_APU_FILT_SVF_LP  = 4,
     COPROC_APU_FILT_SVF_BP  = 5,
-    COPROC_APU_FILT_SVF_HP  = 6
+    COPROC_APU_FILT_SVF_HP  = 6,
+    COPROC_APU_FILT_SVF2    = 7  /* set by W_SVF */
 };
 
 #define COPROC_APU_FLAG_STEREO     (1u << 0)
@@ -3609,7 +3718,10 @@ enum {
     COPROC_APU_W_LFO         = 0x10,
     COPROC_APU_W_MOD_LOAD    = 0x11, /* load UZMOD ("UZM1") ProTracker pack from flash or arena */
     COPROC_APU_W_MOD_CTL     = 0x12, /* play/stop/pause/resume/switch song/set vol/free UZMOD */
-    COPROC_APU_W_PIN_BATCH   = 0x13  /* compact delta-cycle batch of pin/DAC edges (3 B/edge) */
+    COPROC_APU_W_PIN_BATCH   = 0x13, /* compact delta-cycle batch of pin/DAC edges (3 B/edge) */
+    COPROC_APU_W_SVF         = 0x15, /* precise state-variable filter, outputs can be combined */
+    COPROC_APU_W_AT          = 0x14, /* the ops behind it wait for a sample of the next render */
+    COPROC_APU_W_PIN_RUN     = 0x16  /* evenly clocked run of DAC levels (1 or 1.5 B/level) */
 };
 
 /* Parameter IDs for COPROC_APU_W_PARAM */
@@ -3667,11 +3779,16 @@ enum {
     COPROC_APU_P_MOD_SRC2    = 22, /* 2nd summed mod source (0xFF=none) */
     COPROC_APU_P_LFO_FLAGS   = 23, /* bit0=vibrato, bit1=tremolo */
     COPROC_APU_P_LFSR_TAP_B2 = 24, /* lfsr_tap bits 16..23 (HuC6280 bit17, OPL2 bit22) */
-    COPROC_APU_P_LFSR_TAP_B3 = 25  /* lfsr_tap bits 24..31 */
+    COPROC_APU_P_LFSR_TAP_B3 = 25, /* lfsr_tap bits 24..31 */
+    /* These came with COPROC_APU_W_AT: feature level 1 */
+    COPROC_APU_P_LFSR_STEPS  = 26, /* LFSR steps per phase wrap, 1..64 (0 => 1): noise clocked faster
+                                    * than the synth rate; 1-bit output is averaged over them */
+    COPROC_APU_P_VIB_DEPTH   = 27, /* this voice's own vibrato depth, 255 = +-12.5% (0 => the LFO's) */
+    COPROC_APU_P_TREM_DEPTH  = 28  /* own tremolo depth: attenuates by up to n/256 (0 => the LFO's) */
 };
 
 typedef struct COPROC_PACKED {
-    uint8_t  num_voices;  /* 0 => free APU, else 1..32 (lazy pool) */
+    uint8_t  num_voices;  /* 0 => free APU, else 1..64 (lazy pool) */
     uint8_t  flags;       /* COPROC_APU_FLAG_* */
     uint8_t  out_fmt;     /* COPROC_APU_OUT_* */
     uint8_t  oversample;  /* 0 or 1 => 1x; 2..4 => synth at out_rate*N */
@@ -3701,6 +3818,15 @@ typedef struct COPROC_PACKED {
     uint16_t base_rate;   /* nominal sample rate in Hz (0 => out_rate) */
     uint16_t reserved;
 } coproc_apu_sample_entry_t;
+
+/* In the arena slot named by the sample entry's reserved field (slot | 256 * unit of 4 bytes):
+ * then rows x 8 int16 deltas; rows 0: step = step * adj >> 6 within 127..24576 */
+typedef struct COPROC_PACKED {
+    uint8_t rows;
+    uint8_t flags;        /* bit 0: high nibble first, 1: 12-bit accumulator wraps, 2: 12-bit clamps, 3: adj is signed */
+    uint8_t adj[8];
+    uint8_t reserved[2];
+} coproc_apu_adpcm_rules_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  count;
@@ -3795,6 +3921,13 @@ typedef struct COPROC_PACKED {
     uint8_t  svf_q;
 } coproc_apu_op_filter_t;
 
+/* g = tan(pi * cutoff / synth_rate), k = 1/Q: a1 = 1/(1+g(g+k)), a2 = g*a1, a3 = g*a2, all x32768; k x16384 */
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_SVF */
+    uint8_t  mix;         /* bit 0 low, 1 band, 2 high pass */
+    uint16_t a1, a2, a3, k;
+} coproc_apu_op_svf_t;
+
 typedef struct COPROC_PACKED {
     uint8_t  op;          /* COPROC_APU_W_MASTER */
     uint8_t  master_vol;
@@ -3823,6 +3956,27 @@ typedef struct COPROC_PACKED {
 
 #define COPROC_APU_LFO_VIB         (1u << 0)
 #define COPROC_APU_LFO_TREM        (1u << 1)
+#define COPROC_APU_LFO_VIB_B       (1u << 2) /* own vibrato follows LFO B */
+#define COPROC_APU_LFO_VIB_X4      (1u << 4) /* own vibrato reaches +-50 % */
+#define COPROC_APU_LFO_TREM_B      (1u << 3) /* own tremolo follows LFO B */
+#define COPROC_APU_LFO_SHAPE_B     0x80u     /* in shape: set LFO B, which only voices' own depths use */
+
+/* COPROC_APU_W_AT: the ops that follow, up to the next W_AT or the end of the
+ * write, take effect `at` output samples into the next render. 0 is its first
+ * sample; stamps past its end carry over to the one after. Ops run in the order
+ * they were written, never before one written earlier. PIN_* ops have a clock
+ * of their own and do not wait. Up to COPROC_APU_EVQ_CAP bytes wait (4 + ops for
+ * each W_AT); if more come, the oldest take effect early. Older firmware answers
+ * COPROC_ERR_BAD_OPCODE: a W_AT with AT_CLEAR and nothing behind it is a probe. */
+#define COPROC_APU_AT_CLEAR        (1u << 0) /* first drop everything still waiting */
+#define COPROC_APU_AT_QUEUE(n)     ((uint8_t)((n) << 4)) /* 1..15: hold n x 256 bytes, not
+                                              * COPROC_APU_EVQ_CAP; counts in the first W_AT with ops */
+#define COPROC_APU_EVQ_CAP         1024u
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_AT */
+    uint8_t  flags;       /* COPROC_APU_AT_* */
+    uint16_t at;          /* output samples */
+} coproc_apu_op_at_t;
 
 typedef struct COPROC_PACKED {
     uint8_t  op;          /* COPROC_APU_W_LFO */
@@ -3865,6 +4019,21 @@ typedef struct COPROC_PACKED {
     uint8_t  reserved;
     /* Followed by count * coproc_apu_pin_batch_entry_t */
 } coproc_apu_op_pin_batch_t; /* 4 B + 3*count B */
+
+/* COPROC_APU_W_PIN_RUN (feature level 1): the same as `count` PIN_EDGE ops, the
+ * first at `cycle` + frac/256 and each `step`/256 cycles after the one before.
+ * With WAITS, 4-bit counts follow the levels, high nibble first: the time from
+ * a level to the next is that many steps. Edges are rounded down to a cycle. */
+#define COPROC_APU_PIN_RUN_UNSIGNED  (1u << 0) /* levels are 0..255 around 128 */
+#define COPROC_APU_PIN_RUN_WAITS     (1u << 1) /* (count + 1) / 2 bytes of waits follow */
+typedef struct COPROC_PACKED {
+    uint8_t  op;          /* COPROC_APU_W_PIN_RUN (0x16) */
+    uint8_t  flags;       /* COPROC_APU_PIN_RUN_* */
+    uint8_t  count;       /* level bytes following */
+    uint8_t  frac;        /* 1/256 cycles */
+    uint32_t cycle;       /* guest cycle timestamp of the first level */
+    uint32_t step;        /* guest cycles, 24.8; below 2^28 */
+} coproc_apu_op_pin_run_t; /* 12 B + levels + waits */
 
 typedef struct COPROC_PACKED {
     uint8_t  op;          /* COPROC_APU_W_PIN_PATTERN */
