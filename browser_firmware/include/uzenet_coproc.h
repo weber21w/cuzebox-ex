@@ -356,7 +356,7 @@ typedef struct COPROC_PACKED {
     uint16_t audio_samples; /* 0 => out_rate/60 default */
     uint8_t  audio_fmt;     /* 0xFF => APU default out_fmt */
     uint8_t  strip_lines;   /* 0 => 4, clamped 1..16 */
-    uint8_t  pack_mode;     /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE */
+    uint8_t  pack_mode;     /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / RUN4 / DIRTY_RUN4 */
     uint8_t  start_strip;   /* round-robin start strip */
     uint16_t max_bytes;     /* 0 => COPROC_MAX_PAYLOAD */
     uint8_t  flags;         /* COPROC_FSYNC_* */
@@ -374,7 +374,7 @@ typedef struct COPROC_PACKED {
     uint16_t audio_bytes;       /* byte length of attached audio payload */
     uint8_t  audio_active_mask; /* APU active voice bitmask */
     uint8_t  strip_lines;       /* lines per strip */
-    uint8_t  pack_mode;         /* RAW / RLE / DIRTY_RLE */
+    uint8_t  pack_mode;         /* RAW / RLE / DIRTY_RLE / SPAN_RLE / RUN4 / DIRTY_RUN4 */
     uint8_t  strips_sent;       /* count of strip records following audio */
     uint8_t  next_strip;        /* next round-robin strip index */
     uint8_t  flags;             /* COPROC_FSYNC_RSP_* */
@@ -452,8 +452,21 @@ enum {
     COPROC_FB_PACK_BTC4      = 0x04, /* 4x4 2-color block (4 B/block, optional delta) */
     COPROC_FB_PACK_DIRTY_RLE = 0x05, /* row-dirty bitmask + RLE (0 B shadow FB) */
     COPROC_FB_PACK_CCC       = 0x06, /* 4x4 2-color, UzenetTube CCC row layout */
-    COPROC_FB_PACK_SPAN_RLE  = 0x07  /* row-dirty bitmask + per-row [x0_byte, len, RLE] */
+    COPROC_FB_PACK_SPAN_RLE  = 0x07, /* row-dirty bitmask + per-row [x0_byte, len, RLE] */
+    COPROC_FB_PACK_RUN4      = 0x08, /* 16-color pixel runs, 1 B per run (see below) */
+    COPROC_FB_PACK_DIRTY_RUN4 = 0x09 /* row-dirty bitmask + RUN4 changed rows */
 };
+
+/* RUN4 line: one byte per run of equal 4-bit pixels, (color << 4) | n, left pixel first.
+ *   n = 1..14  the next n pixels are color
+ *   n = 0      the rest of the line is color
+ *   n = 15     a length byte follows: 15..255 pixels of color, or 0 at the start of a
+ *              line: raw_stride unpacked 4bpp bytes follow (a line never exceeds raw + 2)
+ * There is no end-of-line byte: a line ends after raw_stride * 2 pixels. Other pixel
+ * formats are coded as if their packed bytes were 4bpp, which is lossless but packs less.
+ * Firmware without RUN4 answers COPROC_ERR_UNSUPPORTED. */
+#define COPROC_RUN4_LONG 0x0Fu
+#define COPROC_RUN4_RAW  0x0Fu
 
 #define COPROC_FB_READ_EVEN      (1u << 0) /* interlace: even rows only */
 #define COPROC_FB_READ_ODD       (1u << 1) /* interlace: odd rows only */
@@ -536,8 +549,16 @@ typedef struct COPROC_PACKED {
 typedef struct COPROC_PACKED {
     uint16_t v0, v1, v2;
     uint8_t  color;
-    uint8_t  flags;
+    uint8_t  flags;        /* COPROC_PRIM3D_* for MESH; XFORM_PROJECT only passes them on */
 } coproc_prim3d_t;
+
+/* A flat four-sided face in the same 8 bytes, for MESH only. Corners go round the outline,
+ * wound like a triangle's; indices are 12 bits, d being split over the top bits of v0..v2.
+ * Use as an initializer: { COPROC_QUAD3D(a, b, c, d, color) } */
+#define COPROC_PRIM3D_QUAD 0x80u
+#define COPROC_QUAD3D(a, b, c, d, color) \
+    (uint16_t)((a) | ((d) & 0x00Fu) << 12), (uint16_t)((b) | ((d) & 0x0F0u) << 8), \
+    (uint16_t)((c) | ((d) & 0xF00u) << 4), (color), COPROC_PRIM3D_QUAD
 
 typedef struct COPROC_PACKED {
     uint8_t  vert_slot;
@@ -1013,7 +1034,8 @@ enum {
     COPROC_FB_OP_UI_BOX         = 0x22, /* Composite 3D beveled GUI panel/button/window box */
     COPROC_FB_OP_BITMAP_SCALE   = 0x23, /* Nearest-neighbor/AA2X scaled 1/2/4bpp VRAM -> FB blit */
     COPROC_FB_OP_TILE_BLIT      = 0x24, /* Display-list wrapper for planar 1/2/4bpp tile+OAM blit */
-    COPROC_FB_OP_SCANLINE_CTL   = 0x25  /* Bind per-scanline scroll/palette raster-split table */
+    COPROC_FB_OP_SCANLINE_CTL   = 0x25, /* Bind per-scanline scroll/palette raster-split table */
+    COPROC_FB_OP_MESH           = 0x26  /* Transform, light, depth-sort and fill a 3D mesh of triangles and quads */
 };
 
 #define COPROC_SCANLINE_OVERRIDE_X   (1u << 0) /* Replace scroll_x / src X offset on line y */
@@ -1289,6 +1311,33 @@ typedef struct COPROC_PACKED {
     uint8_t  default_size; /* Used if rec.size==0xFF (0 => treat rec.size==0 as skip) */
     uint8_t  color;        /* Used when COLOR_OVERRIDE set */
 } coproc_fb_op_particle_batch_t;
+
+#define COPROC_MESH_FLAG_CULL    (1u << 0) /* Skip back faces (same winding as XFORM_PROJECT) */
+#define COPROC_MESH_FLAG_NO_SORT (1u << 1) /* Draw in list order instead of far to near */
+
+/* One flat-shaded 3D object, drawn into the FB with nothing sent back.
+ * Angles are 0..65535 per turn; the model turns by roll, pitch, then yaw.
+ * With normals, level = max(0, n.l) * shades selects a LIGHT_TABLE bank if one
+ * is bound, otherwise it is added to the face's colour (palette ramps). */
+typedef struct {           /* naturally aligned, no padding */
+    uint8_t  op;           /* COPROC_FB_OP_MESH (0x26) */
+    uint8_t  vert_slot;    /* coproc_vert3d_t[] */
+    uint8_t  prim_slot;    /* coproc_prim3d_t[]: triangles and COPROC_QUAD3D in any mix */
+    uint8_t  norm_slot;    /* int8_t[3] unit normal * 127 per face; 0xFF = unlit */
+    uint8_t  flags;        /* COPROC_MESH_FLAG_* */
+    uint8_t  shades;       /* Light levels (0..shades-1) */
+    int8_t   lx, ly, lz;   /* World direction towards the light * 127 */
+    uint8_t  aspect;       /* Pixel width / height in 1/16ths; 0 = square pixels */
+    int16_t  x, y, z;      /* Model position */
+    uint16_t yaw, pitch, roll;
+    int16_t  cam_x, cam_y, cam_z;
+    uint16_t cam_yaw, cam_pitch;
+    int16_t  focal;        /* Focal length in rows (in pixels when they are square) */
+    int16_t  half_w, half_h; /* Screen centre */
+    int16_t  near_z;       /* Near plane (< 1 => 1); crossing faces are clipped */
+    uint16_t prim_first;
+    uint16_t prim_count;   /* 0 => all from prim_first */
+} coproc_fb_op_mesh_t;     /* 44 B */
 
 #define COPROC_POLY_FLAG_OUTLINE  (1u << 0) /* Stroke closed polygon outline only */
 
@@ -1644,7 +1693,7 @@ typedef struct COPROC_PACKED {
     uint16_t start_line;   /* First Y scanline */
     uint16_t w_bytes;      /* Packed bytes per row to read (0 => remainder of row) */
     uint16_t line_count;   /* Number of scanlines */
-    uint8_t  pack_mode;    /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / DIRTY_XOR */
+    uint8_t  pack_mode;    /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / DIRTY_XOR / RUN4 / DIRTY_RUN4 */
     uint8_t  flags;        /* COPROC_FB_RRECT_* | COPROC_FB_READ_CAP256(n) */
 } coproc_cmd_fb_read_rect_t;
 
@@ -1654,7 +1703,7 @@ typedef struct COPROC_PACKED {
     uint16_t start_line;   /* First Y scanline */
     uint16_t line_count;   /* Total scanlines to stream */
     uint8_t  chunk_rows;   /* Lines per emitted COPROC_RSP_FB_LINES packet (1..16, 0=>2) */
-    uint8_t  pack_mode;    /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / DIRTY_XOR */
+    uint8_t  pack_mode;    /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / DIRTY_XOR / RUN4 / DIRTY_RUN4 */
     uint16_t x_byte;       /* Optional sub-rect starting packed byte offset (0 => full row) */
     uint16_t w_bytes;      /* Optional sub-rect packed byte width (0 => full row) */
     uint8_t  flags;        /* COPROC_FB_RSTREAM_* | COPROC_FB_READ_CAP256(n) */
@@ -1668,7 +1717,7 @@ typedef struct COPROC_PACKED {
 
 typedef struct COPROC_PACKED {
     uint8_t  strip_lines;   /* Lines per strip (1..16, 0 => 4) */
-    uint8_t  pack_mode;     /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE */
+    uint8_t  pack_mode;     /* COPROC_FB_PACK_RAW / RLE / DIRTY_RLE / SPAN_RLE / RUN4 / DIRTY_RUN4 */
     uint16_t max_bytes;     /* Max total payload bytes (0 => COPROC_MAX_PAYLOAD) */
     uint8_t  start_strip;   /* First strip index to scan (0..63, round-robin) */
     uint8_t  flags;         /* COPROC_FB_BATCH_* */
