@@ -1,5 +1,6 @@
 #ifdef ESP_PLATFORM
 #pragma GCC optimize ("Os,no-inline-small-functions,no-inline-functions-called-once")
+#include "sdkconfig.h"
 #endif
 /*
  *  Portable UzeNet Voice Coprocessor Core (ESP8266 / ESP32-C3 / CUzeboxEX)
@@ -8,15 +9,89 @@
  */
 
 #include "un_voice_core.h"
+#include <stddef.h>
 #include <string.h>
 
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__)
+#  define UV_ALIGN4 __attribute__((aligned(4)))
+static inline uint8_t uv_ro_u8(const uint8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (uint8_t)(w >> ((i & 3u) << 3));
+}
+static inline int8_t uv_ro_i8(const int8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (int8_t)(w >> ((i & 3u) << 3));
+}
+static inline uint16_t uv_ro_u16(const uint16_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 1];
+    return (uint16_t)(w >> ((i & 1u) << 4));
+}
+static inline int16_t uv_ro_i16(const int16_t *p, uint32_t i) {
+    return (int16_t)uv_ro_u16((const uint16_t *)(const void *)p, i);
+}
+#else
+#  define UV_ALIGN4
+#  define uv_ro_u8(p, i)  ((p)[i])
+#  define uv_ro_i8(p, i)  ((p)[i])
+#  define uv_ro_u16(p, i) ((p)[i])
+#  define uv_ro_i16(p, i) ((p)[i])
+#endif
+
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__) && !defined(UN_COPROC_C_REF)
+#  define UN_VOICE_XTENSA_ASM 1
+extern uint8_t un_asm_ima4_enc_sample(int16_t *io_pred, uint8_t *io_idx, int16_t sample);
+extern int16_t un_asm_ima4_dec_nib(int16_t *io_pred, uint8_t *io_idx, uint8_t nib);
+extern uint8_t un_asm_uv_ulaw_enc(int16_t s);
+extern int16_t un_asm_uv_ulaw_dec(uint8_t u);
+extern uint16_t un_asm_uv_plc_lag(const int16_t *pcm, uint32_t rd, uint32_t mask);
+extern uint32_t un_asm_uv_gain_peak(int16_t *mix, uint32_t n, uint32_t gain);
+extern int16_t  un_asm_uv_apply_fx(int16_t *fx3, uint32_t *mod_phase, int32_t s,
+                                   uint32_t mode_div, const int16_t *sin_q);
+extern uint32_t un_asm_uv_mix_peer(int16_t *peer_state, int16_t *mix,
+                                   uint32_t want, uint32_t pg_mask);
+extern void     un_asm_uv_pack_pcm8(const int16_t *mix, uint8_t *dst,
+                                    uint32_t n, uint32_t xor_mask);
+_Static_assert(offsetof(un_voice_ctx_t, fx_hpf_y) == offsetof(un_voice_ctx_t, fx_hpf_x) + 2 &&
+               offsetof(un_voice_ctx_t, fx_lpf_y) == offsetof(un_voice_ctx_t, fx_hpf_x) + 4,
+               "un_asm_uv_apply_fx expects fx_hpf_x/fx_hpf_y/fx_lpf_y adjacent");
+_Static_assert(offsetof(un_voice_peer_t, wr)  == offsetof(un_voice_peer_t, last_sample) + 2 &&
+               offsetof(un_voice_peer_t, rd)  == offsetof(un_voice_peer_t, last_sample) + 4 &&
+               offsetof(un_voice_peer_t, pcm) == offsetof(un_voice_peer_t, last_sample) + 6,
+               "un_asm_uv_mix_peer expects last_sample/wr/rd/pcm contiguous");
+#endif
+
+static int16_t uv_sat_add16(int16_t a, int32_t b) {
+    int32_t acc = (int32_t)a + b;
+    if (acc > 32767) return 32767;
+    if (acc < -32768) return -32768;
+    return (int16_t)acc;
+}
+
+#ifdef UN_VOICE_XTENSA_ASM
+#define uv_gain_peak(buf_, n_, gain_) un_asm_uv_gain_peak((buf_), (n_), (gain_))
+#else
+static uint32_t uv_gain_peak(int16_t *buf, uint16_t n, uint8_t gain) {
+    uint32_t peak = 0u;
+    for (uint16_t i = 0u; i < n; ++i) {
+        int32_t s = ((int32_t)buf[i] * (int32_t)gain) >> 7;
+        if (s > 32767) s = 32767;
+        else if (s < -32768) s = -32768;
+        buf[i] = (int16_t)s;
+        uint32_t mag = (uint32_t)(s < 0 ? -s : s);
+        if (mag > peak) peak = mag;
+    }
+    return peak;
+}
+#endif
+
+#ifndef UN_VOICE_XTENSA_ASM
 /* Standard Intel/DVI IMA-ADPCM tables (identical to uzemic_protocol.h) */
-static const int8_t uv_idx_tab[16] = {
+static const int8_t UV_ALIGN4 uv_idx_tab[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8,
     -1, -1, -1, -1, 2, 4, 6, 8
 };
 
-static const uint16_t uv_step_tab[89] = {
+static const uint16_t UV_ALIGN4 uv_step_tab[90] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
     19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
     50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
@@ -25,11 +100,12 @@ static const uint16_t uv_step_tab[89] = {
     876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
     2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
     5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
-    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767, 0
 };
+#endif
 
 /* Quarter-wave Q15 sine table (64 entries -> 256-step full sine, zero float!) */
-static const int16_t uv_sin_q[65] = {
+static const int16_t UV_ALIGN4 uv_sin_q[66] = {
         0,   804,  1608,  2410,  3212,  4011,  4808,  5602,
      6393,  7179,  7962,  8739,  9512, 10278, 11039, 11793,
     12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
@@ -38,17 +114,17 @@ static const int16_t uv_sin_q[65] = {
     27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
     30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
     32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
-    32767
+    32767, 0
 };
 
 static int16_t uv_sin256(uint8_t idx) {
     uint8_t q = idx >> 6;
     uint8_t p = idx & 63u;
     switch (q) {
-        case 0u: return uv_sin_q[p];
-        case 1u: return uv_sin_q[64u - p];
-        case 2u: return (int16_t)(-uv_sin_q[p]);
-        default: return (int16_t)(-uv_sin_q[64u - p]);
+        case 0u: return uv_ro_i16(uv_sin_q, p);
+        case 1u: return uv_ro_i16(uv_sin_q, 64u - p);
+        case 2u: return (int16_t)(-uv_ro_i16(uv_sin_q, p));
+        default: return (int16_t)(-uv_ro_i16(uv_sin_q, 64u - p));
     }
 }
 
@@ -58,9 +134,12 @@ static void uv_adpcm_reset(un_voice_adpcm_t *st) {
 }
 
 static uint8_t uv_adpcm_enc(un_voice_adpcm_t *st, int16_t sample) {
+#ifdef UN_VOICE_XTENSA_ASM
+    return un_asm_ima4_enc_sample(&st->pred, &st->step_index, sample);
+#else
     int32_t diff = (int32_t)sample - (int32_t)st->pred;
     uint8_t sign = 0u;
-    uint16_t step = uv_step_tab[st->step_index];
+    uint16_t step = uv_ro_u16(uv_step_tab, st->step_index);
     uint8_t delta = 0u;
     int32_t vpdiff = (int32_t)(step >> 3);
     int32_t pred;
@@ -79,16 +158,20 @@ static uint8_t uv_adpcm_enc(un_voice_adpcm_t *st, int16_t sample) {
     st->pred = (int16_t)pred;
 
     delta |= sign;
-    idx = (int16_t)st->step_index + (int16_t)uv_idx_tab[delta];
+    idx = (int16_t)st->step_index + (int16_t)uv_ro_i8(uv_idx_tab, delta);
     if (idx < 0) idx = 0;
     else if (idx > 88) idx = 88;
     st->step_index = (uint8_t)idx;
     return delta;
+#endif
 }
 
 static int16_t uv_adpcm_dec(un_voice_adpcm_t *st, uint8_t nibble) {
+#ifdef UN_VOICE_XTENSA_ASM
+    return un_asm_ima4_dec_nib(&st->pred, &st->step_index, nibble);
+#else
     uint8_t delta = nibble & 0x0Fu;
-    uint16_t step = uv_step_tab[st->step_index];
+    uint16_t step = uv_ro_u16(uv_step_tab, st->step_index);
     int32_t vpdiff = (int32_t)(step >> 3);
     int32_t pred;
     int16_t idx;
@@ -102,14 +185,19 @@ static int16_t uv_adpcm_dec(un_voice_adpcm_t *st, uint8_t nibble) {
     else if (pred < -32768) pred = -32768;
     st->pred = (int16_t)pred;
 
-    idx = (int16_t)st->step_index + (int16_t)uv_idx_tab[delta];
+    idx = (int16_t)st->step_index + (int16_t)uv_ro_i8(uv_idx_tab, delta);
     if (idx < 0) idx = 0;
     else if (idx > 88) idx = 88;
     st->step_index = (uint8_t)idx;
     return st->pred;
+#endif
 }
 
 /* Standard ITU-T G.711 u-law encode/decode for VoIP/SIP interop */
+#ifdef UN_VOICE_XTENSA_ASM
+#define uv_ulaw_enc un_asm_uv_ulaw_enc
+#define uv_ulaw_dec un_asm_uv_ulaw_dec
+#else
 static uint8_t uv_ulaw_enc(int16_t s) {
     uint8_t sign = 0u;
     int32_t mag = s;
@@ -132,6 +220,7 @@ static int16_t uv_ulaw_dec(uint8_t u) {
     t -= 0x84;
     return (c & 0x80u) ? (int16_t)(-t) : (int16_t)t;
 }
+#endif
 
 static uint32_t uv_sample_rate(uint8_t div) {
     if (div == 1u) return 15734u;
@@ -329,6 +418,10 @@ static int16_t uv_next_clip_sample(un_voice_ctx_t *v, uint8_t *got) {
 
 /* Optional integer voice FX (walkie-talkie radio, robot ring-mod, narrowband telephone) */
 static int16_t uv_apply_fx(un_voice_ctx_t *v, int16_t s) {
+#ifdef UN_VOICE_XTENSA_ASM
+    return un_asm_uv_apply_fx(&v->fx_hpf_x, &v->fx_mod_phase, s,
+                              (uint32_t)v->fx_mode | ((uint32_t)v->sample_div << 8), uv_sin_q);
+#else
     if (v->fx_mode == UN_VOICE_FX_NONE) return s;
     if (v->fx_mode == UN_VOICE_FX_RADIO) {
         /* 1-pole high-pass (~500 Hz) + gentle overdrive soft-clip for walkie-talkie grit */
@@ -342,9 +435,10 @@ static int16_t uv_apply_fx(un_voice_ctx_t *v, int16_t s) {
         return (int16_t)y;
     }
     if (v->fx_mode == UN_VOICE_FX_ROBOT) {
-        /* 180 Hz integer ring-modulator using uv_sin256 */
-        uint32_t sr = uv_sample_rate(v->sample_div);
-        uint32_t step = (uint32_t)(((uint64_t)180u << 32) / sr);
+        /* 180 Hz integer ring-modulator using uv_sin256 (compile-time folded, 0 runtime div) */
+        uint32_t step = (v->sample_div == 1u) ? (uint32_t)(((uint64_t)180u << 32) / 15734u)
+                      : (v->sample_div == 4u) ? (uint32_t)(((uint64_t)180u << 32) / 3933u)
+                                              : (uint32_t)(((uint64_t)180u << 32) / 7867u);
         int32_t mod = uv_sin256((uint8_t)(v->fx_mod_phase >> 24));
         v->fx_mod_phase += step;
         int32_t y = ((int32_t)s * mod) >> 14;
@@ -363,13 +457,15 @@ static int16_t uv_apply_fx(un_voice_ctx_t *v, int16_t s) {
         return (int16_t)lp;
     }
     return s;
+#endif
 }
 
 static int16_t uv_next_roger_sample(un_voice_ctx_t *v) {
     if (v->fx_roger_left == 0u) return 0;
     v->fx_roger_left--;
-    uint32_t sr = uv_sample_rate(v->sample_div);
-    uint32_t step = (uint32_t)(((uint64_t)1200u << 32) / sr);
+    uint32_t step = (v->sample_div == 1u) ? (uint32_t)(((uint64_t)1200u << 32) / 15734u)
+                  : (v->sample_div == 4u) ? (uint32_t)(((uint64_t)1200u << 32) / 3933u)
+                                          : (uint32_t)(((uint64_t)1200u << 32) / 7867u);
     int16_t s = (int16_t)(uv_sin256((uint8_t)(v->fx_roger_phase >> 24)) >> 2);
     v->fx_roger_phase += step;
     return s;
@@ -670,6 +766,9 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                     /* Pitch-period waveform-extrapolated PLC using recent decoded samples
                      * already retained behind p->rd in p->pcm[] (zero extra RAM). */
                     const uint16_t mask = (uint16_t)(UN_VOICE_JITTER_CAP - 1u);
+#ifdef UN_VOICE_XTENSA_ASM
+                    uint16_t best_lag = un_asm_uv_plc_lag(p->pcm, p->rd, mask);
+#else
                     uint16_t best_lag = 32u;
                     uint32_t best_sad = 0xFFFFFFFFu;
                     for (uint16_t lag = 12u; lag <= 64u; lag += 2u) {
@@ -682,21 +781,21 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                         }
                         if (sad < best_sad) { best_sad = sad; best_lag = lag; }
                     }
-                    static const uint8_t plc_g0[4] = { 224u, 176u, 112u, 48u };
-                    static const uint8_t plc_g1[4] = { 176u, 112u,  48u,  0u };
-                    int32_t g0 = (int32_t)plc_g0[p->plc_streak];
-                    int32_t g1 = (int32_t)plc_g1[p->plc_streak];
+#endif
+                    static const uint8_t UV_ALIGN4 plc_g0[4] = { 224u, 176u, 112u, 48u };
+                    static const uint8_t UV_ALIGN4 plc_g1[4] = { 176u, 112u,  48u,  0u };
+                    int32_t g0 = (int32_t)uv_ro_u8(plc_g0, p->plc_streak);
+                    int32_t g1 = (int32_t)uv_ro_u8(plc_g1, p->plc_streak);
                     uint16_t base = (uint16_t)((p->rd - best_lag) & mask);
                     int16_t s = p->last_sample;
+                    uint16_t lag_i = 0u;
                     for (uint16_t i = 0u; i < want_samples; ++i) {
-                        int32_t raw = p->pcm[(uint16_t)((base + (i % best_lag)) & mask)];
+                        int32_t raw = p->pcm[(uint16_t)((base + lag_i) & mask)];
+                        if (++lag_i >= best_lag) lag_i = 0u;
                         int32_t g = g0 + (((g1 - g0) * (int32_t)i) / (int32_t)(want_samples ? want_samples : 1u));
                         s = (int16_t)((raw * g) >> 8);
                         int32_t sp = (pg == 128u) ? (int32_t)s : (((int32_t)s * (int32_t)pg) >> 7);
-                        int32_t acc = (int32_t)mix[i] + sp;
-                        if (acc > 32767) acc = 32767;
-                        else if (acc < -32768) acc = -32768;
-                        mix[i] = (int16_t)acc;
+                        mix[i] = uv_sat_add16(mix[i], sp);
                     }
                     p->last_sample = s;
                     p->plc_streak++;
@@ -718,6 +817,12 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             if (p->peer_id < 7u) talkers |= (uint8_t)(1u << p->peer_id);
             else talkers |= 1u;
 
+#ifdef UN_VOICE_XTENSA_ASM
+            if (un_asm_uv_mix_peer(&p->last_sample, mix, want_samples,
+                                   (uint32_t)pg | ((uint32_t)(UN_VOICE_JITTER_CAP - 1u) << 8))) {
+                any_underrun = 1u;
+            }
+#else
             for (uint16_t i = 0u; i < want_samples; ++i) {
                 int16_t s;
                 if (p->rd != p->wr) {
@@ -735,6 +840,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 else if (acc < -32768) acc = -32768;
                 mix[i] = (int16_t)acc;
             }
+#endif
             if (slip_drop && p->rd != p->wr) {
                 p->rd = (uint16_t)((p->rd + 1u) & (UN_VOICE_JITTER_CAP - 1u));
             }
@@ -756,10 +862,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             if (v->fx_roger_left > 0u) {
                 any_dl = 1u;
                 for (uint16_t i = 0u; i < want_samples; ++i) {
-                    int32_t acc = (int32_t)mix[i] + (int32_t)uv_next_roger_sample(v);
-                    if (acc > 32767) acc = 32767;
-                    else if (acc < -32768) acc = -32768;
-                    mix[i] = (int16_t)acc;
+                    mix[i] = uv_sat_add16(mix[i], uv_next_roger_sample(v));
                 }
             }
         } else {
@@ -773,10 +876,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 int16_t cs = uv_next_clip_sample(v, &got);
                 if (!got) break;
                 any_dl = 1u;
-                int32_t acc = (int32_t)mix[i] + (int32_t)cs;
-                if (acc > 32767) acc = 32767;
-                else if (acc < -32768) acc = -32768;
-                mix[i] = (int16_t)acc;
+                mix[i] = uv_sat_add16(mix[i], cs);
             }
         }
 
@@ -785,11 +885,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         if (v->tone_samples_left > 0u && (v->tone_flags & UN_VOICE_DTMF_LOCAL)) {
             any_dl = 1u;
             for (uint16_t i = 0u; i < want_samples; ++i) {
-                int16_t ts = uv_next_tone_sample(v);
-                int32_t acc = (int32_t)mix[i] + (int32_t)ts;
-                if (acc > 32767) acc = 32767;
-                else if (acc < -32768) acc = -32768;
-                mix[i] = (int16_t)acc;
+                mix[i] = uv_sat_add16(mix[i], uv_next_tone_sample(v));
             }
         }
 #endif
@@ -804,14 +900,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             v->dl_was_active = 1u;
             status |= UN_VOICE_ST_RX_RESET;
         }
-        for (uint16_t i = 0u; i < want_samples; ++i) {
-            int32_t s = ((int32_t)mix[i] * (int32_t)v->rx_gain) >> 7;
-            if (s > 32767) s = 32767;
-            else if (s < -32768) s = -32768;
-            mix[i] = (int16_t)s;
-            uint32_t mag = (uint32_t)(s < 0 ? -s : s);
-            if (mag > peak) peak = mag;
-        }
+        peak = uv_gain_peak(mix, want_samples, v->rx_gain);
         if (v->dl_codec == UN_VOICE_CODEC_ADPCM4) {
             for (uint16_t i = 0u; i + 1u < want_samples; i += 2u) {
                 uint8_t n0 = uv_adpcm_enc(&v->dl_uart_enc, mix[i]);
@@ -822,14 +911,16 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             for (uint16_t i = 0u; i < want_samples; ++i) {
                 out_rx[rx_bytes++] = uv_ulaw_enc(mix[i]);
             }
-        } else if (v->dl_codec == UN_VOICE_CODEC_PCM8_U8) {
-            for (uint16_t i = 0u; i < want_samples; ++i) {
-                out_rx[rx_bytes++] = (uint8_t)(((uint16_t)mix[i] >> 8) ^ 0x80u);
-            }
         } else {
+            uint8_t xm = (v->dl_codec == UN_VOICE_CODEC_PCM8_U8) ? 0x80u : 0u;
+#ifdef UN_VOICE_XTENSA_ASM
+            un_asm_uv_pack_pcm8(mix, out_rx, want_samples, xm);
+            rx_bytes = (uint8_t)want_samples;
+#else
             for (uint16_t i = 0u; i < want_samples; ++i) {
-                out_rx[rx_bytes++] = (uint8_t)((uint16_t)mix[i] >> 8);
+                out_rx[rx_bytes++] = (uint8_t)(((uint16_t)mix[i] >> 8) ^ xm);
             }
+#endif
         }
         uint8_t vu3 = (uint8_t)((peak * 7u) / 32767u);
         if (vu3 > 7u) vu3 = 7u;
@@ -869,28 +960,17 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
             if (v->ul_codec == UN_VOICE_CODEC_ADPCM4) {
                 int16_t s0 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] & 0x0Fu));
                 int16_t s1 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] >> 4));
-                int32_t g0 = ((int32_t)s0 * (int32_t)eff_gain) >> 7;
-                int32_t g1 = ((int32_t)s1 * (int32_t)eff_gain) >> 7;
-                if (g0 > 32767) g0 = 32767; else if (g0 < -32768) g0 = -32768;
-                if (g1 > 32767) g1 = 32767; else if (g1 < -32768) g1 = -32768;
-                uint32_t m0 = (uint32_t)(g0 < 0 ? -g0 : g0);
-                uint32_t m1 = (uint32_t)(g1 < 0 ? -g1 : g1);
-                if (m0 > ul_peak) ul_peak = m0;
-                if (m1 > ul_peak) ul_peak = m1;
-                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g0;
-                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g1;
+                if (dec_n < 288u) dec_tmp[dec_n++] = s0;
+                if (dec_n < 288u) dec_tmp[dec_n++] = s1;
             } else {
                 int16_t s;
                 if (v->ul_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(tx_data[i]);
                 else if (v->ul_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((int8_t)(tx_data[i] ^ 0x80u) << 8);
                 else s = (int16_t)((int8_t)tx_data[i] << 8);
-                int32_t g = ((int32_t)s * (int32_t)eff_gain) >> 7;
-                if (g > 32767) g = 32767; else if (g < -32768) g = -32768;
-                uint32_t m = (uint32_t)(g < 0 ? -g : g);
-                if (m > ul_peak) ul_peak = m;
-                if (dec_n < 288u) dec_tmp[dec_n++] = (int16_t)g;
+                if (dec_n < 288u) dec_tmp[dec_n++] = s;
             }
         }
+        ul_peak = uv_gain_peak(dec_tmp, dec_n, eff_gain);
         {
             uint8_t gate_open = 1u;
             if (v->cfg_flags & UN_VOICE_CFG_TX_VAD) {

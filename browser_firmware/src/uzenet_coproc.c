@@ -12,10 +12,46 @@
 #  ifdef CONFIG_IDF_TARGET_ESP8266
 #    include "esp_attr.h"
 #    define COPROC_HOT IRAM_ATTR
+#    define COPROC_RO_DRAM DRAM_ATTR
 #  else
 #    define COPROC_HOT
+#    define COPROC_RO_DRAM
 #  endif
 #endif
+
+/* ESP8266 flash .rodata (0x40200000+) only supports 32-bit aligned loads;
+ * l8ui/l16ui/l16si trigger ~80-cycle LoadStoreError exceptions on silicon.
+ * Reading 4-byte-aligned const tables through 32-bit words avoids every trap. */
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__)
+#  define COPROC_ALIGN4 __attribute__((aligned(4)))
+static inline uint8_t coproc_ro_u8(const uint8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (uint8_t)(w >> ((i & 3u) << 3));
+}
+static inline int8_t coproc_ro_i8(const int8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (int8_t)(w >> ((i & 3u) << 3));
+}
+static inline uint16_t coproc_ro_u16(const uint16_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 1];
+    return (uint16_t)(w >> ((i & 1u) << 4));
+}
+static inline int16_t coproc_ro_i16(const int16_t *p, uint32_t i) {
+    return (int16_t)coproc_ro_u16((const uint16_t *)(const void *)p, i);
+}
+#else
+#  define COPROC_ALIGN4
+#  define coproc_ro_u8(p, i)  ((p)[i])
+#  define coproc_ro_i8(p, i)  ((p)[i])
+#  define coproc_ro_u16(p, i) ((p)[i])
+#  define coproc_ro_i16(p, i) ((p)[i])
+#endif
+
+/* Exact 4x4 ordered Bayer threshold (0..15) with zero flash-rodata table reads. */
+static inline uint8_t coproc_bayer4(int x, int y) {
+    uint32_t ux = (uint32_t)x, uy = (uint32_t)y, xy = ux ^ uy;
+    return (uint8_t)(((xy & 1u) << 3) | ((uy & 1u) << 2) | (xy & 2u) | ((uy & 2u) >> 1));
+}
 
 /* Speed over size for the few loops that run per pixel row. */
 #if defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
@@ -30,6 +66,128 @@
 #  else
 #    define COPROC_NOINLINE
 #  endif
+#endif
+
+/* Portable C reference implementations below remain intact for cuzebox-ex,
+ * ESP32-C3, and host tests/sanitizers. On ESP8266 Xtensa LX106, dispatch hot
+ * inner loops to hand-optimized assembly in firmware/un_coproc_asm_xtensa.S
+ * (verified bit-exact against the C reference by tools/check_xtensa_asm.py). */
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__) && !defined(UN_COPROC_C_REF)
+#  define UN_COPROC_XTENSA_ASM 1
+extern uint32_t un_asm_fnv1a_32(const uint8_t *d, uint32_t n);
+extern uint32_t un_asm_crc32_ieee_update(uint32_t c, const uint8_t *d, uint32_t n);
+extern int      un_asm_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
+                                            uint8_t *dst, uint32_t dst_cap);
+extern uint16_t un_asm_run4_encode_line(const uint8_t *src, uint16_t len,
+                                        uint8_t *dst, uint16_t cap);
+extern void     un_asm_apu_to_bus(int32_t *l, int32_t *r, int32_t *e,
+                                  const int16_t *o, uint32_t n, int32_t pan);
+extern uint32_t un_asm_apu_fm0(uint32_t p, uint32_t pinc, uint32_t dep, int32_t gain,
+                               const int16_t *m1, int16_t *o, uint32_t n);
+extern void     un_asm_apu_enc_brr4_f01_block(const int8_t blk[16], int8_t *io_s1,
+                                              uint8_t dst[9]);
+extern void     un_asm_apu_enc_brr4_8_block(int8_t *io_s1, int8_t *io_s2,
+                                            const int16_t blk[16], uint8_t out9[9]);
+extern uint32_t un_asm_vm_run_fast(coproc_vm_state_t *vm, const uint16_t *code,
+                                   uint32_t cwords, uint8_t *data, uint32_t dsz,
+                                   uint32_t fuel);
+extern uint16_t un_asm_rle_encode_line(const uint8_t *src, uint16_t len,
+                                       uint8_t *dst, uint16_t cap);
+extern int      un_asm_rle_decode_packbits(const uint8_t *src, uint32_t src_len,
+                                           uint8_t *dst, uint32_t dst_cap);
+extern uint32_t un_asm_adler32_update(uint32_t c, const uint8_t *d, uint32_t n);
+extern uint32_t un_asm_isqrt32(uint32_t x);
+extern int16_t  un_asm_sin_q14(uint16_t angle);
+extern uint32_t un_asm_apu_lfsr_step(uint32_t st, uint8_t width,
+                                     uint32_t tap_mask, uint8_t mode);
+extern int      un_asm_coproc_apply_patch(uint8_t *dst, uint16_t dst_cap,
+                                          const uint8_t *src, uint16_t src_len,
+                                          uint8_t mode);
+extern int      un_asm_huff_decode(uint32_t *io_bit_buf, uint8_t *io_bit_cnt,
+                                   const uint8_t *src, uint32_t *io_pos,
+                                   uint32_t src_n, const uint16_t *tree);
+extern int16_t  un_asm_ima4_dec_nib(int16_t *io_pred, uint8_t *io_idx, uint8_t nib);
+extern int16_t  un_asm_apu_interp_sample(const int16_t hist[4], uint32_t phase,
+                                         uint32_t interp, const int16_t *gauss);
+extern int32_t  un_asm_apu_blep(uint32_t ph, uint32_t inc);
+extern uint8_t  un_asm_apu_lfsr_sid8(uint32_t st);
+extern int16_t  un_asm_apu_lfsr_sample(uint32_t st, uint8_t width, uint8_t mode);
+extern uint8_t  un_asm_fb_blend_px(int16_t x, int16_t y, uint8_t dst, uint8_t src,
+                                   uint32_t mode_flags_tint);
+extern void     un_asm_fb_put_packed(uint8_t *row, uint32_t x, uint32_t y,
+                                     uint32_t c, uint32_t mode_bpp, uint32_t tint);
+extern uint32_t un_asm_fb_tilemap_4bpp_row(uint8_t *dst_row, const uint8_t *trow,
+                                           uint32_t ix, uint32_t px,
+                                           uint32_t run, uint32_t transp);
+extern uint8_t  un_asm_planar_px(const uint8_t *row, uint8_t fmt, uint8_t bit);
+extern int8_t   un_asm_apu_adpcm_fast16_step(uint8_t state, uint8_t code,
+                                             uint8_t *next_state, uint32_t is_2bit);
+extern int16_t  un_asm_apu_lfo_step(uint16_t *phase, uint8_t shape, uint8_t rate);
+extern void     un_asm_rot2_q14(int32_t *a, int32_t *b, int32_t c, int32_t s);
+extern void     un_asm_mesh_view(const int32_t m[12], const int16_t v[3], int32_t out[3]);
+extern void     un_asm_fb_edge_init(void *e, const int16_t *a, const int16_t *b, int32_t y);
+extern void     un_asm_fb_rows_fast(uint8_t *const ptrs[3], void *e, uint32_t y_end,
+                                    uint32_t clip_x, uint32_t stride_mode, uint32_t fill_cd);
+extern void     un_asm_raster_tex_col(uint8_t *dst, const uint8_t *src, const uint8_t *lt,
+                                      uint32_t v, uint32_t dv, uint32_t packed);
+extern void     un_asm_raster_tex_span(uint8_t *dst, const uint8_t *tex, const uint8_t *lt,
+                                       const uint32_t uv_step[4], uint32_t cnt_l2w_tr,
+                                       uint32_t masks);
+extern uint8_t  un_asm_portal_eff_light(uint8_t sec_light, int32_t dist_world, int32_t contrast);
+extern uint8_t  un_asm_portal_shade_px(const uint8_t *pal, uint32_t cfg,
+                                       uint32_t raw_eff, uint32_t xy_wire);
+extern void     un_asm_portal_flat_step(const int32_t p[6], uint32_t inv, int32_t out[3]);
+extern uint8_t  un_asm_sphere_shade_px(int32_t nx, int32_t ny, int32_t nz,
+                                       const int32_t lhv[6], uint32_t col_fl_xy);
+extern uint16_t un_asm_atan2_u16(int16_t y, int16_t x);
+extern void     un_asm_apu_echo(void *echo_blk, int32_t *e, uint32_t n, uint32_t mv);
+extern void     un_asm_apu_finish(int32_t *out, const void *const ptrs[3], void *z,
+                                  const void *apu_hdr, uint32_t n_flags);
+extern int32_t  un_asm_apu_sine(uint32_t ph, uint32_t ws);
+extern uint8_t  un_asm_apu_enc_fast16_sym(uint8_t *io_state, uint8_t *io_accum,
+                                          uint8_t target, uint32_t is_2bit);
+extern int16_t  un_asm_apu_scale_mix(int16_t *o, void *bus_or_mv, uint32_t m, uint32_t gain_mode);
+extern uint32_t un_asm_apu_pinc_mod(uint32_t pinc, int32_t scale, uint32_t sh_add);
+extern int16_t  un_asm_apu_brr4_step(int16_t *io_s1_s2, uint32_t hdr, uint32_t b, uint32_t odd);
+extern int16_t  un_asm_apu_prec_step(uint8_t *io_state5, uint32_t code, uint32_t mode);
+extern void     un_asm_expand_1bpp(uint8_t *dst, uint32_t bits, uint32_t fg, uint32_t bg, uint32_t count);
+extern void     un_asm_expand_1bpp_mask(uint8_t *dst, uint8_t *mask, uint32_t bits, uint32_t fg, uint32_t bg);
+extern void     un_asm_lut_remap(const uint8_t *src, const uint8_t *lut, uint8_t *dst, uint32_t n);
+extern uint32_t un_asm_rotozoom_span(uint8_t *dst, const uint8_t *sh_base, const int32_t uv_step[4],
+                                     uint32_t cnt_stride, uint32_t wh_flags, int32_t key_or_neg);
+extern void     un_asm_fb_line_8bpp(uint8_t *fb_pixels, uint8_t *dirty_rows, uint32_t fb_w,
+                                    uint32_t x0_y0, uint32_t x1_y1, uint32_t color);
+extern void     un_asm_btc4_encode_block(const uint8_t *fb, uint32_t wh, uint32_t bx_by, uint8_t out[4]);
+extern uint16_t un_asm_rgb_err(uint32_t c1, uint32_t c2);
+extern uint16_t un_asm_pack_scanline_124(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t fmt);
+extern uint32_t un_asm_xor_row(const uint8_t *row, const uint8_t *prev, uint8_t *dst, uint32_t n);
+extern uint8_t  un_asm_bmscale_sample_px(const uint8_t *srow, uint32_t fmt_lsb, uint32_t plane_sz, uint32_t sx);
+extern int      un_asm_vm_cond_true(uint32_t alu_flags, uint32_t cond);
+extern void     un_asm_vm_set_zn(coproc_vm_state_t *vm, int32_t v);
+extern void     un_asm_vm_set_add(coproc_vm_state_t *vm, uint32_t ua, uint32_t ub, uint32_t ur);
+extern void     un_asm_vm_set_sub(coproc_vm_state_t *vm, uint32_t ua, uint32_t ub, uint32_t ur);
+extern void     un_asm_apu_env_tick(void *v);
+extern void     un_asm_apu_pulse_fast(const uint32_t *pe, int16_t *s, uint32_t n, uint32_t duty);
+extern void     un_asm_apu_pulse_blep(const uint32_t *pe, const uint32_t *inc,
+                                      int16_t *s, uint32_t n, uint32_t duty);
+extern void     un_asm_apu_trisaw_fast(const uint32_t *pe, int16_t *s, uint32_t n,
+                                       uint32_t duty, const uint32_t inv[2]);
+extern void     un_asm_apu_trisaw_blep(const uint32_t *pe, const uint32_t *inc,
+                                       int16_t *s, uint32_t n);
+extern void     un_asm_apu_sine_block(const uint32_t *pe, int16_t *s, uint32_t n, uint32_t ws);
+extern void     un_asm_apu_sid_combo(void *v, const uint32_t *pe, const uint32_t *inc,
+                                     int16_t *s, uint32_t sync_n);
+extern uint32_t un_asm_apu_phase_gen(uint32_t *pe, const uint32_t *inc, const int16_t *mv,
+                                     uint32_t p, uint32_t dep, uint32_t sync_n);
+extern void     un_asm_apu_wraps_block(uint32_t p0, uint32_t phase_inc, const uint32_t *inc,
+                                       uint32_t sync_n, uint32_t out_wh[2]);
+extern uint16_t un_asm_lz4_8_encode_lines(const uint8_t *src, uint32_t stride_lines,
+                                          uint8_t *dst, uint32_t cap,
+                                          uint16_t *out_lines_done);
+_Static_assert(offsetof(coproc_vm_state_t, alu_flags) == 6,
+               "un_asm_vm_run_fast expects alu_flags at offset 6");
+_Static_assert(offsetof(coproc_vm_state_t, r) == 8,
+               "un_asm_vm_run_fast expects r[0] at offset 8");
 #endif
 
 /* =========================================================================
@@ -78,11 +236,11 @@ static uint8_t *ensure_scratch(coproc_ctx_t *ctx, uint32_t need) {
 /* =========================================================================
  * Framing & CRC-8/MAXIM (reflected polynomial 0x8C, init 0x00, 32B nibble LUT)
  * ========================================================================= */
-static const uint8_t k_crc8_lo[16] = {
+static const uint8_t COPROC_RO_DRAM k_crc8_lo[16] = {
     0x00u, 0x5Eu, 0xBCu, 0xE2u, 0x61u, 0x3Fu, 0xDDu, 0x83u,
     0xC2u, 0x9Cu, 0x7Eu, 0x20u, 0xA3u, 0xFDu, 0x1Fu, 0x41u
 };
-static const uint8_t k_crc8_hi[16] = {
+static const uint8_t COPROC_RO_DRAM k_crc8_hi[16] = {
     0x00u, 0x9Du, 0x23u, 0xBEu, 0x46u, 0xDBu, 0x65u, 0xF8u,
     0x8Cu, 0x11u, 0xAFu, 0x32u, 0xCAu, 0x57u, 0xE9u, 0x74u
 };
@@ -284,7 +442,7 @@ void coproc_ctx_init(coproc_ctx_t *ctx, const coproc_platform_t *plat,
     coproc_ctx_reset_arena(ctx);
 }
 
-static COPROC_HOT void fb_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c);
+static void fb_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c);
 static void fb_clear_all(coproc_ctx_t *ctx, uint8_t color);
 static void fb_circle(coproc_ctx_t *ctx, int16_t cx, int16_t cy, uint8_t r, uint8_t c, uint8_t flags);
 
@@ -505,6 +663,10 @@ static coproc_cpu_ext_t *cpu_ext_ensure(coproc_ctx_t *ctx) {
 /* =========================================================================
  * Hash (FNV-1a 32 & CRC-32), Deterministic Trig, Integer Sqrt, Noise, LZ4
  * ========================================================================= */
+#ifdef UN_COPROC_XTENSA_ASM
+#define fnv1a_32          un_asm_fnv1a_32
+#define crc32_ieee_update un_asm_crc32_ieee_update
+#else
 static uint32_t fnv1a_32(const uint8_t *d, uint32_t n) {
     uint32_t h = 2166136261u;
     for (uint32_t i = 0; i < n; i++) { h ^= d[i]; h *= 16777619u; }
@@ -518,11 +680,16 @@ static uint32_t crc32_ieee_update(uint32_t c, const uint8_t *d, uint32_t n) {
     }
     return c;
 }
+#endif
 
 static uint32_t crc32_ieee(const uint8_t *d, uint32_t n) {
     return ~crc32_ieee_update(0xFFFFFFFFu, d, n);
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define isqrt32 un_asm_isqrt32
+#define sin_q14 un_asm_sin_q14
+#else
 static uint32_t isqrt32(uint32_t x) {
     uint32_t res = 0, bit = 1u << 30;
     while (bit > x) bit >>= 2;
@@ -549,7 +716,12 @@ static int16_t sin_q14(uint16_t angle) {
     if (y > 16384) y = 16384;
     return (int16_t)(neg * y);
 }
+#endif
+#ifdef UN_COPROC_XTENSA_ASM
+static inline int16_t cos_q14(uint16_t angle) { return un_asm_sin_q14((uint16_t)(angle + 16384u)); }
+#else
 static int16_t cos_q14(uint16_t angle) { return sin_q14((uint16_t)(angle + 16384u)); }
+#endif
 
 static uint16_t atan2_q16(int32_t y, int32_t x) {
     if (x == 0 && y == 0) return 0u;
@@ -567,6 +739,9 @@ static uint16_t atan2_q16(int32_t y, int32_t x) {
 }
 
 /* Integer atan2 returning angle 0..65535 */
+#ifdef UN_COPROC_XTENSA_ASM
+#define atan2_u16 un_asm_atan2_u16
+#else
 static uint16_t atan2_u16(int16_t y, int16_t x) {
     if (x == 0 && y == 0) return 0;
     int32_t ay = y < 0 ? -(int32_t)y : (int32_t)y;
@@ -587,6 +762,7 @@ static uint16_t atan2_u16(int16_t y, int16_t x) {
     if (x >= 0 && y < 0) return (uint16_t)(65536u - oct);
     return oct;
 }
+#endif
 
 static uint16_t hash2d_u16(int32_t x, int32_t y) {
     uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
@@ -619,6 +795,10 @@ typedef struct {
     uint16_t count[16];
     uint16_t sym[320];
 } inf_tree_t;
+#ifdef UN_COPROC_XTENSA_ASM
+_Static_assert(offsetof(inf_tree_t, sym) == 32,
+               "un_asm_huff_decode expects sym at offset 32");
+#endif
 
 static void inf_build(inf_tree_t *t, const uint8_t *lens, int num) {
     uint16_t offs[16];
@@ -689,6 +869,11 @@ static int infs_bits(coproc_infs_t *s, uint8_t n) { /* -1: input ran out */
     return v;
 }
 static int infs_sym(coproc_infs_t *s, const inf_tree_t *t) { /* -1: input ran out, -2: no such code */
+#ifdef UN_COPROC_XTENSA_ASM
+    if (!INFS_RESUMES || s->hold_pos >= s->hold_n) {
+        return un_asm_huff_decode(&s->bit_buf, &s->bit_cnt, s->src, &s->src_pos, s->src_n, t->count);
+    }
+#endif
     int code = 0, first = 0, idx = 0;
     for (int len = 1; len <= 15; len++) {
         if (!s->bit_cnt) {
@@ -719,6 +904,9 @@ static int infs_tree(inf_tree_t *t, const uint8_t *lens, int num, int lone_ok) {
     }
     return left == 0 || (lone_ok && (used == 0 || (used == 1 && t->count[1] == 1)));
 }
+#ifdef UN_COPROC_XTENSA_ASM
+#define adler32_update un_asm_adler32_update
+#else
 static uint32_t adler32_update(uint32_t c, const uint8_t *d, uint32_t n) {
     uint32_t a = c & 0xFFFFu, b = c >> 16;
     while (n) {
@@ -729,6 +917,7 @@ static uint32_t adler32_update(uint32_t c, const uint8_t *d, uint32_t n) {
     }
     return a | (b << 16);
 }
+#endif
 /* Bring the checksum up to the output so far. */
 static void infs_sum(coproc_infs_t *s) {
     const uint8_t *d;
@@ -792,13 +981,15 @@ static int infs_copy(coproc_infs_t *s) { /* the rest of a match */
 /* One step of the header, a block or the data. 0: go on. -1: the input ran out,
  * take the step again later. Else a status. */
 static int infs_step(coproc_infs_t *s) {
-    static const uint16_t lbase[29] = {
-        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
+    static const uint16_t COPROC_ALIGN4 lbase[30] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,0
     };
-    static const uint8_t lext[29] = {
-        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    static const uint8_t COPROC_ALIGN4 lext[32] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0,0,0,0
     };
-    static const uint8_t cl_ord[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
+    static const uint8_t COPROC_ALIGN4 cl_ord[20] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15,0
+    };
     int a, b, c, d;
     switch (s->state) {
         case INFS_HEAD:
@@ -907,7 +1098,7 @@ static int infs_step(coproc_infs_t *s) {
             if (s->idx < s->hclen) {
                 a = infs_bits(s, 3);
                 if (a < 0) return -1;
-                s->lens[cl_ord[s->idx++]] = (uint8_t)a;
+                s->lens[coproc_ro_u8(cl_ord, s->idx++)] = (uint8_t)a;
                 return 0;
             }
             if (!infs_tree(&s->lt, s->lens, 19, 0)) return COPROC_INFS_ST_DATA;
@@ -944,7 +1135,8 @@ static int infs_step(coproc_infs_t *s) {
             if (a == 256) { s->state = INFS_BLOCK; return 0; }
             a -= 257;
             if (a >= 29) return COPROC_INFS_ST_DATA;
-            b = lext[a] ? infs_bits(s, lext[a]) : 0;
+            { uint8_t eb = coproc_ro_u8(lext, (uint32_t)a);
+              b = eb ? infs_bits(s, eb) : 0; }
             if (b < 0) return -1;
             c = infs_sym(s, &s->dt);
             if (c == -1) return -1;
@@ -958,7 +1150,7 @@ static int infs_step(coproc_infs_t *s) {
             if ((uint32_t)d >= s->total) return COPROC_INFS_ST_DATA;
             if (INFS_SINK(s) == COPROC_INFS_SINK_HOST && (uint32_t)d >= s->wsize) return COPROC_INFS_ST_WINDOW;
             s->dist = (uint16_t)(d + 1);
-            s->left = (uint16_t)(lbase[a] + b);
+            s->left = (uint16_t)(coproc_ro_u16(lbase, (uint32_t)a) + b);
             return 0;
 
         case INFS_TRAILER: {
@@ -1108,6 +1300,13 @@ static void cmd_inflate_stream(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
 }
 #endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline void btc4_encode_block(const uint8_t *fb, uint16_t w, uint16_t h,
+                                     uint16_t bx, uint16_t by, uint8_t out[4]) {
+    un_asm_btc4_encode_block(fb, (uint32_t)w | ((uint32_t)h << 16),
+                             (uint32_t)bx | ((uint32_t)by << 16), out);
+}
+#else
 static uint16_t bbgggrrr_luma(uint8_t c) {
     uint16_t r = (uint16_t)(c & 0x07u);
     uint16_t g = (uint16_t)((c >> 3) & 0x07u);
@@ -1142,11 +1341,15 @@ static void btc4_encode_block(const uint8_t *fb, uint16_t w, uint16_t h,
     out[2] = (uint8_t)(mask & 0xFFu);
     out[3] = (uint8_t)(mask >> 8);
 }
+#endif
 
 /* PackBits byte-RLE decoder:
  *   0x00..0x7F: copy (n+1) literal bytes
  *   0x81..0xFF: repeat next byte (257-n) times
  *   0x80:       no-op / pad marker */
+#ifdef UN_COPROC_XTENSA_ASM
+#define rle_decode_packbits un_asm_rle_decode_packbits
+#else
 static int rle_decode_packbits(const uint8_t *src, uint32_t src_len,
                                uint8_t *dst, uint32_t dst_cap) {
     uint32_t ip = 0, op = 0;
@@ -1167,8 +1370,16 @@ static int rle_decode_packbits(const uint8_t *src, uint32_t src_len,
     }
     return (int)op;
 }
+#endif
 
 /* Standard LZ4 block decompression (returns output bytes, or -1 on error) */
+#ifdef UN_COPROC_XTENSA_ASM
+#define lz4_decompress_block un_asm_lz4_decompress_block
+int coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
+                                uint8_t *dst, uint32_t dst_cap) {
+    return un_asm_lz4_decompress_block(src, src_len, dst, dst_cap);
+}
+#else
 static int lz4_decompress_block(const uint8_t *src, uint32_t src_len,
                                 uint8_t *dst, uint32_t dst_cap);
 int coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
@@ -1209,6 +1420,152 @@ static int lz4_decompress_block(const uint8_t *src, uint32_t src_len,
         }
         if (op + match_len > dst_cap) return -1;
         for (uint32_t m = 0; m < match_len; m++) {
+            dst[op] = dst[op - off];
+            op++;
+        }
+    }
+    return (int)op;
+}
+#endif
+
+/* LZ4-8 (255B window, 1-byte match offset, min_match=4) multi-line encoder.
+ * Checkpoints at every clean line boundary so output never exceeds cap. */
+#ifdef UN_COPROC_XTENSA_ASM
+uint16_t coproc_lz4_8_encode_lines(const uint8_t *src, uint16_t stride,
+                                   uint16_t line_count,
+                                   uint8_t *dst, uint16_t cap,
+                                   uint16_t *out_lines_done) {
+    return un_asm_lz4_8_encode_lines(src,
+                                     (uint32_t)stride | ((uint32_t)line_count << 16),
+                                     dst, cap, out_lines_done);
+}
+#else
+static inline uint32_t lz4_8_ext_cnt(uint32_t n) {
+    uint32_t c = 0u;
+    if (n >= 15u) {
+        n -= 15u;
+        c = 1u;
+        while (n >= 255u) { n -= 255u; c++; }
+    }
+    return c;
+}
+static inline uint32_t lz4_8_emit_ext(uint8_t *dst, uint32_t op, uint32_t n) {
+    if (n >= 15u) {
+        uint32_t rem = n - 15u;
+        while (rem >= 255u) { dst[op++] = 255u; rem -= 255u; }
+        dst[op++] = (uint8_t)rem;
+    }
+    return op;
+}
+uint16_t coproc_lz4_8_encode_lines(const uint8_t *src, uint16_t stride,
+                                   uint16_t line_count,
+                                   uint8_t *dst, uint16_t cap,
+                                   uint16_t *out_lines_done) {
+    uint16_t ht[256];
+    uint32_t ip = 0u, anchor = 0u, op = 0u;
+    uint32_t chk_op = 0u, chk_anchor = 0u, chk_ip = 0u;
+    uint16_t chk_lines = 0u;
+
+    if (line_count == 0u) {
+        if (out_lines_done) *out_lines_done = 0u;
+        return 0u;
+    }
+    if (stride == 0u) {
+        if (out_lines_done) *out_lines_done = line_count;
+        return 0u;
+    }
+    memset(ht, 0, sizeof(ht));
+
+    uint32_t line_end = stride;
+    for (uint16_t li = 0u; li < line_count; li++, line_end += stride) {
+        while (ip + 4u <= line_end) {
+            uint32_t v = (uint32_t)src[ip] | ((uint32_t)src[ip + 1u] << 8) |
+                         ((uint32_t)src[ip + 2u] << 16) | ((uint32_t)src[ip + 3u] << 24);
+            uint32_t h = (v * 2654435761u) >> 24;
+            uint16_t ref1 = ht[h];
+            ht[h] = (uint16_t)(ip + 1u);
+            if (ref1 != 0u) {
+                uint32_t ref = (uint32_t)ref1 - 1u;
+                if (ref < ip) {
+                    uint32_t dist = ip - ref;
+                    if (dist <= 256u &&
+                        src[ref] == src[ip] && src[ref + 1u] == src[ip + 1u] &&
+                        src[ref + 2u] == src[ip + 2u] && src[ref + 3u] == src[ip + 3u]) {
+                        uint32_t ml = 4u;
+                        while (ip + ml < line_end && src[ref + ml] == src[ip + ml]) ml++;
+                        uint32_t ll = ip - anchor;
+                        uint32_t ml4 = ml - 4u;
+                        uint32_t need = 2u + ll + lz4_8_ext_cnt(ll) + lz4_8_ext_cnt(ml4);
+                        if (op + need > cap) goto rewind;
+                        dst[op++] = (uint8_t)(((ll < 15u ? ll : 15u) << 4) | (ml4 < 15u ? ml4 : 15u));
+                        op = lz4_8_emit_ext(dst, op, ll);
+                        if (ll) { memcpy(dst + op, src + anchor, ll); op += ll; }
+                        dst[op++] = (uint8_t)(dist - 1u);
+                        op = lz4_8_emit_ext(dst, op, ml4);
+                        ip += ml;
+                        anchor = ip;
+                        continue;
+                    }
+                }
+            }
+            ip++;
+        }
+        uint32_t rem_ll = line_end - anchor;
+        uint32_t tail_need = (rem_ll == 0u) ? 0u : (1u + lz4_8_ext_cnt(rem_ll) + rem_ll);
+        if (op + tail_need > cap) goto rewind;
+        chk_op = op;
+        chk_anchor = anchor;
+        chk_ip = line_end;
+        chk_lines = (uint16_t)(li + 1u);
+    }
+
+rewind:
+    if (out_lines_done) *out_lines_done = chk_lines;
+    if (chk_lines == 0u) return 0u;
+    op = chk_op;
+    uint32_t ll = chk_ip - chk_anchor;
+    if (ll != 0u) {
+        dst[op++] = (uint8_t)((ll < 15u ? ll : 15u) << 4);
+        op = lz4_8_emit_ext(dst, op, ll);
+        memcpy(dst + op, src + chk_anchor, ll);
+        op += ll;
+    }
+    return (uint16_t)op;
+}
+#endif
+
+int coproc_lz4_8_decode_block(const uint8_t *src, uint32_t src_len,
+                              uint8_t *dst, uint32_t dst_cap) {
+    uint32_t ip = 0u, op = 0u;
+    while (ip < src_len) {
+        uint8_t tok = src[ip++];
+        uint32_t lit_len = (uint32_t)(tok >> 4);
+        if (lit_len == 15u) {
+            uint8_t s;
+            do {
+                if (ip >= src_len) return -1;
+                s = src[ip++];
+                lit_len += s;
+                if (lit_len > dst_cap) return -1;
+            } while (s == 255u);
+        }
+        if (ip + lit_len > src_len || op + lit_len > dst_cap) return -1;
+        if (lit_len) { memcpy(dst + op, src + ip, lit_len); ip += lit_len; op += lit_len; }
+        if (ip >= src_len) break;
+        uint32_t off = (uint32_t)src[ip++] + 1u;
+        if (off > op) return -1;
+        uint32_t match_len = (uint32_t)(tok & 0x0Fu) + 4u;
+        if ((tok & 0x0Fu) == 15u) {
+            uint8_t s;
+            do {
+                if (ip >= src_len) return -1;
+                s = src[ip++];
+                match_len += s;
+                if (match_len > dst_cap) return -1;
+            } while (s == 255u);
+        }
+        if (op + match_len > dst_cap) return -1;
+        for (uint32_t m = 0u; m < match_len; m++) {
             dst[op] = dst[op - off];
             op++;
         }
@@ -1262,11 +1619,15 @@ static void cmd_walk_tree(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
 }
 
 /* Rotate the (a, b) pair by a Q14 cosine/sine. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define rot2_q14 un_asm_rot2_q14
+#else
 static void rot2_q14(int32_t *a, int32_t *b, int32_t c, int32_t s) {
     int32_t t = (*a * c - *b * s) >> 14;
     *b = (*a * s + *b * c) >> 14;
     *a = t;
 }
+#endif
 
 typedef struct { int32_t x, y, z; } cp_v3_t;
 
@@ -1446,10 +1807,10 @@ static void cmd_flow_field(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     }
     uint8_t *dirs = out + sizeof(coproc_rsp_grid_result_t);
     for (uint32_t i = 0; i < n; i++) { dist[i] = 0xFFFFu; dirs[i] = 0xFFu; }
-    static const int8_t dx8[8] = { 1, -1, 0, 0, 1, -1, 1, -1 };
-    static const int8_t dy8[8] = { 0, 0, 1, -1, 1, 1, -1, -1 };
+    static const int8_t  COPROC_ALIGN4 dx8[8]  = { 1, -1, 0, 0, 1, -1, 1, -1 };
+    static const int8_t  COPROC_ALIGN4 dy8[8]  = { 0, 0, 1, -1, 1, 1, -1, -1 };
     /* Reverse direction from neighbor back toward goal */
-    static const uint8_t rev8[8] = { 1, 0, 3, 2, 7, 6, 5, 4 };
+    static const uint8_t COPROC_ALIGN4 rev8[8] = { 1, 0, 3, 2, 7, 6, 5, 4 };
     uint16_t ndirs = (c.flags & 1u) ? 8u : 4u;
     uint16_t goal = (uint16_t)(c.gy * c.width + c.gx);
     uint16_t qh = 0, qt = 0;
@@ -1460,12 +1821,12 @@ static void cmd_flow_field(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
         uint16_t cur = q[qh++];
         int cx = cur % c.width, cy = cur / c.width;
         for (uint16_t d = 0; d < ndirs; d++) {
-            int nx = cx + dx8[d], ny = cy + dy8[d];
+            int nx = cx + coproc_ro_i8(dx8, d), ny = cy + coproc_ro_i8(dy8, d);
             if (nx < 0 || ny < 0 || nx >= c.width || ny >= c.height) continue;
             uint16_t ni = (uint16_t)(ny * c.width + nx);
             if (grid[ni] != 0 || dist[ni] != 0xFFFFu) continue;
             dist[ni] = (uint16_t)(dist[cur] + 1u);
-            dirs[ni] = rev8[d];
+            dirs[ni] = coproc_ro_u8(rev8, d);
             if (qt < n) q[qt++] = ni;
         }
     }
@@ -1758,8 +2119,8 @@ static void cmd_pathfind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     uint16_t qh = 0, qt = 0, found = 0;
     uint16_t use_astar = (c.flags & 2u) != 0;
     uint16_t ndirs = (c.flags & 1u) ? 8u : 4u;
-    static const int8_t dx8[8] = { 1, -1, 0, 0, 1, -1, 1, -1 };
-    static const int8_t dy8[8] = { 0, 0, 1, -1, 1, 1, -1, -1 };
+    static const int8_t COPROC_ALIGN4 dx8[8] = { 1, -1, 0, 0, 1, -1, 1, -1 };
+    static const int8_t COPROC_ALIGN4 dy8[8] = { 0, 0, 1, -1, 1, 1, -1, -1 };
     parent[start] = (int16_t)start;
     gscore[start] = 0;
     queue[qt++] = start;
@@ -1785,7 +2146,7 @@ static void cmd_pathfind(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
         if (cur == goal) { found = 1; break; }
         int cx = cur % c.width, cy = cur / c.width;
         for (uint16_t d = 0; d < ndirs; d++) {
-            int nx = cx + dx8[d], ny = cy + dy8[d];
+            int nx = cx + coproc_ro_i8(dx8, d), ny = cy + coproc_ro_i8(dy8, d);
             if (nx < 0 || ny < 0 || nx >= c.width || ny >= c.height) continue;
             uint16_t ni = (uint16_t)(ny * c.width + nx);
             if (grid[ni] != 0 || parent[ni] != -1) continue;
@@ -1828,6 +2189,14 @@ static inline uint8_t rgb332_blend50(uint8_t dst, uint8_t src) {
     return (uint8_t)(((dst & 0xB6u) >> 1) + ((src & 0xB6u) >> 1) + (dst & src & 0x49u));
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline uint8_t fb_blend_px(const coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t dst, uint8_t src) {
+    uint32_t mft = (uint32_t)ctx->blend_mode |
+                   ((uint32_t)ctx->blend_flags << 8) |
+                   ((uint32_t)ctx->blend_tint << 16);
+    return un_asm_fb_blend_px(x, y, dst, src, mft);
+}
+#else
 static uint8_t fb_blend_px(const coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t dst, uint8_t src) {
     uint8_t s = (ctx->blend_flags & COPROC_BLEND_FLAG_USE_TINT) ? ctx->blend_tint : src;
     switch (ctx->blend_mode) {
@@ -1872,6 +2241,7 @@ static uint8_t fb_blend_px(const coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_
             return src;
     }
 }
+#endif
 
 static inline int fb_is_2bpp(const coproc_ctx_t *ctx) {
     return (ctx->fb_flags & COPROC_FB_FLAG_PACKED_2BPP) != 0u;
@@ -1880,6 +2250,12 @@ static inline int fb_is_2bpp(const coproc_ctx_t *ctx) {
 static inline int fb_is_4bpp(const coproc_ctx_t *ctx) {
     return (ctx->fb_flags & COPROC_FB_FLAG_PACKED_4BPP) != 0u;
 }
+#ifdef UN_COPROC_XTENSA_ASM
+static COPROC_NOINLINE int fb_is_8bpp_replace(const coproc_ctx_t *ctx) {
+    return ctx->blend_mode == COPROC_BLEND_REPLACE &&
+           !(ctx->fb_flags & (COPROC_FB_FLAG_PACKED_2BPP | COPROC_FB_FLAG_PACKED_4BPP));
+}
+#endif
 
 static inline void fb_mark_dirty(coproc_ctx_t *ctx, int16_t y) {
     if (y >= 0 && (uint16_t)y < 256u) {
@@ -1900,10 +2276,19 @@ static inline uint8_t fb_get(const coproc_ctx_t *ctx, int16_t x, int16_t y) {
     return ctx->fb_pixels[(uint32_t)y * ctx->fb_w + (uint32_t)x];
 }
 
-static COPROC_HOT void fb_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c) {
+static void fb_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c) {
     if (!ctx->fb_pixels || x < ctx->clip_x0 || x >= ctx->clip_x1 ||
         y < ctx->clip_y0 || y >= ctx->clip_y1) return;
     fb_mark_dirty(ctx, y);
+#ifdef UN_COPROC_XTENSA_ASM
+    if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
+        un_asm_fb_put_packed(ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride,
+                             (uint32_t)x, (uint32_t)y, c,
+                             (uint32_t)ctx->blend_mode | (fb_is_2bpp(ctx) ? 0x100u : 0u),
+                             ctx->blend_tint);
+        return;
+    }
+#else
     if (fb_is_2bpp(ctx)) {
         uint32_t bi = (uint32_t)y * ctx->fb_row_stride + ((uint32_t)x >> 2);
         uint8_t sh = (uint8_t)(6u - ((uint8_t)x & 3u) * 2u);
@@ -1935,6 +2320,7 @@ static COPROC_HOT void fb_put(coproc_ctx_t *ctx, int16_t x, int16_t y, uint8_t c
         else       ctx->fb_pixels[bi] = (uint8_t)((ctx->fb_pixels[bi] & 0x0Fu) | (uint8_t)(v << 4));
         return;
     }
+#endif
     uint32_t idx = (uint32_t)y * ctx->fb_w + (uint32_t)x;
     ctx->fb_pixels[idx] = (ctx->blend_mode == COPROC_BLEND_REPLACE)
                         ? c : fb_blend_px(ctx, x, y, ctx->fb_pixels[idx], c);
@@ -1951,6 +2337,12 @@ typedef uint32_t __attribute__((may_alias)) fb_word_t;
 
 /* Exact x of an edge on each pixel row, stepped as whole + r/d. */
 typedef struct { int32_t x, dx; uint32_t r, dr, d; } fb_edge_t;
+#ifdef UN_COPROC_XTENSA_ASM
+_Static_assert(sizeof(fb_edge_t) == 20 && offsetof(fb_edge_t, x) == 0 &&
+               offsetof(fb_edge_t, dx) == 4 && offsetof(fb_edge_t, r) == 8 &&
+               offsetof(fb_edge_t, dr) == 12 && offsetof(fb_edge_t, d) == 16,
+               "un_asm_fb_edge_init/fb_rows_fast expect packed 20B fb_edge_t");
+#endif
 
 /* One row through fb_put(): blend modes, and depth >= 0 with a Z buffer. */
 static COPROC_NOINLINE void fb_row_put(coproc_ctx_t *ctx, int32_t y, int32_t x0, int32_t x1,
@@ -1967,12 +2359,44 @@ static COPROC_NOINLINE void fb_row_put(coproc_ctx_t *ctx, int32_t y, int32_t x0,
 
 /* Fill e[0].x..e[1].x-1 on rows y..end-1, stepping both edges. The caller has clipped the
  * rows. Draws and marks exactly what fb_put() on every pixel would. */
-static COPROC_FAST void fb_rows(coproc_ctx_t *ctx, fb_edge_t *e, int32_t y, int32_t end,
-                                uint8_t c, int depth) {
+static void fb_rows(coproc_ctx_t *ctx, fb_edge_t *e, int32_t y, int32_t end,
+                    uint8_t c, int depth) {
     uint32_t sh = fb_is_2bpp(ctx) ? 2u : fb_is_4bpp(ctx) ? 1u : 0u;
     int is_xor = ctx->blend_mode == COPROC_BLEND_XOR && sh != 0u;
-    int slow = depth >= 0 || (ctx->blend_mode != COPROC_BLEND_REPLACE && !is_xor);
     int32_t bx0 = ctx->clip_x0, bx1 = ctx->clip_x1;
+#ifdef UN_COPROC_XTENSA_ASM
+    int zfast = (depth >= 0 && ctx->fb_zbuf != NULL &&
+                 ctx->blend_mode == COPROC_BLEND_REPLACE && sh == 0u);
+    if (zfast || (depth < 0 && (ctx->blend_mode == COPROC_BLEND_REPLACE || is_xor))) {
+        uint32_t stride = ctx->fb_row_stride;
+        uint32_t ro = (uint32_t)y * stride;
+        uint8_t *ptrs[3] = {
+            ctx->fb_pixels + ro,
+            ctx->fb_dirty_rows,
+            zfast ? (ctx->fb_zbuf + ro) : NULL
+        };
+        uint32_t mode = zfast ? 8u : (sh | (is_xor ? 4u : 0u));
+        un_asm_fb_rows_fast(ptrs, e,
+                            (uint32_t)(uint16_t)y | ((uint32_t)(uint16_t)end << 16),
+                            (uint32_t)(uint16_t)bx0 | ((uint32_t)(uint16_t)bx1 << 16),
+                            stride | (mode << 16),
+                            zfast ? ((uint32_t)c | ((uint32_t)(uint8_t)depth << 8))
+                                  : (uint32_t)fb_fill_byte(ctx, c));
+        return;
+    }
+    int32_t lx = e[0].x, rx = e[1].x;
+    uint32_t lr = e[0].r, rr = e[1].r;
+    for (; y < end; y++) {
+        int32_t x0 = lx < bx0 ? bx0 : lx, x1 = rx > bx1 ? bx1 : rx;
+        lx += e[0].dx; lr += e[0].dr;
+        if (lr >= e[0].d) { lr -= e[0].d; lx++; }
+        rx += e[1].dx; rr += e[1].dr;
+        if (rr >= e[1].d) { rr -= e[1].d; rx++; }
+        if (x0 < x1) fb_row_put(ctx, y, x0, x1, c, depth);
+    }
+    e[0].x = lx; e[0].r = lr; e[1].x = rx; e[1].r = rr;
+#else
+    int slow = depth >= 0 || (ctx->blend_mode != COPROC_BLEND_REPLACE && !is_xor);
     uint32_t stride = ctx->fb_row_stride;
     uint8_t *row = ctx->fb_pixels + (uint32_t)y * stride, fill = fb_fill_byte(ctx, c);
     int32_t lx = e[0].x, rx = e[1].x;
@@ -2008,6 +2432,7 @@ static COPROC_FAST void fb_rows(coproc_ctx_t *ctx, fb_edge_t *e, int32_t y, int3
         while (p < q) *p++ = fill;
     }
     e[0].x = lx; e[1].x = rx; e[0].r = lr; e[1].r = rr;
+#endif
 }
 
 static void fb_clear_all(coproc_ctx_t *ctx, uint8_t color) {
@@ -2017,6 +2442,7 @@ static void fb_clear_all(coproc_ctx_t *ctx, uint8_t color) {
     memset(ctx->fb_dirty_rows, 0xFF, sizeof(ctx->fb_dirty_rows));
     ctx->fb_dirty_x0 = 0u;
     ctx->fb_dirty_x1 = 0xFFu;
+    COPROC_ADD_CYC(ctx, ctx->fb_bytes * (ctx->fb_zbuf ? 2u : 1u) * COPROC_CYC_FB_CLEAR_PER_BYTE);
 }
 
 static void fb_set_clip(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uint16_t h) {
@@ -2057,6 +2483,23 @@ static void fb_rect(coproc_ctx_t *ctx, int16_t x, int16_t y, uint16_t w, uint16_
     if (x1 > ctx->clip_x1) x1 = ctx->clip_x1;
     if (y1 > ctx->clip_y1) y1 = ctx->clip_y1;
     if (x0 >= x1 || y0 >= y1) return;
+    COPROC_ADD_CYC(ctx, COPROC_CYC_FB_RECT_BASE +
+                   (uint32_t)(y1 - y0) * (COPROC_CYC_FB_RECT_PER_ROW +
+                   (uint32_t)(x1 - x0) * COPROC_CYC_FB_RECT_PER_PX));
+#ifdef UN_COPROC_XTENSA_ASM
+    if (fb_is_8bpp_replace(ctx)) {
+#else
+    if (ctx->blend_mode == COPROC_BLEND_REPLACE && !fb_is_2bpp(ctx) && !fb_is_4bpp(ctx)) {
+#endif
+        uint32_t stride = ctx->fb_row_stride;
+        uint32_t span = (uint32_t)(x1 - x0);
+        uint8_t *row = ctx->fb_pixels + (uint32_t)y0 * stride + (uint32_t)x0;
+        for (int32_t yy = y0; yy < y1; yy++, row += stride) {
+            memset(row, c, span);
+            if (yy < 256) ctx->fb_dirty_rows[yy >> 3] |= (uint8_t)(1u << (yy & 7));
+        }
+        return;
+    }
     fb_edge_t e[2] = { { x0, 0, 0u, 0u, 1u }, { x1, 0, 0u, 0u, 1u } };
     fb_rows(ctx, e, y0, y1, c, -1);
 }
@@ -2109,34 +2552,41 @@ static void fb_blit_copy(coproc_ctx_t *ctx, int16_t sx, int16_t sy, int16_t dx, 
     }
 }
 
+static void fb_draw_glyph_1bpp(coproc_ctx_t *ctx, int16_t cx, int16_t cy,
+                               const uint8_t *gp, uint8_t gw, uint8_t gh,
+                               uint8_t gbytes, uint8_t colmaj, uint8_t opaque,
+                               uint8_t fg, uint8_t bg) {
+    uint8_t row_bytes = (uint8_t)((gw + 7u) >> 3);
+    for (uint8_t gy = 0; gy < gh; gy++) {
+        int16_t py = (int16_t)(cy + gy);
+        if (py < ctx->clip_y0 || py >= ctx->clip_y1) continue;
+        for (uint8_t gx = 0; gx < gw; gx++) {
+            uint8_t on;
+            if (colmaj) {
+                on = (gx < gbytes) ? (uint8_t)((gp[gx] >> gy) & 1u) : 0u;
+            } else {
+                uint32_t ro = (uint32_t)gy * row_bytes + (gx >> 3);
+                on = (ro < gbytes) ? (uint8_t)((gp[ro] >> (7u - (gx & 7u))) & 1u) : 0u;
+            }
+            if (on) fb_put(ctx, (int16_t)(cx + gx), py, fg);
+            else if (opaque) fb_put(ctx, (int16_t)(cx + gx), py, bg);
+        }
+    }
+}
+
 static void fb_glyph_run(coproc_ctx_t *ctx, const uint8_t *font, uint16_t fsz,
                          const coproc_fb_op_glyph_run_t *g, const uint8_t *chars) {
     if (!ctx->fb_pixels || !font || !g->glyph_w || !g->glyph_h || !g->glyph_bytes) return;
     uint8_t opaque = (g->flags & COPROC_GLYPH_FLAG_OPAQUE) != 0u;
     uint8_t colmaj = (g->flags & COPROC_GLYPH_FLAG_COLMAJ) != 0u;
-    uint8_t row_bytes = (uint8_t)((g->glyph_w + 7u) >> 3);
     int16_t cx = g->x;
     for (uint8_t ci = 0; ci < g->count; ci++, cx = (int16_t)(cx + g->stride_x)) {
         uint8_t ch = chars[ci];
         uint8_t idx = (ch >= g->first_char) ? (uint8_t)(ch - g->first_char) : 0u;
         uint32_t off = (uint32_t)idx * g->glyph_bytes;
         if (off + g->glyph_bytes > fsz) continue;
-        const uint8_t *gp = font + off;
-        for (uint8_t gy = 0; gy < g->glyph_h; gy++) {
-            int16_t py = (int16_t)(g->y + gy);
-            if (py < ctx->clip_y0 || py >= ctx->clip_y1) continue;
-            for (uint8_t gx = 0; gx < g->glyph_w; gx++) {
-                uint8_t on;
-                if (colmaj) {
-                    on = (gx < g->glyph_bytes) ? (uint8_t)((gp[gx] >> gy) & 1u) : 0u;
-                } else {
-                    uint32_t ro = (uint32_t)gy * row_bytes + (gx >> 3);
-                    on = (ro < g->glyph_bytes) ? (uint8_t)((gp[ro] >> (7u - (gx & 7u))) & 1u) : 0u;
-                }
-                if (on) fb_put(ctx, (int16_t)(cx + gx), py, g->fg_color);
-                else if (opaque) fb_put(ctx, (int16_t)(cx + gx), py, g->bg_color);
-            }
-        }
+        fb_draw_glyph_1bpp(ctx, cx, g->y, font + off, g->glyph_w, g->glyph_h,
+                           g->glyph_bytes, colmaj, opaque, g->fg_color, g->bg_color);
     }
 }
 
@@ -2214,7 +2664,6 @@ static void fb_text_grid(coproc_ctx_t *ctx, const uint8_t *tmem, uint16_t tsz,
     uint8_t colmaj = (tg->flags & COPROC_TGRID_COLMAJ) != 0u;
     uint8_t has_attr = (tg->flags & COPROC_TGRID_ATTR) != 0u;
     uint8_t step = has_attr ? 2u : 1u;
-    uint8_t row_bytes = (uint8_t)((tg->glyph_w + 7u) >> 3);
     for (uint8_t r = 0; r < tg->rows; r++) {
         int16_t cy = (int16_t)(tg->y + (int16_t)r * (int16_t)tg->cell_h);
         if (cy + (int16_t)tg->cell_h <= ctx->clip_y0 || cy >= ctx->clip_y1) continue;
@@ -2235,30 +2684,34 @@ static void fb_text_grid(coproc_ctx_t *ctx, const uint8_t *tmem, uint16_t tsz,
             if (ch < tg->first_char || ch == ' ') continue;
             uint32_t goff = (uint32_t)(ch - tg->first_char) * tg->glyph_bytes;
             if (goff + tg->glyph_bytes > fsz) continue;
-            const uint8_t *gp = font + goff;
-            for (uint8_t gy = 0; gy < tg->glyph_h; gy++) {
-                int16_t py = (int16_t)(cy + gy);
-                if (py < ctx->clip_y0 || py >= ctx->clip_y1) continue;
-                for (uint8_t gx = 0; gx < tg->glyph_w; gx++) {
-                    uint8_t on;
-                    if (colmaj) {
-                        on = (gx < tg->glyph_bytes) ? (uint8_t)((gp[gx] >> gy) & 1u) : 0u;
-                    } else {
-                        uint32_t ro = (uint32_t)gy * row_bytes + (gx >> 3);
-                        on = (ro < tg->glyph_bytes) ? (uint8_t)((gp[ro] >> (7u - (gx & 7u))) & 1u) : 0u;
-                    }
-                    if (on) fb_put(ctx, (int16_t)(cx + gx), py, fg);
-                }
-            }
+            fb_draw_glyph_1bpp(ctx, cx, cy, font + goff, tg->glyph_w, tg->glyph_h,
+                               tg->glyph_bytes, colmaj, 0u, fg, bg);
         }
     }
 }
 
 static void fb_line(coproc_ctx_t *ctx, int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint8_t c) {
+#ifdef UN_COPROC_XTENSA_ASM
+    uint32_t cw = (uint32_t)(ctx->clip_x1 - ctx->clip_x0);
+    uint32_t ch = (uint32_t)(ctx->clip_y1 - ctx->clip_y0);
+    if (ctx->fb_pixels && !fb_is_2bpp(ctx) && !fb_is_4bpp(ctx) &&
+        ctx->blend_mode == COPROC_BLEND_REPLACE &&
+        (uint32_t)((int32_t)x0 - ctx->clip_x0) < cw &&
+        (uint32_t)((int32_t)x1 - ctx->clip_x0) < cw &&
+        (uint32_t)((int32_t)y0 - ctx->clip_y0) < ch &&
+        (uint32_t)((int32_t)y1 - ctx->clip_y0) < ch) {
+        un_asm_fb_line_8bpp(ctx->fb_pixels, ctx->fb_dirty_rows, ctx->fb_w,
+                            (uint32_t)(uint16_t)x0 | ((uint32_t)(uint16_t)y0 << 16),
+                            (uint32_t)(uint16_t)x1 | ((uint32_t)(uint16_t)y1 << 16), c);
+        return;
+    }
+#endif
     int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
     int16_t sx = (x0 < x1) ? 1 : -1;
     int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0);
     int16_t sy = (y0 < y1) ? 1 : -1;
+    COPROC_ADD_CYC(ctx, COPROC_CYC_FB_LINE_BASE +
+                   (uint32_t)((dx > -dy ? dx : -dy) + 1) * COPROC_CYC_FB_LINE_PER_PX);
     int16_t err = (int16_t)(dx + dy);
     for (;;) {
         fb_put(ctx, x0, y0, c);
@@ -2270,6 +2723,9 @@ static void fb_line(coproc_ctx_t *ctx, int16_t x0, int16_t y0, int16_t x1, int16
 }
 
 /* Edge a-b (a above b) from row y down: the first pixel whose centre is on or right of it. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define fb_edge_init un_asm_fb_edge_init
+#else
 static void fb_edge_init(fb_edge_t *e, const int16_t *a, const int16_t *b, int32_t y) {
     int32_t w = (int32_t)b[0] - a[0], d = (int32_t)b[1] - a[1];
     int32_t q = w / d, r = w - q * d, m = y - a[1];
@@ -2279,11 +2735,12 @@ static void fb_edge_init(fb_edge_t *e, const int16_t *a, const int16_t *b, int32
     e->x = a[0] + q * m + (q >> 1) + (int32_t)(t / e->d);
     e->r = t % e->d;
 }
+#endif
 
 /* Fill the pixels whose centres are inside, vertices being pixel corners. Triangles that
  * share an edge meet without gaps or overlap. depth < 0: no Z test. */
-static COPROC_FAST void fb_tri(coproc_ctx_t *ctx, const int16_t *a, const int16_t *b,
-                               const int16_t *k, uint8_t c, int depth) {
+static void fb_tri(coproc_ctx_t *ctx, const int16_t *a, const int16_t *b,
+                   const int16_t *k, uint8_t c, int depth) {
     const int16_t *t;
     if (b[1] < a[1]) { t = a; a = b; b = t; }
     if (k[1] < a[1]) { t = a; a = k; k = t; }
@@ -2294,6 +2751,9 @@ static COPROC_FAST void fb_tri(coproc_ctx_t *ctx, const int16_t *a, const int16_
     int32_t ye = k[1] < ctx->clip_y1 ? k[1] : ctx->clip_y1;
     if (area == 0 || y >= ye) return;
     if (!ctx->fb_zbuf) depth = -1;
+    COPROC_ADD_CYC(ctx, COPROC_CYC_FB_TRI_BASE +
+                   ((uint32_t)(area < 0 ? -area : area) >> 1) *
+                   (depth >= 0 ? COPROC_CYC_FB_TRI_Z_PER_PX : COPROC_CYC_FB_TRI_FLAT_PER_PX));
     fb_edge_t e[2];                 /* left, right */
     fb_edge_t *lng = &e[area < 0], *sht = &e[area > 0];
     fb_edge_init(lng, a, k, y);
@@ -2324,39 +2784,43 @@ static void fb_tri_flat(coproc_ctx_t *ctx, int16_t x0, int16_t y0, int16_t x1, i
 static void fb_circle(coproc_ctx_t *ctx, int16_t cx, int16_t cy, uint8_t r, uint8_t c, uint8_t flags) {
     int32_t r2 = (int32_t)r * r;
     if (flags & 1u) { /* Midpoint circle outline */
+        COPROC_ADD_CYC(ctx, COPROC_CYC_FB_CIRCLE_BASE + (uint32_t)r * 6u * COPROC_CYC_FB_PUT_PX);
         int16_t x = r, y = 0, err = (int16_t)(1 - r);
         while (x >= y) {
-            fb_put(ctx, (int16_t)(cx + x), (int16_t)(cy + y), c);
-            fb_put(ctx, (int16_t)(cx - x), (int16_t)(cy + y), c);
-            fb_put(ctx, (int16_t)(cx + x), (int16_t)(cy - y), c);
-            fb_put(ctx, (int16_t)(cx - x), (int16_t)(cy - y), c);
-            fb_put(ctx, (int16_t)(cx + y), (int16_t)(cy + x), c);
-            fb_put(ctx, (int16_t)(cx - y), (int16_t)(cy + x), c);
-            fb_put(ctx, (int16_t)(cx + y), (int16_t)(cy - x), c);
-            fb_put(ctx, (int16_t)(cx - y), (int16_t)(cy - x), c);
+            for (int16_t sy = -1; sy <= 1; sy += 2) {
+                for (int16_t sx = -1; sx <= 1; sx += 2) {
+                    fb_put(ctx, (int16_t)(cx + sx * x), (int16_t)(cy + sy * y), c);
+                    fb_put(ctx, (int16_t)(cx + sx * y), (int16_t)(cy + sy * x), c);
+                }
+            }
             y++;
             if (err < 0) err = (int16_t)(err + 2 * y + 1);
             else { x--; err = (int16_t)(err + 2 * (y - x) + 1); }
         }
         return;
     }
-    for (int16_t dy = (int16_t)-r; dy <= (int16_t)r; dy++) {
-        for (int16_t dx = (int16_t)-r; dx <= (int16_t)r; dx++) {
-            if ((int32_t)dx * dx + (int32_t)dy * dy <= r2)
-                fb_put(ctx, (int16_t)(cx + dx), (int16_t)(cy + dy), c);
-        }
+    for (int16_t dy = 0; dy <= (int16_t)r; dy++) {
+        int16_t hw = (int16_t)isqrt32((uint32_t)(r2 - (int32_t)dy * dy));
+        uint16_t w = (uint16_t)(hw * 2 + 1);
+        fb_rect(ctx, (int16_t)(cx - hw), (int16_t)(cy + dy), w, 1u, c);
+        if (dy) fb_rect(ctx, (int16_t)(cx - hw), (int16_t)(cy - dy), w, 1u, c);
+    }
+}
+
+static COPROC_NOINLINE void vec3_norm127(int32_t v[3]) {
+    uint32_t mag = isqrt32((uint32_t)(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+    if (mag > 0u) {
+        v[0] = (v[0] * 127) / (int32_t)mag;
+        v[1] = (v[1] * 127) / (int32_t)mag;
+        v[2] = (v[2] * 127) / (int32_t)mag;
     }
 }
 
 static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
     if (!ctx->fb_pixels || sp->radius == 0u || fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) return;
-    static const uint8_t s_bayer4[16] = {
-         0,  8,  2, 10,
-        12,  4, 14,  6,
-         3, 11,  1,  9,
-        15,  7, 13,  5
-    };
     int16_t r = (sp->radius > 63u) ? 63 : (int16_t)sp->radius;
+    COPROC_ADD_CYC(ctx, COPROC_CYC_FB_CIRCLE_BASE +
+                   (uint32_t)r * (uint32_t)r * 3u * COPROC_CYC_FB_SPHERE_PER_PX);
     int zwrite = (sp->flags & COPROC_SPHERE_FLAG_ZWRITE) != 0u;
     int ztest = ((sp->flags & COPROC_SPHERE_FLAG_ZTEST) != 0u || zwrite) && (ctx->fb_zbuf != NULL);
 
@@ -2376,6 +2840,7 @@ static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
             if (yy < ctx->clip_y0 || yy >= ctx->clip_y1) continue;
             int32_t dy_term = (int32_t)dy * dy * rx2;
             uint32_t row_off = (uint32_t)yy * ctx->fb_w;
+            int sdrew = 0;
             for (int16_t dx = (int16_t)-rx; dx <= (int16_t)rx; dx++) {
                 if ((int32_t)dx * dx * ry2 + dy_term > lim) continue;
                 int16_t xx = (int16_t)(scx + dx);
@@ -2383,41 +2848,31 @@ static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
                 uint32_t idx = row_off + (uint32_t)xx;
                 if (ztest && sp->depth >= ctx->fb_zbuf[idx]) continue;
                 ctx->fb_pixels[idx] = rgb332_blend50(ctx->fb_pixels[idx], 0x00u);
-                fb_mark_dirty(ctx, yy);
+                sdrew = 1;
             }
+            if (sdrew) fb_mark_dirty(ctx, yy);
         }
     }
 
     /* Normalize light vector L and Blinn-Phong half-vector H = norm(L + V) */
-    int32_t lx = sp->lx, ly = sp->ly, lz = sp->lz;
-    if ((lx | ly | lz) == 0) { lx = -38; ly = -56; lz = 108; }
-    else {
-        uint32_t lmag = isqrt32((uint32_t)(lx * lx + ly * ly + lz * lz));
-        if (lmag > 0u) { lx = (lx * 127) / (int32_t)lmag; ly = (ly * 127) / (int32_t)lmag; lz = (lz * 127) / (int32_t)lmag; }
-    }
-    int32_t hx = lx, hy = ly, hz = lz + 127;
-    {
-        uint32_t hmag = isqrt32((uint32_t)(hx * hx + hy * hy + hz * hz));
-        if (hmag > 0u) { hx = (hx * 127) / (int32_t)hmag; hy = (hy * 127) / (int32_t)hmag; hz = (hz * 127) / (int32_t)hmag; }
-    }
+    int32_t lhv[6] = { sp->lx, sp->ly, sp->lz, 0, 0, 0 };
+    if ((lhv[0] | lhv[1] | lhv[2]) == 0) { lhv[0] = -38; lhv[1] = -56; lhv[2] = 108; }
+    else vec3_norm127(&lhv[0]);
+    lhv[3] = lhv[0]; lhv[4] = lhv[1]; lhv[5] = lhv[2] + 127;
+    vec3_norm127(&lhv[3]);
 
     /* Orientation axis A (and orthogonal B, C for 6-axis cue-ball spin dots) */
-    int32_t ax = sp->ax, ay = sp->ay, az = sp->az;
-    if ((ax | ay | az) == 0) { ax = 0; ay = 0; az = 127; }
-    else {
-        uint32_t amag = isqrt32((uint32_t)(ax * ax + ay * ay + az * az));
-        if (amag > 0u) { ax = (ax * 127) / (int32_t)amag; ay = (ay * 127) / (int32_t)amag; az = (az * 127) / (int32_t)amag; }
-    }
-    int32_t bx = 0, by = 0, bz = 0, cx_a = 0, cy_a = 0, cz_a = 0;
+    int32_t av[3] = { sp->ax, sp->ay, sp->az };
+    if ((av[0] | av[1] | av[2]) == 0) { av[0] = 0; av[1] = 0; av[2] = 127; }
+    else vec3_norm127(av);
+    int32_t bv[3] = { 0, 0, 0 }, cx_a = 0, cy_a = 0, cz_a = 0;
     if (sp->flags & COPROC_SPHERE_FLAG_CUE_DOTS) {
-        /* Pick reference axis least parallel to A */
-        if (ax < 90 && ax > -90) { bx = 0; by = az; bz = -ay; }
-        else { bx = -az; by = 0; bz = ax; }
-        uint32_t bmag = isqrt32((uint32_t)(bx * bx + by * by + bz * bz));
-        if (bmag > 0u) { bx = (bx * 127) / (int32_t)bmag; by = (by * 127) / (int32_t)bmag; bz = (bz * 127) / (int32_t)bmag; }
-        cx_a = (ay * bz - az * by) >> 7;
-        cy_a = (az * bx - ax * bz) >> 7;
-        cz_a = (ax * by - ay * bx) >> 7;
+        if (av[0] < 90 && av[0] > -90) { bv[1] = av[2]; bv[2] = -av[1]; }
+        else { bv[0] = -av[2]; bv[2] = av[0]; }
+        vec3_norm127(bv);
+        cx_a = (av[1] * bv[2] - av[2] * bv[1]) >> 7;
+        cy_a = (av[2] * bv[0] - av[0] * bv[2]) >> 7;
+        cz_a = (av[0] * bv[1] - av[1] * bv[0]) >> 7;
     }
 
     int32_t r2 = (int32_t)r * r + (int32_t)(r >> 1);
@@ -2426,30 +2881,35 @@ static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
     int use_dots   = (sp->flags & COPROC_SPHERE_FLAG_CUE_DOTS) != 0u;
     int use_spec   = (sp->flags & COPROC_SPHERE_FLAG_SPECULAR) != 0u;
     int use_dither = (sp->flags & COPROC_SPHERE_FLAG_DITHER) != 0u;
+    int rep = (ctx->blend_mode == COPROC_BLEND_REPLACE);
+    /* Exact reciprocal for (d * 127) / r across all r in 1..63, d in -r..r */
+    int32_t inv_r = (int32_t)(((127u << 16) + (uint32_t)r - 1u) / (uint32_t)r);
+#ifdef UN_COPROC_XTENSA_ASM
+    uint32_t sh_fl = (use_spec ? 0x100u : 0u) | (use_dither ? 0x200u : 0u);
+#endif
 
     for (int16_t dy = (int16_t)-r; dy <= r; dy++) {
         int16_t yy = (int16_t)(sp->cy + dy);
         if (yy < ctx->clip_y0 || yy >= ctx->clip_y1) continue;
         int32_t dy2 = (int32_t)dy * dy;
-        int32_t ny = ((int32_t)dy * 127) / r;
-        if (ny < -127) ny = -127; else if (ny > 127) ny = 127;
+        int32_t ny = ((int32_t)dy * inv_r + (dy < 0 ? 65535 : 0)) >> 16;
         uint32_t row_off = (uint32_t)yy * ctx->fb_w;
+        int drew = 0;
         for (int16_t dx = (int16_t)-r; dx <= r; dx++) {
             if ((int32_t)dx * dx + dy2 > r2) continue;
             int16_t xx = (int16_t)(sp->cx + dx);
             if (xx < ctx->clip_x0 || xx >= ctx->clip_x1) continue;
+            uint32_t zi = row_off + (uint32_t)xx;
             if (ztest) {
-                uint32_t zi = row_off + (uint32_t)xx;
                 if (sp->depth >= ctx->fb_zbuf[zi]) continue;
                 if (zwrite) ctx->fb_zbuf[zi] = sp->depth;
             }
-            int32_t nx = ((int32_t)dx * 127) / r;
-            if (nx < -127) nx = -127; else if (nx > 127) nx = 127;
+            int32_t nx = ((int32_t)dx * inv_r + (dx < 0 ? 65535 : 0)) >> 16;
             int32_t rem = 16129 - nx * nx - ny * ny;
             int32_t nz = (rem > 0) ? (int32_t)isqrt32((uint32_t)rem) : 0;
 
             uint8_t col = sp->base_color;
-            int32_t da = (nx * ax + ny * ay + nz * az) >> 7;
+            int32_t da = (nx * av[0] + ny * av[1] + nz * av[2]) >> 7;
             int32_t ada = (da < 0) ? -da : da;
             if (use_stripe) {
                 if (ada > 70) col = sp->alt_color;
@@ -2458,18 +2918,25 @@ static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
                     col = (ada >= 121 && r >= 5) ? 0x00u : sp->alt_color;
                 }
             } else if (use_dots) {
-                int32_t db = (nx * bx + ny * by + nz * bz) >> 7;
+                int32_t db = (nx * bv[0] + ny * bv[1] + nz * bv[2]) >> 7;
                 int32_t dc = (nx * cx_a + ny * cy_a + nz * cz_a) >> 7;
                 if (ada >= 120 || db >= 120 || db <= -120 || dc >= 120 || dc <= -120)
                     col = sp->alt_color;
             }
 
+            uint8_t out_c;
+#ifdef UN_COPROC_XTENSA_ASM
+            out_c = un_asm_sphere_shade_px(nx, ny, nz, lhv,
+                                           (uint32_t)col | sh_fl |
+                                           (((uint32_t)xx & 3u) << 10) |
+                                           (((uint32_t)yy & 3u) << 12));
+#else
             /* Lambert diffuse + soft ambient + Blinn-Phong specular */
-            int32_t ndotl = (nx * lx + ny * ly + nz * lz) >> 7;
+            int32_t ndotl = (nx * lhv[0] + ny * lhv[1] + nz * lhv[2]) >> 7;
             int32_t lit = 56 + ((ndotl > 0) ? ((ndotl * 200) >> 7) : 0);
             int32_t spec = 0;
             if (use_spec) {
-                int32_t ndoth = (nx * hx + ny * hy + nz * hz) >> 7;
+                int32_t ndoth = (nx * lhv[3] + ny * lhv[4] + nz * lhv[5]) >> 7;
                 if (ndoth > 105) {
                     int32_t s = ndoth - 105;
                     spec = (s * s * 3) >> 2;
@@ -2478,28 +2945,31 @@ static void fb_sphere_z(coproc_ctx_t *ctx, const coproc_fb_op_sphere_z_t *sp) {
             }
 
             /* Unpack RGB332 (give pure-black 8-ball subtle charcoal curvature on lit side) */
-            int32_t rv, gv, bv;
+            int32_t rv, gv, bv2;
             if (col == 0x00u) {
                 rv = ((26 * lit) >> 8) + spec;
                 gv = ((26 * lit) >> 8) + spec;
-                bv = ((34 * lit) >> 8) + spec;
+                bv2 = ((34 * lit) >> 8) + spec;
             } else {
                 rv = ((((int32_t)(col & 7u) * 36) * lit) >> 8) + spec;
                 gv = ((((int32_t)((col >> 3) & 7u) * 36) * lit) >> 8) + spec;
-                bv = ((((int32_t)((col >> 6) & 3u) * 85) * lit) >> 8) + spec;
+                bv2 = ((((int32_t)((col >> 6) & 3u) * 85) * lit) >> 8) + spec;
             }
             if (use_dither) {
-                int32_t d = (int32_t)s_bayer4[((yy & 3) << 2) | (xx & 3)] - 8;
+                int32_t d = (int32_t)coproc_bayer4(xx, yy) - 8;
                 rv += d * 2;
                 gv += d * 2;
-                bv += d * 5;
+                bv2 += d * 5;
             }
             if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
             if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
-            if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
-            uint8_t out_c = (uint8_t)(((bv >> 6) << 6) | ((gv >> 5) << 3) | (rv >> 5));
-            fb_put(ctx, xx, yy, out_c);
+            if (bv2 < 0) bv2 = 0; else if (bv2 > 255) bv2 = 255;
+            out_c = (uint8_t)(((bv2 >> 6) << 6) | ((gv >> 5) << 3) | (rv >> 5));
+#endif
+            if (rep) { ctx->fb_pixels[zi] = out_c; drew = 1; }
+            else fb_put(ctx, xx, yy, out_c);
         }
+        if (drew) fb_mark_dirty(ctx, yy);
     }
 }
 
@@ -2550,6 +3020,9 @@ static void fb_flood_fill(coproc_ctx_t *ctx, int16_t sx, int16_t sy,
     cp_free(ctx, st);
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define planar_px un_asm_planar_px
+#else
 static inline uint8_t planar_px(const uint8_t *row, uint8_t fmt, uint8_t bit) {
     if (fmt == COPROC_TILE_FMT_2BPP_PACKED) {
         uint8_t col_x = (uint8_t)(7u - bit);
@@ -2563,10 +3036,12 @@ static inline uint8_t planar_px(const uint8_t *row, uint8_t fmt, uint8_t bit) {
     }
     return idx;
 }
+#endif
 
 static void fb_rotozoom(coproc_ctx_t *ctx, const uint8_t *sh, uint16_t ssz,
                         const coproc_fb_op_rotozoom_t *rz) {
-    if (!sh || !rz->src_w || !rz->src_h || !rz->sheet_stride || !rz->scale_x_q8 || !rz->scale_y_q8) return;
+    if (!ctx->fb_pixels || !sh || !rz->src_w || !rz->src_h || !rz->sheet_stride ||
+        !rz->scale_x_q8 || !rz->scale_y_q8) return;
     int32_t cs = cos_q14(rz->angle);
     int32_t sn = sin_q14(rz->angle);
     /* Inverse step per destination pixel in Q16.16:
@@ -2600,21 +3075,52 @@ static void fb_rotozoom(coproc_ctx_t *ctx, const uint8_t *sh, uint16_t ssz,
     int32_t row_v = cy_v - half_ow * dv_dx - half_oh * dv_dy;
     int wrap = (rz->flags & COPROC_ROTO_FLAG_WRAP) != 0u;
     int use_key = (rz->flags & COPROC_ROTO_FLAG_KEY_TRANS) != 0u;
+    uint32_t wmask = ((rz->src_w & (rz->src_w - 1u)) == 0u) ? (uint32_t)(rz->src_w - 1u) : 0u;
+    uint32_t hmask = ((rz->src_h & (rz->src_h - 1u)) == 0u) ? (uint32_t)(rz->src_h - 1u) : 0u;
+    int32_t dx0 = (x0 < ctx->clip_x0) ? ((int32_t)ctx->clip_x0 - x0) : 0;
+    int32_t dx1 = ((int32_t)x0 + (int32_t)out_w > ctx->clip_x1)
+                ? ((int32_t)ctx->clip_x1 - x0) : (int32_t)out_w;
+    int32_t dy0 = (y0 < ctx->clip_y0) ? ((int32_t)ctx->clip_y0 - y0) : 0;
+    int32_t dy1 = ((int32_t)y0 + (int32_t)out_h > ctx->clip_y1)
+                ? ((int32_t)ctx->clip_y1 - y0) : (int32_t)out_h;
+    if (dx0 >= dx1 || dy0 >= dy1) return;
+    row_u = (int32_t)((uint32_t)row_u + (uint32_t)dx0 * (uint32_t)du_dx + (uint32_t)dy0 * (uint32_t)du_dy);
+    row_v = (int32_t)((uint32_t)row_v + (uint32_t)dx0 * (uint32_t)dv_dx + (uint32_t)dy0 * (uint32_t)dv_dy);
+    uint16_t span_w = (uint16_t)(dx1 - dx0);
+    int16_t px0 = (int16_t)(x0 + dx0), py0 = (int16_t)(y0 + dy0), py1 = (int16_t)(y0 + dy1);
+#ifdef UN_COPROC_XTENSA_ASM
+    if (!fb_is_2bpp(ctx) && !fb_is_4bpp(ctx) && ctx->blend_mode == COPROC_BLEND_REPLACE &&
+        (!wrap || (wmask && hmask)) && rz->src_w <= 32767u && rz->src_h <= 32767u &&
+        (uint32_t)rz->src_offset + (uint32_t)(rz->src_h - 1u) * rz->sheet_stride + rz->src_w <= ssz) {
+        int32_t uvs[4] = { row_u, du_dx, row_v, dv_dx };
+        uint32_t cnt_str = (uint32_t)span_w | ((uint32_t)rz->sheet_stride << 16);
+        uint32_t wh_fl = wrap ? (wmask | 0x8000u | (hmask << 16))
+                              : ((uint32_t)rz->src_w | ((uint32_t)rz->src_h << 16));
+        int32_t key = use_key ? (int32_t)rz->key_color : -1;
+        uint8_t *dst = ctx->fb_pixels + (uint32_t)py0 * ctx->fb_w + (uint32_t)px0;
+        const uint8_t *sh_base = sh + rz->src_offset;
+        for (int16_t py = py0; py < py1; py++, dst += ctx->fb_w) {
+            if (un_asm_rotozoom_span(dst, sh_base, uvs, cnt_str, wh_fl, key))
+                fb_mark_dirty(ctx, py);
+            uvs[0] += du_dy;
+            uvs[2] += dv_dy;
+        }
+        return;
+    }
+#endif
 
-    for (uint16_t dy = 0; dy < out_h; dy++) {
-        int16_t py = (int16_t)(y0 + (int16_t)dy);
+    for (int16_t py = py0; py < py1; py++) {
         int32_t u = row_u, v = row_v;
         row_u += du_dy;
         row_v += dv_dy;
-        if (py < 0 || (uint16_t)py >= ctx->fb_h) continue;
-        for (uint16_t dx = 0; dx < out_w; dx++) {
-            int16_t px = (int16_t)(x0 + (int16_t)dx);
+        for (uint16_t dx = 0; dx < span_w; dx++) {
             int32_t iu = u >> 16, iv = v >> 16;
             u += du_dx; v += dv_dx;
-            if (px < 0 || (uint16_t)px >= ctx->fb_w) continue;
             if (wrap) {
-                iu %= (int32_t)rz->src_w; if (iu < 0) iu += rz->src_w;
-                iv %= (int32_t)rz->src_h; if (iv < 0) iv += rz->src_h;
+                if (wmask) iu = (int32_t)((uint32_t)iu & wmask);
+                else { iu %= (int32_t)rz->src_w; if (iu < 0) iu += rz->src_w; }
+                if (hmask) iv = (int32_t)((uint32_t)iv & hmask);
+                else { iv %= (int32_t)rz->src_h; if (iv < 0) iv += rz->src_h; }
             } else if (iu < 0 || iv < 0 || iu >= (int32_t)rz->src_w || iv >= (int32_t)rz->src_h) {
                 continue;
             }
@@ -2622,7 +3128,7 @@ static void fb_rotozoom(coproc_ctx_t *ctx, const uint8_t *sh, uint16_t ssz,
             if (off >= ssz) continue;
             uint8_t c = sh[off];
             if (use_key && c == rz->key_color) continue;
-            fb_put(ctx, px, py, c);
+            fb_put(ctx, (int16_t)(px0 + (int16_t)dx), py, c);
         }
     }
 }
@@ -3025,9 +3531,13 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
                 uint8_t ch = vram[(name_base + row_off + col) & 0x3FFFu];
                 uint8_t bits = vram[(pat_base + (uint16_t)ch * 8u + py) & 0x3FFFu];
                 uint8_t *dp = line256 + 8u + col * 6u;
+#ifdef UN_COPROC_XTENSA_ASM
+                un_asm_expand_1bpp(dp, bits, txt_fg, bg_col, 6u);
+#else
                 for (uint8_t b = 0; b < 6u; b++) {
                     dp[b] = (bits & (uint8_t)(0x80u >> b)) ? txt_fg : bg_col;
                 }
+#endif
             }
         } else if (m2) {
             uint16_t row = (uint16_t)(y >> 3);
@@ -3044,21 +3554,30 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
                 dp[0] = dp[1] = dp[2] = dp[3] = c_hi;
                 dp[4] = dp[5] = dp[6] = dp[7] = c_lo;
             }
-        } else if (m3) {
+        } else {
             uint16_t row = (uint16_t)(y >> 3);
             uint16_t row_off = (uint16_t)(row * 32u);
             uint8_t py = (uint8_t)(y & 7u);
             uint16_t bank = (uint16_t)((y & 0xC0u) << 2);
             for (uint16_t col = 0; col < 32u; col++) {
                 uint8_t ch = vram[(name_base + row_off + col) & 0x3FFFu];
-                uint16_t idx = (uint16_t)(bank | ch);
-                uint8_t bits = vram[(pat_base + ((idx & pat_mask) << 3) + py) & 0x3FFFu];
-                uint8_t cb   = vram[(col_base + ((idx & col_mask) << 3) + py) & 0x3FFFu];
+                uint8_t bits, cb;
+                if (m3) {
+                    uint16_t idx = (uint16_t)(bank | ch);
+                    bits = vram[(pat_base + ((idx & pat_mask) << 3) + py) & 0x3FFFu];
+                    cb   = vram[(col_base + ((idx & col_mask) << 3) + py) & 0x3FFFu];
+                } else {
+                    bits = vram[(pat_base + (uint16_t)ch * 8u + py) & 0x3FFFu];
+                    cb   = vram[(col_base + (ch >> 3)) & 0x3FFFu];
+                }
                 uint8_t fg = (uint8_t)(cb >> 4);
                 uint8_t bg = (uint8_t)(cb & 0x0Fu);
                 if (fg == 0u) fg = bg_col;
                 if (bg == 0u) bg = bg_col;
                 uint8_t *dp = line256 + col * 8u;
+#ifdef UN_COPROC_XTENSA_ASM
+                un_asm_expand_1bpp(dp, bits, fg, bg, 8u);
+#else
                 dp[0] = (bits & 0x80u) ? fg : bg;
                 dp[1] = (bits & 0x40u) ? fg : bg;
                 dp[2] = (bits & 0x20u) ? fg : bg;
@@ -3067,28 +3586,7 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
                 dp[5] = (bits & 0x04u) ? fg : bg;
                 dp[6] = (bits & 0x02u) ? fg : bg;
                 dp[7] = (bits & 0x01u) ? fg : bg;
-            }
-        } else {
-            uint16_t row = (uint16_t)(y >> 3);
-            uint16_t row_off = (uint16_t)(row * 32u);
-            uint8_t py = (uint8_t)(y & 7u);
-            for (uint16_t col = 0; col < 32u; col++) {
-                uint8_t ch = vram[(name_base + row_off + col) & 0x3FFFu];
-                uint8_t bits = vram[(pat_base + (uint16_t)ch * 8u + py) & 0x3FFFu];
-                uint8_t cb   = vram[(col_base + (ch >> 3)) & 0x3FFFu];
-                uint8_t fg = (uint8_t)(cb >> 4);
-                uint8_t bg = (uint8_t)(cb & 0x0Fu);
-                if (fg == 0u) fg = bg_col;
-                if (bg == 0u) bg = bg_col;
-                uint8_t *dp = line256 + col * 8u;
-                dp[0] = (bits & 0x80u) ? fg : bg;
-                dp[1] = (bits & 0x40u) ? fg : bg;
-                dp[2] = (bits & 0x20u) ? fg : bg;
-                dp[3] = (bits & 0x10u) ? fg : bg;
-                dp[4] = (bits & 0x08u) ? fg : bg;
-                dp[5] = (bits & 0x04u) ? fg : bg;
-                dp[6] = (bits & 0x02u) ? fg : bg;
-                dp[7] = (bits & 0x01u) ? fg : bg;
+#endif
             }
         }
 
@@ -3146,6 +3644,14 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
             }
         }
 
+#ifdef UN_COPROC_XTENSA_ASM
+        if (packed4 || packed2) {
+            un_asm_lut_remap(line256, x_lut, spr_mask, out_w);
+            (void)un_asm_pack_scanline_124(spr_mask, out_row, out_w, packed4 ? 3u : 2u);
+        } else {
+            un_asm_lut_remap(line256, x_lut, out_row, out_w);
+        }
+#else
         if (packed4) {
             uint16_t bi = 0u;
             for (uint16_t x = 0; x < out_w; x += 2u) {
@@ -3165,6 +3671,7 @@ static void fb_tms9918_render(coproc_ctx_t *ctx, uint8_t *slot_mem, uint16_t ssz
         } else {
             for (uint16_t x = 0; x < out_w; x++) out_row[x] = line256[x_lut[x]];
         }
+#endif
 
         uint8_t *dst_row = ctx->fb_pixels + (uint32_t)y * rstride;
         if (force_dirty || memcmp(dst_row, out_row, rstride) != 0) {
@@ -3238,8 +3745,8 @@ static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
     uint16_t rstride = ctx->fb_row_stride;
 
     uint16_t coll[8] = {0,0,0,0,0,0,0,0};
-    uint8_t line160[160];
-    uint8_t bg_fg[160];
+    uint8_t line160[168];
+    uint8_t bg_fg[168];
     uint8_t mob_drawn[160];
     uint8_t mob_bits[160];
     uint8_t out_row[160];
@@ -3287,6 +3794,9 @@ static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
                             card = is_gram ? (uint16_t)((w >> 3) & 0x3Fu) : (uint16_t)((w >> 3) & 0xFFu);
                         }
                         uint8_t bits = is_gram ? gram[card * 8u + grow] : grom[card * 8u + grow];
+#ifdef UN_COPROC_XTENSA_ASM
+                        un_asm_expand_1bpp_mask(line160 + bx, bg_fg + bx, bits, fg, bg);
+#else
                         for (int px = 0; px < 8; px++) {
                             int sx = bx + px;
                             if (sx < left_clip || sx >= 160) continue;
@@ -3297,8 +3807,15 @@ static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
                                 line160[sx] = bg;
                             }
                         }
+#endif
                     }
                 }
+#ifdef UN_COPROC_XTENSA_ASM
+                if (left_clip) {
+                    memset(line160, border, 8);
+                    memset(bg_fg, 0, 8);
+                }
+#endif
             }
 
             memset(mob_drawn, 0, 160);
@@ -3370,12 +3887,16 @@ static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
         }
 
         if (packed4) {
+#ifdef UN_COPROC_XTENSA_ASM
+            (void)un_asm_pack_scanline_124(line160, out_row, out_w, 3u);
+#else
             uint16_t bi = 0u;
             for (uint16_t x = 0; x < out_w; x += 2u) {
                 uint8_t p0 = (uint8_t)(line160[x] & 0x0Fu);
                 uint8_t p1 = (x + 1u < out_w) ? (uint8_t)(line160[x + 1u] & 0x0Fu) : 0u;
                 out_row[bi++] = (uint8_t)((p0 << 4) | p1);
             }
+#endif
         } else {
             memcpy(out_row, line160, out_w);
         }
@@ -3403,12 +3924,16 @@ static void fb_stic_render(coproc_ctx_t *ctx, const coproc_fb_op_stic_t *c) {
     }
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define rgb_err(c1_, c2_) un_asm_rgb_err((c1_), (c2_))
+#else
 static uint16_t rgb_err(uint8_t c1, uint8_t c2) {
     int dr = (int)((c1 & 0x07u) * 36u) - (int)((c2 & 0x07u) * 36u);
     int dg = (int)(((c1 >> 3) & 0x07u) * 36u) - (int)(((c2 >> 3) & 0x07u) * 36u);
     int db = (int)(((c1 >> 6) & 0x03u) * 85u) - (int)(((c2 >> 6) & 0x03u) * 85u);
     return (uint16_t)(dr * dr + dg * dg + db * db);
 }
+#endif
 
 static uint16_t fb_stride(uint16_t w, uint8_t fmt) {
     switch (fmt) {
@@ -3423,26 +3948,6 @@ static uint16_t fb_stride(uint16_t w, uint8_t fmt) {
 static uint16_t pack_scanline(const coproc_ctx_t *ctx, const uint8_t *src, uint8_t *dst) {
     uint16_t w = ctx->fb_w;
     if (ctx->fb_fmt == COPROC_FMT_8BPP) { memcpy(dst, src, w); return w; }
-    if (ctx->fb_fmt == COPROC_FMT_1BPP) {
-        uint16_t st = (uint16_t)((w + 7u) / 8u);
-        for (uint16_t i = 0; i < st; i++) {
-            uint8_t b = 0;
-            for (uint8_t p = 0; p < 8 && (i * 8u + p) < w; p++)
-                if (src[i * 8u + p]) b |= (uint8_t)(1u << (7u - p));
-            dst[i] = b;
-        }
-        return st;
-    }
-    if (ctx->fb_fmt == COPROC_FMT_2BPP) {
-        uint16_t st = (uint16_t)((w + 3u) / 4u);
-        for (uint16_t i = 0; i < st; i++) {
-            uint8_t b = 0;
-            for (uint8_t p = 0; p < 4 && (i * 4u + p) < w; p++)
-                b |= (uint8_t)((src[i * 4u + p] & 0x03u) << (6u - p * 2u));
-            dst[i] = b;
-        }
-        return st;
-    }
     if (ctx->fb_fmt == COPROC_FMT_HAM4) {
         uint16_t st = (uint16_t)((w + 1u) / 2u);
         uint8_t cur = ctx->ham_base[0];
@@ -3469,6 +3974,29 @@ static uint16_t pack_scanline(const coproc_ctx_t *ctx, const uint8_t *src, uint8
         }
         return st;
     }
+#ifdef UN_COPROC_XTENSA_ASM
+    return un_asm_pack_scanline_124(src, dst, w, ctx->fb_fmt);
+#else
+    if (ctx->fb_fmt == COPROC_FMT_1BPP) {
+        uint16_t st = (uint16_t)((w + 7u) / 8u);
+        for (uint16_t i = 0; i < st; i++) {
+            uint8_t b = 0;
+            for (uint8_t p = 0; p < 8 && (i * 8u + p) < w; p++)
+                if (src[i * 8u + p]) b |= (uint8_t)(1u << (7u - p));
+            dst[i] = b;
+        }
+        return st;
+    }
+    if (ctx->fb_fmt == COPROC_FMT_2BPP) {
+        uint16_t st = (uint16_t)((w + 3u) / 4u);
+        for (uint16_t i = 0; i < st; i++) {
+            uint8_t b = 0;
+            for (uint8_t p = 0; p < 4 && (i * 4u + p) < w; p++)
+                b |= (uint8_t)((src[i * 4u + p] & 0x03u) << (6u - p * 2u));
+            dst[i] = b;
+        }
+        return st;
+    }
     uint16_t st = (uint16_t)((w + 1u) / 2u);
     for (uint16_t i = 0; i < st; i++) {
         uint8_t hi = src[i * 2u] & 0x0Fu;
@@ -3476,10 +4004,14 @@ static uint16_t pack_scanline(const coproc_ctx_t *ctx, const uint8_t *src, uint8
         dst[i] = COPROC_PACK_4BPP(hi, lo);
     }
     return st;
+#endif
 }
 
 /* Pack one line with RLE (ctrl 0x81..0xFF => repeat next byte (ctrl&0x7F)+1,
  * 0x01..0x7F => literal run of ctrl bytes, 0x80 => COPROC_RLE_EOL). */
+#ifdef UN_COPROC_XTENSA_ASM
+#define rle_encode_line un_asm_rle_encode_line
+#else
 static COPROC_HOT uint16_t rle_encode_line(const uint8_t *src, uint16_t len, uint8_t *dst, uint16_t cap) {
     uint16_t ip = 0, op = 0;
     while (ip < len) {
@@ -3508,9 +4040,13 @@ static COPROC_HOT uint16_t rle_encode_line(const uint8_t *src, uint16_t len, uin
     dst[op++] = COPROC_RLE_EOL;
     return op;
 }
+#endif
 
 /* Pack one line as COPROC_FB_PACK_RUN4 pixel runs (format in uzenet_coproc.h).
  * A line that would not shrink is sent raw behind COPROC_RUN4_RAW, 0. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define run4_encode_line un_asm_run4_encode_line
+#else
 static uint16_t run4_encode_line(const uint8_t *src, uint16_t len, uint8_t *dst, uint16_t cap) {
     uint32_t n = (uint32_t)len * 2u, x = 0u, op = 0u;
     while (x < n) {
@@ -3539,6 +4075,7 @@ static uint16_t run4_encode_line(const uint8_t *src, uint16_t len, uint8_t *dst,
     }
     return (uint16_t)op;
 }
+#endif
 
 typedef uint16_t (*fb_line_enc_t)(const uint8_t *src, uint16_t len, uint8_t *dst, uint16_t cap);
 
@@ -3564,6 +4101,137 @@ static void fb_ensure_prev(coproc_ctx_t *ctx, uint32_t need) {
     }
 }
 
+static COPROC_NOINLINE const uint8_t *fb_row_slice(coproc_ctx_t *ctx, uint16_t y,
+                                                 uint16_t x_byte, uint16_t w_bytes,
+                                                 int half_x, uint16_t out_w,
+                                                 uint8_t *line_buf, uint8_t *half_src) {
+    if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
+        memcpy(line_buf, ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride + x_byte, w_bytes);
+        return line_buf;
+    }
+    if (half_x) {
+        uint16_t saved_w = ctx->fb_w;
+        const uint8_t *srow = &ctx->fb_pixels[(uint32_t)y * saved_w];
+        for (uint16_t hx = 0u; hx < out_w; hx++) half_src[hx] = srow[hx * 2u];
+        ctx->fb_w = out_w;
+        (void)pack_scanline(ctx, half_src, line_buf);
+        ctx->fb_w = saved_w;
+        return line_buf + x_byte;
+    }
+    (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
+    return line_buf + x_byte;
+}
+
+typedef struct {
+    uint16_t start_line, line_count, x_byte, w_bytes;
+    uint16_t y_base, y_step, out_w, st, avail;
+    uint8_t  mode, flags; /* bit0=half_x, bit1=keep_dirty, bit2=skip_clean, bit3=delta */
+} fb_lz4_req_t;
+
+static COPROC_NOINLINE int32_t fb_read_lz4_8_emit(
+        coproc_ctx_t *ctx, const fb_lz4_req_t *r, uint8_t *out, uint8_t *dst,
+        uint16_t *out_written, int *out_dirty) {
+    const uint16_t w_bytes = r->w_bytes, st = r->st, avail = r->avail;
+    const int is_dirty = (r->mode == COPROC_FB_PACK_DIRTY_LZ4_8);
+    const int half_x = (r->flags & 1u) != 0u;
+    const int keep_dirty = (r->flags & 2u) != 0u;
+    const int delta = (r->flags & 8u) != 0u;
+    uint16_t max_rows = 0u;
+    while (max_rows < r->line_count && (uint16_t)(r->y_base + max_rows * r->y_step) < ctx->fb_h) max_rows++;
+    if (delta) {
+        fb_ensure_prev(ctx, (uint32_t)st * ctx->fb_h);
+        if (!ctx->fb_prev || ctx->fb_prev_cap < (uint32_t)st * ctx->fb_h) return -1;
+    }
+    uint16_t mask_bytes = is_dirty ? (uint16_t)((max_rows + 7u) / 8u) : 0u;
+    if (mask_bytes > avail) return -1;
+    uint16_t lines_done = 0u;
+    if (!is_dirty && !delta && !half_x && r->y_step == 1u &&
+        r->x_byte == 0u && w_bytes == ctx->fb_row_stride &&
+        (fb_is_2bpp(ctx) || fb_is_4bpp(ctx) || ctx->fb_fmt == COPROC_FMT_8BPP)) {
+        *out_written = coproc_lz4_8_encode_lines(ctx->fb_pixels + (uint32_t)r->y_base * w_bytes,
+                                                 w_bytes, max_rows, dst, avail, &lines_done);
+        *out_dirty = (int)lines_done;
+        COPROC_ADD_CYC(ctx, (uint32_t)lines_done * w_bytes * COPROC_CYC_LZ4_8_ENC_PER_BYTE);
+        (void)out;
+        return (int32_t)lines_done;
+    }
+    uint16_t stage_cap = (uint16_t)(2048u / w_bytes);
+    if (stage_cap == 0u) stage_cap = 1u;
+    if (stage_cap > max_rows) stage_cap = max_rows;
+    if (stage_cap > 256u) stage_cap = 256u;
+    size_t lsz = (size_t)st * 2u + (half_x ? r->out_w : 0u);
+    uint8_t *buf = (uint8_t *)cp_alloc(ctx, lsz + (size_t)stage_cap * w_bytes);
+    if (!buf) return -1;
+    uint8_t *line_buf = buf, *xor_buf = buf + st, *half_src = buf + (size_t)st * 2u, *stage = buf + lsz;
+    uint8_t dirty_idx[256];
+    uint16_t stage_cnt = 0u, scan_rows = 0u;
+    uint16_t scan_lim = (max_rows > 256u) ? 256u : max_rows;
+    for (uint16_t i = 0u; i < scan_lim; i++) {
+        uint16_t y = (uint16_t)(r->y_base + i * r->y_step);
+        if (is_dirty && !delta && y < 256u &&
+            !(ctx->fb_dirty_rows[y >> 3] & (uint8_t)(1u << (y & 7u)))) {
+            scan_rows = (uint16_t)(i + 1u);
+            continue;
+        }
+        const uint8_t *row = fb_row_slice(ctx, y, r->x_byte, w_bytes, half_x, r->out_w, line_buf, half_src);
+        uint32_t prev_off = (uint32_t)y * st + r->x_byte;
+        const uint8_t *src_row = row;
+        if (delta) {
+#ifdef UN_COPROC_XTENSA_ASM
+            uint32_t diff = un_asm_xor_row(row, ctx->fb_prev + prev_off, xor_buf, w_bytes);
+#else
+            uint8_t diff = 0u;
+            for (uint16_t k = 0u; k < w_bytes; k++) {
+                xor_buf[k] = (uint8_t)(row[k] ^ ctx->fb_prev[prev_off + k]);
+                diff |= xor_buf[k];
+            }
+#endif
+            if (is_dirty && !diff) { scan_rows = (uint16_t)(i + 1u); continue; }
+            src_row = xor_buf;
+        } else if (is_dirty && ctx->fb_prev && prev_off + w_bytes <= ctx->fb_prev_cap &&
+                   memcmp(row, ctx->fb_prev + prev_off, w_bytes) == 0) {
+            if (!keep_dirty && y < 256u) ctx->fb_dirty_rows[y >> 3] &= (uint8_t)~(1u << (y & 7u));
+            scan_rows = (uint16_t)(i + 1u);
+            continue;
+        }
+        if (stage_cnt >= stage_cap) break;
+        memcpy(stage + (uint32_t)stage_cnt * w_bytes, src_row, w_bytes);
+        dirty_idx[stage_cnt++] = (uint8_t)i;
+        scan_rows = (uint16_t)(i + 1u);
+    }
+    if (mask_bytes) memset(dst, 0, mask_bytes);
+    uint16_t enc_rows = 0u, comp_len = 0u;
+    if (stage_cnt > 0u) {
+        comp_len = coproc_lz4_8_encode_lines(stage, w_bytes, stage_cnt,
+                                             dst + mask_bytes, (uint16_t)(avail - mask_bytes), &enc_rows);
+    }
+    lines_done = (enc_rows < stage_cnt) ? (uint16_t)dirty_idx[enc_rows] : scan_rows;
+    *out_dirty = (int)enc_rows;
+    for (uint16_t k = 0u; k < enc_rows; k++) {
+        uint16_t idx = dirty_idx[k];
+        uint16_t y = (uint16_t)(r->y_base + idx * r->y_step);
+        if (is_dirty) dst[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
+        if (!keep_dirty && is_dirty && y < 256u)
+            ctx->fb_dirty_rows[y >> 3] &= (uint8_t)~(1u << (y & 7u));
+        uint32_t prev_off = (uint32_t)y * st + r->x_byte;
+        const uint8_t *sr = stage + (uint32_t)k * w_bytes;
+        if (delta) {
+            uint8_t *pr = ctx->fb_prev + prev_off;
+            for (uint16_t b = 0u; b < w_bytes; b++) pr[b] ^= sr[b];
+        } else if (is_dirty && !keep_dirty && ctx->fb_prev && prev_off + w_bytes <= ctx->fb_prev_cap) {
+            memcpy(ctx->fb_prev + prev_off, sr, w_bytes);
+        }
+    }
+    uint16_t mask_used = is_dirty ? (uint16_t)((lines_done + 7u) / 8u) : 0u;
+    if (mask_bytes > mask_used) memmove(dst + mask_used, dst + mask_bytes, comp_len);
+    *out_written = (uint16_t)(mask_used + comp_len);
+    COPROC_ADD_CYC(ctx, (uint32_t)enc_rows * w_bytes * COPROC_CYC_LZ4_8_ENC_PER_BYTE +
+                   (delta ? (uint32_t)scan_rows * w_bytes * COPROC_CYC_XOR_ROW_PER_BYTE : 0u));
+    cp_free(ctx, buf);
+    (void)out;
+    return (int32_t)lines_done;
+}
+
 /* Shared scanline/sub-rect/span readback helper used by FB_READ_LINES,
  * FB_READ_RECT, and FB_READ_STREAM. Returns lines_done (>= 0) or -1 on error. */
 static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
@@ -3571,7 +4239,7 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
                                  uint16_t x_byte, uint16_t w_bytes,
                                  uint8_t mode, uint16_t y_base, uint16_t y_step,
                                  int half_x, uint16_t cap_avail,
-                                 int keep_dirty, int skip_clean,
+                                 int keep_dirty, int skip_clean, int delta,
                                  uint8_t seq, const coproc_hdr_t *hdr,
                                  coproc_send_fn_t send_fn, void *u,
                                  int *out_emitted) {
@@ -3587,7 +4255,8 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
 
     if (mode != COPROC_FB_PACK_RAW && mode != COPROC_FB_PACK_RLE &&
         mode != COPROC_FB_PACK_XOR_RLE && mode != COPROC_FB_PACK_DIRTY_XOR &&
-        mode != COPROC_FB_PACK_DIRTY_RLE && mode != COPROC_FB_PACK_SPAN_RLE) {
+        mode != COPROC_FB_PACK_DIRTY_RLE && mode != COPROC_FB_PACK_SPAN_RLE &&
+        mode != COPROC_FB_PACK_LZ4_8 && mode != COPROC_FB_PACK_DIRTY_LZ4_8) {
         send_err_hdr(send_fn, u, hdr, COPROC_ERR_UNSUPPORTED, mode);
         return -1;
     }
@@ -3618,6 +4287,23 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
             if (out_emitted) *out_emitted = 1;
         }
         return 0;
+    }
+
+    if (mode == COPROC_FB_PACK_LZ4_8 || mode == COPROC_FB_PACK_DIRTY_LZ4_8) {
+        fb_lz4_req_t lr = {
+            start_line, line_count, x_byte, w_bytes, y_base, y_step, out_w, st, avail, mode,
+            (uint8_t)((half_x ? 1u : 0u) | (keep_dirty ? 2u : 0u) | (skip_clean ? 4u : 0u) | (delta ? 8u : 0u))
+        };
+        uint16_t lwr = 0u;
+        int ldirty = 0;
+        int32_t ldone = fb_read_lz4_8_emit(ctx, &lr, out, dst, &lwr, &ldirty);
+        if (ldone < 0) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, st); return -1; }
+        if (skip_clean && ldirty == 0) return ldone;
+        coproc_rsp_fb_lines_t rsp = { start_line, (uint16_t)ldone, w_bytes, ctx->fb_fmt, mode };
+        memcpy(out, &rsp, sizeof(rsp));
+        send_fn(u, COPROC_RSP_FB_LINES, seq, out, (uint16_t)(sizeof(rsp) + lwr));
+        if (out_emitted) *out_emitted = 1;
+        return ldone;
     }
 
     uint8_t *line_buf = (uint8_t *)cp_alloc(ctx, st ? (size_t)st * 2u + (half_x ? out_w : 0u) : 2u);
@@ -3658,21 +4344,7 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
             }
         }
 
-        const uint8_t *row;
-        if (fb_is_2bpp(ctx) || fb_is_4bpp(ctx)) {
-            memcpy(line_buf, ctx->fb_pixels + (uint32_t)y * ctx->fb_row_stride + x_byte, w_bytes);
-            row = line_buf;
-        } else if (half_x) {
-            const uint8_t *srow = &ctx->fb_pixels[(uint32_t)y * saved_w];
-            for (uint16_t hx = 0; hx < out_w; hx++) half_src[hx] = srow[hx * 2u];
-            ctx->fb_w = out_w;
-            (void)pack_scanline(ctx, half_src, line_buf);
-            ctx->fb_w = saved_w;
-            row = line_buf + x_byte;
-        } else {
-            (void)pack_scanline(ctx, &ctx->fb_pixels[(uint32_t)y * ctx->fb_w], line_buf);
-            row = line_buf + x_byte;
-        }
+        const uint8_t *row = fb_row_slice(ctx, y, x_byte, w_bytes, half_x, out_w, line_buf, half_src);
 
         if (mode == COPROC_FB_PACK_RAW) {
             if (written + w_bytes > avail) break;
@@ -3734,12 +4406,16 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
             dirty_cnt++;
         } else if (mode == COPROC_FB_PACK_DIRTY_XOR) {
             uint32_t prev_off = (uint32_t)y * st + x_byte;
+#ifdef UN_COPROC_XTENSA_ASM
+            if (!un_asm_xor_row(row, ctx->fb_prev + prev_off, xor_buf, w_bytes)) { lines_done++; continue; }
+#else
             uint8_t diff = 0;
             for (uint16_t k = 0; k < w_bytes; k++) {
                 xor_buf[k] = (uint8_t)(row[k] ^ ctx->fb_prev[prev_off + k]);
                 diff |= xor_buf[k];
             }
             if (!diff) { lines_done++; continue; }
+#endif
             uint16_t enc = rle_encode_line(xor_buf, w_bytes, dst + written, (uint16_t)(avail - written));
             if (enc == 0xFFFFu) break;
             dmask[i >> 3] |= (uint8_t)(1u << (i & 7u));
@@ -3748,8 +4424,12 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
             dirty_cnt++;
         } else {
             uint32_t prev_off = (uint32_t)y * st + x_byte;
+#ifdef UN_COPROC_XTENSA_ASM
+            (void)un_asm_xor_row(row, ctx->fb_prev + prev_off, xor_buf, w_bytes);
+#else
             for (uint16_t k = 0; k < w_bytes; k++)
                 xor_buf[k] = (uint8_t)(row[k] ^ ctx->fb_prev[prev_off + k]);
+#endif
             uint16_t enc = rle_encode_line(xor_buf, w_bytes, dst + written, (uint16_t)(avail - written));
             if (enc == 0xFFFFu) break;
             memcpy(ctx->fb_prev + prev_off, row, w_bytes);
@@ -3771,6 +4451,24 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
         written = (uint16_t)(written - (mask_bytes - mask_used));
     }
     coproc_rsp_fb_lines_t rsp = { start_line, lines_done, w_bytes, ctx->fb_fmt, enc_line == run4_encode_line ? req_mode : mode };
+#ifdef COPROC_MODEL_CYCLES
+    {
+        uint32_t px_per_row = out_w;
+        uint32_t pack_c = (ctx->fb_fmt == COPROC_FMT_HAM4) ? COPROC_CYC_HAM4_PER_PX
+                        : (ctx->fb_fmt == COPROC_FMT_2BPP) ? COPROC_CYC_PACK2_PER_PX
+                        : (ctx->fb_fmt == COPROC_FMT_4BPP) ? COPROC_CYC_PACK4_PER_PX
+                        : COPROC_CYC_FBR_RAW_PER_PX;
+        uint32_t enc_c = (uint32_t)dirty_cnt * px_per_row * pack_c;
+        if (enc_line == run4_encode_line) enc_c += (uint32_t)dirty_cnt * px_per_row * COPROC_CYC_RUN4_ENC_PER_PX;
+        else if (mode == COPROC_FB_PACK_DIRTY_XOR || mode == COPROC_FB_PACK_XOR_RLE)
+            enc_c += (uint32_t)lines_done * w_bytes * COPROC_CYC_XOR_ROW_PER_BYTE +
+                     (uint32_t)written * COPROC_CYC_RLE_ENC_PER_OUT;
+        else if (mode != COPROC_FB_PACK_RAW)
+            enc_c += (uint32_t)dirty_cnt * w_bytes * COPROC_CYC_RLE_ENC_PER_PX +
+                     (uint32_t)written * COPROC_CYC_RLE_ENC_PER_OUT;
+        COPROC_ADD_CYC(ctx, enc_c);
+    }
+#endif
     memcpy(out, &rsp, sizeof(rsp));
     send_fn(u, COPROC_RSP_FB_LINES, seq, out, (uint16_t)(sizeof(rsp) + written));
     if (out_emitted) *out_emitted = 1;
@@ -3785,6 +4483,14 @@ static int32_t fb_read_rect_emit(coproc_ctx_t *ctx,
 #define VM_FLAG_V 4u
 #define VM_FLAG_C 8u
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define vm_set_zn  un_asm_vm_set_zn
+#define vm_set_add un_asm_vm_set_add
+#define vm_set_sub un_asm_vm_set_sub
+static inline int vm_cond_true(const coproc_vm_state_t *vm, uint8_t cond) {
+    return un_asm_vm_cond_true(vm->alu_flags, cond);
+}
+#else
 static void vm_set_zn(coproc_vm_state_t *vm, int32_t v) {
     vm->alu_flags = (uint8_t)(((v == 0) ? VM_FLAG_Z : 0u) |
                               ((v < 0) ? VM_FLAG_N : 0u));
@@ -3803,7 +4509,6 @@ static void vm_set_sub(coproc_vm_state_t *vm, uint32_t ua, uint32_t ub, uint32_t
                               (((((ua ^ ub) & (ua ^ ur)) >> 31) & 1u) ? VM_FLAG_V : 0u) |
                               ((ua < ub) ? VM_FLAG_C : 0u));
 }
-
 static int vm_cond_true(const coproc_vm_state_t *vm, uint8_t cond) {
     uint8_t f = vm->alu_flags;
     int z = (f & VM_FLAG_Z) != 0;
@@ -3829,6 +4534,7 @@ static int vm_cond_true(const coproc_vm_state_t *vm, uint8_t cond) {
         default:                  return 0;
     }
 }
+#endif
 
 /* =========================================================================
  * Batched textured raster ops (COPROC_FB_OP_COL_CLIP .. LIGHT_TABLE)
@@ -3878,15 +4584,19 @@ static void mesh_point(const coproc_fb_op_mesh_t *o, int32_t focal_x, const cp_v
 }
 
 /* m[0..2] are the rotated model axes (Q14), m[3] the model origin in view space. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define mesh_view(m_, v_, o_) un_asm_mesh_view(&(m_)[0].x, &(v_)->x, &(o_)->x)
+#else
 static void mesh_view(const cp_v3_t *m, const mesh_vert_t *v, cp_v3_t *out) {
     int32_t x = v->x, y = v->y, z = v->z;
     out->x = ((x * m[0].x + y * m[1].x + z * m[2].x) >> 14) + m[3].x;
     out->y = ((x * m[0].y + y * m[1].y + z * m[2].y) >> 14) + m[3].y;
     out->z = ((x * m[0].z + y * m[1].z + z * m[2].z) >> 14) + m[3].z;
 }
+#endif
 
 /* Twice the signed area on screen; > 0 faces the viewer. */
-static COPROC_FAST inline int32_t mesh_area(const mesh_vtx_t *a, const mesh_vtx_t *b, const mesh_vtx_t *c) {
+static inline int32_t mesh_area(const mesh_vtx_t *a, const mesh_vtx_t *b, const mesh_vtx_t *c) {
     return (int32_t)((uint32_t)(b->sx - a->sx) * (uint32_t)(c->sy - a->sy) -
                      (uint32_t)(b->sy - a->sy) * (uint32_t)(c->sx - a->sx));
 }
@@ -3899,8 +4609,8 @@ static void mesh_tri(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o, const mesh
 
 /* Fills exactly what triangles 0-1-2 and 0-2-3 would, walking the outline once.
  * The caller has culled it. */
-static COPROC_FAST void mesh_quad(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o,
-                                  const mesh_vtx_t *const *v, uint8_t color) {
+static void mesh_quad(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o,
+                      const mesh_vtx_t *const *v, uint8_t color) {
     int32_t s = mesh_area(v[0], v[1], v[2]), t = mesh_area(v[0], v[2], v[3]);
     int32_t p = mesh_area(v[0], v[1], v[3]), q = mesh_area(v[1], v[2], v[3]);
     if (!((s > 0 && t > 0 && p > 0 && q > 0) || (s < 0 && t < 0 && p < 0 && q < 0))) {
@@ -3942,7 +4652,7 @@ static COPROC_FAST void mesh_quad(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *
 }
 
 /* Corner numbers of a triangle or COPROC_QUAD3D; returns 3 or 4. */
-static COPROC_FAST inline unsigned mesh_corners(const mesh_prim_t *t, uint16_t *v) {
+static inline unsigned mesh_corners(const mesh_prim_t *t, uint16_t *v) {
     v[0] = t->v[0]; v[1] = t->v[1]; v[2] = t->v[2];
     if (!(t->flags & COPROC_PRIM3D_QUAD)) return 3;
     v[3] = (uint16_t)(v[0] >> 12 | (v[1] >> 12) << 4 | (v[2] >> 12) << 8);
@@ -3950,7 +4660,7 @@ static COPROC_FAST inline unsigned mesh_corners(const mesh_prim_t *t, uint16_t *
     return 4;
 }
 
-static COPROC_FAST uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
+static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
     uint16_t vsz = 0, psz = 0, nsz = 0;
     const mesh_vert_t *verts = (const mesh_vert_t *)slot_ptr(ctx, o->vert_slot, &vsz);
     const mesh_prim_t *prims = (const mesh_prim_t *)slot_ptr(ctx, o->prim_slot, &psz);
@@ -3960,6 +4670,8 @@ static COPROC_FAST uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
     if (!nv || o->prim_first >= np) return COPROC_ERR_NONE;
     np = (uint16_t)(np - o->prim_first);
     if (o->prim_count && o->prim_count < np) np = o->prim_count;
+    COPROC_ADD_CYC(ctx, (uint32_t)nv * COPROC_CYC_FB_MESH_PER_VERT +
+                   (uint32_t)np * COPROC_CYC_FB_MESH_PER_FACE);
     if (o->near_z < 1) o->near_z = 1;
     int32_t focal_x = o->aspect ? o->focal * 16 / o->aspect : o->focal;
 
@@ -4106,6 +4818,11 @@ static void raster_tex_columns(coproc_ctx_t *ctx, const coproc_fb_op_tex_columns
     const uint8_t *tex = slot_ptr(ctx, op->tex_slot, &tsz);
     if (!tex || op->log2_h > 8u) return;
     uint32_t h = 1u << op->log2_h, hmask = h - 1u;
+#ifdef UN_COPROC_XTENSA_ASM
+    int fast8 = (fb_is_8bpp_replace(ctx) && ctx->fb_w <= 1023u && ctx->fb_h <= 511u);
+    uint32_t pk_base = ((uint32_t)ctx->fb_w << 9) | (hmask << 19) |
+                       ((op->flags & COPROC_RASTER_TRANSPARENT) ? (1u << 27) : 0u);
+#endif
     for (uint16_t i = 0; i < op->count; i++) {
         coproc_tex_column_t c; memcpy(&c, data + (size_t)i * sizeof(c), sizeof(c));
         uint32_t base = (uint32_t)c.col << op->log2_h;
@@ -4116,6 +4833,13 @@ static void raster_tex_columns(coproc_ctx_t *ctx, const coproc_fb_op_tex_columns
         const uint8_t *lt = raster_light(ctx, op->flags, c.light);
         uint32_t v = (uint32_t)((int64_t)c.v0 + (int64_t)(y0 - c.y0) * c.dv);
         raster_mark_rows(ctx, y0, y1);
+#ifdef UN_COPROC_XTENSA_ASM
+        if (fast8) {
+            un_asm_raster_tex_col(ctx->fb_pixels + (uint32_t)y0 * ctx->fb_w + (uint32_t)c.x,
+                                  src, lt, v, (uint32_t)c.dv, (uint32_t)(y1 - y0) | pk_base);
+            continue;
+        }
+#endif
         for (int32_t y = y0; y < y1; y++, v += (uint32_t)c.dv) {
             uint8_t px = src[(v >> 16) & hmask];
             if ((op->flags & COPROC_RASTER_TRANSPARENT) && px == 0u) continue;
@@ -4132,6 +4856,12 @@ static void raster_tex_spans(coproc_ctx_t *ctx, const coproc_fb_op_tex_spans_t *
     if (((uint32_t)1u << (op->log2_w + op->log2_h)) > tsz) return;
     uint32_t wmask = (1u << op->log2_w) - 1u, hmask = (1u << op->log2_h) - 1u;
     int colclip = (op->flags & COPROC_RASTER_COLCLIP) && ctx->col_clip;
+#ifdef UN_COPROC_XTENSA_ASM
+    int fast8 = (!colclip && fb_is_8bpp_replace(ctx));
+    uint32_t cft_base = ((uint32_t)op->log2_w << 16) |
+                        ((op->flags & COPROC_RASTER_TRANSPARENT) ? (1u << 24) : 0u);
+    uint32_t masks = wmask | (hmask << 16);
+#endif
     for (uint16_t i = 0; i < op->count; i++) {
         coproc_tex_span_t s; memcpy(&s, data + (size_t)i * sizeof(s), sizeof(s));
         if (s.y < ctx->clip_y0 || s.y >= ctx->clip_y1) continue;
@@ -4142,6 +4872,14 @@ static void raster_tex_spans(coproc_ctx_t *ctx, const coproc_fb_op_tex_spans_t *
         uint32_t u = (uint32_t)((int64_t)s.u0 + (int64_t)(x0 - s.x0) * s.du);
         uint32_t v = (uint32_t)((int64_t)s.v0 + (int64_t)(x0 - s.x0) * s.dv);
         fb_mark_dirty(ctx, s.y);
+#ifdef UN_COPROC_XTENSA_ASM
+        if (fast8) {
+            uint32_t uvs[4] = { u, (uint32_t)s.du, v, (uint32_t)s.dv };
+            un_asm_raster_tex_span(ctx->fb_pixels + (uint32_t)s.y * ctx->fb_w + (uint32_t)x0,
+                                   tex, lt, uvs, (uint32_t)(x1 - x0) | cft_base, masks);
+            continue;
+        }
+#endif
         for (int32_t x = x0; x < x1; x++, u += (uint32_t)s.du, v += (uint32_t)s.dv) {
             if (colclip && (s.y < ctx->col_clip[2u * (uint32_t)x] ||
                             s.y >= ctx->col_clip[2u * (uint32_t)x + 1u])) continue;
@@ -4456,7 +5194,7 @@ static void raster_layers_exec(coproc_ctx_t *ctx, const coproc_fb_op_raster_laye
     if (ov_ptr) memcpy(ov_ptr, &overlap, 2u);
 }
 
-static COPROC_HOT void fb_tilemap_4bpp(coproc_ctx_t *ctx, const uint8_t *mp, uint16_t msz,
+static void fb_tilemap_4bpp(coproc_ctx_t *ctx, const uint8_t *mp, uint16_t msz,
                             const uint8_t *sh, uint16_t ssz,
                             const coproc_fb_op_tilemap_4bpp_t *tm) {
     if (!ctx->fb_pixels || !tm->map_w || !tm->map_h) return;
@@ -4486,6 +5224,21 @@ static COPROC_HOT void fb_tilemap_4bpp(coproc_ctx_t *ctx, const uint8_t *mp, uin
     uint8_t skip0  = (tm->flags & COPROC_TM4_TILE0_SKIP) != 0u;
     int fast4 = fb_is_4bpp(ctx) && ctx->blend_mode == COPROC_BLEND_REPLACE;
 
+    /* Precompute scanline-invariant X start once per frame (eliminates per-tile %). */
+    int16_t row_px0 = x0;
+    int32_t row_wx0 = (int32_t)x0 + (int32_t)tm->scroll_x;
+    if (wrap_x) {
+        row_wx0 %= mw_px;
+        if (row_wx0 < 0) row_wx0 += mw_px;
+    } else if (row_wx0 < 0) {
+        int32_t adv = -row_wx0;
+        if ((int32_t)row_px0 + adv >= (int32_t)x1) return;
+        row_px0 = (int16_t)(row_px0 + adv);
+        row_wx0 = 0;
+    } else if (row_wx0 >= mw_px) {
+        return;
+    }
+
     for (uint16_t py = y0; py < y1; py++) {
         int32_t wy = (int32_t)(py - tm->dst_y) + (int32_t)tm->scroll_y;
         if (wrap_y) {
@@ -4502,61 +5255,66 @@ static COPROC_HOT void fb_tilemap_4bpp(coproc_ctx_t *ctx, const uint8_t *mp, uin
         uint8_t *dst_row = fast4 ? (ctx->fb_pixels + (uint32_t)py * ctx->fb_row_stride) : NULL;
         uint8_t row_touched = 0u;
 
-        int16_t px = x0;
+        int16_t px = row_px0;
+        int32_t wx = row_wx0;
         while (px < x1) {
-            int32_t wx = (int32_t)px + (int32_t)tm->scroll_x;
-            if (wrap_x) {
-                wx %= mw_px;
-                if (wx < 0) wx += mw_px;
-            } else if (wx < 0) {
-                int16_t adv = (int16_t)(-wx);
-                if (px + adv > x1) break;
-                px = (int16_t)(px + adv);
-                continue;
-            } else if (wx >= mw_px) {
-                break;
-            }
+            if (!wrap_x && wx >= mw_px) break;
 
             uint16_t tx = (uint16_t)(wx >> 3);
             uint8_t  ix = (uint8_t)(wx & 7);
             uint8_t  run = (uint8_t)(8u - ix);
             if (px + (int16_t)run > x1) run = (uint8_t)(x1 - px);
 
-            if (row_mi + tx >= map_avail) { px = (int16_t)(px + run); continue; }
-            uint8_t tid = map_base[row_mi + tx];
-            if (skip0 && tid == 0u) { px = (int16_t)(px + run); continue; }
-
-            uint32_t toff = (uint32_t)tid * 32u + (uint32_t)iy * 4u;
-            if (toff + 4u > sh_avail) { px = (int16_t)(px + run); continue; }
-            const uint8_t *trow = sh_base + toff;
-
-            if (fast4) {
-                for (uint8_t k = 0; k < run; k++) {
-                    uint8_t sx = (uint8_t)(ix + k);
-                    uint8_t tb = trow[sx >> 1];
-                    uint8_t c  = (sx & 1u) ? (uint8_t)(tb & 0x0Fu) : (uint8_t)(tb >> 4);
-                    if (transp && c == 0u) continue;
-                    int16_t dx = (int16_t)(px + k);
-                    uint16_t bi = (uint16_t)((uint16_t)dx >> 1);
-                    if (dx & 1) dst_row[bi] = (uint8_t)((dst_row[bi] & 0xF0u) | c);
-                    else        dst_row[bi] = (uint8_t)((dst_row[bi] & 0x0Fu) | (uint8_t)(c << 4));
-                    row_touched = 1u;
-                }
-            } else {
-                for (uint8_t k = 0; k < run; k++) {
-                    uint8_t sx = (uint8_t)(ix + k);
-                    uint8_t tb = trow[sx >> 1];
-                    uint8_t c  = (sx & 1u) ? (uint8_t)(tb & 0x0Fu) : (uint8_t)(tb >> 4);
-                    if (transp && c == 0u) continue;
-                    fb_put(ctx, (int16_t)(px + k), (int16_t)py, c);
+            if (row_mi + tx < map_avail) {
+                uint8_t tid = map_base[row_mi + tx];
+                if (!skip0 || tid != 0u) {
+                    uint32_t toff = (uint32_t)tid * 32u + (uint32_t)iy * 4u;
+                    if (toff + 4u <= sh_avail) {
+                        const uint8_t *trow = sh_base + toff;
+                        if (fast4) {
+#ifdef UN_COPROC_XTENSA_ASM
+                            if (un_asm_fb_tilemap_4bpp_row(dst_row, trow, ix, (uint32_t)px, run, transp))
+                                row_touched = 1u;
+#else
+                            for (uint8_t k = 0; k < run; k++) {
+                                uint8_t sx = (uint8_t)(ix + k);
+                                uint8_t tb = trow[sx >> 1];
+                                uint8_t c  = (sx & 1u) ? (uint8_t)(tb & 0x0Fu) : (uint8_t)(tb >> 4);
+                                if (transp && c == 0u) continue;
+                                int16_t dx = (int16_t)(px + k);
+                                uint16_t bi = (uint16_t)((uint16_t)dx >> 1);
+                                if (dx & 1) dst_row[bi] = (uint8_t)((dst_row[bi] & 0xF0u) | c);
+                                else        dst_row[bi] = (uint8_t)((dst_row[bi] & 0x0Fu) | (uint8_t)(c << 4));
+                                row_touched = 1u;
+                            }
+#endif
+                        } else {
+                            for (uint8_t k = 0; k < run; k++) {
+                                uint8_t sx = (uint8_t)(ix + k);
+                                uint8_t tb = trow[sx >> 1];
+                                uint8_t c  = (sx & 1u) ? (uint8_t)(tb & 0x0Fu) : (uint8_t)(tb >> 4);
+                                if (transp && c == 0u) continue;
+                                fb_put(ctx, (int16_t)(px + k), (int16_t)py, c);
+                            }
+                        }
+                    }
                 }
             }
             px = (int16_t)(px + run);
+            wx += run;
+            if (wrap_x && wx >= mw_px) wx -= mw_px;
         }
         if (row_touched) fb_mark_dirty(ctx, (int16_t)py);
     }
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline uint8_t bmscale_sample_px(const uint8_t *srow, uint8_t fmt,
+                                        uint16_t plane_sz, int lsb_first, uint16_t sx) {
+    return un_asm_bmscale_sample_px(srow, (uint32_t)fmt | ((uint32_t)(lsb_first ? 1u : 0u) << 8),
+                                    plane_sz, sx);
+}
+#else
 static inline uint8_t bmscale_sample_px(const uint8_t *srow, uint8_t fmt,
                                         uint16_t plane_sz, int lsb_first, uint16_t sx) {
     if (fmt == COPROC_BMSCALE_FMT_1BPP) {
@@ -4579,6 +5337,7 @@ static inline uint8_t bmscale_sample_px(const uint8_t *srow, uint8_t fmt,
              ? (uint8_t)(b & 0x0Fu) : (uint8_t)(b >> 4);
     }
 }
+#endif
 
 /* Nearest-neighbor or 2x1 AA/subpixel scaled 1bpp / 2bpp / 4bpp bitmap blit.
  * Honors optional per-scanline COPROC_FB_OP_SCANLINE_CTL overrides and uses fast
@@ -4688,6 +5447,9 @@ static void fb_bitmap_scale(coproc_ctx_t *ctx, const coproc_fb_op_bitmap_scale_t
 
 /* Non-recursive display-list executor shared by COPROC_CMD_FB_DRAW and
  * COPROC_VM_SYS_FB_DRAW. Returns 0 on success or COPROC_ERR_*. */
+#if defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Os,no-tree-loop-im")))
+#endif
 static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                                    uint16_t length, uint16_t *out_err_pos,
                                    uint8_t *out_err_op, uint16_t *out_ops) {
@@ -5248,9 +6010,6 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
         } else if (op == COPROC_FB_OP_GRAD_RECT && pos + sizeof(coproc_fb_op_grad_rect_t) <= length) {
             coproc_fb_op_grad_rect_t gr; memcpy(&gr, payload + pos, sizeof(gr));
             if (ctx->fb_pixels) {
-                static const uint8_t bayer4[16] = {
-                    0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
-                };
                 int32_t x0 = gr.x, y0 = gr.y;
                 int32_t x1 = gr.w ? (x0 + gr.w) : (int32_t)ctx->fb_w;
                 int32_t y1 = gr.h ? (y0 + gr.h) : (int32_t)ctx->fb_h;
@@ -5271,7 +6030,7 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                         uint8_t col;
                         if (dither) {
                             int32_t thr = (k * 16) / span;
-                            col = (thr > (int32_t)bayer4[((yy & 3) << 2) | (xx & 3)]) ? gr.c1 : gr.c0;
+                            col = (thr > (int32_t)coproc_bayer4((int)xx, (int)yy)) ? gr.c1 : gr.c0;
                         } else {
                             int32_t rr = r0 + ((r1 - r0) * k) / span;
                             int32_t gg = g0 + ((g1 - g0) * k) / span;
@@ -5356,6 +6115,9 @@ bad_length:
     return COPROC_ERR_BAD_LENGTH;
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define coproc_apply_patch un_asm_coproc_apply_patch
+#else
 static int coproc_apply_patch(uint8_t *dst, uint16_t dst_cap,
                               const uint8_t *src, uint16_t src_len, uint8_t mode) {
     uint16_t sp = 0u, dp = 0u;
@@ -5379,6 +6141,7 @@ static int coproc_apply_patch(uint8_t *dst, uint16_t dst_cap,
     }
     return 0;
 }
+#endif
 
 typedef struct {
     uint8_t *dst;
@@ -5511,7 +6274,7 @@ static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
         }
     }
     coproc_cpu_bus_t bus = {
-        mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, ctx->plat.user, bm, ctx->cpu_ext
+        mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, ctx->plat.user, bm, ctx->cpu_ext, 0u, 0u
     };
     ctx->pager.page_miss = 0;
     if (ctx->cpu_ext) ctx->cpu_ext->stop_reason = 0u;
@@ -5568,6 +6331,17 @@ static int coproc_step_active_cpu(coproc_ctx_t *ctx, uint32_t cycle_budget,
         out_res->flags = (uint8_t)(ctx->exec.cpu68k.sr & 0xFFu);
 #endif
     }
+#ifdef COPROC_MODEL_CYCLES
+    {
+        int fast = (bus.fast_rd_lim != 0u);
+        uint32_t mult = (out_res->cpu_kind == COPROC_CPU_6502)   ? (fast ? COPROC_CYC_CPU_6502_FAST_GC : COPROC_CYC_CPU_6502_SLOW_GC)
+                      : (out_res->cpu_kind == COPROC_CPU_Z80)    ? (fast ? COPROC_CYC_CPU_Z80_FAST_GC  : COPROC_CYC_CPU_Z80_SLOW_GC)
+                      : (out_res->cpu_kind == COPROC_CPU_6809)   ? (fast ? COPROC_CYC_CPU_6809_FAST_GC : COPROC_CYC_CPU_6809_SLOW_GC)
+                      : (out_res->cpu_kind == COPROC_CPU_CP1610) ? COPROC_CYC_CPU_CP1610_GC
+                      : (fast ? COPROC_CYC_CPU_68K_FAST_GC : COPROC_CYC_CPU_68K_SLOW_GC);
+        COPROC_ADD_CYC(ctx, cyc * mult + (ctx->pager.page_miss ? COPROC_CYC_CPU_PAGE_MISS : 0u));
+    }
+#endif
     if (bm && tbase) {
         uint16_t fline = bm->cyc_per_line
             ? (uint16_t)((bm->lines_per_frame
@@ -5622,6 +6396,9 @@ static int coproc_apply_cpu_irq(coproc_ctx_t *ctx, uint8_t irq_type, uint8_t vec
  * the general loop below expects it; that loop then does the one instruction.
  * The 1 MiB build has no room for it: the same results, at half the speed. */
 #ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+#ifdef UN_COPROC_XTENSA_ASM
+#define vm_run_fast un_asm_vm_run_fast
+#else
 #define VMF_O2 __attribute__((optimize("O2,no-tree-pre")))
 /* p[i]: the chip has instructions for this that the compiler does not know how to use */
 #ifdef __XTENSA__
@@ -5837,7 +6614,38 @@ out:
     else if (odd == 2u) vm_set_add(vm, fx, fa - fx, fa);
     return fuel - left;
 }
+#endif /* !UN_COPROC_XTENSA_ASM */
 #endif
+
+static COPROC_NOINLINE uint8_t vm_exec_fb_prim(coproc_ctx_t *ctx, const coproc_vm_state_t *vm) {
+    if (!ctx->fb_pixels) return COPROC_ERR_ARENA_OOM;
+    COPROC_ADD_CYC(ctx, COPROC_CYC_VM_SYS_FB_PRIM);
+    uint32_t p1 = (uint32_t)vm->r[1];
+    uint8_t pop = (uint8_t)(p1 & 0xFFu);
+    uint8_t pcol = (uint8_t)((p1 >> 8) & 0xFFu);
+    uint8_t pflg = (uint8_t)((p1 >> 16) & 0xFFu);
+    int32_t r2 = vm->r[2], r3 = vm->r[3], r4 = vm->r[4], r5 = vm->r[5];
+    switch (pop) {
+        case COPROC_VM_PRIM_CLEAR:  fb_clear_all(ctx, pcol); break;
+        case COPROC_VM_PRIM_PIXEL:  fb_put(ctx, (int16_t)r2, (int16_t)r3, pcol); break;
+        case COPROC_VM_PRIM_RECT:   fb_rect(ctx, (int16_t)r2, (int16_t)r3, (uint16_t)r4, (uint16_t)r5, pcol); break;
+        case COPROC_VM_PRIM_LINE:   fb_line(ctx, (int16_t)r2, (int16_t)r3, (int16_t)r4, (int16_t)r5, pcol); break;
+        case COPROC_VM_PRIM_CIRCLE: fb_circle(ctx, (int16_t)r2, (int16_t)r3, (uint8_t)r4, pcol, pflg); break;
+        case COPROC_VM_PRIM_TRI:
+            fb_tri_z(ctx,
+                     (int16_t)((uint32_t)r2 & 0xFFFFu), (int16_t)((uint32_t)r2 >> 16),
+                     (int16_t)((uint32_t)r3 & 0xFFFFu), (int16_t)((uint32_t)r3 >> 16),
+                     (int16_t)((uint32_t)r4 & 0xFFFFu), (int16_t)((uint32_t)r4 >> 16),
+                     pcol, (pflg & 1u) ? (int)(uint8_t)r5 : -1);
+            break;
+        case COPROC_VM_PRIM_CLIP:   fb_set_clip(ctx, (int16_t)r2, (int16_t)r3, (uint16_t)r4, (uint16_t)r5); break;
+        case COPROC_VM_PRIM_BLEND:
+            ctx->blend_mode = pcol; ctx->blend_flags = pflg; ctx->blend_tint = (uint8_t)r2;
+            break;
+        default: return COPROC_ERR_BAD_OPCODE;
+    }
+    return 0u;
+}
 
 static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                            uint16_t fuel, uint16_t *out_steps, uint8_t *out_fault,
@@ -5913,6 +6721,8 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                         vm->r[1] = err;
                         if (ops > (uint16_t)(fuel - steps)) steps = fuel;
                         else steps = (uint16_t)(steps + ops);
+                    } else if (imm8 == COPROC_VM_SYS_FB_PRIM) {
+                        vm->r[1] = vm_exec_fb_prim(ctx, vm);
                     } else if (imm8 == COPROC_VM_SYS_APU_WRITE) {
                         uint32_t off = (uint32_t)vm->r[1];
                         uint32_t len = (uint32_t)vm->r[2];
@@ -6359,6 +7169,7 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
         vm->r[0] = 0;
     }
 done:
+    COPROC_ADD_CYC(ctx, (uint32_t)steps * COPROC_CYC_VM_PER_INST);
     *out_steps = steps;
     return status;
 }
@@ -6421,7 +7232,8 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
     const uint8_t req_mode = mode;
     fb_line_enc_t enc_line = fb_line_encoder(&mode);
     if (mode != COPROC_FB_PACK_RAW && mode != COPROC_FB_PACK_RLE &&
-        mode != COPROC_FB_PACK_DIRTY_RLE && mode != COPROC_FB_PACK_SPAN_RLE) {
+        mode != COPROC_FB_PACK_DIRTY_RLE && mode != COPROC_FB_PACK_SPAN_RLE &&
+        mode != COPROC_FB_PACK_LZ4_8) {
         return COPROC_ERR_UNSUPPORTED;
     }
     uint16_t st = fb_stride(ctx->fb_w, ctx->fb_fmt);
@@ -6441,7 +7253,9 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
             }
         }
     }
-    uint8_t *line_buf = (uint8_t *)cp_alloc(ctx, st ? st : 1u);
+    uint8_t *line_buf = (uint8_t *)cp_alloc(ctx, (mode == COPROC_FB_PACK_LZ4_8)
+                                                 ? (st ? (size_t)st * sl : 1u)
+                                                 : (st ? st : 1u));
     if (!line_buf) return COPROC_ERR_ARENA_OOM;
 
     memset(out_meta, 0, sizeof(*out_meta));
@@ -6473,7 +7287,17 @@ static uint8_t fb_pack_dirty_batch_into(coproc_ctx_t *ctx,
         else if (mbytes) { memset(sbody, 0, mbytes); swr = mbytes; }
 
         uint8_t span_dirty = 0u;
-        for (uint8_t li = 0u; fits && li < lc; li++) {
+        if (mode == COPROC_FB_PACK_LZ4_8) {
+            for (uint8_t li = 0u; li < lc; li++) {
+                uint16_t y = (uint16_t)(y0 + li);
+                const uint8_t *row = fb_get_packed_row(ctx, y, line_buf + (uint32_t)li * st);
+                if (row != line_buf + (uint32_t)li * st) memcpy(line_buf + (uint32_t)li * st, row, st);
+            }
+            uint16_t enc_lines = 0u;
+            swr = coproc_lz4_8_encode_lines(line_buf, st, lc, sbody, savail, &enc_lines);
+            if (enc_lines < lc) fits = 0;
+            else span_dirty = 1u;
+        } else for (uint8_t li = 0u; fits && li < lc; li++) {
             uint16_t y = (uint16_t)(y0 + li);
             const uint8_t *row = fb_get_packed_row(ctx, y, line_buf);
             if (mode == COPROC_FB_PACK_RAW) {
@@ -6591,6 +7415,9 @@ static void coproc_async_capture_send(void *u, uint8_t op, uint8_t seq,
 /* =========================================================================
  * Main Command Packet Dispatcher
  * ========================================================================= */
+#if defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Os,no-tree-loop-im")))
+#endif
 static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
                                        const uint8_t *payload, coproc_send_fn_t send_fn) {
     if ((hdr->flags & COPROC_FLAG_DEFER_RSP) &&
@@ -7285,6 +8112,8 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                     lines_done = (uint16_t)(lines_done + 4u);
                 }
                 if (lines_done > req.line_count) lines_done = req.line_count;
+                COPROC_ADD_CYC(ctx, (uint32_t)bw * ((uint32_t)(lines_done + 3u) >> 2) *
+                               (delta ? COPROC_CYC_BTC4_PER_BLK * 2u : COPROC_CYC_BTC4_PER_BLK));
                 coproc_rsp_fb_lines_t rsp = { req.start_line, lines_done, bw, ctx->fb_fmt, mode };
                 memcpy(out, &rsp, sizeof(rsp));
                 send_fn(u, COPROC_RSP_FB_LINES, seq, out, (uint16_t)(sizeof(rsp) + written));
@@ -7341,6 +8170,8 @@ btc_done:
                            ctx->fb_pixels + (uint32_t)req.start_line * ctx->fb_w,
                            copy_h * ctx->fb_w);
                 }
+                COPROC_ADD_CYC(ctx, (uint32_t)bw * ((uint32_t)(lines_done + 3u) >> 2) *
+                               (delta ? COPROC_CYC_BTC4_PER_BLK * 2u : COPROC_CYC_BTC4_PER_BLK));
                 coproc_rsp_fb_lines_t rsp = { req.start_line, lines_done, bw, ctx->fb_fmt, mode };
                 memcpy(out, &rsp, sizeof(rsp));
                 send_fn(u, COPROC_RSP_FB_LINES, seq, out, (uint16_t)(sizeof(rsp) + written));
@@ -7349,7 +8180,8 @@ btc_done:
 
             (void)fb_read_rect_emit(ctx, req.start_line, req.line_count,
                                     0u, st, mode, y_base, y_step, half_x, avail,
-                                    0, 0, seq, hdr, send_fn, u, NULL);
+                                    0, 0, (rflags & COPROC_FB_READ_DELTA) != 0,
+                                    seq, hdr, send_fn, u, NULL);
             break;
         }
 
@@ -7398,7 +8230,8 @@ btc_done:
             (void)fb_read_rect_emit(ctx, req.start_line, req.line_count,
                                     req.x_byte, req.w_bytes, req.pack_mode,
                                     req.start_line, 1u, 0, avail,
-                                    keep_dirty, 0, seq, hdr, send_fn, u, NULL);
+                                    keep_dirty, 0, (req.flags & COPROC_FB_READ_DELTA) != 0,
+                                    seq, hdr, send_fn, u, NULL);
             break;
         }
 
@@ -7431,7 +8264,8 @@ btc_done:
                 int32_t done = fb_read_rect_emit(ctx, y_cur, want,
                                                  req.x_byte, req.w_bytes, req.pack_mode,
                                                  y_cur, 1u, 0, avail,
-                                                 0, skip_clean, seq, hdr, send_fn, u, &emitted);
+                                                 0, skip_clean, (req.flags & COPROC_FB_READ_DELTA) != 0,
+                                                 seq, hdr, send_fn, u, &emitted);
                 if (done < 0) return;
                 if (emitted) {
                     emitted_pkts++;
@@ -7660,7 +8494,7 @@ btc_done:
                 }
                 coproc_apu_reset_enc(ctx);
                 coproc_cpu_bus_t bus = {
-                    mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, u, NULL, ctx->cpu_ext
+                    mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, u, NULL, ctx->cpu_ext, 0u, 0u
                 };
                 ctx->pager.page_miss = 0;
                 if (next_eng == COPROC_ENGINE_6502) coproc_6502_reset(&ctx->exec.cpu6502, &bus, cfg.init_pc, cfg.init_sp);
@@ -7957,7 +8791,7 @@ btc_done:
             coproc_cmd_cpu_mem_io_t mio; memcpy(&mio, payload, sizeof(mio));
             uint16_t msz = 0;
             uint8_t *mem = slot_ptr(ctx, ctx->cpu_mem_slot, &msz);
-            coproc_cpu_bus_t bus = { mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, u, NULL, ctx->cpu_ext };
+            coproc_cpu_bus_t bus = { mem, msz, &ctx->pager, &ctx->mmio, ctx->plat.flash_read_fn, u, NULL, ctx->cpu_ext, 0u, 0u };
             if (mio.op == COPROC_MEM_OP_WATCH_CFG) {
                 coproc_cpu_ext_t *ext = cpu_ext_ensure(ctx);
                 if (!ext) { send_err_hdr(send_fn, u, hdr, COPROC_ERR_ARENA_OOM, 0); return; }
@@ -8500,6 +9334,12 @@ btc_done:
 
 void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
                           const uint8_t *payload, coproc_send_fn_t send_fn) {
+#ifdef COPROC_MODEL_CYCLES
+    if (s_vm_disp_cap == NULL && s_chain_bundle == NULL) {
+        ctx->model_esp_cycles = COPROC_CYC_PKT_OVERHEAD +
+            ((hdr->flags & COPROC_FLAG_NO_CRC) ? 0u : (uint32_t)(hdr->length + COPROC_HDR_SIZE) * COPROC_CYC_CRC8_PER_BYTE);
+    }
+#endif
     uint32_t t0 = (ctx->plat.us_fn && hdr->opcode != COPROC_CMD_PERF)
                 ? ctx->plat.us_fn(ctx->plat.user) : 0u;
     coproc_handle_packet_inner(ctx, hdr, payload, send_fn);
@@ -8516,24 +9356,30 @@ void coproc_handle_packet(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
 /* =========================================================================
  * Generic APU / Synth Engine (0x78..0x7D / 0xF0, VM SYS 0x03)
  * ========================================================================= */
-static const uint8_t k_adpcm4_fast16_steps[16] = {
+#ifdef UN_COPROC_XTENSA_ASM
+static inline int8_t apu_adpcm4_fast16_step(uint8_t state, uint8_t code, uint8_t *next_state) {
+    return un_asm_apu_adpcm_fast16_step(state, code, next_state, 0u);
+}
+#else
+static const uint8_t COPROC_ALIGN4 k_adpcm4_fast16_steps[16] = {
     1, 2, 3, 4, 6, 9, 13, 18, 25, 35, 49, 68, 88, 106, 120, 127
 };
-static const int8_t k_adpcm4_fast16_adj[8] = { -1, -1, -1, 0, 1, 2, 3, 4 };
+static const int8_t COPROC_ALIGN4 k_adpcm4_fast16_adj[8] = { -1, -1, -1, 0, 1, 2, 3, 4 };
 
 static int8_t apu_adpcm4_fast16_step(uint8_t state, uint8_t code, uint8_t *next_state) {
-    uint8_t step = k_adpcm4_fast16_steps[state & 15u];
+    uint8_t step = coproc_ro_u8(k_adpcm4_fast16_steps, state & 15u);
     uint8_t mag = code & 7u;
     int32_t delta = ((2 * (int32_t)mag + 1) * (int32_t)step + 4) / 8;
     if (delta < 1) delta = 1;
     else if (delta > 127) delta = 127;
     if (code & 8u) delta = -delta;
-    int32_t ns = (int32_t)(state & 15u) + k_adpcm4_fast16_adj[mag];
+    int32_t ns = (int32_t)(state & 15u) + coproc_ro_i8(k_adpcm4_fast16_adj, mag);
     if (ns < 0) ns = 0;
     else if (ns > 15) ns = 15;
     *next_state = (uint8_t)ns;
     return (int8_t)delta;
 }
+#endif
 
 typedef struct {
     uint8_t  active;
@@ -8591,6 +9437,27 @@ typedef struct {
     uint8_t  rec;           /* plan: where its samples are kept, APU_NONE: nowhere */
     uint8_t  raw;           /* the same for its level before the envelope */
 } coproc_apu_voice_t;
+#ifdef UN_COPROC_XTENSA_ASM
+_Static_assert(offsetof(coproc_apu_voice_t, s2) == offsetof(coproc_apu_voice_t, s1) + 2,
+               "un_asm_apu_brr4_step expects s1,s2 adjacent");
+_Static_assert(offsetof(coproc_apu_voice_t, slope)    == offsetof(coproc_apu_voice_t, accum) + 1 &&
+               offsetof(coproc_apu_voice_t, up_cnt)   == offsetof(coproc_apu_voice_t, accum) + 2 &&
+               offsetof(coproc_apu_voice_t, dn_cnt)   == offsetof(coproc_apu_voice_t, accum) + 3 &&
+               offsetof(coproc_apu_voice_t, neut_cnt) == offsetof(coproc_apu_voice_t, accum) + 4,
+               "un_asm_apu_prec_step expects accum..neut_cnt contiguous");
+_Static_assert(offsetof(coproc_apu_voice_t, active) == 0 && offsetof(coproc_apu_voice_t, gate) == 7 &&
+               offsetof(coproc_apu_voice_t, duty_shape) == 2 && offsetof(coproc_apu_voice_t, phase) == 32 &&
+               offsetof(coproc_apu_voice_t, lfsr) == 44 && offsetof(coproc_apu_voice_t, lfsr_tap) == 48 &&
+               offsetof(coproc_apu_voice_t, lfsr_width) == 52 &&
+               offsetof(coproc_apu_voice_t, env_mode) == 8 && offsetof(coproc_apu_voice_t, env_stage) == 9 &&
+               offsetof(coproc_apu_voice_t, env_a) == 10 && offsetof(coproc_apu_voice_t, env_d) == 11 &&
+               offsetof(coproc_apu_voice_t, env_s) == 12 && offsetof(coproc_apu_voice_t, env_r) == 13 &&
+               offsetof(coproc_apu_voice_t, gain_rate) == 14 && offsetof(coproc_apu_voice_t, env_level) == 16 &&
+               offsetof(coproc_apu_voice_t, len_cnt) == 18 && offsetof(coproc_apu_voice_t, sweep_flags) == 20 &&
+               offsetof(coproc_apu_voice_t, sweep_period) == 21 && offsetof(coproc_apu_voice_t, sweep_shift) == 22 &&
+               offsetof(coproc_apu_voice_t, sweep_cnt) == 23 && offsetof(coproc_apu_voice_t, phase_inc) == 36,
+               "un_asm_apu_env_tick expects packed coproc_apu_voice_t offsets");
+#endif
 
 /* What the renderer keeps (see "renderer"). The heap is as tight as the stack: what one
  * block needs is on the stack (0.7 KiB), what outlives it is here (0.3 KiB). */
@@ -8719,6 +9586,34 @@ struct coproc_apu_state_s {
 
     apu_work_t                 w;
 };
+#ifdef UN_COPROC_XTENSA_ASM
+_Static_assert(offsetof(coproc_apu_state_t, flags) == 1 &&
+               offsetof(coproc_apu_state_t, master_vol) == 3 &&
+               offsetof(coproc_apu_state_t, filt_mode) == 5 &&
+               offsetof(coproc_apu_state_t, lp_alpha) == 6 &&
+               offsetof(coproc_apu_state_t, hp_alpha) == 7 &&
+               offsetof(coproc_apu_state_t, svf_f) == 8 &&
+               offsetof(coproc_apu_state_t, svf_mix) == 9 &&
+               offsetof(coproc_apu_state_t, svf_c) == 10 &&
+               offsetof(coproc_apu_state_t, svf_q) == 18,
+               "un_asm_apu_finish expects fixed coproc_apu_state_t header layout");
+_Static_assert(offsetof(coproc_apu_filt_t, lp) == 0 &&
+               offsetof(coproc_apu_filt_t, hp_x) == 4 &&
+               offsetof(coproc_apu_filt_t, hp_y) == 8 &&
+               offsetof(coproc_apu_filt_t, svf_lp) == 12 &&
+               offsetof(coproc_apu_filt_t, svf_bp) == 16,
+               "un_asm_apu_finish expects packed coproc_apu_filt_t");
+_Static_assert(offsetof(coproc_apu_state_t, echo_len) - offsetof(coproc_apu_state_t, echo_buf) == 4 &&
+               offsetof(coproc_apu_state_t, echo_pos) - offsetof(coproc_apu_state_t, echo_buf) == 6 &&
+               offsetof(coproc_apu_state_t, echo_lp) - offsetof(coproc_apu_state_t, echo_buf) == 8 &&
+               offsetof(coproc_apu_state_t, echo_last) - offsetof(coproc_apu_state_t, echo_buf) == 12 &&
+               offsetof(coproc_apu_state_t, echo_flags) - offsetof(coproc_apu_state_t, echo_buf) == 16 &&
+               offsetof(coproc_apu_state_t, echo_wet) - offsetof(coproc_apu_state_t, echo_buf) == 17 &&
+               offsetof(coproc_apu_state_t, echo_feedback) - offsetof(coproc_apu_state_t, echo_buf) == 18 &&
+               offsetof(coproc_apu_state_t, echo_damp) - offsetof(coproc_apu_state_t, echo_buf) == 19 &&
+               offsetof(coproc_apu_state_t, echo_div) - offsetof(coproc_apu_state_t, echo_buf) == 20,
+               "un_asm_apu_echo expects contiguous echo block");
+#endif
 
 #define COPROC_APU_PIN_RING_CAP 512u /* power of 2 (~32 ms @ 15734 Hz) */
 typedef struct coproc_apu_pin_s {
@@ -9065,6 +9960,7 @@ static int16_t apu_clamp_s16(int32_t x) {
     return (int16_t)x;
 }
 
+#ifndef UN_COPROC_XTENSA_ASM
 static uint8_t apu_prec_step_bit(coproc_apu_voice_t *v, uint8_t up, uint8_t delta) {
     if (up) {
         v->accum = (uint8_t)(v->accum + delta);
@@ -9076,6 +9972,25 @@ static uint8_t apu_prec_step_bit(coproc_apu_voice_t *v, uint8_t up, uint8_t delt
         v->up_cnt = 0;
     }
     return v->accum;
+}
+#endif
+
+static int apu_read_byte_loop(coproc_ctx_t *ctx, uint8_t vi,
+                              const coproc_apu_sample_entry_t *se,
+                              coproc_apu_voice_t *v, uint8_t *out,
+                              uint8_t loop_mode) {
+    if (apu_read_byte(ctx, vi, se, v->byte_pos, out)) return 1;
+    if (se->flags & COPROC_APU_SAMP_LOOP) {
+        if (loop_mode == 1u) {
+            apu_voice_reset_decoder(v);
+        } else {
+            v->byte_pos = se->loop_start;
+            if (loop_mode == 2u) v->sample_pos = se->loop_start;
+        }
+        if (apu_read_byte(ctx, vi, se, v->byte_pos, out)) return 1;
+    }
+    v->active = 0;
+    return 0;
 }
 
 static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voice_t *v) {
@@ -9101,13 +10016,7 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
     uint8_t b = 0;
     switch (v->src_mode) {
         case COPROC_APU_SRC_PCM8: {
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (se->flags & COPROC_APU_SAMP_LOOP) {
-                    v->byte_pos = se->loop_start;
-                    v->sample_pos = se->loop_start;
-                    if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) { v->active = 0; return 0; }
-                } else { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 2u)) return 0;
             v->byte_pos++;
             v->sample_pos++;
             int32_t sv = (se->flags & COPROC_APU_SAMP_UNSIGNED) ? ((int32_t)b - 128) : (int32_t)(int8_t)b;
@@ -9115,13 +10024,11 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
             break;
         }
         case COPROC_APU_SRC_ADPCM1_PREC: {
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (se->flags & COPROC_APU_SAMP_LOOP) {
-                    apu_voice_reset_decoder(v);
-                    if (!apu_read_byte(ctx, vi, se, 0, &b)) { v->active = 0; return 0; }
-                } else { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 1u)) return 0;
             uint8_t bit = (uint8_t)((b >> v->sub_pos) & 1u);
+#ifdef UN_COPROC_XTENSA_ASM
+            s = un_asm_apu_prec_step(&v->accum, bit, 0u);
+#else
             (void)apu_prec_step_bit(v, bit, v->slope);
             if (++v->neut_cnt == 6u) {
                 v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
@@ -9131,19 +10038,18 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
                 v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
                 if (v->slope < 16u) v->slope = (uint8_t)(v->slope + 2u);
             }
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+#endif
             if (++v->sub_pos >= 8u) { v->sub_pos = 0; v->byte_pos++; }
             v->sample_pos++;
-            s = (int16_t)(((int32_t)v->accum - 128) * 256);
             break;
         }
         case COPROC_APU_SRC_ADPCM2_PREC: {
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (se->flags & COPROC_APU_SAMP_LOOP) {
-                    apu_voice_reset_decoder(v);
-                    if (!apu_read_byte(ctx, vi, se, 0, &b)) { v->active = 0; return 0; }
-                } else { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 1u)) return 0;
             uint8_t code = (uint8_t)((b >> (v->sub_pos * 2u)) & 3u);
+#ifdef UN_COPROC_XTENSA_ASM
+            s = un_asm_apu_prec_step(&v->accum, code, 1u);
+#else
             (void)apu_prec_step_bit(v, (code & 2u) != 0, v->slope);
             (void)apu_prec_step_bit(v, (code & 1u) != 0, (uint8_t)(v->slope / 2u));
             if (++v->neut_cnt == 4u) {
@@ -9154,19 +10060,18 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
                 v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
                 if (v->slope < 16u) v->slope++;
             }
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+#endif
             if (++v->sub_pos >= 4u) { v->sub_pos = 0; v->byte_pos++; }
             v->sample_pos++;
-            s = (int16_t)(((int32_t)v->accum - 128) * 256);
             break;
         }
         case COPROC_APU_SRC_ADPCM4_PREC: {
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (se->flags & COPROC_APU_SAMP_LOOP) {
-                    apu_voice_reset_decoder(v);
-                    if (!apu_read_byte(ctx, vi, se, 0, &b)) { v->active = 0; return 0; }
-                } else { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 1u)) return 0;
             uint8_t code = (uint8_t)((b >> (v->sub_pos * 4u)) & 15u);
+#ifdef UN_COPROC_XTENSA_ASM
+            s = un_asm_apu_prec_step(&v->accum, code, 2u);
+#else
             (void)apu_prec_step_bit(v, (code & 8u) != 0, v->slope);
             (void)apu_prec_step_bit(v, (code & 4u) != 0, (uint8_t)(v->slope / 2u));
             (void)apu_prec_step_bit(v, (code & 2u) != 0, (uint8_t)(v->slope / 4u));
@@ -9179,18 +10084,14 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
                 v->up_cnt = v->dn_cnt = v->neut_cnt = 0;
                 if (v->slope < 24u) v->slope = (uint8_t)(v->slope + 2u);
             }
+            s = (int16_t)(((int32_t)v->accum - 128) * 256);
+#endif
             if (++v->sub_pos >= 2u) { v->sub_pos = 0; v->byte_pos++; }
             v->sample_pos++;
-            s = (int16_t)(((int32_t)v->accum - 128) * 256);
             break;
         }
         case COPROC_APU_SRC_ADPCM4_FAST16: {
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (se->flags & COPROC_APU_SAMP_LOOP) {
-                    apu_voice_reset_decoder(v);
-                    if (!apu_read_byte(ctx, vi, se, 0, &b)) { v->active = 0; return 0; }
-                } else { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 1u)) return 0;
             uint8_t code = (uint8_t)((b >> (v->sub_pos * 4u)) & 15u);
             uint8_t ns = 0;
             int8_t d = apu_adpcm4_fast16_step(v->adpcm_state, code, &ns);
@@ -9208,11 +10109,7 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
             uint32_t ro = (uint32_t)(se->reserved >> 8) * 4u;
             const coproc_apu_adpcm_rules_t *ru = (const coproc_apu_adpcm_rules_t *)(const void *)(rp + ro);
             if (!rp || ro + sizeof(*ru) > rsz || ro + sizeof(*ru) + ru->rows * 16u > rsz) { v->active = 0; return 0; }
-            if (!apu_read_byte(ctx, vi, se, v->byte_pos, &b)) {
-                if (!(se->flags & COPROC_APU_SAMP_LOOP)) { v->active = 0; return 0; }
-                apu_voice_reset_decoder(v);
-                if (!apu_read_byte(ctx, vi, se, 0, &b)) { v->active = 0; return 0; }
-            }
+            if (!apu_read_byte_loop(ctx, vi, se, v, &b, 1u)) return 0;
             uint32_t c = (v->sub_pos ^ (ru->flags & 1u)) ? b >> 4 : b & 15u, m = c & 7u;
             int32_t d;
             if (ru->rows) {
@@ -9238,16 +10135,12 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
         }
 #endif
         case COPROC_APU_SRC_BRR4: {
-            if (v->sub_pos == 0) {
-                if (!apu_read_byte(ctx, vi, se, v->byte_pos, &v->brr_hdr)) {
-                    if (se->flags & COPROC_APU_SAMP_LOOP) {
-                        v->byte_pos = se->loop_start;
-                        if (!apu_read_byte(ctx, vi, se, v->byte_pos, &v->brr_hdr)) { v->active = 0; return 0; }
-                    } else { v->active = 0; return 0; }
-                }
-            }
+            if (v->sub_pos == 0 && !apu_read_byte_loop(ctx, vi, se, v, &v->brr_hdr, 0u)) return 0;
             uint32_t doff = v->byte_pos + 1u + (v->sub_pos >> 1);
             if (!apu_read_byte(ctx, vi, se, doff, &b)) { v->active = 0; return 0; }
+#ifdef UN_COPROC_XTENSA_ASM
+            s = un_asm_apu_brr4_step(&v->s1, v->brr_hdr, b, v->sub_pos & 1u);
+#else
             int32_t nib = (v->sub_pos & 1u) ? (int32_t)(b & 0x0Fu) : (int32_t)(b >> 4);
             if (nib >= 8) nib -= 16;
             uint8_t shift = (uint8_t)(v->brr_hdr >> 4);
@@ -9264,6 +10157,7 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
             v->s2 = v->s1;
             v->s1 = out15;
             s = (int16_t)((uint16_t)out15 << 1);
+#endif
             v->sample_pos++;
             if (++v->sub_pos >= 16u) {
                 v->sub_pos = 0;
@@ -9288,7 +10182,7 @@ static int apu_decode_sample_step(coproc_ctx_t *ctx, uint8_t vi, coproc_apu_voic
 }
 
 /* Authentic 512-entry SNES S-DSP Gaussian interpolation table (11-bit scale). */
-static const int16_t k_snes_gauss[512] = {
+static const int16_t COPROC_ALIGN4 k_snes_gauss[512] = {
        0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
        1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   1,   2,   2,   2,   2,   2,
        2,   2,   3,   3,   3,   3,   3,   4,   4,   4,   4,   4,   5,   5,   5,   5,
@@ -9323,6 +10217,11 @@ static const int16_t k_snes_gauss[512] = {
     1299,1300,1300,1301,1302,1302,1303,1303,1303,1304,1304,1304,1304,1304,1305,1305
 };
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline int16_t apu_interp_sample(const coproc_apu_voice_t *v) {
+    return un_asm_apu_interp_sample(v->hist, v->phase, v->interp, k_snes_gauss);
+}
+#else
 static int16_t apu_interp_sample(const coproc_apu_voice_t *v) {
     if (v->interp == COPROC_APU_INTERP_NEAREST) return v->hist[3];
     uint32_t frac = (v->phase >> 8) & 0xFFu; /* 0..255 */
@@ -9331,13 +10230,17 @@ static int16_t apu_interp_sample(const coproc_apu_voice_t *v) {
     }
     /* GAUSS4: authentic SNES S-DSP 4-point symmetric Gaussian interpolation */
     int32_t out;
-    out  = ((int32_t)k_snes_gauss[255u - frac] * (int32_t)v->hist[0]) >> 11;
-    out += ((int32_t)k_snes_gauss[511u - frac] * (int32_t)v->hist[1]) >> 11;
-    out += ((int32_t)k_snes_gauss[256u + frac] * (int32_t)v->hist[2]) >> 11;
-    out += ((int32_t)k_snes_gauss[       frac] * (int32_t)v->hist[3]) >> 11;
+    out  = ((int32_t)coproc_ro_i16(k_snes_gauss, 255u - frac) * (int32_t)v->hist[0]) >> 11;
+    out += ((int32_t)coproc_ro_i16(k_snes_gauss, 511u - frac) * (int32_t)v->hist[1]) >> 11;
+    out += ((int32_t)coproc_ro_i16(k_snes_gauss, 256u + frac) * (int32_t)v->hist[2]) >> 11;
+    out += ((int32_t)coproc_ro_i16(k_snes_gauss,        frac) * (int32_t)v->hist[3]) >> 11;
     return apu_clamp_s16(out);
 }
+#endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_lfsr_step un_asm_apu_lfsr_step
+#else
 static uint32_t apu_lfsr_step(uint32_t st, uint8_t width, uint32_t tap_mask, uint8_t mode) {
     if (width < 2u || width > 32u) width = 15u;
     uint32_t mask = (width == 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
@@ -9356,7 +10259,12 @@ static uint32_t apu_lfsr_step(uint32_t st, uint8_t width, uint32_t tap_mask, uin
     uint32_t fb = (uint32_t)((0x6996u >> (m & 0x0Fu)) & 1u) ^ (uint32_t)xnor;
     return ((st >> 1) | (fb << (width - 1u))) & mask;
 }
+#endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_lfsr_sid8   un_asm_apu_lfsr_sid8
+#define apu_lfsr_sample un_asm_apu_lfsr_sample
+#else
 /* Real MOS 6581/8580 SID 8-bit spread-tap DAC extraction (mirrored right-shift bits 22,20,17,13,11,8,4,2) */
 static uint8_t apu_lfsr_sid8(uint32_t st) {
     return (uint8_t)(((st >> 15) & 0x80u) |
@@ -9387,7 +10295,11 @@ static int16_t apu_lfsr_sample(uint32_t st, uint8_t width, uint8_t mode) {
             return (st & 1u) ? 24576 : -24576;
     }
 }
+#endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_lfo_step un_asm_apu_lfo_step
+#else
 static int16_t apu_lfo_step(uint16_t *phase, uint8_t shape, uint8_t rate) {
     if (!rate) return 0;
     *phase = (uint16_t)(*phase + ((uint16_t)rate << 6));
@@ -9398,6 +10310,7 @@ static int16_t apu_lfo_step(uint16_t *phase, uint8_t shape, uint8_t rate) {
     if (shape == 3u) return (int16_t)((int32_t)p8 - 128); /* ramp */
     return (int16_t)(sin_q14(*phase) >> 7); /* sine */
 }
+#endif
 
 static void apu_tick_voices(coproc_apu_state_t *a) {
     a->lfo_val = apu_lfo_step(&a->lfo_phase, a->lfo_shape, a->lfo_rate);
@@ -9407,8 +10320,16 @@ static void apu_tick_voices(coproc_apu_state_t *a) {
         if (!v->active) continue;
         if (APU_NEW && v->vib_depth) {
             int32_t lv = (v->lfo_flags & COPROC_APU_LFO_VIB_B) ? a->lfo_b_val : a->lfo_val;
+#ifdef UN_COPROC_XTENSA_ASM
+            v->vib_add = (int32_t)un_asm_apu_pinc_mod(v->phase_inc, lv * (int32_t)v->vib_depth,
+                                                      (v->lfo_flags & COPROC_APU_LFO_VIB_X4) ? 16u : 18u);
+#else
             v->vib_add = (int32_t)(((int64_t)v->phase_inc * (lv * (int32_t)v->vib_depth)) >> ((v->lfo_flags & COPROC_APU_LFO_VIB_X4) ? 16 : 18));
+#endif
         }
+#ifdef UN_COPROC_XTENSA_ASM
+        un_asm_apu_env_tick(v);
+#else
         if (v->len_cnt) {
             if (--v->len_cnt == 0u) { v->active = 0; continue; }
         }
@@ -9473,10 +10394,14 @@ static void apu_tick_voices(coproc_apu_state_t *a) {
                 break;
         }
         v->env_level = (uint16_t)lvl;
+#endif
     }
 }
 
 /* PolyBLEP: what to add around a rising edge of height 2 x 32768 at phase 0. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_blep un_asm_apu_blep
+#else
 static int32_t apu_blep(uint32_t ph, uint32_t inc) {
     uint32_t d = (inc >> 15) + 1u;
     if (ph < inc) { /* just past it */
@@ -9490,9 +10415,15 @@ static int32_t apu_blep(uint32_t ph, uint32_t inc) {
     }
     return 0;
 }
+#endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline int8_t apu_adpcm2_fast16_step(uint8_t state, uint8_t code, uint8_t *next_state) {
+    return un_asm_apu_adpcm_fast16_step(state, code, next_state, 1u);
+}
+#else
 static int8_t apu_adpcm2_fast16_step(uint8_t state, uint8_t code, uint8_t *next_state) {
-    uint8_t step = k_adpcm4_fast16_steps[state & 15u];
+    uint8_t step = coproc_ro_u8(k_adpcm4_fast16_steps, state & 15u);
     int32_t delta = (code & 1u) ? (((int32_t)step * 3 + 1) >> 1) : (((int32_t)step + 1) >> 1);
     if (delta < 1) delta = 1;
     else if (delta > 127) delta = 127;
@@ -9502,7 +10433,16 @@ static int8_t apu_adpcm2_fast16_step(uint8_t state, uint8_t code, uint8_t *next_
     *next_state = (uint8_t)ns;
     return (int8_t)delta;
 }
+#endif
 
+#ifdef UN_COPROC_XTENSA_ASM
+static inline uint8_t apu_enc_adpcm2_fast16_sym(coproc_apu_state_t *a, uint8_t target) {
+    return un_asm_apu_enc_fast16_sym(&a->enc_state, &a->enc_accum, target, 1u);
+}
+static inline uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) {
+    return un_asm_apu_enc_fast16_sym(&a->enc_state, &a->enc_accum, target, 0u);
+}
+#else
 static uint8_t apu_enc_adpcm2_fast16_sym(coproc_apu_state_t *a, uint8_t target) {
     uint8_t best_c = 0, best_ns = 0, best_acc = 0;
     int32_t best_err = 9999;
@@ -9548,6 +10488,7 @@ static uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) 
     a->enc_accum = best_acc;
     return best_c;
 }
+#endif
 
 /* Native 8-bit Q6 SNES SPC700 BRR4 streaming output encoder (COPROC_APU_OUT_MONO_BRR4_8 = 7):
  *   Encodes 16 signed 16-bit mixed mono samples into 1 exact 9-byte block:
@@ -9557,6 +10498,9 @@ static uint8_t apu_enc_adpcm4_fast16_sym(coproc_apu_state_t *a, uint8_t target) 
  *     pred = (a1*s1 + a2*s2) >> 6;  a1={0,60,122,115}, a2={0,0,-60,-52}
  *     out_s8 = clamp_s8((a1*s1 + a2*s2 + (nib * step) * 64) >> 6);  dac_u8 = (uint8_t)(out_s8 ^ 0x80) */
 static void apu_enc_brr4_8_block(coproc_apu_state_t *a, const int16_t blk[16], uint8_t out9[9]) {
+#ifdef UN_COPROC_XTENSA_ASM
+    un_asm_apu_enc_brr4_8_block(&a->brr_s1, &a->brr_s2, blk, out9);
+#else
     static const int8_t k_a1[4] = { 0, 60, 122, 115 };
     static const int8_t k_a2[4] = { 0,  0, -60, -52 };
     int32_t best_err = 0x7FFFFFFF;
@@ -9618,6 +10562,7 @@ static void apu_enc_brr4_8_block(coproc_apu_state_t *a, const int16_t blk[16], u
     for (uint8_t k = 0u; k < 8u; k++) {
         out9[1u + k] = (uint8_t)((best_nibs[k * 2u] << 4) | best_nibs[k * 2u + 1u]);
     }
+#endif
 }
 
 static void apu_apply_param(coproc_apu_voice_t *v, uint8_t reg, uint8_t val) {
@@ -9732,19 +10677,19 @@ typedef struct coproc_apu_mod_s {
     apu_mod_ch_t ch[4];
 } coproc_apu_mod_t;
 
-static const uint16_t k_uzmod_pt_periods[36] = {
+static const uint16_t COPROC_ALIGN4 k_uzmod_pt_periods[36] = {
     856,808,762,720,678,640,604,570,538,508,480,453,
     428,404,381,360,339,320,302,285,269,254,240,226,
     214,202,190,180,170,160,151,143,135,127,120,113
 };
 
 /* Q15 period multipliers for signed 4-bit ProTracker finetune (0..7=+0..+7, 8..15=-8..-1) */
-static const uint16_t k_uzmod_ft_q15[16] = {
+static const uint16_t COPROC_ALIGN4 k_uzmod_ft_q15[16] = {
     32768, 32532, 32298, 32066, 31835, 31606, 31379, 31153,
     34716, 34466, 34218, 33972, 33728, 33485, 33244, 33005
 };
 
-static const uint8_t k_uzmod_vib_sine[32] = {
+static const uint8_t COPROC_ALIGN4 k_uzmod_vib_sine[32] = {
       0, 24, 49, 74, 97,120,141,161,180,197,212,224,235,244,250,253,
     255,253,250,244,235,224,212,197,180,161,141,120, 97, 74, 49, 24
 };
@@ -9765,7 +10710,7 @@ static int apu_mod_read(coproc_ctx_t *ctx, const coproc_apu_mod_t *m,
 
 static uint16_t apu_mod_apply_ft(uint16_t period, uint8_t ft) {
     if (!period || !(ft & 15u)) return period;
-    uint32_t p = ((uint32_t)period * k_uzmod_ft_q15[ft & 15u] + 16384u) >> 15;
+    uint32_t p = ((uint32_t)period * coproc_ro_u16(k_uzmod_ft_q15, ft & 15u) + 16384u) >> 15;
     if (p < 28u) p = 28u;
     if (p > 1712u) p = 1712u;
     return (uint16_t)p;
@@ -9778,14 +10723,14 @@ static uint16_t apu_mod_arp_period(uint16_t base_per, uint8_t semi, uint8_t ft) 
     while (norm < 113u && oct_up < 3u) { norm = (uint16_t)(norm << 1); oct_up++; }
     int best = 0, best_d = 9999;
     for (int i = 0; i < 36; i++) {
-        int d = (int)k_uzmod_pt_periods[i] - (int)norm;
+        int d = (int)coproc_ro_u16(k_uzmod_pt_periods, (uint32_t)i) - (int)norm;
         if (d < 0) d = -d;
         if (d < best_d) { best_d = d; best = i; }
     }
     int ni = best + (int)semi;
     while (ni >= 36 && oct_up < 3u) { ni -= 12; oct_up++; }
     if (ni >= 36) ni = 35;
-    uint16_t p = (uint16_t)(k_uzmod_pt_periods[ni] >> oct_up);
+    uint16_t p = (uint16_t)(coproc_ro_u16(k_uzmod_pt_periods, (uint32_t)ni) >> oct_up);
     return apu_mod_apply_ft(p, ft);
 }
 
@@ -10037,7 +10982,7 @@ static void apu_mod_step_tick(coproc_ctx_t *ctx) {
             if (eff == 0x4u || eff == 0x6u) {
                 uint8_t spd = ch->vib_param >> 4;
                 uint8_t dep = ch->vib_param & 0x0Fu;
-                int32_t delta = ((int32_t)k_uzmod_vib_sine[ch->vib_pos & 31u] * (int32_t)dep) / 128;
+                int32_t delta = ((int32_t)coproc_ro_u8(k_uzmod_vib_sine, ch->vib_pos & 31u) * (int32_t)dep) / 128;
                 if (ch->vib_pos & 32u) delta = -delta;
                 ch->vib_pos = (uint8_t)((ch->vib_pos + spd) & 63u);
                 int p = (int)ep + (int)delta;
@@ -10160,6 +11105,9 @@ static uint8_t apu_evq_push(coproc_ctx_t *ctx, uint8_t flags, uint16_t at, const
     return 0u;
 }
 
+#if defined(__XTENSA__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Os,no-tree-loop-im")))
+#endif
 static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16_t len) {
     coproc_apu_state_t *a = ctx->apu;
     if (!a) return COPROC_ERR_ARENA_OOM;
@@ -10555,10 +11503,10 @@ static uint8_t coproc_exec_apu_write(coproc_ctx_t *ctx, const uint8_t *p, uint16
     return 0u;
 }
 
-static const uint8_t k_sn76489_vol[16] = {
+static const uint8_t COPROC_ALIGN4 k_sn76489_vol[16] = {
     255u, 203u, 161u, 128u, 102u, 81u, 64u, 51u, 40u, 32u, 26u, 20u, 16u, 13u, 10u, 0u
 };
-static const uint8_t k_ay8910_vol[16] = {
+static const uint8_t COPROC_ALIGN4 k_ay8910_vol[16] = {
     0u, 4u, 6u, 9u, 13u, 19u, 27u, 38u, 53u, 75u, 105u, 148u, 180u, 210u, 235u, 255u
 };
 
@@ -10598,7 +11546,7 @@ static void apu_ay8910_refresh_vols(coproc_apu_state_t *a, uint8_t base_v, uint8
     uint8_t mix = a->mmio_psg_reg[7];
     uint8_t noise_max = 0u;
     for (uint8_t ch = 0u; ch < 3u; ch++) {
-        uint8_t raw_v = k_ay8910_vol[a->mmio_psg_reg[8u + ch] & 0x0Fu];
+        uint8_t raw_v = coproc_ro_u8(k_ay8910_vol, a->mmio_psg_reg[8u + ch] & 0x0Fu);
         uint8_t sv = (uint8_t)(((uint16_t)raw_v * gain) >> 8);
         if ((uint8_t)(base_v + ch) < a->num_voices) {
             coproc_apu_voice_t *tv = &a->voices[base_v + ch];
@@ -10649,7 +11597,7 @@ static void apu_mmio_write_cb(void *u, uint16_t addr, uint8_t val) {
                     if (vi < a->num_voices) {
                         coproc_apu_voice_t *v = &a->voices[vi];
                         apu_psg_ensure_voice(v, ch == 3u, 16u, 0x0009u, 0x8000u);
-                        v->vol = (uint8_t)(((uint16_t)k_sn76489_vol[val & 0x0Fu] * gain) >> 8);
+                        v->vol = (uint8_t)(((uint16_t)coproc_ro_u8(k_sn76489_vol, val & 0x0Fu) * gain) >> 8);
                     }
                 } else if (ch < 3u) {
                     a->mmio_psg_tone[ch] = (uint16_t)((a->mmio_psg_tone[ch] & 0x03F0u) | (val & 0x0Fu));
@@ -10683,7 +11631,7 @@ static void apu_mmio_write_cb(void *u, uint16_t addr, uint8_t val) {
                     if (vi < a->num_voices) {
                         coproc_apu_voice_t *v = &a->voices[vi];
                         apu_psg_ensure_voice(v, ch == 3u, 16u, 0x0009u, 0x8000u);
-                        v->vol = (uint8_t)(((uint16_t)k_sn76489_vol[val & 0x0Fu] * gain) >> 8);
+                        v->vol = (uint8_t)(((uint16_t)coproc_ro_u8(k_sn76489_vol, val & 0x0Fu) * gain) >> 8);
                     }
                 } else if (ch < 3u) {
                     a->mmio_psg_tone[ch] = (uint16_t)((a->mmio_psg_tone[ch] & 0x000Fu) | ((uint16_t)(val & 0x3Fu) << 4));
@@ -11936,21 +12884,26 @@ static void apu_run_vm_tick_if_set(coproc_ctx_t *ctx, uint8_t apu_flags) {
     (void)vm_run_core(ctx, &tvm, fuel, &tsteps, &tfault, ctx->plat.user);
 }
 
-static const int8_t k_ima4_idx_tab[16] = {
+#ifndef UN_COPROC_XTENSA_ASM
+static const int8_t COPROC_ALIGN4 k_ima4_idx_tab[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8
 };
-static const uint16_t k_ima4_step_tab[89] = {
+static const uint16_t COPROC_ALIGN4 k_ima4_step_tab[90] = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
     34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
     157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
     724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
     3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
-    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767, 0
 };
+#endif
 
 static int16_t apu_ima4_dec_nib(coproc_apu_state_t *a, uint8_t nib) {
+#ifdef UN_COPROC_XTENSA_ASM
+    return un_asm_ima4_dec_nib(&a->premix_pred, &a->premix_idx, nib);
+#else
     uint8_t delta = nib & 0x0Fu;
-    uint16_t step = k_ima4_step_tab[a->premix_idx];
+    uint16_t step = coproc_ro_u16(k_ima4_step_tab, a->premix_idx);
     int32_t vp = (int32_t)(step >> 3);
     if (delta & 4u) vp += (int32_t)step;
     if (delta & 2u) vp += (int32_t)(step >> 1);
@@ -11959,11 +12912,12 @@ static int16_t apu_ima4_dec_nib(coproc_apu_state_t *a, uint8_t nib) {
     if (pred > 32767) pred = 32767;
     else if (pred < -32768) pred = -32768;
     a->premix_pred = (int16_t)pred;
-    int16_t idx = (int16_t)a->premix_idx + (int16_t)k_ima4_idx_tab[delta];
+    int16_t idx = (int16_t)a->premix_idx + (int16_t)coproc_ro_i8(k_ima4_idx_tab, delta);
     if (idx < 0) idx = 0;
     else if (idx > 88) idx = 88;
     a->premix_idx = (uint8_t)idx;
     return a->premix_pred;
+#endif
 }
 
 static int16_t apu_premix_fetch(coproc_apu_state_t *a, const uint8_t *vbuf,
@@ -11978,6 +12932,9 @@ static int16_t apu_premix_fetch(coproc_apu_state_t *a, const uint8_t *vbuf,
     return (int16_t)((int32_t)(int8_t)vbuf[sidx] * 256);
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_enc_brr4_f01_block un_asm_apu_enc_brr4_f01_block
+#else
 static inline int32_t apu_brr4_pred(uint8_t filt1, int8_t s1) {
     if (!filt1) return 0;
     int32_t q = (s1 < 0) ? -((-(int32_t)s1 + 15) >> 4) : ((int32_t)s1 >> 4);
@@ -12069,6 +13026,7 @@ done:
     }
     *io_s1 = best_s1;
 }
+#endif /* !UN_COPROC_XTENSA_ASM */
 
 /* ---- renderer ---------------------------------------------------------------
  * Up to APU_BLK synth samples at a time, one voice after another: phases, then
@@ -12143,6 +13101,9 @@ serial:
 }
 
 /* OPL waveforms 0..7 at phase ph */
+#ifdef UN_COPROC_XTENSA_ASM
+#define apu_sine un_asm_apu_sine
+#else
 static inline __attribute__((always_inline)) int32_t apu_sine(uint32_t ph, uint32_t ws) {
     uint32_t ang = ph >> (16u - (ws >> 2));
     int32_t q = (int32_t)(ang & 0x3FFFu);
@@ -12168,10 +13129,23 @@ static inline __attribute__((always_inline)) int32_t apu_sine(uint32_t ph, uint3
     }
     return y > 32767 ? 32767 : y;
 }
+#endif
 
 /* n samples of an FM operator, its phase modulated by m1 */
 static void apu_fm(coproc_apu_voice_t *v, uint32_t n, uint32_t pinc, int32_t gain, const int16_t *m1, int16_t *o) {
     uint32_t p = v->phase, dep = v->mod_op == COPROC_APU_MOD_NONE ? 0u : (uint32_t)v->mod_depth << 10, ws = v->duty_shape & 7u;
+#ifdef UN_COPROC_XTENSA_ASM
+    if (!ws) {
+        v->phase = un_asm_apu_fm0(p, pinc, dep, gain, m1, o, n);
+        return;
+    }
+    const int16_t *end = o + n;
+    v->phase = p + pinc * n;
+    do {
+        *o++ = (int16_t)((apu_sine(p + (uint32_t)(int32_t)*m1++ * dep, ws) * gain) >> 8);
+        p += pinc;
+    } while (o != end);
+#else
     const int16_t *end = o + n;
     v->phase = p + pinc * n;
     if (ws) do {
@@ -12187,6 +13161,7 @@ static void apu_fm(coproc_apu_voice_t *v, uint32_t n, uint32_t pinc, int32_t gai
         *o++ = (int16_t)((y * gain - top) >> 7);
         p += pinc;
     } while (o != end);
+#endif
 }
 
 /* n samples of the source of voice i into s[], from phases pe[] with steps inc[].
@@ -12197,7 +13172,13 @@ static uint32_t apu_source(coproc_ctx_t *ctx, coproc_apu_voice_t *v, uint8_t i, 
     uint32_t k, duty = v->duty_shape;
     if (APU_BLK == 1u) n = 1u;
     switch (v->src_mode) {
-        case COPROC_APU_SRC_PULSE:
+        case COPROC_APU_SRC_PULSE: {
+#if defined(UN_COPROC_XTENSA_ASM) && !defined(CONFIG_ESPTOOLPY_FLASHSIZE_1MB)
+            if (APU_NEW && v->interp == COPROC_APU_INTERP_BLEP)
+                un_asm_apu_pulse_blep(pe, inc, s, n, duty);
+            else
+                un_asm_apu_pulse_fast(pe, s, n, duty);
+#else
             for (k = 0u; k < n; k++) {
                 uint32_t p = pe[k], pinc = inc[k], fall = p - (duty << 24);
                 int32_t y = (p >> 24) < duty ? 24576 : -24576;
@@ -12210,27 +13191,57 @@ static uint32_t apu_source(coproc_ctx_t *ctx, coproc_apu_voice_t *v, uint8_t i, 
                 }
                 s[k] = (int16_t)y;
             }
+#endif
             break;
+        }
         case COPROC_APU_SRC_TRI_SAW: {
+            if (!duty) duty = 128u;
+#if defined(UN_COPROC_XTENSA_ASM) && !defined(CONFIG_ESPTOOLPY_FLASHSIZE_1MB)
+            if (APU_NEW && v->interp == COPROC_APU_INTERP_BLEP && duty == 255u) {
+                un_asm_apu_trisaw_blep(pe, inc, s, n);
+            } else {
+                uint32_t d2 = 256u - duty;
+                uint32_t inv[2] = {
+                    ((65535u << 16) + duty - 1u) / duty,
+                    ((65535u << 16) + d2 - 1u) / d2
+                };
+                un_asm_apu_trisaw_fast(pe, s, n, duty, inv);
+            }
+#else
+            uint32_t is_blep = (APU_NEW && v->interp == COPROC_APU_INTERP_BLEP && duty == 255u) ? 1u : 0u;
+            uint32_t inv[2] = { 0u, 0u };
+            if (!is_blep) {
+                /* Exact zero-div reciprocals for (x * 65535u) / d across all d in 1..255 */
+                uint32_t d2 = 256u - duty;
+                inv[0] = ((65535u << 16) + duty - 1u) / duty;
+                inv[1] = ((65535u << 16) + d2 - 1u) / d2;
+            }
             uint32_t was = 256u;
             int32_t y = 0;
-            if (!duty) duty = 128u;
             for (k = 0u; k < n; k++) {
                 uint32_t p = pe[k], p8 = p >> 24;
-                if (APU_NEW && v->interp == COPROC_APU_INTERP_BLEP && duty == 255u)
+                if (is_blep)
                     y = inc[k] >= 0x80000000u ? 0 : apu_clamp_s16((int32_t)(p >> 16) - 32768 - apu_blep(p, inc[k]));
                 else if (p8 != was)
-                    y = p8 < duty ? -32768 + (int32_t)((p8 * 65535u) / duty)
-                                  : 32767 - (int32_t)(((p8 - duty) * 65535u) / (256u - duty));
+                    y = p8 < duty ? -32768 + (int32_t)((p8 * inv[0]) >> 16)
+                                  : 32767 - (int32_t)(((p8 - duty) * inv[1]) >> 16);
                 was = p8;
                 s[k] = (int16_t)y;
             }
+#endif
             break;
         }
         case COPROC_APU_SRC_SINE:
+#if defined(UN_COPROC_XTENSA_ASM) && !defined(CONFIG_ESPTOOLPY_FLASHSIZE_1MB)
+            un_asm_apu_sine_block(pe, s, n, duty & (APU_NEW ? 7u : 3u));
+#else
             for (k = 0u; k < n; k++) s[k] = (int16_t)apu_sine(pe[k], duty & (APU_NEW ? 7u : 3u));
+#endif
             break;
         case COPROC_APU_SRC_SID_COMBO: {
+#if defined(UN_COPROC_XTENSA_ASM) && !defined(CONFIG_ESPTOOLPY_FLASHSIZE_1MB)
+            un_asm_apu_sid_combo(v, pe, inc, s, (sync & 0xFFFFu) | (n << 16));
+#else
             uint32_t pw = (duty & 0xF0u) ? duty & 0xF0u : 128u, p = v->phase;
             for (k = 0u; k < n; k++) {
                 uint32_t p8 = pe[k] >> 24, c = 0xFFu;
@@ -12245,6 +13256,7 @@ static uint32_t apu_source(coproc_ctx_t *ctx, coproc_apu_voice_t *v, uint8_t i, 
                 p += inc[k];
                 s[k] = (int16_t)(((int32_t)c - 128) * 256);
             }
+#endif
             break;
         }
         case COPROC_APU_SRC_WAVE: {
@@ -12342,6 +13354,12 @@ static uint32_t apu_source(coproc_ctx_t *ctx, coproc_apu_voice_t *v, uint8_t i, 
 
 static void apu_to_bus(coproc_apu_state_t *a, apu_mix_t *mx, const int16_t *o, uint32_t n, int32_t pan, int filt, int echo) {
     int32_t *l = mx->bus[filt ? 0 : 2], *e = mx->bus[4];
+#ifdef UN_COPROC_XTENSA_ASM
+    un_asm_apu_to_bus(l,
+                      (a->flags & COPROC_APU_FLAG_STEREO) ? (l + APU_BLK) : NULL,
+                      (echo && a->echo_buf) ? e : NULL,
+                      o, n, pan);
+#else
     uint32_t k;
     if (a->flags & COPROC_APU_FLAG_STEREO) {
         int32_t gl = pan <= 0 ? 100 : 100 - pan, gr = pan >= 0 ? 100 : 100 + pan; /* -100..+100 */
@@ -12351,6 +13369,7 @@ static void apu_to_bus(coproc_apu_state_t *a, apu_mix_t *mx, const int16_t *o, u
         }
     } else for (k = 0u; k < n; k++) l[k] += o[k];
     if (echo && a->echo_buf) for (k = 0u; k < n; k++) e[k] += o[k];
+#endif
 }
 
 /* where a voice wrapped (and passed its middle), sample by sample from bit 0 */
@@ -12424,8 +13443,12 @@ static void apu_render_voices(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t n) {
         uint32_t pinc = v->phase_inc, gain = ((uint32_t)v->vol * (v->env_level >> 8)) >> 8; /* 0..255 */
         if (APU_NEW && v->vib_depth) pinc += (uint32_t)v->vib_add;
         else if ((v->lfo_flags & COPROC_APU_LFO_VIB) && a->lfo_vib_depth) {
+#ifdef UN_COPROC_XTENSA_ASM
+            pinc = un_asm_apu_pinc_mod(pinc, (int32_t)a->lfo_val * (int32_t)a->lfo_vib_depth, 18u | 0x100u);
+#else
             int64_t np = (int64_t)pinc + (int32_t)(((int64_t)pinc * a->lfo_val * a->lfo_vib_depth) >> 18);
             pinc = np < 0 ? 0u : np > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint32_t)np;
+#endif
         }
         if (APU_NEW && v->trem_depth) {
             uint8_t lb = v->lfo_flags & COPROC_APU_LFO_TREM_B;
@@ -12449,16 +13472,24 @@ static void apu_render_voices(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t n) {
         } else {
             uint32_t p = p0, m = n;
             if (op == COPROC_APU_MOD_PITCH_MOD) for (k = 0u; k < n; k++) {
+#ifdef UN_COPROC_XTENSA_ASM
+                inc[k] = un_asm_apu_pinc_mod(pinc, (int32_t)mv[k] * (int32_t)v->mod_depth, 23u | 0x100u);
+#else
                 int64_t np = (int64_t)pinc + (int32_t)(((int64_t)pinc * mv[k] * v->mod_depth) >> 23);
                 inc[k] = np < 0 ? 0u : np > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint32_t)np;
+#endif
             } else for (k = 0u; k < n; k++) inc[k] = op == COPROC_APU_MOD_CLK_GATE && mv[k] <= 0 ? 0u : pinc;
             if (apu_cyclic(v)) {
                 uint32_t dep = op == COPROC_APU_MOD_PHASE_MOD ? (uint32_t)v->mod_depth << 10 : 0u;
+#if defined(UN_COPROC_XTENSA_ASM) && !defined(CONFIG_ESPTOOLPY_FLASHSIZE_1MB)
+                p = un_asm_apu_phase_gen(pe, inc, mv, p, dep, (sync & 0xFFFFu) | (n << 16));
+#else
                 for (k = 0u; k < n; k++) {
                     if (sync >> k & 1u) p = 0u;
                     pe[k] = dep ? p + (uint32_t)(int32_t)mv[k] * dep : p;
                     p += inc[k];
                 }
+#endif
                 apu_source(ctx, v, i, n, pe, inc, sync, shared, o);
                 v->phase = p;
             } else {
@@ -12466,8 +13497,13 @@ static void apu_render_voices(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t n) {
             }
             if (raw) memcpy(raw, o, n * sizeof(int16_t));
 
-            if (op == COPROC_APU_MOD_RING_MOD) for (k = 0u; k < m; k++) o[k] = (int16_t)(((int32_t)o[k] * mv[k]) >> 15);
-            else if (APU_NEW && op == COPROC_APU_MOD_AND) for (k = 0u; k < m; k++) {
+            if (op == COPROC_APU_MOD_RING_MOD) {
+#ifdef UN_COPROC_XTENSA_ASM
+                (void)un_asm_apu_scale_mix(o, (void *)(uintptr_t)mv, m, 2u << 16);
+#else
+                for (k = 0u; k < m; k++) o[k] = (int16_t)(((int32_t)o[k] * mv[k]) >> 15);
+#endif
+            } else if (APU_NEW && op == COPROC_APU_MOD_AND) for (k = 0u; k < m; k++) {
                 if (gate) { /* noise faster than this rate is high for a share of the sample */
                     int32_t g = ((int32_t)gate[k] + 24576) / 192; /* 0..256 */
                     if (v->mod_depth & 1u) g = 256 - g;
@@ -12479,16 +13515,30 @@ static void apu_render_voices(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t n) {
             }
             if (r == APU_NONE && !v->mute_out && !(a->flags & COPROC_APU_FLAG_STEREO) && !a->echo_buf) {
                 int32_t *bus = mx->bus[filt ? 0 : 2], y = 0;
+#ifdef UN_COPROC_XTENSA_ASM
+                y = un_asm_apu_scale_mix(o, bus, m, gain);
+#else
                 for (k = 0u; k < m; k++) bus[k] += y = ((int32_t)o[k] * (int32_t)gain) >> 8;
+#endif
                 v->last_out = m == n ? (int16_t)y : 0;
                 continue;
             }
+#ifdef UN_COPROC_XTENSA_ASM
+            (void)un_asm_apu_scale_mix(o, NULL, m, gain | (1u << 16));
+            for (k = m; k < n; k++) o[k] = 0;
+#else
             for (k = 0u; k < m; k++) o[k] = (int16_t)(((int32_t)o[k] * (int32_t)gain) >> 8);
             for (; k < n; k++) o[k] = 0;
+#endif
         }
         /* envelope and level drive the modulated voices, too */
         v->last_out = o[n - 1u];
         if (r != APU_NONE && (r & APU_TRIG)) {
+#ifdef UN_COPROC_XTENSA_ASM
+            uint32_t wh[2];
+            un_asm_apu_wraps_block(p0, v->phase_inc, inc, (sync & 0xFFFFu) | (n << 16), wh);
+            wrap[r & 7u] = wh[0]; half[r & 7u] = wh[1];
+#else
             uint32_t p = p0, wb, hb;
             x = apu_wraps(v, p0); wb = x & 1u; hb = x >> 16;
             for (k = 0u; k < n; k++) {
@@ -12497,6 +13547,7 @@ static void apu_render_voices(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t n) {
                 x = apu_wraps(v, p); wb |= (x & 1u) << (k + 1u); hb |= (x >> 16) << (k + 1u);
             }
             wrap[r & 7u] = wb; half[r & 7u] = hb;
+#endif
         }
         if (!v->mute_out)
             apu_to_bus(a, mx, o, n, v->pan, filt, i < 32u && (a->echo_mask >> i & 1u));
@@ -12508,12 +13559,16 @@ static void apu_finish(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t ch, const int3
     coproc_apu_state_t *a = ctx->apu;
     coproc_apu_filt_t *z = &a->filt[ch];
     int32_t *out = mx->bus[ch], *dry = mx->bus[2u + ch];
-    int32_t mv = (int32_t)a->master_vol;
-    uint8_t fm = a->filt_mode;
     uint16_t lsz = 0u;
     const uint8_t *lut = (a->flags & COPROC_APU_FLAG_USE_LUT) ? slot_ptr(ctx, a->lut_slot, &lsz) : NULL;
     if (lsz < 256u) lut = NULL;
     if (APU_BLK == 1u) n = 1u;
+#ifdef UN_COPROC_XTENSA_ASM
+    const void *ptrs[3] = { dry, wet, lut };
+    un_asm_apu_finish(out, ptrs, z, a, n | (APU_NEW ? 0x100u : 0u));
+#else
+    int32_t mv = (int32_t)a->master_vol;
+    uint8_t fm = a->filt_mode;
     for (uint32_t k = 0u; k < n; k++) {
         int32_t m = (out[k] * mv) >> 8;
         if (lut) { /* e.g. the NES's nonlinear mixer, or soft limiting */
@@ -12557,10 +13612,14 @@ static void apu_finish(coproc_ctx_t *ctx, apu_mix_t *mx, uint32_t ch, const int3
         }
         out[k] = apu_clamp_s16(m);
     }
+#endif
 }
 
 /* The echo line: its input on bus 4 becomes what to add. */
 static void apu_echo(coproc_apu_state_t *a, int32_t *e, uint32_t n) {
+#ifdef UN_COPROC_XTENSA_ASM
+    un_asm_apu_echo(&a->echo_buf, e, n, a->master_vol);
+#else
     for (uint32_t k = 0u; k < n; k++) {
         uint8_t step = 1u;
         if (a->echo_flags & COPROC_APU_ECHO_HALF_RATE) step = a->echo_div ^= 1u;
@@ -12575,6 +13634,7 @@ static void apu_echo(coproc_apu_state_t *a, int32_t *e, uint32_t n) {
         }
         e[k] = (a->echo_last * (int32_t)a->echo_wet) >> 8;
     }
+#endif
 }
 
 /* Render up to 'want' (<= APU_BLK) output samples, left and right; returns how many. */
@@ -12809,6 +13869,46 @@ static uint8_t apu_render_encode_ex(coproc_ctx_t *ctx, uint16_t count, uint8_t f
     for (uint8_t i = 0u; i < a->num_voices && i < 8u; i++) {
         if (a->voices[i].active) amask |= (uint8_t)(1u << i);
     }
+#ifdef COPROC_MODEL_CYCLES
+    {
+        uint32_t per_sm = COPROC_CYC_APU_BASE_PER_SM;
+        for (uint8_t vi = 0u; vi < a->num_voices; vi++) {
+            const coproc_apu_voice_t *v = &a->voices[vi];
+            if (!v->active || v->src_mode == COPROC_APU_SRC_OFF) continue;
+            uint32_t vc = COPROC_CYC_APU_V_PULSE_SM;
+            switch (v->src_mode) {
+                case COPROC_APU_SRC_SINE:          vc = COPROC_CYC_APU_V_SINE_SM; break;
+                case COPROC_APU_SRC_PULSE:         vc = (v->interp == COPROC_APU_INTERP_BLEP) ? COPROC_CYC_APU_V_PBLEP_SM : COPROC_CYC_APU_V_PULSE_SM; break;
+                case COPROC_APU_SRC_TRI_SAW:       vc = (v->interp == COPROC_APU_INTERP_BLEP) ? COPROC_CYC_APU_V_SBLEP_SM : COPROC_CYC_APU_V_TRI_SM; break;
+                case COPROC_APU_SRC_LFSR:          vc = COPROC_CYC_APU_V_LFSR_SM; break;
+                case COPROC_APU_SRC_SID_COMBO:     vc = COPROC_CYC_APU_V_SID_SM; break;
+                case COPROC_APU_SRC_PCM8:
+                case COPROC_APU_SRC_WAVE:
+                    vc = (v->interp == COPROC_APU_INTERP_GAUSS4) ? COPROC_CYC_APU_V_PCM8_G4_SM
+                       : (v->interp == COPROC_APU_INTERP_LINEAR) ? COPROC_CYC_APU_V_PCM8_LIN_SM
+                       : COPROC_CYC_APU_V_PCM8_NN_SM;
+                    break;
+                case COPROC_APU_SRC_BRR4:          vc = COPROC_CYC_APU_V_BRR4_G4_SM; break;
+                case COPROC_APU_SRC_ADPCM1_PREC:
+                case COPROC_APU_SRC_ADPCM2_PREC:
+                case COPROC_APU_SRC_ADPCM4_PREC:
+                case COPROC_APU_SRC_ADPCM4_TAB:    vc = COPROC_CYC_APU_V_PREC_SM; break;
+                case COPROC_APU_SRC_ADPCM4_FAST16: vc = COPROC_CYC_APU_V_FAST16_SM; break;
+                default: break;
+            }
+            if (v->mod_src != 0xFFu && v->mod_depth) vc += COPROC_CYC_APU_V_FM_EXTRA_SM;
+            per_sm += vc;
+        }
+        if (a->echo_buf) per_sm += COPROC_CYC_APU_ECHO_PER_SM;
+        if (a->filt_mode == COPROC_APU_FILT_SVF2) per_sm += COPROC_CYC_APU_SVF2_PER_SM;
+        else if (a->filt_mode != COPROC_APU_FILT_OFF) per_sm += COPROC_CYC_APU_FILT1_PER_SM;
+        if (fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16) per_sm += COPROC_CYC_APU_ENC_FAST16_4_SM;
+        else if (fmt == COPROC_APU_OUT_MONO_ADPCM2_FAST16) per_sm += COPROC_CYC_APU_ENC_FAST16_2_SM;
+        else if (fmt == COPROC_APU_OUT_MONO_BRR4) per_sm += COPROC_CYC_APU_ENC_BRR4_4_SM;
+        else if (fmt == COPROC_APU_OUT_MONO_BRR4_8) per_sm += COPROC_CYC_APU_ENC_BRR4_8_SM;
+        COPROC_ADD_CYC(ctx, (uint32_t)count * per_sm);
+    }
+#endif
     if (a->stream && (a->stream->flags & COPROC_APU_STREAM_ENABLE) && a->stream->started) {
         amask |= 0x80u;
     }
@@ -13470,7 +14570,6 @@ typedef struct {
     int16_t                  *clip_bot;
     uint16_t                 *col_z;
     uint16_t                 *inv_row;
-    portal_vis_spr_t          vis_spr[32];
     uint8_t                   vis_spr_count;
     uint8_t                  *spr_clip_top;
     uint8_t                  *spr_clip_bot;
@@ -13481,18 +14580,16 @@ typedef struct {
     uint8_t                   out_stride;
     uint8_t                   truncated;
     uint8_t                   compact;
+#ifdef UN_COPROC_XTENSA_ASM
+    uint8_t                   fast_wall8;
+    uint32_t                  shade_cfg;
+#endif
     /* Tiny 16-byte flash read cache to avoid per-texel flash callbacks */
     uint32_t                  fcache_tag;
     uint8_t                   fcache_valid;
     uint8_t                   fcache[16];
+    portal_vis_spr_t          vis_spr[32];
 } portal_state_t;
-
-static const uint8_t portal_bayer4[16] = {
-     0u,  8u,  2u, 10u,
-    12u,  4u, 14u,  6u,
-     3u, 11u,  1u,  9u,
-    15u,  7u, 13u,  5u
-};
 
 static uint8_t portal_read_byte(portal_state_t *st, const uint8_t *base, uint16_t sz,
                                 int is_flash, uint32_t off) {
@@ -13536,6 +14633,17 @@ static uint32_t portal_tex_stride(uint16_t w, uint16_t h, uint8_t bpp_code) {
     return (px + 7u) >> 3;
 }
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define portal_eff_light un_asm_portal_eff_light
+static uint8_t portal_shade_px(const portal_state_t *st, uint8_t raw, uint8_t eff,
+                               uint8_t bpp_code, int16_t x, int16_t y) {
+    uint32_t xyw = ((uint32_t)x & 3u) | (((uint32_t)y & 3u) << 2) |
+                   ((uint32_t)st->cmd.wire_color << 8);
+    return un_asm_portal_shade_px(st->pal,
+                                  st->shade_cfg | ((uint32_t)(bpp_code & 3u) << 24),
+                                  (uint32_t)raw | ((uint32_t)eff << 8), xyw);
+}
+#else
 static uint8_t portal_eff_light(uint8_t sec_light, int32_t dist_world, int contrast) {
     int32_t atten = dist_world >> 2;
     if (atten < 0) atten = 0;
@@ -13556,7 +14664,7 @@ static uint8_t portal_shade_px(const portal_state_t *st, uint8_t raw, uint8_t ef
         if (idx < st->pal_sz) return st->pal[idx];
     }
     if (st->cmd.flags & COPROC_PORTAL_FLAG_DITHER) {
-        uint8_t thr = (uint8_t)(portal_bayer4[((y & 3) << 2) | (x & 3)] << 4);
+        uint8_t thr = (uint8_t)(coproc_bayer4(x, y) << 4);
         if (bpp_code == 0u) {
             return (raw && eff > thr) ? (st->cmd.wire_color ? st->cmd.wire_color : 1u) : 0u;
         }
@@ -13573,6 +14681,7 @@ static uint8_t portal_shade_px(const portal_state_t *st, uint8_t raw, uint8_t ef
     }
     return raw;
 }
+#endif
 
 static int portal_load_sector(const portal_state_t *st, uint8_t id, portal_sec_t *out) {
     if (id >= st->n_sectors) return 0;
@@ -13757,18 +14866,28 @@ static void portal_draw_flat_col(portal_state_t *st, int16_t x, int16_t y0, int1
     int32_t sx = (int32_t)x - st->half_w;
     int32_t col_rx_q3 = ((int32_t)st->focal * st->cy + sx * st->sy) >> 11;
     int32_t col_ry_q3 = ((int32_t)st->focal * st->sy - sx * st->cy) >> 11;
+#ifdef UN_COPROC_XTENSA_ASM
+    const int32_t fp[6] = { abs_dz, st->cmd.cam_x, st->cmd.cam_y, col_rx_q3, col_ry_q3, st->focal };
+#endif
     for (int16_t y = y0; y < y1; y++) {
         int32_t dy = is_ceil ? ((int32_t)st->horizon - y) : ((int32_t)y - st->horizon);
         if (dy < 1) dy = 1;
         uint32_t inv = (dy < (int32_t)st->vp_h) ? (uint32_t)st->inv_row[dy] : (65536u / (uint32_t)dy);
+        int32_t wx, wy, dist;
+#ifdef UN_COPROC_XTENSA_ASM
+        int32_t uvd[3];
+        un_asm_portal_flat_step(fp, inv, uvd);
+        wx = uvd[0]; wy = uvd[1]; dist = uvd[2];
+#else
         int32_t ratio_q8 = (int32_t)(((int64_t)abs_dz * (int64_t)inv) >> 8);
-        int32_t wx = st->cmd.cam_x + (int32_t)(((int64_t)ratio_q8 * col_rx_q3) >> 11);
-        int32_t wy = st->cmd.cam_y + (int32_t)(((int64_t)ratio_q8 * col_ry_q3) >> 11);
+        wx = st->cmd.cam_x + (int32_t)(((int64_t)ratio_q8 * col_rx_q3) >> 11);
+        wy = st->cmd.cam_y + (int32_t)(((int64_t)ratio_q8 * col_ry_q3) >> 11);
+        dist = (int32_t)(((int64_t)ratio_q8 * st->focal) >> 8);
+#endif
         uint16_t u = (uint16_t)(((uint32_t)wx >> fshift) & (fw - 1u));
         uint16_t v = (uint16_t)(((uint32_t)wy >> fshift) & (fh - 1u));
         uint8_t raw = portal_fetch_texel(st, st->flat, st->flat_sz, is_flash, bpp, stride, mat,
                                          (uint32_t)v * fw + u);
-        int32_t dist = (int32_t)(((int64_t)ratio_q8 * st->focal) >> 8);
         uint8_t eff = portal_eff_light(sec_light, dist, 0);
         fb_put(st->ctx, x, y, portal_shade_px(st, raw, eff, bpp, x, y));
     }
@@ -13807,15 +14926,33 @@ static void portal_draw_wall_span(portal_state_t *st, int16_t x,
     int32_t wh = world_h >> tshift;
     if (wh < 1) wh = 1;
     int32_t dv_q16 = (int32_t)(((int64_t)wh << 16) / scr_h);
-    int64_t v_q16 = (int64_t)(draw_y0 - wall_y0) * dv_q16;
+    /* th <= 64, so bits 16..21 of 32-bit v_q16 are bit-exact with 64-bit! */
+    uint32_t v_q16 = (uint32_t)((int64_t)(draw_y0 - wall_y0) * dv_q16);
+#ifdef UN_COPROC_XTENSA_ASM
+    uint32_t woff = (uint32_t)mat * stride + col_off;
+    if (st->fast_wall8 && woff + th <= st->tex_sz) {
+        const uint8_t *lt = NULL;
+        if (st->pal && st->cmd.light_bands > 0u) {
+            uint32_t band = ((uint32_t)(255u - eff) * st->cmd.light_bands) >> 8;
+            if ((band + 1u) * 256u <= st->pal_sz) lt = st->pal + band * 256u;
+        }
+        uint32_t fbw = st->ctx->fb_w;
+        raster_mark_rows(st->ctx, draw_y0, draw_y1);
+        un_asm_raster_tex_col(st->ctx->fb_pixels + (uint32_t)draw_y0 * fbw + (uint32_t)x,
+                              st->tex + woff, lt, v_q16, (uint32_t)dv_q16,
+                              (uint32_t)(draw_y1 - draw_y0) | (fbw << 9) |
+                              ((uint32_t)(th - 1u) << 19));
+        return;
+    }
+#endif
     for (int16_t y = draw_y0; y < draw_y1; y++) {
-        uint16_t tv = (uint16_t)(((uint32_t)(v_q16 >> 16)) & (th - 1u));
+        uint16_t tv = (uint16_t)((v_q16 >> 16) & (th - 1u));
         uint8_t raw = portal_fetch_texel(st, st->tex, st->tex_sz, is_flash, bpp, stride, mat,
                                          col_off + tv);
         uint8_t col = portal_shade_px(st, raw, eff, bpp, x, y);
         fb_put(st->ctx, x, y, col);
         if (write_z) st->ctx->fb_zbuf[(uint32_t)y * st->ctx->fb_w + (uint32_t)x] = z8;
-        v_q16 += dv_q16;
+        v_q16 += (uint32_t)dv_q16;
     }
 }
 
@@ -13827,6 +14964,32 @@ static void portal_draw_outline_edge(portal_state_t *st, int16_t x, int32_t prev
     if (b >= cb) b = cb - 1;
     uint8_t wc = st->cmd.wire_color;
     for (int32_t y = a; y <= b; y++) fb_put(st->ctx, x, (int16_t)y, wc);
+}
+
+static COPROC_NOINLINE int32_t portal_proj_y(const portal_state_t *st, int16_t z, int32_t vz) {
+    return (int32_t)st->horizon - (((int32_t)z - st->cmd.cam_z) * (st->focal << 4)) / vz;
+}
+
+static COPROC_NOINLINE void portal_emit_wire_quad(portal_state_t *st, int32_t sx0, int32_t sx1,
+                                                  int32_t y00, int32_t y01, int32_t y10, int32_t y11,
+                                                  uint8_t vflags, uint8_t col) {
+    if (!(vflags & 1u)) portal_emit_clipped_line(st, sx0, y00, sx1 - 1, y01, col);
+    portal_emit_clipped_line(st, sx0, y10, sx1 - 1, y11, col);
+    if (!(vflags & 2u)) portal_emit_clipped_line(st, sx0, y00, sx0, y10, col);
+    if (!(vflags & 4u)) portal_emit_clipped_line(st, sx1 - 1, y01, sx1 - 1, y11, col);
+}
+
+static COPROC_NOINLINE void portal_clip_sprites_col(portal_state_t *st, const uint8_t *ov_spr,
+                                                    uint8_t n_ov, int32_t x, int32_t z_world,
+                                                    uint8_t ct8, uint8_t cb8) {
+    for (uint8_t oi = 0; oi < n_ov; oi++) {
+        const portal_vis_spr_t *vs = &st->vis_spr[ov_spr[oi]];
+        if (x >= vs->x_lo && x <= vs->x_hi && vs->vz > z_world) {
+            uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - vs->x_lo));
+            if (ct8 > st->spr_clip_top[co]) st->spr_clip_top[co] = ct8;
+            if (cb8 < st->spr_clip_bot[co]) st->spr_clip_bot[co] = cb8;
+        }
+    }
 }
 
 static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
@@ -13892,20 +15055,19 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
     }
     if (!any_open) return;
 
-    int32_t foc_q4 = st->focal << 4;
-    int32_t fc0 = (int32_t)st->horizon - (((int32_t)fsec.ceil_z  - st->cmd.cam_z) * foc_q4) / vz0;
-    int32_t fc1 = (int32_t)st->horizon - (((int32_t)fsec.ceil_z  - st->cmd.cam_z) * foc_q4) / vz1;
-    int32_t ff0 = (int32_t)st->horizon - (((int32_t)fsec.floor_z - st->cmd.cam_z) * foc_q4) / vz0;
-    int32_t ff1 = (int32_t)st->horizon - (((int32_t)fsec.floor_z - st->cmd.cam_z) * foc_q4) / vz1;
+    int32_t fc0 = portal_proj_y(st, fsec.ceil_z,  vz0);
+    int32_t fc1 = portal_proj_y(st, fsec.ceil_z,  vz1);
+    int32_t ff0 = portal_proj_y(st, fsec.floor_z, vz0);
+    int32_t ff1 = portal_proj_y(st, fsec.floor_z, vz1);
 
     int is_solid = (!has_back) || (bsec.ceil_z <= bsec.floor_z) ||
                    (bsec.ceil_z <= fsec.floor_z) || (bsec.floor_z >= fsec.ceil_z);
     int32_t bc0 = 0, bc1 = 0, bf0 = 0, bf1 = 0;
     if (!is_solid) {
-        bc0 = (int32_t)st->horizon - (((int32_t)bsec.ceil_z  - st->cmd.cam_z) * foc_q4) / vz0;
-        bc1 = (int32_t)st->horizon - (((int32_t)bsec.ceil_z  - st->cmd.cam_z) * foc_q4) / vz1;
-        bf0 = (int32_t)st->horizon - (((int32_t)bsec.floor_z - st->cmd.cam_z) * foc_q4) / vz0;
-        bf1 = (int32_t)st->horizon - (((int32_t)bsec.floor_z - st->cmd.cam_z) * foc_q4) / vz1;
+        bc0 = portal_proj_y(st, bsec.ceil_z,  vz0);
+        bc1 = portal_proj_y(st, bsec.ceil_z,  vz1);
+        bf0 = portal_proj_y(st, bsec.floor_z, vz0);
+        bf1 = portal_proj_y(st, bsec.floor_z, vz1);
     }
 
     int both_sky = (!is_solid) && ((fsec.flags & COPROC_PSEC_SKY_CEIL) != 0u) &&
@@ -13919,13 +15081,11 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
         uint8_t col = (st->cmd.flags & COPROC_PORTAL_FLAG_LINE_COL)
                     ? seg.material : st->cmd.wire_color;
         int32_t dx = sx1 - sx0;
+        uint8_t vfl = (uint8_t)(((clipped_l || (seg.flags & COPROC_PSEG_NO_VERT0)) ? 2u : 0u) |
+                                ((clipped_r || (seg.flags & COPROC_PSEG_NO_VERT1)) ? 4u : 0u));
         if (is_solid) {
-            if (!sky_seg) portal_emit_clipped_line(st, sx0, fc0, sx1 - 1, fc1, col);
-            portal_emit_clipped_line(st, sx0, ff0, sx1 - 1, ff1, col);
-            if (!clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0))
-                portal_emit_clipped_line(st, sx0, fc0, sx0, ff0, col);
-            if (!clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))
-                portal_emit_clipped_line(st, sx1 - 1, fc1, sx1 - 1, ff1, col);
+            portal_emit_wire_quad(st, sx0, sx1, fc0, fc1, ff0, ff1,
+                                  (uint8_t)(vfl | (sky_seg ? 1u : 0u)), col);
             for (int32_t x = x_lo; x <= x_hi; x++) {
                 if (st->clip_top[x] < st->clip_bot[x]) {
                     int32_t zq4 = vz0 + (int32_t)(((int64_t)(vz1 - vz0) * (x - sx0)) / dx);
@@ -13937,22 +15097,11 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
                 }
             }
         } else {
-            if (bsec.ceil_z < fsec.ceil_z && !both_sky) {
-                if (!sky_seg) portal_emit_clipped_line(st, sx0, fc0, sx1 - 1, fc1, col);
-                portal_emit_clipped_line(st, sx0, bc0, sx1 - 1, bc1, col);
-                if (!clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0))
-                    portal_emit_clipped_line(st, sx0, fc0, sx0, bc0, col);
-                if (!clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))
-                    portal_emit_clipped_line(st, sx1 - 1, fc1, sx1 - 1, bc1, col);
-            }
-            if (bsec.floor_z > fsec.floor_z) {
-                portal_emit_clipped_line(st, sx0, bf0, sx1 - 1, bf1, col);
-                portal_emit_clipped_line(st, sx0, ff0, sx1 - 1, ff1, col);
-                if (!clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0))
-                    portal_emit_clipped_line(st, sx0, bf0, sx0, ff0, col);
-                if (!clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))
-                    portal_emit_clipped_line(st, sx1 - 1, bf1, sx1 - 1, ff1, col);
-            }
+            if (bsec.ceil_z < fsec.ceil_z && !both_sky)
+                portal_emit_wire_quad(st, sx0, sx1, fc0, fc1, bc0, bc1,
+                                      (uint8_t)(vfl | (sky_seg ? 1u : 0u)), col);
+            if (bsec.floor_z > fsec.floor_z)
+                portal_emit_wire_quad(st, sx0, sx1, bf0, bf1, ff0, ff1, vfl, col);
             for (int32_t x = x_lo; x <= x_hi; x++) {
                 int16_t ct = st->clip_top[x], cb = st->clip_bot[x];
                 if (ct >= cb) continue;
@@ -14016,7 +15165,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
         int64_t invz = invz0 + ((invz1 - invz0) * t) / dx;
         if (invz < 1) invz = 1;
         int64_t uoz  = uoz0 + ((uoz1 - uoz0) * t) / dx;
-        int32_t z_world = (int32_t)(((int64_t)1 << 24) / invz);
+        int32_t z_world = (int32_t)(0x01000000u / (uint32_t)invz);
         if (z_world < st->near_z) z_world = st->near_z;
         uint16_t u_tex = (uint16_t)((uoz / invz) & 0xFFFFu);
         uint8_t eff = portal_eff_light(fsec.light, z_world, contrast);
@@ -14066,6 +15215,9 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
         }
 
         /* 3. Solid wall OR two-sided portal upper/lower steps */
+        int vert_ol = do_outline &&
+                      ((x == sx0 && !clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0)) ||
+                       (x == sx1 - 1 && !clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1)));
         if (is_solid) {
             portal_draw_wall_span(st, (int16_t)x, ceil_end, floor_beg, fc, ff,
                                   (int32_t)fsec.ceil_z - fsec.floor_z, u_tex,
@@ -14073,11 +15225,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
             if (do_outline) {
                 if (!sky_seg) portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_fc : fc, fc, ct, cb);
                 portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_ff : ff, ff - 1, ct, cb);
-                if ((x == sx0 && !clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0)) ||
-                    (x == sx1 - 1 && !clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))) {
-                    for (int16_t y = ceil_end; y < floor_beg; y++)
-                        fb_put(st->ctx, (int16_t)x, y, st->cmd.wire_color);
-                }
+                if (vert_ol) portal_draw_outline_edge(st, (int16_t)x, ceil_end, floor_beg - 1, ceil_end, floor_beg);
             }
             if ((uint16_t)z_world < st->col_z[x]) st->col_z[x] = (uint16_t)z_world;
             st->clip_top[x] = (int16_t)st->vp_h;
@@ -14085,14 +15233,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
             if (st->open_cols > 0u) st->open_cols--;
             if (n_ov > 0u) {
                 uint8_t vh8 = (uint8_t)(st->vp_h > 255u ? 255u : st->vp_h);
-                for (uint8_t oi = 0; oi < n_ov; oi++) {
-                    const portal_vis_spr_t *vs = &st->vis_spr[ov_spr[oi]];
-                    if (x >= vs->x_lo && x <= vs->x_hi && vs->vz > z_world) {
-                        uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - vs->x_lo));
-                        st->spr_clip_top[co] = vh8;
-                        st->spr_clip_bot[co] = 0u;
-                    }
-                }
+                portal_clip_sprites_col(st, ov_spr, n_ov, x, z_world, vh8, 0u);
             }
             p_fc = fc; p_ff = ff; has_prev = 1;
         } else {
@@ -14109,11 +15250,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
                     if (do_outline) {
                         if (!sky_seg) portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_fc : fc, fc, ct, cb);
                         portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_bc : bc, bc, ct, cb);
-                        if ((x == sx0 && !clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0)) ||
-                            (x == sx1 - 1 && !clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))) {
-                            for (int16_t y = ceil_end; y < u_end; y++)
-                                fb_put(st->ctx, (int16_t)x, y, st->cmd.wire_color);
-                        }
+                        if (vert_ol) portal_draw_outline_edge(st, (int16_t)x, ceil_end, u_end - 1, ceil_end, u_end);
                     }
                 } else if (both_sky && u_end > ceil_end) {
                     portal_draw_sky_col(st, (int16_t)x, ceil_end, u_end);
@@ -14129,11 +15266,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
                     if (do_outline) {
                         portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_bf : bf, bf, ct, cb);
                         portal_draw_outline_edge(st, (int16_t)x, has_prev ? p_ff : ff, ff - 1, ct, cb);
-                        if ((x == sx0 && !clipped_l && !(seg.flags & COPROC_PSEG_NO_VERT0)) ||
-                            (x == sx1 - 1 && !clipped_r && !(seg.flags & COPROC_PSEG_NO_VERT1))) {
-                            for (int16_t y = l_beg; y < floor_beg; y++)
-                                fb_put(st->ctx, (int16_t)x, y, st->cmd.wire_color);
-                        }
+                        if (vert_ol) portal_draw_outline_edge(st, (int16_t)x, l_beg, floor_beg - 1, l_beg, floor_beg);
                     }
                 }
                 if (l_beg < new_cb) new_cb = l_beg;
@@ -14143,14 +15276,7 @@ static void portal_render_seg(portal_state_t *st, uint16_t seg_idx) {
             if (n_ov > 0u) {
                 uint8_t ct8 = (uint8_t)(new_ct < 0 ? 0 : (new_ct > 255 ? 255 : new_ct));
                 uint8_t cb8 = (uint8_t)(new_cb < 0 ? 0 : (new_cb > 255 ? 255 : new_cb));
-                for (uint8_t oi = 0; oi < n_ov; oi++) {
-                    const portal_vis_spr_t *vs = &st->vis_spr[ov_spr[oi]];
-                    if (x >= vs->x_lo && x <= vs->x_hi && vs->vz > z_world) {
-                        uint16_t co = (uint16_t)(vs->clip_off + (uint16_t)(x - vs->x_lo));
-                        if (ct8 > st->spr_clip_top[co]) st->spr_clip_top[co] = ct8;
-                        if (cb8 < st->spr_clip_bot[co]) st->spr_clip_bot[co] = cb8;
-                    }
-                }
+                portal_clip_sprites_col(st, ov_spr, n_ov, x, z_world, ct8, cb8);
             }
             if (new_ct >= new_cb) {
                 if ((uint16_t)z_world < st->col_z[x]) st->col_z[x] = (uint16_t)z_world;
@@ -14255,6 +15381,14 @@ static uint16_t portal_prepare_sprites(portal_state_t *st, const uint8_t *spr_da
     return (uint16_t)total_cols;
 }
 
+static void portal_push_box(portal_state_t *st, int16_t x0, int16_t y0,
+                            int16_t x1, int16_t y1, uint8_t col) {
+    portal_push_line(st, x0, y0, x1, y0, col);
+    portal_push_line(st, x0, y1, x1, y1, col);
+    portal_push_line(st, x0, y0, x0, y1, col);
+    portal_push_line(st, x1, y0, x1, y1, col);
+}
+
 static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
     uint8_t vis = st->vis_spr_count;
     if (vis == 0u || st->cmd.out_mode == COPROC_PORTAL_OUT_WALL_SPANS) return;
@@ -14286,18 +15420,12 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
                     if (!in_run) { rx0 = (int16_t)x; in_run = 1; }
                     rx1 = (int16_t)x;
                 } else if (in_run) {
-                    portal_push_line(st, rx0, (int16_t)y_lo, rx1, (int16_t)y_lo, col);
-                    portal_push_line(st, rx0, (int16_t)y_hi, rx1, (int16_t)y_hi, col);
-                    portal_push_line(st, rx0, (int16_t)y_lo, rx0, (int16_t)y_hi, col);
-                    portal_push_line(st, rx1, (int16_t)y_lo, rx1, (int16_t)y_hi, col);
+                    portal_push_box(st, rx0, (int16_t)y_lo, rx1, (int16_t)y_hi, col);
                     in_run = 0;
                 }
             }
             if (in_run) {
-                portal_push_line(st, rx0, (int16_t)y_lo, rx1, (int16_t)y_lo, col);
-                portal_push_line(st, rx0, (int16_t)y_hi, rx1, (int16_t)y_hi, col);
-                portal_push_line(st, rx0, (int16_t)y_lo, rx0, (int16_t)y_hi, col);
-                portal_push_line(st, rx1, (int16_t)y_lo, rx1, (int16_t)y_hi, col);
+                portal_push_box(st, rx0, (int16_t)y_lo, rx1, (int16_t)y_hi, col);
             }
             continue;
         }
@@ -14308,6 +15436,11 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
         int32_t sw = sx1 - sx0, sh_px = sy1 - sy0;
         if (sw < 1) sw = 1;
         if (sh_px < 1) sh_px = 1;
+        const uint8_t *sp_tex = sp.tex_off ? (st->tex + sp.tex_off) : st->tex;
+        uint16_t sp_tex_sz = sp.tex_off
+            ? (uint16_t)(st->tex_sz > sp.tex_off ? (uint16_t)(st->tex_sz - sp.tex_off) : 0u)
+            : st->tex_sz;
+        uint8_t sp_mat = sp.tex_off ? 0u : sp.material;
         for (int32_t x = x_lo; x <= x_hi; x++) {
             int32_t col_y0 = y_lo, col_y1 = y_hi;
             if (st->spr_clip_top) {
@@ -14320,28 +15453,29 @@ static void portal_render_sprites(portal_state_t *st, const uint8_t *spr_data) {
             } else {
                 if ((uint16_t)vz >= st->col_z[x]) continue;
             }
-            uint16_t tu = (uint16_t)(((x - sx0) * (int32_t)tw) / sw);
-            if (tu >= tw) tu = (uint16_t)(tw - 1u);
-            for (int32_t y = col_y0; y <= col_y1; y++) {
-                if (!use_tex) {
+            if (!use_tex) {
+                for (int32_t y = col_y0; y <= col_y1; y++) {
                     fb_put(st->ctx, (int16_t)x, (int16_t)y,
                            portal_shade_px(st, sp.material, eff, 3u, (int16_t)x, (int16_t)y));
-                } else {
-                    uint16_t tv = (uint16_t)(((y - sy0) * (int32_t)th) / sh_px);
-                    if (tv >= th) tv = (uint16_t)(th - 1u);
-                    uint8_t raw;
-                    if (sp.tex_off) {
-                        uint32_t idx = (uint32_t)tu * th + tv;
-                        raw = portal_fetch_texel(st, st->tex + sp.tex_off,
-                                                 (uint16_t)(st->tex_sz > sp.tex_off ? (uint16_t)(st->tex_sz - sp.tex_off) : 0u),
-                                                 is_flash, bpp, stride, 0u, idx);
-                    } else {
-                        raw = portal_fetch_texel(st, st->tex, st->tex_sz, is_flash, bpp,
-                                                 stride, sp.material, (uint32_t)tu * th + tv);
+                }
+            } else {
+                uint16_t tu = (uint16_t)(((x - sx0) * (int32_t)tw) / sw);
+                if (tu >= tw) tu = (uint16_t)(tw - 1u);
+                uint32_t col_base = (uint32_t)tu * th;
+                /* Exact 0-division Bresenham vertical stepping: tv_cur == ((y - sy0) * th) / sh_px */
+                int32_t tv_num = (col_y0 - sy0) * (int32_t)th;
+                int32_t tv_cur = tv_num / sh_px;
+                int32_t tv_rem = tv_num - tv_cur * sh_px;
+                for (int32_t y = col_y0; y <= col_y1; y++) {
+                    uint16_t tv = (tv_cur < (int32_t)th) ? (uint16_t)tv_cur : (uint16_t)(th - 1u);
+                    uint8_t raw = portal_fetch_texel(st, sp_tex, sp_tex_sz, is_flash, bpp,
+                                                     stride, sp_mat, col_base + tv);
+                    if (!key_trans || raw != 0u) {
+                        fb_put(st->ctx, (int16_t)x, (int16_t)y,
+                               portal_shade_px(st, raw, eff, bpp, (int16_t)x, (int16_t)y));
                     }
-                    if (key_trans && raw == 0u) continue;
-                    fb_put(st->ctx, (int16_t)x, (int16_t)y,
-                           portal_shade_px(st, raw, eff, bpp, (int16_t)x, (int16_t)y));
+                    tv_rem += (int32_t)th;
+                    while (tv_rem >= sh_px) { tv_rem -= sh_px; tv_cur++; }
                 }
             }
         }
@@ -14407,6 +15541,9 @@ static void cmd_portal_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     if (cmd.pal_slot != 0xFFu) st.pal = slot_ptr(ctx, cmd.pal_slot, &st.pal_sz);
 
     uint16_t w = cmd.vp_w ? cmd.vp_w : (is_fb ? ctx->fb_w : 128u);
+    COPROC_ADD_CYC(ctx, COPROC_CYC_FB_PORTAL_BASE +
+                   (uint32_t)w * (uint32_t)(cmd.vp_h ? cmd.vp_h : (is_fb ? ctx->fb_h : 96u)) *
+                   (cmd.out_mode == COPROC_PORTAL_OUT_FB_TEXTURED ? COPROC_CYC_FB_PORTAL_SHADE_PX : 24u));
     uint16_t h = cmd.vp_h ? cmd.vp_h : (is_fb ? ctx->fb_h : 64u);
     if (is_fb) {
         if (w > ctx->fb_w) w = ctx->fb_w;
@@ -14427,6 +15564,20 @@ static void cmd_portal_render(coproc_ctx_t *ctx, const coproc_hdr_t *hdr,
     st.cy = cos_q14(cmd.yaw);
     st.sy = sin_q14(cmd.yaw);
     st.open_cols = w;
+#ifdef UN_COPROC_XTENSA_ASM
+    st.shade_cfg = (uint32_t)st.pal_sz |
+                   ((uint32_t)cmd.light_bands << 16) |
+                   ((cmd.flags & COPROC_PORTAL_FLAG_DITHER) ? (1u << 26) : 0u) |
+                   (fb_is_2bpp(ctx) ? (1u << 27) : 0u);
+    st.fast_wall8 = (uint8_t)(!(cmd.tex_wh_fmt & 0x80u) &&
+                    (((cmd.tex_wh_fmt >> 4) & 3u) == 3u) &&
+                    !((cmd.flags & COPROC_PORTAL_FLAG_WRITE_Z) && ctx->fb_zbuf) &&
+                    !(cmd.flags & COPROC_PORTAL_FLAG_DITHER) &&
+                    st.tex != NULL && fb_is_8bpp_replace(ctx) &&
+                    ctx->clip_x0 <= 0 && ctx->clip_x1 >= (int16_t)w &&
+                    ctx->clip_y0 <= 0 && ctx->clip_y1 >= (int16_t)h &&
+                    ctx->fb_w <= 1023u);
+#endif
 
     /* Pre-project sprites so BSP seg traversal can record per-column vertical portal clips */
     uint16_t spr_clip_cols = 0u;

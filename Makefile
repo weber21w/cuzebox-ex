@@ -171,11 +171,11 @@ OBJECTS += $(OBD)/browser_endpoint.o $(addprefix $(OBD)/browser_un_,$(addsuffix 
 $(OBD)/browser_un_%.o: browser_firmware/src/un_%.c $(wildcard browser_firmware/include/*.h)
 	$(CC) -c -o $@ $< $(CFSPD)
 $(OBD)/browser_uzenet_coproc.o: browser_firmware/src/uzenet_coproc.c $(wildcard browser_firmware/include/*.h)
-	$(CC) -c -o $@ $< $(CFSPD)
+	$(CC) -c -o $@ $< $(CFSPD) -DCOPROC_MODEL_CYCLES=1
 $(OBD)/browser_uzenet_coproc_cpu.o: browser_firmware/src/uzenet_coproc_cpu.c $(wildcard browser_firmware/include/*.h)
-	$(CC) -c -o $@ $< $(CFSPD)
+	$(CC) -c -o $@ $< $(CFSPD) -DCOPROC_MODEL_CYCLES=1
 $(OBD)/browser_endpoint.o: browser_endpoint.c $(wildcard browser_firmware/include/*.h)
-	$(CC) -c -o $@ $< $(CFSPD)
+	$(CC) -c -o $@ $< $(CFSPD) -DCOPROC_MODEL_CYCLES=1
 endif
 
 DEPS     = $(wildcard *.h *.inc microui/*.h microui/*.inc) Makefile Make_defines.mk Make_config.mk Make_platform.mk
@@ -741,10 +741,10 @@ $(OBD)/logical_storage_regression: tests/logical_storage_regression.c main.c $(f
 	$(CC) -o $@ $< $(filter-out $(OBD)/main.o,$(OBJECTS)) $(CFSPD) $(LINK)
 
 $(OBD)/cu_esp_uzenet.o: cu_esp_uzenet.c $(DEPS) $(UZENET_HEADERS)
-	$(CC) -c $< -o $@ $(CFSPD) -Ithird_party/uzenet/include
+	$(CC) -c $< -o $@ $(CFSPD) -DCOPROC_MODEL_CYCLES=1 -Ithird_party/uzenet/include
 
 $(OBD)/uzenet_%.o: third_party/uzenet/src/%.c $(UZENET_HEADERS) $(DEPS)
-	$(CC) -c $< -o $@ $(CFSPD) -Ithird_party/uzenet/include
+	$(CC) -c $< -o $@ $(CFSPD) -DCOPROC_MODEL_CYCLES=1 -Ithird_party/uzenet/include
 
 # Guest speed hints and host pacing policy, using the production core.
 $(OBD)/speed_hint_regression: tests/speed_hint_regression.c main.c $(filter-out $(OBD)/main.o,$(OBJECTS))

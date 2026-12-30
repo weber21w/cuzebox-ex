@@ -446,31 +446,57 @@ static uint32_t ucp_esp_to_avr_cycles(uint32_t esp_cyc) {
 
 static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
                                         const uint8_t *rsp_data, uint16_t rsp_len) {
-    uint32_t cyc = 420u; /* frame decode + switch dispatch overhead */
-    if (!(req->flags & COPROC_FLAG_NO_CRC)) cyc += (uint32_t)(req->length + COPROC_HDR_SIZE) * 14u;
+    uint32_t base = COPROC_CYC_PKT_OVERHEAD;
+    if (!(req->flags & COPROC_FLAG_NO_CRC)) {
+        base += (uint32_t)(req->length + COPROC_HDR_SIZE) * COPROC_CYC_CRC8_PER_BYTE;
+    }
+#ifdef COPROC_MODEL_CYCLES
+    /* When uzenet_coproc.c directly accumulated silicon-calibrated cycles
+     * during command execution (including nested VM/FB_DRAW/FB_PRIM/CPU/APU/
+     * EXEC_CHAIN/HAM4/LZ4-8/Portal/Mesh/Sphere work), consume it directly while
+     * preserving APU extra-latency stress injection and telemetry. */
+    if (ucp_ctx && ucp_ctx->model_esp_cycles > base) {
+        uint32_t modeled = ucp_ctx->model_esp_cycles;
+        /* Reset to base so multi-packet FB_READ_STREAM replies each bill their own work. */
+        ucp_ctx->model_esp_cycles = base;
+        if (req->opcode == COPROC_CMD_APU_RENDER ||
+            req->opcode == COPROC_CMD_FRAME_SYNC ||
+            req->opcode == COPROC_CMD_VOICE_APU_TICK) {
+            ucp_timing_ensure_loaded();
+            if (ucp_cfg_apu_extra_us > 0u) {
+                modeled += ucp_cfg_apu_extra_us * CU_COPROC_ESP_MHZ;
+            }
+            if (req->opcode == COPROC_CMD_APU_RENDER &&
+                rsp_op == COPROC_RSP_APU_PCM && rsp_len >= sizeof(coproc_rsp_apu_pcm_t)) {
+                ucp_last_apu_us = (modeled > base ? modeled - base : modeled) / CU_COPROC_ESP_MHZ;
+            }
+        }
+        return modeled;
+    }
+#endif
+    uint32_t cyc = base;
     switch (req->opcode) {
         case COPROC_CMD_VM_STEP:
         case COPROC_CMD_VM_FIBER_STEP:
             if (rsp_op == COPROC_RSP_VM_RESULT && rsp_len >= sizeof(coproc_rsp_vm_result_t)) {
                 coproc_rsp_vm_result_t vr; memcpy(&vr, rsp_data, sizeof(vr));
-                /* ~38 ESP8266 cycles per VM instruction at -Os */
-                cyc += (uint32_t)vr.steps_run * 38u;
+                cyc += (uint32_t)vr.steps_run * COPROC_CYC_VM_PER_INST;
             }
             break;
         case COPROC_CMD_CPU_STEP:
             if (rsp_op == COPROC_RSP_CPU_RESULT && rsp_len >= sizeof(coproc_rsp_cpu_result_t)) {
                 coproc_rsp_cpu_result_t cr; memcpy(&cr, rsp_data, sizeof(cr));
-                /* Power-of-2 fast bus_translate: ~16/14/15 ESP cyc per guest cycle */
-                uint32_t mult = (cr.cpu_kind == COPROC_CPU_68000) ? 15u
-                              : (cr.cpu_kind == COPROC_CPU_6502)  ? 16u : 14u;
-                if (ucp_ctx && ucp_ctx->pager.bank_rule_count > 0u) mult += 2u;
-                if (ucp_ctx && ucp_ctx->mmio.log_enabled) mult += 1u;
-                if (ucp_ctx && ucp_ctx->cpu_ext) {
-                    if (ucp_ctx->cpu_ext->mem_map_enabled) mult += 1u;
-                    if (ucp_ctx->cpu_ext->io_mode == COPROC_IO_HOOK_VM) mult += 2u;
-                }
+                int slow = (ucp_ctx && (ucp_ctx->pager.mode != COPROC_PAGER_OFF ||
+                            ucp_ctx->beam != NULL ||
+                            (ucp_ctx->cpu_ext && ucp_ctx->cpu_ext->mem_map_enabled)));
+                uint32_t mult = (cr.cpu_kind == COPROC_CPU_6502)   ? (slow ? COPROC_CYC_CPU_6502_SLOW_GC : COPROC_CYC_CPU_6502_FAST_GC)
+                              : (cr.cpu_kind == COPROC_CPU_Z80)    ? (slow ? COPROC_CYC_CPU_Z80_SLOW_GC  : COPROC_CYC_CPU_Z80_FAST_GC)
+                              : (cr.cpu_kind == COPROC_CPU_6809)   ? (slow ? COPROC_CYC_CPU_6809_SLOW_GC : COPROC_CYC_CPU_6809_FAST_GC)
+                              : (cr.cpu_kind == COPROC_CPU_68000)  ? (slow ? COPROC_CYC_CPU_68K_SLOW_GC  : COPROC_CYC_CPU_68K_FAST_GC)
+                              : (cr.cpu_kind == COPROC_CPU_CP1610) ? COPROC_CYC_CPU_CP1610_GC
+                              : COPROC_CYC_CPU_6502_FAST_GC;
                 cyc += cr.cycles_run * mult;
-                if (cr.status == COPROC_CPU_STATUS_PAGE_MISS) cyc += 4000u;
+                if (cr.status == COPROC_CPU_STATUS_PAGE_MISS) cyc += COPROC_CYC_CPU_PAGE_MISS;
             }
             break;
         case COPROC_CMD_CPU_BANK_MAP:
@@ -559,27 +585,33 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             if (rsp_op == COPROC_RSP_FB_LINES && rsp_len >= sizeof(coproc_rsp_fb_lines_t)) {
                 coproc_rsp_fb_lines_t fr; memcpy(&fr, rsp_data, sizeof(fr));
                 uint32_t w = ucp_ctx ? ucp_ctx->fb_w : 64u;
-                if (fr.pack_mode == COPROC_FB_PACK_BTC4) {
+                if (fr.pack_mode == COPROC_FB_PACK_BTC4 || fr.pack_mode == COPROC_FB_PACK_CCC) {
                     uint32_t blocks = (uint32_t)((w + 3u) / 4u) * (uint32_t)((fr.line_count + 3u) / 4u);
-                    cyc += 300u + blocks * 850u;
+                    cyc += 300u + blocks * COPROC_CYC_BTC4_PER_BLK;
+                } else if (fr.pack_mode == COPROC_FB_PACK_LZ4_8 || fr.pack_mode == COPROC_FB_PACK_DIRTY_LZ4_8) {
+                    cyc += (uint32_t)fr.line_count * fr.raw_stride * COPROC_CYC_LZ4_8_ENC_PER_BYTE;
                 } else {
-                    uint32_t px_cost = (fr.out_fmt == COPROC_FMT_HAM4) ? 260u : 16u;
+                    uint32_t px_cost = (fr.out_fmt == COPROC_FMT_HAM4) ? COPROC_CYC_HAM4_PER_PX : COPROC_CYC_FBR_RAW_PER_PX;
                     cyc += (uint32_t)fr.line_count * w * px_cost;
                     if (fr.pack_mode == COPROC_FB_PACK_DIRTY_XOR)
-                        cyc += (uint32_t)fr.line_count * fr.raw_stride * 12u + (uint32_t)rsp_len * 20u;
+                        cyc += (uint32_t)fr.line_count * fr.raw_stride * COPROC_CYC_XOR_ROW_PER_BYTE +
+                               (uint32_t)rsp_len * COPROC_CYC_RLE_ENC_PER_OUT;
+                    else if (fr.pack_mode == COPROC_FB_PACK_RUN4 || fr.pack_mode == COPROC_FB_PACK_DIRTY_RUN4)
+                        cyc += (uint32_t)fr.line_count * w * COPROC_CYC_RUN4_ENC_PER_PX;
                     else if (fr.pack_mode != COPROC_FB_PACK_RAW)
-                        cyc += (uint32_t)rsp_len * 20u;
+                        cyc += (uint32_t)rsp_len * COPROC_CYC_RLE_ENC_PER_OUT;
                 }
             }
             break;
         case COPROC_CMD_DECOMPRESS:
-            cyc += (uint32_t)rsp_len * 18u + (uint32_t)req->length * 10u;
+            cyc += (uint32_t)rsp_len * COPROC_CYC_LZ4_DEC_PER_BYTE + (uint32_t)req->length * COPROC_CYC_RLE_DEC_PER_BYTE;
             break;
         case COPROC_CMD_INFLATE:
-            cyc += 1200u + (uint32_t)rsp_len * 42u + (uint32_t)req->length * 18u;
+            cyc += COPROC_CYC_INFLATE_BASE + (uint32_t)rsp_len * COPROC_CYC_INFLATE_PER_OUT +
+                   (uint32_t)req->length * COPROC_CYC_INFLATE_PER_IN;
             break;
         case COPROC_CMD_STATE_HASH:
-            cyc += (uint32_t)ucp_ctx->arena_used / 2u + 200u;
+            cyc += (uint32_t)ucp_ctx->arena_used * COPROC_CYC_FNV1A_PER_BYTE;
             break;
         case COPROC_CMD_SPAN_WALLS:
             cyc += (uint32_t)rsp_len * 120u + 800u;
