@@ -10,10 +10,8 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <string.h>
-#ifdef __XTENSA__
 #include <stdlib.h>
-#endif
+#include <string.h>
 
 /* Built-in RGB332 themes (UzeNet Blue + CUzeBox-EX presets: Bootloader, Chill, Rave, Snow,
  * D3thAdd3r, CRT Amber, Uzebox Classic, Neutral) quantized to Uzebox BBGGGRRR (slots 0..5). */
@@ -3820,19 +3818,19 @@ bool un_boot6_sync_live(UnBoot6Host *h)
     return sync_live_http(h, false);
 }
 
-/* Fetch next 512-byte (or tail) block at h->net_dl_offset into h->sec_u.net_dl_buf.
+/* Fetch next 512-byte (or tail) block at h->net_dl_offset into dst.
  * Returns bytes fetched (>0), 0 on EOF, or <0 on network error. */
-static int net_dl_fetch_block(UnBoot6Host *h)
+static int net_dl_fetch_block_into(UnBoot6Host *h, uint8_t *dst)
 {
     if (h->net_dl_offset >= h->net_dl_total) {
         return 0;
     }
     uint32_t rem = h->net_dl_total - h->net_dl_offset;
     size_t want = rem < 512u ? (size_t)rem : 512u;
-    memset(h->sec_u.net_dl_buf, 0xFFu, sizeof(h->sec_u.net_dl_buf));
+    memset(dst, 0xFFu, 512u);
 
     if (h->net_dl_from_cache && h->io.cache_read) {
-        int n = h->io.cache_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
+        int n = h->io.cache_read(h->io.ctx, h->net_dl_offset, dst, want);
         return (n == (int)want) ? n : -1;
     }
 
@@ -3840,7 +3838,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
         if (!h->io.lan_read) {
             return -1;
         }
-        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, want);
+        int n = h->io.lan_read(h->io.ctx, h->net_dl_offset, dst, want);
         return (n == (int)want) ? n : -1;
     }
 
@@ -3877,7 +3875,7 @@ static int net_dl_fetch_block(UnBoot6Host *h)
                     got + (size_t)clen > want) {
                     return -1;
                 }
-                memcpy(h->sec_u.net_dl_buf + got, msg + 6u, clen);
+                memcpy(dst + got, msg + 6u, clen);
                 got += clen;
             } else if (msg[0] == BL6_T5_MSG_WINDOW) {
                 h->net_t5_win_active = 0u;
@@ -3893,15 +3891,30 @@ static int net_dl_fetch_block(UnBoot6Host *h)
 #endif
     if (h->io.http_get_range) {
         int n = h->io.http_get_range(h->io.ctx, oe->filename, h->net_dl_offset,
-                                     h->sec_u.net_dl_buf, want, NULL);
+                                     dst, want, NULL);
         got_net = (n == (int)want) ? n : -1;
     }
     if (got_net > 0 && h->net_dl_cache_wr && h->io.cache_write) {
-        if (!h->io.cache_write(h->io.ctx, h->net_dl_offset, h->sec_u.net_dl_buf, (size_t)got_net)) {
+        if (!h->io.cache_write(h->io.ctx, h->net_dl_offset, dst, (size_t)got_net)) {
             h->net_dl_cache_wr = 0u;
         }
     }
     return got_net;
+}
+
+static int net_dl_fetch_block(UnBoot6Host *h)
+{
+    return net_dl_fetch_block_into(h, h->sec_u.net_dl_buf);
+}
+
+static void sd_prefetch_free(UnBoot6Host *h)
+{
+    if (h->sd_prefetch_buf) {
+        free(h->sd_prefetch_buf);
+        h->sd_prefetch_buf = NULL;
+    }
+    h->sd_prefetch_len = 0u;
+    h->sd_prefetch_err = 0u;
 }
 
 static void __attribute__((noinline)) send_flash_page_pkt(
@@ -3928,6 +3941,7 @@ static void __attribute__((noinline)) ui_commit_frame(UnBoot6Host *h)
 
 static void net_dl_abort(UnBoot6Host *h, const char *reason)
 {
+    sd_prefetch_free(h);
     if (h->io.log_event) {
         char lmsg[88];
         snprintf(lmsg, sizeof(lmsg), "DL ABORT:%.24s (%.24s %lu/%lu)",
@@ -4327,6 +4341,7 @@ static void net_sd_start_dir_read(UnBoot6Host *h)
 
 static void net_sd_finish_commit(UnBoot6Host *h)
 {
+    sd_prefetch_free(h);
     const char *saved_name = h->lan_dl_active ? h->lan_filename : h->online[h->net_dl_idx].filename;
     if (h->lan_dl_active) {
         h->lan_dl_active = 0u;
@@ -4401,7 +4416,17 @@ static void net_sd_free_old_step(UnBoot6Host *h)
 
 static void net_sd_write_data_in_cur_clus(UnBoot6Host *h)
 {
-    int got = net_dl_fetch_block(h);
+    int got;
+    if (h->sd_prefetch_len > 0u && h->sd_prefetch_buf) {
+        memcpy(h->sec_u.net_dl_buf, h->sd_prefetch_buf, 512u);
+        got = (int)h->sd_prefetch_len;
+        h->sd_prefetch_len = 0u;
+    } else if (h->sd_prefetch_err) {
+        h->sd_prefetch_err = 0u;
+        got = -1;
+    } else {
+        got = net_dl_fetch_block(h);
+    }
     if (got <= 0) {
         if (h->sd_inst_burst_left > 0u) {
             /* AVR is inside CMD25 op_sd_write waiting for next block: send one
@@ -4432,19 +4457,30 @@ static void net_sd_write_data_in_cur_clus(UnBoot6Host *h)
         /* Continuation block inside an already-open CMD25 OP_SD_WRITE burst:
          * do NOT send OP_MEM_WRITE (progress bar) mid-burst! */
         net_sd_send_burst_next(h, h->sec_u.net_dl_buf, false);
-        return;
+    } else {
+        /* Starting a new OP_SD_WRITE burst (AVR is in rpc_cmd_loop -> progress update OK!) */
+        uint16_t run_avail = (uint16_t)(h->sd_inst_run_rem + 1u);
+        uint8_t max_burst = (h->avr_flags & BL6_FLAG_FAST_SD)
+                                ? ((h->net_dl_total >= 131072u) ? 128u : 32u)
+                                : 1u;
+        uint8_t burst_cnt = (run_avail > (uint16_t)max_burst) ? max_burst : (uint8_t)run_avail;
+        h->sd_inst_burst_left = burst_cnt;
+        h->sd_inst_burst_abort = 0u;
+        update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
+        net_sd_send_sector_hdr(h, lba, burst_cnt, h->sec_u.net_dl_buf);
     }
 
-    /* Starting a new OP_SD_WRITE burst (AVR is in rpc_cmd_loop -> progress update OK!) */
-    uint16_t run_avail = (uint16_t)(h->sd_inst_run_rem + 1u);
-    uint8_t max_burst = (h->avr_flags & BL6_FLAG_FAST_SD)
-                            ? ((h->net_dl_total >= 131072u) ? 64u : 32u)
-                            : 1u;
-    uint8_t burst_cnt = (run_avail > (uint16_t)max_burst) ? max_burst : (uint8_t)run_avail;
-    h->sd_inst_burst_left = burst_cnt;
-    h->sd_inst_burst_abort = 0u;
-    update_prog_ui(h, h->net_dl_offset, h->net_dl_total);
-    net_sd_send_sector_hdr(h, lba, burst_cnt, h->sec_u.net_dl_buf);
+    /* Overlap TCP/TLS/LZ4 fetch of sector N+1 while AVR writes sector N to SD!
+     * Keep h->sec_u.net_dl_buf intact for sector N retries on SD error. */
+    if (h->sd_prefetch_buf && h->sd_prefetch_len == 0u && !h->sd_prefetch_err &&
+        h->net_dl_offset < h->net_dl_total && h->sd_inst_run_rem > 0u) {
+        int pg = net_dl_fetch_block_into(h, h->sd_prefetch_buf);
+        if (pg > 0) {
+            h->sd_prefetch_len = (uint16_t)pg;
+        } else {
+            h->sd_prefetch_err = 1u;
+        }
+    }
 }
 
 static void net_sd_alloc_from_loaded_fat(UnBoot6Host *h)
@@ -4592,6 +4628,12 @@ static void net_sd_init_writer_state(UnBoot6Host *h, uint8_t existing_rom_idx)
     h->sd_inst_fat_after = SD_FLUSH_WRITE_DATA;
     h->sd_write_retries = 0u;
     h->sd_read_retries = 0u;
+    h->sd_retry_total = 0u;
+    h->sd_prefetch_len = 0u;
+    h->sd_prefetch_err = 0u;
+    if (!h->sd_prefetch_buf) {
+        h->sd_prefetch_buf = (uint8_t *)malloc(512u);
+    }
     h->icon_loaded_idx = 0xFFu;
     h->sd_inst_free_lba = 0u;
     h->sd_inst_free_slot = 0xFFu;
@@ -6989,6 +7031,7 @@ sd_fat_missing:
                 /* AVR closed CMD25 (Stop-Tran on 0xFE or CMD12 on SD err) and exited
                  * op_sd_write: retry just the failed sector as count=1, then resume! */
                 h->sd_write_retries++;
+                h->sd_retry_total++;
                 h->sd_inst_burst_left = 1u;
                 net_sd_send_one_sector(h, h->sd_inst_last_lba, h->sec_u.net_dl_buf);
                 break;
