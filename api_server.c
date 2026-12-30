@@ -3542,6 +3542,19 @@ static void api_handle_serial_set(char* rest)
 			else im.drop_ppm = v;
 		}
 		cu_esp_link_set_impair(&im); mainui_touch_config();
+	}else if ((api_stricmp(key, "COPROC_APU_EXTRA_US") == 0) ||
+	          (api_stricmp(key, "COPROC_STALL_EVERY_MS") == 0) ||
+	          (api_stricmp(key, "COPROC_STALL_US") == 0)){
+		cu_uzenet_coproc_timing_t ct;
+		cu_uzenet_coproc_timing_get(&ct);
+		v = (auint)strtoul(tok, NULL, 0);
+		if (api_stricmp(key, "COPROC_APU_EXTRA_US") == 0) ct.apu_extra_us = v;
+		else if (api_stricmp(key, "COPROC_STALL_EVERY_MS") == 0) ct.stall_every_ms = v;
+		else ct.stall_us = v;
+		cu_uzenet_coproc_timing_set(ct.apu_extra_us, ct.stall_every_ms, ct.stall_us);
+	}else if (api_stricmp(key, "COPROC_DROP_TX_BYTES") == 0){
+		v = (auint)strtoul(tok, NULL, 0);
+		cu_uzenet_coproc_drop_tx_bytes(v);
 	}else{
 		api_reply_error("Unknown SERIAL_SET setting"); return;
 	}
@@ -3626,9 +3639,19 @@ static void api_handle_esp_status(void)
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos, "\",\"softap_ip\":\"");
 	api_json_escape_append(buf, sizeof(buf), &pos, (char const*)es->soft_ap_ip);
 	pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
-		"\",\"lan_enabled\":%u,\"lan_joined\":%u,\"dns_pending\":%u,\"ping_pending\":%u,\"udp_resolve_pending\":%u,\"server_enabled\":%u,\"server_port\":%u,\"links\":[",
+		"\",\"lan_enabled\":%u,\"lan_joined\":%u,\"dns_pending\":%u,\"ping_pending\":%u,\"udp_resolve_pending\":%u,\"server_enabled\":%u,\"server_port\":%u",
 		(unsigned)es->lan.enable, (unsigned)es->lan.joined, (unsigned)es->dns_pending, (unsigned)es->ping_pending,
 		(unsigned)es->udp_send_resolve_pending, (unsigned)es->server_enabled, (unsigned)es->listen_port);
+	{
+		cu_uzenet_coproc_timing_t ct;
+		cu_uzenet_coproc_timing_get(&ct);
+		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
+			",\"coproc_active\":%u,\"coproc_last_esp_cycles\":%u,\"coproc_last_apu_us\":%u,\"coproc_rx_delay_us\":%u,"
+			"\"coproc_apu_extra_us\":%u,\"coproc_stall_every_ms\":%u,\"coproc_stall_us\":%u,\"links\":[",
+			(unsigned)cu_uzenet_coproc_active(), (unsigned)ct.last_esp_cycles, (unsigned)ct.last_apu_us,
+			(unsigned)ct.rx_fifo_delay_us, (unsigned)ct.apu_extra_us, (unsigned)ct.stall_every_ms,
+			(unsigned)ct.stall_us);
+	}
 	for (i = 0U; i < (auint)ESP_MAX_LINKS; ++i){
 		pos += (auint)snprintf(buf + pos, sizeof(buf) - pos,
 			"%s{\"id\":%u,\"open\":%u,\"state\":%u,\"type\":%u,\"port\":%u,\"error\":%d,\"ready_ms\":%u,\"host\":\"",

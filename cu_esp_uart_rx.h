@@ -74,6 +74,14 @@ static inline void cu_esp_uart_rx_advance(cu_esp_uart_rx_t *f, uint32_t now){
     if (f->stall_set && (int32_t)(now - f->stall_until) >= 0) f->stall_set = 0u;
 }
 
+/* Earliest AVR cycle the ESP RX ISR will have drained the pending FIFO bytes
+ * to the worker task (returns `now` if the FIFO is already empty or inactive). */
+static inline uint32_t cu_esp_uart_rx_ready_cycle(const cu_esp_uart_rx_t *f, uint32_t now){
+    if (!f->valid || !f->count) return now;
+    uint32_t due = cu_esp_uart_rx_defer(f, f->thr_set ? f->thr_at : f->tout_at);
+    return ((int32_t)(due - now) > 0) ? due : now;
+}
+
 /* One AVR frame finished at `now`; byte_cycles = AVR cycles per frame.
  * Returns 0 when the byte is lost to a full FIFO. */
 static inline int cu_esp_uart_rx_byte(cu_esp_uart_rx_t *f, uint32_t now,

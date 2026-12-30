@@ -66,15 +66,39 @@ auint cu_esp_set_baud_rate(auint baud);
 void cu_uzenet_wifi_event(auint event, auint reason);
 void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result);
 void cu_uzenet_esp_boot(auint reason);
+/* Coprocessor execution timing & deterministic stress controls.
+ * Base APU_RENDER cycle cost and ESP RX FIFO wakeup delay are always active;
+ * extra_apu_us, periodic Wi-Fi/FreeRTOS stalls, and TX byte drops default to 0
+ * unless overridden via CUZEBOX_COPROC_* env vars or SERIAL_SET API commands. */
+typedef struct {
+ uint32_t apu_extra_us;      /* Extra us added to every APU_RENDER reply */
+ uint32_t stall_every_ms;    /* Periodic Wi-Fi/FreeRTOS preemption interval (0=off) */
+ uint32_t stall_us;          /* Duration of each periodic preemption stall in us */
+ uint32_t drop_tx_bytes;     /* Remaining one-shot ESP->AVR reply bytes to drop */
+ uint32_t last_esp_cycles;   /* Estimated ESP8266 cycles of the last coproc reply */
+ uint32_t last_apu_us;       /* Estimated ESP8266 us of the last APU_RENDER reply */
+ uint32_t rx_fifo_delay_us;  /* RX FIFO timeout+ISR wakeup delay on last reply */
+} cu_uzenet_coproc_timing_t;
+
 /* ESP UART0 hardware RX FIFO (cu_esp_uart_rx.h): false when the byte that
  * finished at `cycle` is lost; stall = UART0 interrupts masked for `us`. */
 boole cu_uzenet_esp_rx_accept(auint cycle, auint frame_cycles);
 void cu_uzenet_esp_rx_stall(auint us);
 void cu_uzenet_esp_wifi_start(void);
+void cu_uzenet_coproc_timing_get(cu_uzenet_coproc_timing_t *out);
+void cu_uzenet_coproc_timing_set(uint32_t apu_extra_us, uint32_t stall_every_ms, uint32_t stall_us);
+void cu_uzenet_coproc_drop_tx_bytes(uint32_t count);
 #else
+typedef struct {
+ uint32_t apu_extra_us, stall_every_ms, stall_us, drop_tx_bytes;
+ uint32_t last_esp_cycles, last_apu_us, rx_fifo_delay_us;
+} cu_uzenet_coproc_timing_t;
 static inline boole cu_uzenet_esp_rx_accept(auint cycle, auint frame_cycles){(void)cycle;(void)frame_cycles;return TRUE;}
 static inline void cu_uzenet_esp_rx_stall(auint us){(void)us;}
 static inline void cu_uzenet_esp_wifi_start(void){}
+static inline void cu_uzenet_coproc_timing_get(cu_uzenet_coproc_timing_t *out){if(out){out->apu_extra_us=0;out->stall_every_ms=0;out->stall_us=0;out->drop_tx_bytes=0;out->last_esp_cycles=0;out->last_apu_us=0;out->rx_fifo_delay_us=0;}}
+static inline void cu_uzenet_coproc_timing_set(uint32_t a, uint32_t b, uint32_t c){(void)a;(void)b;(void)c;}
+static inline void cu_uzenet_coproc_drop_tx_bytes(uint32_t count){(void)count;}
 static inline void cu_uzenet_wifi_event(auint event, auint reason){(void)event;(void)reason;}
 static inline void cu_uzenet_ssl_mark(auint owner, auint stage, sint32 result){(void)owner;(void)stage;(void)result;}
 static inline void cu_uzenet_esp_boot(auint reason){(void)reason;}

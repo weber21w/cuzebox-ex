@@ -702,6 +702,118 @@ static void esp_uart_fidelity(void)
  cu_uzenet_reset();drain();output_n=0;
  puts("PASS: ESP UART0 RX FIFO (stock/fast driver, Wi-Fi start stall, PERF hwm/ovf), 1152 B RX hold, coproc EXIT baud guard");
 }
+static void coproc_apu_timing_fidelity(void)
+{
+ static uint8_t f[COPROC_MAX_FRAME_BYTES];
+ uint8_t seqs[16];
+ coproc_cmd_ping_open_t op;memset(&op,0,sizeof op);op.arena_bytes=8192u;
+ memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
+ es.serial_route=CU_ESP_SERIAL_ESP_MODULE;es.emulation_model=1;es.reset_pin=1;
+ es.at_firmware_profile=CU_ESP_AT_FW_UZENET;es.baud_rate=275350;es.user_input_mode=ESP_USER_MODE_AT;
+ cu_uzenet_set_features(CU_UN_FEAT_FULL);
+ cu_uzenet_coproc_timing_set(0u,0u,0u);
+ cu_uzenet_coproc_drop_tx_bytes(0u);
+ cu_uzenet_reset();drain();output_n=0;replayed_n=0;
+
+ unsigned n=cp_ping(1,&op,f);cp_write(f,n);pump(5);
+ assert(ucp_active && cp_frames(seqs,8)==1);
+
+ /* 1. Configure 6-voice 31.468 kHz BRR4 + GAUSS4 + LP1_HP1 + half-rate echo
+  * (matching Lolo's real hardware APU workload). */
+ uint8_t brr_blk[18]={0x04,0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xF0,
+                      0x04,0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF};
+ uint8_t aload[6+18];memset(aload,0,sizeof aload);
+ aload[1]=0x0Cu;aload[4]=sizeof brr_blk;memcpy(aload+6,brr_blk,sizeof brr_blk);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,2,aload,sizeof aload);pump(5);assert(cp_frames(seqs,8)==1);
+
+ coproc_cmd_apu_config_t cfg;memset(&cfg,0,sizeof cfg);
+ cfg.num_voices=6u;cfg.flags=COPROC_APU_FLAG_SOFT_CLIP;cfg.out_fmt=COPROC_APU_OUT_MONO_BRR4_8;
+ cfg.master_vol=164u;cfg.out_rate=31468u;cfg.synth_rate=31468u;cfg.tick_hz=60u;
+ cfg.filt_mode=COPROC_APU_FILT_LP1_HP1;cfg.lp_alpha=196u;cfg.hp_alpha=255u;
+ cp_cmd(COPROC_CMD_APU_CONFIG,3,&cfg,sizeof cfg);pump(5);assert(cp_frames(seqs,8)==1);
+
+ uint8_t smap[2+24];memset(smap,0,sizeof smap);
+ smap[0]=1u;smap[2]=0u;smap[3]=COPROC_APU_SRC_BRR4;smap[4]=COPROC_APU_SAMP_LOOP;
+ smap[10]=sizeof brr_blk;smap[22]=0x34;smap[23]=0x3D; /* 15668 Hz */
+ cp_cmd(COPROC_CMD_APU_SAMPLE_MAP,4,smap,sizeof smap);pump(5);assert(cp_frames(seqs,8)==1);
+
+ /* Trigger 5 active BRR4+GAUSS4 voices + enable half-rate echo. */
+ uint8_t wops[5*sizeof(coproc_apu_op_trigger_t)+sizeof(coproc_apu_op_echo_t)];
+ uint16_t wp=0u;
+ for(uint8_t v=0u;v<5u;v++){
+  coproc_apu_op_trigger_t tr;memset(&tr,0,sizeof tr);
+  tr.op=COPROC_APU_W_TRIGGER;tr.voice=v;tr.src_mode=COPROC_APU_SRC_BRR4;
+  tr.sample_id=0u;tr.interp=COPROC_APU_INTERP_GAUSS4;tr.vol=200u;
+  tr.phase_inc=0x10000u;tr.gate_flags=COPROC_APU_GATE_ON|COPROC_APU_GATE_RST_PHASE;
+  memcpy(wops+wp,&tr,sizeof tr);wp=(uint16_t)(wp+sizeof tr);
+ }
+ coproc_apu_op_echo_t ec;memset(&ec,0,sizeof ec);
+ ec.op=COPROC_APU_W_ECHO;ec.flags=COPROC_APU_ECHO_ENABLE|COPROC_APU_ECHO_HALF_RATE;
+ ec.delay_bytes=1024u;ec.wet=56u;ec.feedback=86u;ec.damp=160u;ec.echo_mask=0x1Fu;
+ memcpy(wops+wp,&ec,sizeof ec);wp=(uint16_t)(wp+sizeof ec);
+ cp_cmd(COPROC_CMD_APU_WRITE,5,wops,wp);pump(5);assert(cp_frames(seqs,8)==1);
+
+ /* 2. Compare estimated ESP8266 latency across U8, BRR4_8, and BRR4-f01 (528 samples). */
+ cu_uzenet_coproc_timing_t t_u8,t_b8,t_f01,t_ext;
+ coproc_cmd_apu_render_t rc;memset(&rc,0,sizeof rc);rc.sample_count=528u;
+ rc.out_fmt=COPROC_APU_OUT_MONO_U8;
+ cp_cmd(COPROC_CMD_APU_RENDER,10,&rc,sizeof rc);
+ assert(ucp_tx_pending && !output_n); /* held back for simulated ESP8266 render! */
+ step(1);assert(!output_n);           /* still rendering at 1 ms */
+ pump(10);assert(cp_frames(seqs,8)==1 && seqs[0]==10);
+ cu_uzenet_coproc_timing_get(&t_u8);
+
+ rc.out_fmt=COPROC_APU_OUT_MONO_BRR4_8;
+ cp_cmd(COPROC_CMD_APU_RENDER,11,&rc,sizeof rc);
+ step(3);assert(!output_n);           /* 5-voice BRR4+GAUSS4+Echo->BRR4_8 takes > 3.5 ms! */
+ pump(10);assert(cp_frames(seqs,8)==1 && seqs[0]==11);
+ cu_uzenet_coproc_timing_get(&t_b8);
+
+ rc.out_fmt=COPROC_APU_OUT_MONO_BRR4;
+ cp_cmd(COPROC_CMD_APU_RENDER,12,&rc,sizeof rc);
+ pump(12);assert(cp_frames(seqs,8)==1 && seqs[0]==12);
+ cu_uzenet_coproc_timing_get(&t_f01);
+
+ assert(t_u8.last_apu_us>=3000u && t_u8.last_apu_us<t_b8.last_apu_us);
+ assert(t_b8.last_apu_us>=4500u && t_b8.last_apu_us<=8000u);
+ assert(t_f01.last_apu_us>t_b8.last_apu_us+500u);
+
+ /* 3. Extra APU latency + periodic deterministic Wi-Fi preemption stall. */
+ cu_uzenet_coproc_timing_set(3000u,50u,4000u);
+ rc.out_fmt=COPROC_APU_OUT_MONO_BRR4_8;
+ step(55); /* cross first 50 ms stall boundary */
+ cp_cmd(COPROC_CMD_APU_RENDER,13,&rc,sizeof rc);
+ step(10);assert(!output_n); /* ~5.6ms base + 3ms extra + 4ms stall > 10 ms! */
+ pump(10);assert(cp_frames(seqs,8)==1 && seqs[0]==13);
+ cu_uzenet_coproc_timing_get(&t_ext);
+ assert(t_ext.last_apu_us==t_b8.last_apu_us+3000u);
+ cu_uzenet_coproc_timing_set(0u,0u,0u);
+
+ /* 4. ESP RX FIFO wakeup delay (cu_esp_uart_rx_ready_cycle) defers reply start. */
+ cu_uzenet_set_features(CU_UN_FEAT_FULL&~CU_UN_FEAT_UART0_FAST);
+ cu_esp_uart_rx_reset(&un_esp_rx);
+ (void)cu_uzenet_esp_rx_accept(cpu.cycle,1038u); /* 10*1038 + 125us ISR ~= 488 us */
+ cp_cmd(COPROC_CMD_APU_RENDER,14,&rc,sizeof rc);
+ cu_uzenet_coproc_timing_get(&t_ext);
+ assert(t_ext.rx_fifo_delay_us>=400u && t_ext.rx_fifo_delay_us<=600u);
+ pump(10);assert(cp_frames(seqs,8)==1 && seqs[0]==14);
+
+ /* 5. One-shot wire drop injection drops exactly 1 byte from the next reply. */
+ cu_uzenet_coproc_drop_tx_bytes(1u);
+ output_n=0;
+ cp_cmd(COPROC_CMD_APU_RENDER,15,&rc,sizeof rc);
+ pump(10);
+ /* Full BRR4_8 reply with CRC = 6 + 4 + 33*9 + 1 = 308 B; 1 byte dropped -> 307 B. */
+ assert(output_n==307u);
+ cu_uzenet_coproc_timing_get(&t_ext);
+ assert(t_ext.drop_tx_bytes==0u);
+
+ cu_uzenet_set_features(CU_UN_FEAT_DEFAULT);
+ cu_uzenet_coproc_timing_set(0u,0u,0u);
+ cu_uzenet_coproc_drop_tx_bytes(0u);
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: coprocessor APU_RENDER workload timing (U8 < BRR4_8 < BRR4-f01), RX FIFO wakeup delay, Wi-Fi stall & TX drop injection");
+}
 static void session_fixture(void)
 {
  cu_uzenet_reset();memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
@@ -1648,7 +1760,7 @@ int main(int argc,char **argv)
  assert(!cu_uzenet_uart_write(0x7e,cpu.cycle));
  assert(cu_uzenet_pina(0x5a,cpu.cycle)==0x5a);
  puts("Uzenet adapter GPIO/ACK/flow/framing/retry/profiles/EXIT: PASS");
- duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();esp_uart_fidelity();
+ duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();esp_uart_fidelity();coproc_apu_timing_fidelity();
  echo_diagnostic();online_scores();lan_room();sys_ctl();coproc_services();
 #ifdef ENABLE_ESP_ROM
  coproc_pki();

@@ -203,6 +203,240 @@ static void ucp_rx_hold_byte(uint8_t b) {
 }
 static uint32_t      ucp_last_cycle;
 static uint32_t      ucp_last_esp_cycles;
+static uint32_t      ucp_last_apu_us;
+static uint32_t      ucp_last_rx_delay_us;
+
+/* Shadow APU configuration tracked from APU_CONFIG / APU_WRITE so the timing
+ * estimator reflects real Xtensa LX106 (160 MHz -Os) synth + encoder workload
+ * without touching pinned third_party/uzenet sources. */
+typedef struct {
+    uint8_t  configured;
+    uint8_t  num_voices;
+    uint8_t  flags;
+    uint8_t  filt_mode;
+    uint8_t  echo_en;
+    uint8_t  echo_half;
+    uint8_t  out_fmt;
+    uint32_t out_rate;
+    uint32_t synth_rate;
+    uint8_t  v_src[32];
+    uint8_t  v_interp[32];
+} ucp_apu_timing_t;
+static ucp_apu_timing_t ucp_apu;
+
+/* Optional deterministic ESP8266 stress controls (env vars or SERIAL_SET). */
+static uint32_t ucp_cfg_apu_extra_us;
+static uint32_t ucp_cfg_stall_every_ms;
+static uint32_t ucp_cfg_stall_us;
+static uint32_t ucp_cfg_drop_tx_bytes;
+static uint32_t ucp_next_stall_ms;
+static bool     ucp_cfg_loaded;
+
+static uint32_t ucp_env_u32(const char *name, uint32_t max_val) {
+    const char *s = getenv(name);
+    if (!s || !*s) return 0u;
+    char *e = NULL;
+    long v = strtol(s, &e, 10);
+    if (!e || *e || v < 0) return 0u;
+    return ((uint32_t)v > max_val) ? max_val : (uint32_t)v;
+}
+
+static void ucp_timing_ensure_loaded(void) {
+    if (ucp_cfg_loaded) return;
+    ucp_cfg_loaded = true;
+    ucp_cfg_apu_extra_us   = ucp_env_u32("CUZEBOX_COPROC_APU_EXTRA_US", 50000u);
+    ucp_cfg_stall_every_ms = ucp_env_u32("CUZEBOX_COPROC_STALL_EVERY_MS", 60000u);
+    ucp_cfg_stall_us       = ucp_env_u32("CUZEBOX_COPROC_STALL_US", 50000u);
+}
+
+void cu_uzenet_coproc_timing_get(cu_uzenet_coproc_timing_t *out) {
+    if (!out) return;
+    ucp_timing_ensure_loaded();
+    out->apu_extra_us     = ucp_cfg_apu_extra_us;
+    out->stall_every_ms   = ucp_cfg_stall_every_ms;
+    out->stall_us         = ucp_cfg_stall_us;
+    out->drop_tx_bytes    = ucp_cfg_drop_tx_bytes;
+    out->last_esp_cycles  = ucp_last_esp_cycles;
+    out->last_apu_us      = ucp_last_apu_us;
+    out->rx_fifo_delay_us = ucp_last_rx_delay_us;
+}
+
+void cu_uzenet_coproc_timing_set(uint32_t apu_extra_us, uint32_t stall_every_ms, uint32_t stall_us) {
+    ucp_cfg_loaded = true;
+    ucp_cfg_apu_extra_us   = (apu_extra_us > 50000u) ? 50000u : apu_extra_us;
+    ucp_cfg_stall_every_ms = (stall_every_ms > 60000u) ? 60000u : stall_every_ms;
+    ucp_cfg_stall_us       = (stall_us > 50000u) ? 50000u : stall_us;
+    ucp_next_stall_ms      = (ucp_cfg_stall_every_ms > 0u) ? (un_ms + ucp_cfg_stall_every_ms) : 0u;
+}
+
+void cu_uzenet_coproc_drop_tx_bytes(uint32_t count) {
+    ucp_cfg_drop_tx_bytes = (count > 64u) ? 64u : count;
+}
+
+static void ucp_host_observe_apu(const coproc_hdr_t *hdr, const uint8_t *p) {
+    if (!hdr || !p) return;
+    if (hdr->opcode == COPROC_CMD_APU_CONFIG && hdr->length >= sizeof(coproc_cmd_apu_config_t)) {
+        coproc_cmd_apu_config_t c;
+        memcpy(&c, p, sizeof(c));
+        memset(&ucp_apu, 0, sizeof(ucp_apu));
+        ucp_apu.configured = 1u;
+        ucp_apu.num_voices = (c.num_voices == 0u) ? 4u : (c.num_voices > 32u ? 32u : c.num_voices);
+        ucp_apu.flags      = c.flags;
+        ucp_apu.filt_mode  = c.filt_mode;
+        ucp_apu.out_fmt    = c.out_fmt;
+        ucp_apu.out_rate   = c.out_rate ? c.out_rate : 15734u;
+        ucp_apu.synth_rate = c.synth_rate ? c.synth_rate : ucp_apu.out_rate;
+        return;
+    }
+    if (hdr->opcode != COPROC_CMD_APU_WRITE || !ucp_apu.configured) return;
+    uint16_t pos = 0u, len = hdr->length;
+    while (pos < len) {
+        uint8_t op = p[pos];
+        if (op == COPROC_APU_W_TRIGGER && pos + sizeof(coproc_apu_op_trigger_t) <= len) {
+            coproc_apu_op_trigger_t t; memcpy(&t, p + pos, sizeof(t));
+            if (t.voice < 32u) {
+                ucp_apu.v_src[t.voice]    = t.src_mode;
+                ucp_apu.v_interp[t.voice] = t.interp;
+            }
+            pos = (uint16_t)(pos + sizeof(t));
+        } else if (op == COPROC_APU_W_GATE && pos + sizeof(coproc_apu_op_gate_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_gate_t));
+        } else if (op == COPROC_APU_W_PITCH && pos + sizeof(coproc_apu_op_pitch_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_pitch_t));
+        } else if (op == COPROC_APU_W_VOL_PAN && pos + sizeof(coproc_apu_op_vol_pan_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_vol_pan_t));
+        } else if (op == COPROC_APU_W_PARAM && pos + sizeof(coproc_apu_op_param_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_param_t));
+        } else if (op == COPROC_APU_W_ENV && pos + sizeof(coproc_apu_op_env_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_env_t));
+        } else if (op == COPROC_APU_W_SWEEP && pos + sizeof(coproc_apu_op_sweep_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_sweep_t));
+        } else if (op == COPROC_APU_W_FILTER && pos + sizeof(coproc_apu_op_filter_t) <= len) {
+            coproc_apu_op_filter_t fl; memcpy(&fl, p + pos, sizeof(fl));
+            ucp_apu.filt_mode = fl.filt_mode;
+            pos = (uint16_t)(pos + sizeof(fl));
+        } else if (op == COPROC_APU_W_MASTER && pos + sizeof(coproc_apu_op_master_t) <= len) {
+            coproc_apu_op_master_t ms; memcpy(&ms, p + pos, sizeof(ms));
+            ucp_apu.flags = (uint8_t)(ms.flags & (COPROC_APU_FLAG_STEREO | COPROC_APU_FLAG_SOFT_CLIP | COPROC_APU_FLAG_USE_LUT));
+            pos = (uint16_t)(pos + sizeof(ms));
+        } else if (op == COPROC_APU_W_MOD && pos + sizeof(coproc_apu_op_mod_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_mod_t));
+        } else if (op == COPROC_APU_W_LFO && pos + sizeof(coproc_apu_op_lfo_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_lfo_t));
+        } else if (op == COPROC_APU_W_ECHO && pos + sizeof(coproc_apu_op_echo_t) <= len) {
+            coproc_apu_op_echo_t ec; memcpy(&ec, p + pos, sizeof(ec));
+            ucp_apu.echo_en   = (ec.delay_bytes > 0u && (ec.flags & COPROC_APU_ECHO_ENABLE)) ? 1u : 0u;
+            ucp_apu.echo_half = (ec.flags & COPROC_APU_ECHO_HALF_RATE) ? 1u : 0u;
+            pos = (uint16_t)(pos + sizeof(ec));
+        } else if (op == COPROC_APU_W_PIN_CFG && pos + sizeof(coproc_apu_op_pin_cfg_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_pin_cfg_t));
+        } else if (op == COPROC_APU_W_PIN_EDGE && pos + sizeof(coproc_apu_op_pin_edge_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_pin_edge_t));
+        } else if (op == COPROC_APU_W_PIN_BATCH && pos + sizeof(coproc_apu_op_pin_batch_t) <= len) {
+            coproc_apu_op_pin_batch_t pb; memcpy(&pb, p + pos, sizeof(pb));
+            uint16_t need = (uint16_t)(sizeof(pb) + (uint16_t)pb.count * sizeof(coproc_apu_pin_batch_entry_t));
+            if (pos + need > len) break;
+            pos = (uint16_t)(pos + need);
+        } else if (op == COPROC_APU_W_PIN_PATTERN && pos + sizeof(coproc_apu_op_pin_pattern_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_pin_pattern_t));
+        } else if (op == COPROC_APU_W_STREAM_CFG && pos + sizeof(coproc_apu_op_stream_cfg_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_stream_cfg_t));
+        } else if (op == COPROC_APU_W_MOD_LOAD && pos + sizeof(coproc_apu_op_mod_load_t) <= len) {
+            coproc_apu_op_mod_load_t ml; memcpy(&ml, p + pos, sizeof(ml));
+            if (!(ml.flags & COPROC_APU_MOD_FLAG_FREE) && ml.base_voice <= 28u) {
+                for (uint8_t k = 0u; k < 4u; k++) {
+                    ucp_apu.v_src[ml.base_voice + k]    = COPROC_APU_SRC_BRR4;
+                    ucp_apu.v_interp[ml.base_voice + k] = (ml.interp <= COPROC_APU_INTERP_GAUSS4)
+                                                          ? ml.interp : COPROC_APU_INTERP_LINEAR;
+                }
+            }
+            pos = (uint16_t)(pos + sizeof(ml));
+        } else if (op == COPROC_APU_W_MOD_CTL && pos + sizeof(coproc_apu_op_mod_ctl_t) <= len) {
+            pos = (uint16_t)(pos + sizeof(coproc_apu_op_mod_ctl_t));
+        } else {
+            break;
+        }
+    }
+}
+
+/* Calibrated Xtensa LX106 (160 MHz, -Os, SPI-flash IROM) cycle estimate for
+ * apu_render_into(): synth loop + voice decoders/interpolation + filter/echo +
+ * output block encoder (U8 / ADPCM4 / BRR4_8 / BRR4-f01). */
+static uint32_t ucp_estimate_apu_cycles(uint16_t sample_count, uint8_t out_fmt, uint8_t active_mask) {
+    if (sample_count == 0u) return 400u;
+    uint8_t nvoices = ucp_apu.configured ? ucp_apu.num_voices : 4u;
+    uint8_t stereo  = (ucp_apu.flags & COPROC_APU_FLAG_STEREO) ? 1u : 0u;
+    uint32_t mult = 1u;
+    if (ucp_apu.configured && ucp_apu.out_rate > 0u && ucp_apu.synth_rate > ucp_apu.out_rate) {
+        mult = (ucp_apu.synth_rate + ucp_apu.out_rate - 1u) / ucp_apu.out_rate;
+        if (mult > 4u) mult = 4u;
+    }
+
+    uint32_t per_synth = 85u + (stereo ? 20u : 0u);
+    uint8_t v_check = (nvoices > 7u) ? 7u : nvoices;
+    for (uint8_t i = 0u; i < v_check; i++) {
+        if (!(active_mask & (uint8_t)(1u << i))) {
+            per_synth += 18u;
+            continue;
+        }
+        uint8_t src = ucp_apu.v_src[i];
+        uint32_t vc;
+        if (src == COPROC_APU_SRC_BRR4) vc = 140u;
+        else if (src >= COPROC_APU_SRC_ADPCM1_PREC && src <= COPROC_APU_SRC_ADPCM4_FAST16) vc = 115u;
+        else if (src == COPROC_APU_SRC_TRI_SAW) vc = 95u;
+        else if (src == COPROC_APU_SRC_PCM8 || src == COPROC_APU_SRC_WAVE) vc = 70u;
+        else vc = 55u;
+
+        if (src >= COPROC_APU_SRC_PCM8 && src <= COPROC_APU_SRC_BRR4) {
+            if (ucp_apu.v_interp[i] == COPROC_APU_INTERP_GAUSS4) vc += 65u;
+            else if (ucp_apu.v_interp[i] == COPROC_APU_INTERP_LINEAR) vc += 25u;
+        }
+        vc += 40u + (stereo ? 30u : 0u);
+        per_synth += vc;
+    }
+    if (nvoices > 7u) per_synth += (uint32_t)(nvoices - 7u) * 28u;
+    if (active_mask & 0x80u) per_synth += 95u;
+
+    if (ucp_apu.filt_mode == COPROC_APU_FILT_LP1 || ucp_apu.filt_mode == COPROC_APU_FILT_HP1)
+        per_synth += 25u;
+    else if (ucp_apu.filt_mode == COPROC_APU_FILT_LP1_HP1)
+        per_synth += 45u;
+    else if (ucp_apu.filt_mode >= COPROC_APU_FILT_SVF_LP)
+        per_synth += 75u;
+
+    if (ucp_apu.echo_en) per_synth += ucp_apu.echo_half ? 35u : 55u;
+
+    uint32_t cyc = 600u + (uint32_t)sample_count * per_synth * mult;
+
+    uint32_t blocks = ((uint32_t)sample_count + 15u) >> 4;
+    switch (out_fmt) {
+        case COPROC_APU_OUT_MONO_BRR4_8:
+            /* 4-filter open-loop + 2-shift closed-loop search per 16-sample block */
+            cyc += blocks * (active_mask ? 6200u : 2500u);
+            break;
+        case COPROC_APU_OUT_MONO_BRR4:
+            /* BRR4-f01: software division (/ step) inside inner quantizer loop on LX106 */
+            cyc += blocks * (active_mask ? 11500u : 3200u);
+            break;
+        case COPROC_APU_OUT_MONO_ADPCM4_FAST16:
+            cyc += (uint32_t)sample_count * 280u;
+            break;
+        case COPROC_APU_OUT_MONO_ADPCM2_FAST16:
+            cyc += (uint32_t)sample_count * 110u;
+            break;
+        case COPROC_APU_OUT_NONE:
+            break;
+        default:
+            cyc += (uint32_t)sample_count * 15u;
+            break;
+    }
+
+    ucp_timing_ensure_loaded();
+    if (ucp_cfg_apu_extra_us > 0u) {
+        cyc += ucp_cfg_apu_extra_us * CU_COPROC_ESP_MHZ;
+    }
+    return cyc;
+}
 
 static uint32_t ucp_esp_to_avr_cycles(uint32_t esp_cyc) {
     /* 28,636,360 / 160,000,000 ≈ 183 / 1024 (rounded up, min 8 AVR cyc) */
@@ -273,8 +507,24 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             cyc += 600u + (uint32_t)req->length * 160u;
             break;
         case COPROC_CMD_FRAME_SYNC:
-            /* Real ESP8266 dirty-row scan (~220 cyc/row) + SPAN_RLE pack (~28 cyc/B) */
+            /* Real ESP8266 dirty-row scan (~220 cyc/row) + SPAN_RLE pack (~28 cyc/B) + optional audio */
             cyc += 1200u + (uint32_t)(ucp_ctx ? ucp_ctx->fb_h : 64u) * 220u + (uint32_t)rsp_len * 28u;
+            if (rsp_op == COPROC_RSP_FRAME_SYNC && rsp_len >= sizeof(coproc_rsp_frame_sync_t)) {
+                coproc_rsp_frame_sync_t fs;
+                memcpy(&fs, rsp_data, sizeof(fs));
+                if (fs.audio_fmt != COPROC_APU_OUT_NONE && fs.audio_bytes > 0u) {
+                    uint16_t est_s = fs.audio_bytes;
+                    if (fs.audio_fmt == COPROC_APU_OUT_MONO_BRR4_8 || fs.audio_fmt == COPROC_APU_OUT_MONO_BRR4)
+                        est_s = (uint16_t)((fs.audio_bytes / 9u) * 16u);
+                    else if (fs.audio_fmt == COPROC_APU_OUT_MONO_ADPCM4_FAST16)
+                        est_s = (uint16_t)(fs.audio_bytes * 2u);
+                    else if (fs.audio_fmt == COPROC_APU_OUT_MONO_ADPCM2_FAST16)
+                        est_s = (uint16_t)(fs.audio_bytes * 4u);
+                    else if (fs.audio_fmt == COPROC_APU_OUT_STEREO_U8 || fs.audio_fmt == COPROC_APU_OUT_STEREO_S8)
+                        est_s = (uint16_t)(fs.audio_bytes / 2u);
+                    cyc += ucp_estimate_apu_cycles(est_s, fs.audio_fmt, fs.audio_active_mask);
+                }
+            }
             break;
         case COPROC_CMD_FB_SAMPLE:
             cyc += 300u + (uint32_t)rsp_len * 14u;
@@ -360,7 +610,15 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             cyc += 1200u + (uint32_t)req->length * 16u;
             break;
         case COPROC_CMD_APU_RENDER:
-            cyc += 400u + (uint32_t)rsp_len * 32u;
+            if (rsp_op == COPROC_RSP_APU_PCM && rsp_len >= sizeof(coproc_rsp_apu_pcm_t)) {
+                coproc_rsp_apu_pcm_t ap;
+                memcpy(&ap, rsp_data, sizeof(ap));
+                uint32_t acyc = ucp_estimate_apu_cycles(ap.sample_count, ap.out_fmt, ap.active_mask);
+                ucp_last_apu_us = acyc / CU_COPROC_ESP_MHZ;
+                cyc += acyc;
+            } else {
+                cyc += 400u + (uint32_t)rsp_len * 32u;
+            }
             break;
         case COPROC_CMD_VOICE_TICK:
             /* ~45 ESP8266 cycles/sample for ADPCM decode + multi-peer mix + encode */
@@ -369,6 +627,11 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_VOICE_APU_TICK:
             /* Combined VOICE_TICK + optional VM_TICK + APU_RENDER */
             cyc += 1400u + (uint32_t)(req->length + rsp_len) * 90u;
+            if (ucp_apu.configured && rsp_len >= sizeof(coproc_rsp_apu_pcm_t)) {
+                uint16_t est_s = (uint16_t)(ucp_apu.out_rate / 60u);
+                if (est_s == 0u) est_s = 262u;
+                cyc += ucp_estimate_apu_cycles(est_s, ucp_apu.out_fmt, 0x0Fu);
+            }
             break;
         case COPROC_CMD_VOICE_OPEN:
         case COPROC_CMD_VOICE_CLOSE:
@@ -403,6 +666,20 @@ static uint32_t ucp_host_trng(void *user) {
 static void ucp_host_raw_cb(void *user, const uint8_t *data, uint16_t len) {
     (void)user;
     if (data && len) ucp_txq_push(data, len, ucp_last_cycle, 0u);
+}
+
+/* Emit ESP->AVR bytes on the wire, optionally dropping 1 mid-packet byte when
+ * COPROC_DROP_TX_BYTES fault injection is armed (simulates real-hardware DOR0/glitch). */
+static void ucp_emit_wire(const uint8_t *buf, uint16_t n) {
+    if (n == 0u) return;
+    if (ucp_cfg_drop_tx_bytes > 0u) {
+        uint16_t skip = (n > 20u) ? 16u : (uint16_t)(n >> 1);
+        ucp_cfg_drop_tx_bytes--;
+        if (skip > 0u) un_raw_write(buf, skip);
+        if ((uint16_t)(skip + 1u) < n) un_raw_write(buf + skip + 1u, (uint16_t)(n - skip - 1u));
+        return;
+    }
+    un_raw_write(buf, n);
 }
 
 static void ucp_host_flush_pending(uint32_t now_cycle) {
@@ -467,11 +744,11 @@ static void ucp_host_flush_pending(uint32_t now_cycle) {
             if (un_output_used() > 4u) return;
             uint32_t rem = head_len - ucp_tx_q_pos;
             uint16_t chunk = (rem > 8u) ? 8u : (uint16_t)rem;
-            un_raw_write(ucp_tx_q + ucp_tx_q_pos, chunk);
+            ucp_emit_wire(ucp_tx_q + ucp_tx_q_pos, chunk);
             ucp_tx_q_pos += chunk;
             if (ucp_tx_q_pos < head_len) return;
         } else {
-            un_raw_write(ucp_tx_q + ucp_tx_q_pos, (uint16_t)(head_len - ucp_tx_q_pos));
+            ucp_emit_wire(ucp_tx_q + ucp_tx_q_pos, (uint16_t)(head_len - ucp_tx_q_pos));
         }
         ucp_txq_pop();
     }
@@ -506,6 +783,16 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
         fflush(stderr);
     }
     uint32_t start_cyc = ucp_last_cycle;
+    /* Account for ESP8266 UART0 RX FIFO timeout + RX ISR drain latency before
+     * the worker task receives the final request byte (cu_esp_uart_rx.h). */
+    uint32_t rx_ready = cu_esp_uart_rx_ready_cycle(&un_esp_rx, ucp_last_cycle);
+    if ((int32_t)(rx_ready - start_cyc) > 0) {
+        uint32_t dc = (uint32_t)(rx_ready - start_cyc);
+        ucp_last_rx_delay_us = (uint32_t)(((uint64_t)dc * 1000000ull) / ESP_UZEBOX_CORE_FREQUENCY);
+        start_cyc = rx_ready;
+    } else {
+        ucp_last_rx_delay_us = 0u;
+    }
     /* The ESP works through requests one at a time: a reply queued behind an
      * earlier one cannot be ready before it. */
     if (ucp_tx_pending && (int32_t)(ucp_ready_at_cycle - start_cyc) > 0) start_cyc = ucp_ready_at_cycle;
@@ -522,6 +809,17 @@ static void ucp_host_send(void *user, uint8_t opcode, uint8_t seq,
                                                (const uint8_t *)data, len);
     ucp_last_esp_cycles = esp_cyc;
     uint32_t ready = start_cyc + ucp_esp_to_avr_cycles(esp_cyc);
+    /* Optional deterministic periodic Wi-Fi beacon / FreeRTOS preemption stall
+     * (only while Wi-Fi is active, i.e. not stopped via mem_mode=2). */
+    ucp_timing_ensure_loaded();
+    if (ucp_cfg_stall_every_ms > 0u && ucp_cfg_stall_us > 0u && !ucp_stopped_wifi) {
+        if (ucp_next_stall_ms == 0u) ucp_next_stall_ms = un_ms + ucp_cfg_stall_every_ms;
+        if ((int32_t)(un_ms - ucp_next_stall_ms) >= 0) {
+            ready += cu_uzenet_us_to_cycles(ucp_cfg_stall_us);
+            do { ucp_next_stall_ms += ucp_cfg_stall_every_ms; }
+            while ((int32_t)(un_ms - ucp_next_stall_ms) >= 0);
+        }
+    }
     if (ucp_svc_blocking_us) {
         /* NET_FETCH / LINK_TEST / ENROLL block the ESP worker on hardware
          * while the AVR keeps running: the reply leaves that much later in
@@ -752,6 +1050,8 @@ static bool ucp_host_ensure(auint mode, auint arena_bytes, auint mem_mode) {
     ctx->owns_arena = owns_arena;
     ctx->xport_mode = (uint8_t)mode;
     coproc_rx_reset(rx);
+    memset(&ucp_apu, 0, sizeof(ucp_apu));
+    ucp_next_stall_ms = 0u;
     ucp_ctx = ctx;
     ucp_rx = rx;
     return true;
@@ -778,6 +1078,10 @@ void cu_uzenet_coproc_exit(void) {
     ucp_probe_pos = 0u;
     ucp_pa7_prev = 1;
     ucp_last_esp_cycles = 0;
+    ucp_last_apu_us = 0;
+    ucp_last_rx_delay_us = 0;
+    ucp_next_stall_ms = 0u;
+    memset(&ucp_apu, 0, sizeof(ucp_apu));
     ucp_svc_on_exit(); /* the flash read cache goes with the context */
     if (ucp_ctx) {
         coproc_ctx_free(ucp_ctx);
@@ -925,6 +1229,7 @@ static bool ucp_host_try_binary_open(const uint8_t *frm, uint8_t need) {
 
 static void ucp_host_dispatch_rx(void) {
     ucp_reply_flags = ucp_rx->hdr.flags;
+    ucp_host_observe_apu(&ucp_rx->hdr, ucp_rx->buf + COPROC_HDR_SIZE);
     coproc_handle_packet(ucp_ctx, &ucp_rx->hdr,
                          ucp_rx->buf + COPROC_HDR_SIZE, ucp_host_send);
     if ((ucp_rx->hdr.flags & COPROC_FLAG_DEFER_RSP) && ucp_ctx && ucp_ctx->async_ready) {
