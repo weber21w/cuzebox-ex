@@ -786,6 +786,10 @@ typedef struct {
     uint8_t            sd_inst_fat_after;    /* Action after FAT flush completes */
     uint8_t            sd_write_retries;
     uint8_t            sd_read_retries;
+    uint8_t           *sd_prefetch_buf;      /* Optional 512 B next-sector buffer overlapped with SD writes */
+    uint16_t           sd_prefetch_len;      /* Prefetched bytes ready for next net_dl_offset (0 = empty) */
+    uint8_t            sd_prefetch_err;      /* 1 if prefetched fetch hit error/EOF */
+    uint16_t           sd_retry_total;       /* Cumulative sector write retries for telemetry */
 
     /* Direct OP_FLASH_PAGE streaming state */
     uint16_t     flash_total_pages;

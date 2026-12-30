@@ -914,16 +914,55 @@ void cu_esp_reset_pin(uint8 state, auint cycle){
 	}
 }
 
+static const char *cu_esp_at_suffix(const sint8 *cmd_buf)
+{
+	if(!cmd_buf) return "";
+	const char *s = (const char *)cmd_buf;
+	const char *end = s;
+	while(*end && *end != '=' && *end != '?' && *end != '\r' && *end != '\n') end++;
+	if((size_t)(end - s) >= 4u){
+		if(memcmp(end - 4u, "_CUR", 4u) == 0) return "_CUR";
+		if(memcmp(end - 4u, "_DEF", 4u) == 0) return "_DEF";
+	}
+	return "";
+}
+
+static void cu_esp_at_txp_suffixed(const char *out, const char *prefix, const char *suffix)
+{
+	if(!suffix || !suffix[0]){ cu_esp_txp(out); return; }
+	size_t plen = strlen(prefix);
+	const char *p = out;
+	while(*p){
+		if(strncmp(p, prefix, plen) == 0 && p[plen] == ':'){
+			cu_esp_txl(p, (auint)plen);
+			cu_esp_txp(suffix);
+			p += plen;
+		}
+		const char *nl = strchr(p, '\n');
+		if(!nl){ cu_esp_txp(p); break; }
+		cu_esp_txl(p, (auint)(nl - p + 1));
+		p = nl + 1;
+	}
+}
+
 static void cu_esp_at_persist_setting(const sint8 *cmd_buf)
 {
-	/* Explicit legacy _CUR commands are temporary even when SYSSTORE is on. */
-	if(cmd_buf && strstr((const char*)cmd_buf, "_CUR")){ return; }
+	const char *suf = cu_esp_at_suffix(cmd_buf);
+	/* Explicit _CUR commands are temporary even when SYSSTORE is on;
+	 * explicit _DEF commands always save regardless of SYSSTORE (AT 1.7 compat). */
+	if(suf[0] == '_' && suf[1] == 'C'){ return; }
+	if(suf[0] == '_' && suf[1] == 'D'){
+		esp_state.flash_dirty = 1u;
+		if(esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230)
+			cu_esp_save_config();
+		return;
+	}
 	if(esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230){
 		if(esp_state.sysstore_mode){
 			esp_state.flash_dirty = 1u;
 			cu_esp_save_config();
 		}
-	}else if(!cmd_buf || !strstr((const char*)cmd_buf, "_CUR")){
+	}else{
 		esp_state.flash_dirty = 1u;
 	}
 }
@@ -934,6 +973,7 @@ static void cu_esp_at_persist_setting(const sint8 *cmd_buf)
 void cu_esp_at_cwsap(sint8 *cmd_buf){
 	const sint8 *q = (const sint8*)strchr((const char*)cmd_buf, '?');
 	const sint8 *eq = (const sint8*)strchr((const char*)cmd_buf, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 	const uint8 modern = (esp_state.at_firmware_profile >= CU_ESP_AT_FW_ESPAT_230);
 	sint8 ssid[33];
 	sint8 pass[65];
@@ -942,7 +982,7 @@ void cu_esp_at_cwsap(sint8 *cmd_buf){
 
 	if(q && (!eq || q < eq)){
 		if(modern && esp_state.wifi_mode != 2u && esp_state.wifi_mode != 3u){ cu_esp_txp_error(); return; }
-		cu_esp_txp("+CWSAP:\""); cu_esp_txp((char*)esp_state.soft_ap_name);
+		cu_esp_txp("+CWSAP"); cu_esp_txp(suf); cu_esp_txp(":\""); cu_esp_txp((char*)esp_state.soft_ap_name);
 		cu_esp_txp("\",\""); cu_esp_txp((char*)esp_state.soft_ap_pass); cu_esp_txp("\",");
 		cu_esp_txi((sint32)esp_state.soft_ap_channel); cu_esp_txp(",");
 		cu_esp_txi((sint32)esp_state.soft_ap_encryption); cu_esp_txp(",");
@@ -1360,11 +1400,14 @@ void cu_esp_at_cipsend(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_cwjap(sint8 *cmd_buf){
 	const sint8*p=cmd_buf+8; sint8 ssid[65],pass[65],bssid[24];
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 	if(!strncmp((char*)p,"?\r\n",3)||!strncmp((char*)p,"_CUR?\r\n",7)||!strncmp((char*)p,"_DEF?\r\n",7)){
 		if(!(esp_state.state&ESP_AP_CONNECTED)){cu_esp_txp_error();return;}
 		if(cu_esp_at23_enabled()){
-			cu_esp_txp("+CWJAP:\"");cu_esp_txp((char*)esp_state.wifi_name);cu_esp_txp("\",\"");cu_esp_txp((char*)esp_state.wifi_mac);cu_esp_txp("\",");cu_esp_txi(esp_state.wifi_channel);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_rssi);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_pci_en);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_reconn_interval);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_listen_interval);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_scan_mode);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_pmf);cu_esp_txp("\r\nOK\r\n");
-		}else{ sint8 b[256]; if(cu_esp_ap_query_join(&esp_state,b,sizeof(b))==0)cu_esp_txp((char*)b);else cu_esp_txp_error(); }
+			cu_esp_txp("+CWJAP");cu_esp_txp(suf);cu_esp_txp(":\"");cu_esp_txp((char*)esp_state.wifi_name);cu_esp_txp("\",\"");cu_esp_txp((char*)esp_state.wifi_mac);cu_esp_txp("\",");cu_esp_txi(esp_state.wifi_channel);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_rssi);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_pci_en);
+			if(!suf[0]){cu_esp_txp(",");cu_esp_txi(esp_state.wifi_reconn_interval);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_listen_interval);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_scan_mode);cu_esp_txp(",");cu_esp_txi(esp_state.wifi_pmf);}
+			cu_esp_txp("\r\nOK\r\n");
+		}else{ sint8 b[256]; if(cu_esp_ap_query_join(&esp_state,b,sizeof(b))==0)cu_esp_at_txp_suffixed((char*)b,"+CWJAP",suf);else cu_esp_txp_error(); }
 		return;
 	}
 	if(!strncmp((char*)p,"\r\n",2)){ if(cu_esp_ap_start_join(&esp_state,(const char*)esp_state.wifi_name,(const char*)esp_state.wifi_pass,NULL)!=0)cu_esp_txp_error(); return; }
@@ -1400,9 +1443,11 @@ void cu_esp_at_cwjap(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_cwmode(sint8 *cmd_buf){
 	const sint8*p=cmd_buf+9;int mode=0,auto_conn=1;p=cu_esp_skip_ws(p);
-	if(p[0]=='?'&&p[1]=='\r'){cu_esp_txp("+CWMODE:");cu_esp_txi(esp_state.wifi_mode);cu_esp_txp("\r\n");cu_esp_txp_ok();return;}
-	if(p[0]=='='&&p[1]=='?'&&p[2]=='\r'){cu_esp_txp(cu_esp_at23_enabled()?"+CWMODE:(0-3)\r\n":"+CWMODE:(1-3)\r\n");cu_esp_txp_ok();return;}
-	if(p[0]=='=')p++;else if(!strncmp((char*)p,"_CUR=",5)||!strncmp((char*)p,"_DEF=",5))p+=5;else{cu_esp_txp_error();return;}
+	const char *suf = cu_esp_at_suffix(cmd_buf);
+	if(suf[0]) p += 4;
+	if(p[0]=='?'&&p[1]=='\r'){cu_esp_txp("+CWMODE");cu_esp_txp(suf);cu_esp_txp(":");cu_esp_txi(esp_state.wifi_mode);cu_esp_txp("\r\n");cu_esp_txp_ok();return;}
+	if(p[0]=='='&&p[1]=='?'&&p[2]=='\r'){cu_esp_txp("+CWMODE");cu_esp_txp(suf);cu_esp_txp(cu_esp_at23_enabled()?":(0-3)\r\n":":(1-3)\r\n");cu_esp_txp_ok();return;}
+	if(p[0]=='=')p++;else{cu_esp_txp_error();return;}
 	if(!cu_esp_parse_u16_dec(&p,&mode)||mode<(cu_esp_at23_enabled()?0:1)||mode>3){cu_esp_txp_error();return;}
 	if(*p==','){p++;if(!cu_esp_parse_u16_dec(&p,&auto_conn)||(auto_conn!=0&&auto_conn!=1)){cu_esp_txp_error();return;}}
 	if(!cu_esp_expect_crlf(p)){cu_esp_txp_error();return;}
@@ -1850,53 +1895,74 @@ void cu_esp_at_cwlif(sint8 *cmd_buf){
 
 void cu_esp_at_cwdhcp(sint8 *cmd_buf){
 	const sint8 *p = cmd_buf + 9; /* after "AT+CWDHCP" */
+	const char *suf = cu_esp_at_suffix(cmd_buf);
+	int is_at17 = (suf[0] != '\0');
 	sint32 operate = 0;
 	sint32 mode = 0;
 	uint32 state = 0u;
 
-	if(!strncmp((const char *)p, "?\r\n", 3) ||
-	   !strncmp((const char *)p, "_CUR?\r\n", 7) ||
-	   !strncmp((const char *)p, "_DEF?\r\n", 7)){
-		if(esp_state.lan.dhcp_enable_sta)
-			state |= 1u;
-		if(esp_state.lan.dhcp_enable_ap)
-			state |= 2u;
+	if(is_at17) p += 4;
+
+	if(!strncmp((const char *)p, "?\r\n", 3)){
+		if(is_at17){
+			/* AT 1.7: bit 0 SoftAP, bit 1 station. */
+			if(esp_state.lan.dhcp_enable_ap) state |= 1u;
+			if(esp_state.lan.dhcp_enable_sta) state |= 2u;
+		}else{
+			/* ESP-AT 2.x: bit 0 station, bit 1 SoftAP. */
+			if(esp_state.lan.dhcp_enable_sta) state |= 1u;
+			if(esp_state.lan.dhcp_enable_ap) state |= 2u;
+		}
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+CWDHCP:");
+		cu_esp_txp("+CWDHCP");
+		cu_esp_txp(suf);
+		cu_esp_txp(":");
 		cu_esp_txi((sint32)state);
 		cu_esp_txp("\r\n");
 		cu_esp_txp_ok();
 		return;
 	}
 
-	if(!strncmp((const char *)p, "=?\r\n", 4) ||
-	   !strncmp((const char *)p, "_CUR=?\r\n", 8) ||
-	   !strncmp((const char *)p, "_DEF=?\r\n", 8)){
+	if(!strncmp((const char *)p, "=?\r\n", 4)){
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+CWDHCP:(0-1),(1-3)\r\n");
+		cu_esp_txp("+CWDHCP");
+		cu_esp_txp(suf);
+		cu_esp_txp(":(0-1),(1-3)\r\n");
 		cu_esp_txp_ok();
 		return;
 	}
 
 	if(p[0] == '='){
 		p++;
-	}else if(!strncmp((const char *)p, "_CUR=", 5)){
-		p += 5;
-	}else if(!strncmp((const char *)p, "_DEF=", 5)){
-		p += 5;
 	}else{
 		cu_esp_txp_error();
 		return;
 	}
 
-	if(!cu_esp_parse_u16_dec(&p, &operate) ||
-	   !cu_esp_expect_char(&p, ',') ||
-	   !cu_esp_parse_u16_dec(&p, &mode) ||
-	   !cu_esp_expect_crlf(p) ||
-	   (operate < 0) || (operate > 1) ||
-	   (mode < 1) || (mode > 3)){
-		cu_esp_txp_error();
-		return;
+	if(is_at17){
+		/* AT 1.7: <mode>,<en> with mode 0 SoftAP, 1 station, 2 both. */
+		sint32 m17 = 0, en17 = 0;
+		if(!cu_esp_parse_u16_dec(&p, &m17) ||
+		   !cu_esp_expect_char(&p, ',') ||
+		   !cu_esp_parse_u16_dec(&p, &en17) ||
+		   !cu_esp_expect_crlf(p) ||
+		   (m17 < 0) || (m17 > 2) ||
+		   (en17 < 0) || (en17 > 1)){
+			cu_esp_txp_error();
+			return;
+		}
+		operate = en17;
+		mode = (m17 == 0) ? 2 : (m17 == 1 ? 1 : 3);
+	}else{
+		if(!cu_esp_parse_u16_dec(&p, &operate) ||
+		   !cu_esp_expect_char(&p, ',') ||
+		   !cu_esp_parse_u16_dec(&p, &mode) ||
+		   !cu_esp_expect_crlf(p) ||
+		   (operate < 0) || (operate > 1) ||
+		   (mode < 1) || (mode > 3)){
+			cu_esp_txp_error();
+			return;
+		}
 	}
 
 	if(mode & 1){
@@ -1914,14 +1980,19 @@ void cu_esp_at_cwdhcp(sint8 *cmd_buf){
 
 void cu_esp_at_cwdhcps(sint8 *cmd_buf){
 	const sint8 *p = cmd_buf + 10; /* after "AT+CWDHCPS" */
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 	char ip0[24];
 	char ip1[24];
+
+	if(suf[0]) p += 4;
 
 	if(!strncmp((const char *)p, "?\r\n", 3)){
 		cu_esp_at_ipv4_be_to_str(esp_state.lan.pool_start_be, ip0, sizeof(ip0));
 		cu_esp_at_ipv4_be_to_str(esp_state.lan.pool_end_be, ip1, sizeof(ip1));
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+CWDHCPS:");
+		cu_esp_txp("+CWDHCPS");
+		cu_esp_txp(suf);
+		cu_esp_txp(":");
 		cu_esp_txi(esp_state.soft_ap_dhcp_lease_min ? esp_state.soft_ap_dhcp_lease_min : 5);
 		cu_esp_txp(",\"");
 		cu_esp_txp(ip0);
@@ -1934,7 +2005,9 @@ void cu_esp_at_cwdhcps(sint8 *cmd_buf){
 
 	if(!strncmp((const char *)p, "=?\r\n", 4)){
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+CWDHCPS:(0-1),(1-2880),<start IP>,<end IP>\r\n");
+		cu_esp_txp("+CWDHCPS");
+		cu_esp_txp(suf);
+		cu_esp_txp(":(0-1),(1-2880),<start IP>,<end IP>\r\n");
 		cu_esp_txp_ok();
 		return;
 	}
@@ -2017,6 +2090,7 @@ void cu_esp_at_cipstamac(sint8 *cmd_buf){
 	const char *s = (const char*)cmd_buf;
 	const char *q = strchr(s, '?');
 	const char *e = strchr(s, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 
 	if(q && (!e || q < e)){
 		sint8 out[96];
@@ -2025,7 +2099,7 @@ void cu_esp_at_cipstamac(sint8 *cmd_buf){
 			return;
 		}
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp((const char *)out);
+		cu_esp_at_txp_suffixed((const char *)out, "+CIPSTAMAC", suf);
 		return;
 	}
 
@@ -2054,6 +2128,7 @@ void cu_esp_at_cipapmac(sint8 *cmd_buf){
 	const char *s = (const char*)cmd_buf;
 	const char *q = strchr(s, '?');
 	const char *e = strchr(s, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 
 	if(q && (!e || q < e)){
 		sint8 out[96];
@@ -2061,13 +2136,8 @@ void cu_esp_at_cipapmac(sint8 *cmd_buf){
 			cu_esp_txp_error();
 			return;
 		}
-		/* Legacy firmware includes the storage suffix in its query response. */
-		if(esp_state.at_firmware_profile == CU_ESP_AT_FW_LEGACY_17){
-			const char *suffix = strstr(s, "_CUR") ? "_CUR" : (strstr(s, "_DEF") ? "_DEF" : "");
-			snprintf((char *)out, sizeof(out), "+CIPAPMAC%s:\"%s\"\r\nOK\r\n", suffix, (char *)esp_state.soft_ap_mac);
-		}
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp((const char *)out);
+		cu_esp_at_txp_suffixed((const char *)out, "+CIPAPMAC", suf);
 		return;
 	}
 
@@ -2099,6 +2169,7 @@ void cu_esp_at_cipsta(sint8 *cmd_buf){
 	const char *s = (const char*)cmd_buf;
 	const char *q = strchr(s, '?');
 	const char *e = strchr(s, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 
 	if(q && (!e || q < e)){
 		sint8 out[192];
@@ -2107,7 +2178,7 @@ void cu_esp_at_cipsta(sint8 *cmd_buf){
 			cu_esp_txp_error();
 			return;
 		}
-		cu_esp_txp((char *)out);
+		cu_esp_at_txp_suffixed((const char *)out, "+CIPSTA", suf);
 		return;
 	}
 
@@ -2155,6 +2226,7 @@ void cu_esp_at_cipap(sint8 *cmd_buf){
 	const char *s = (const char*)cmd_buf;
 	const char *q = strchr(s, '?');
 	const char *e = strchr(s, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 
 	if(q && (!e || q < e)){
 		sint8 out[192];
@@ -2163,7 +2235,7 @@ void cu_esp_at_cipap(sint8 *cmd_buf){
 			cu_esp_txp_error();
 			return;
 		}
-		cu_esp_txp((char *)out);
+		cu_esp_at_txp_suffixed((const char *)out, "+CIPAP", suf);
 		return;
 	}
 
@@ -2214,8 +2286,23 @@ void cu_esp_at_cipdns(sint8 *cmd_buf){
 	const char *s = (const char*)cmd_buf;
 	const char *q = strchr(s, '?');
 	const char *e = strchr(s, '=');
+	const char *suf = cu_esp_at_suffix(cmd_buf);
 
 	if(q && (!e || q < e)){
+		if(suf[0]){
+			/* AT 1.7: one +CIPDNS_CUR/DEF:<ip> line per configured server (up to 2). */
+			for(unsigned i = 0u; i < 2u; ++i){
+				const char *ip = (const char *)esp_state.dns_server[i];
+				if(!ip[0] || strcmp(ip, "0.0.0.0") == 0) continue;
+				cu_esp_txp("+CIPDNS");
+				cu_esp_txp(suf);
+				cu_esp_txp(":");
+				cu_esp_txp(ip);
+				cu_esp_txp("\r\n");
+			}
+			cu_esp_txp_ok();
+			return;
+		}
 		cu_esp_txp("+CIPDNS:");
 		cu_esp_txi((sint32)esp_state.dns_enable);
 		cu_esp_txp(",\"");
@@ -2361,15 +2448,65 @@ void cu_esp_at_cifsr(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 void cu_esp_at_sysmsg(sint8 *cmd_buf){
 	const char *q=strchr((char*)cmd_buf,'?'),*e=strchr((char*)cmd_buf,'=');
+	const char *suf=cu_esp_at_suffix(cmd_buf);
 	if(q&&(!e||q<e)){
 		cu_esp_timed_stall(ESP_AT_OK_DELAY);
-		cu_esp_txp("+SYSMSG:");cu_esp_txi((sint32)esp_state.sysmsg_flags);cu_esp_txp("\r\n");
+		cu_esp_txp("+SYSMSG");cu_esp_txp(suf);cu_esp_txp(":");cu_esp_txi((sint32)esp_state.sysmsg_flags);cu_esp_txp("\r\n");
 		if(cu_esp_at23_enabled())cu_esp_txp("OK\r\n");else cu_esp_txp_ok();return;
 	}
 	if(e){
 		const sint8 *p=(const sint8*)e+1;int v=0;
 		if(!cu_esp_parse_u16_dec(&p,&v)||v<0||v>7||!cu_esp_expect_crlf(p)){cu_esp_txp_error();return;}
-		esp_state.sysmsg_flags=(uint8)v;cu_esp_at23_store_if_enabled();cu_esp_txp_ok();return;
+		esp_state.sysmsg_flags=(uint8)v;cu_esp_at_persist_setting(cmd_buf);cu_esp_txp_ok();return;
+	}
+	cu_esp_txp_error();
+}
+
+void cu_esp_at_cwcountry(sint8 *cmd_buf){
+	const char *suf = cu_esp_at_suffix(cmd_buf);
+	/* ESP-AT 2.3 cannot persist country codes: CWCOUNTRY_DEF must answer ERROR. */
+	if(suf[0] == '_' && suf[1] == 'D'){ cu_esp_txp_error(); return; }
+	const char *s = (const char *)cmd_buf;
+	const char *q = strchr(s, '?');
+	const char *e = strchr(s, '=');
+	if(q && (!e || q < e)){
+		cu_esp_txp("+CWCOUNTRY");
+		cu_esp_txp(suf);
+		cu_esp_txp(":");
+		cu_esp_txi((sint32)esp_state.country_policy);
+		cu_esp_txp(",\"");
+		cu_esp_txp(esp_state.country_code[0] ? (char *)esp_state.country_code : "CN");
+		cu_esp_txp("\",");
+		cu_esp_txi((sint32)(esp_state.country_start_ch ? esp_state.country_start_ch : 1u));
+		cu_esp_txp(",");
+		cu_esp_txi((sint32)(esp_state.country_count ? esp_state.country_count : 13u));
+		cu_esp_txp("\r\n");
+		cu_esp_txp_ok();
+		return;
+	}
+	if(e){
+		const sint8 *p = (const sint8 *)(e + 1);
+		sint32 policy = 0, start_ch = 0, count = 0;
+		sint8 code[4];
+		if(!cu_esp_parse_u16_dec(&p, &policy) || policy < 0 || policy > 1 ||
+		   !cu_esp_expect_char(&p, ',') ||
+		   !cu_esp_parse_quoted_str(&p, code, (auint)sizeof(code), 0) ||
+		   !cu_esp_expect_char(&p, ',') ||
+		   !cu_esp_parse_u16_dec(&p, &start_ch) ||
+		   !cu_esp_expect_char(&p, ',') ||
+		   !cu_esp_parse_u16_dec(&p, &count) ||
+		   !cu_esp_expect_crlf(p) ||
+		   code[0] == 0 ||
+		   start_ch < 1 || start_ch > 14 || count < 1 || start_ch + count - 1 > 14){
+			cu_esp_txp_error();
+			return;
+		}
+		esp_state.country_policy = (uint8)policy;
+		memcpy(esp_state.country_code, code, sizeof(esp_state.country_code));
+		esp_state.country_start_ch = (uint8)start_ch;
+		esp_state.country_count = (uint8)count;
+		cu_esp_txp_ok();
+		return;
 	}
 	cu_esp_txp_error();
 }
@@ -3148,11 +3285,13 @@ void cu_esp_at_rfvdd(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 /* RESTORE                                                                    */
 /* ------------------------------------------------------------------------- */
+static void cu_esp_at_rst_inner(boole restore_115200);
+
 void cu_esp_at_restore(sint8 *cmd_buf){
 	(void)cmd_buf;
 	cu_esp_restore_flash();
 	cu_esp_save_config();
-	cu_esp_at_rst(); /* Replies OK, then reboots */
+	cu_esp_at_rst_inner(TRUE); /* Replies OK, then reboots (115200 once on UzeNet FW) */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3321,7 +3460,7 @@ void cu_esp_at_ciupdate(sint8 *cmd_buf){
 /* ------------------------------------------------------------------------- */
 /* RST                                                                        */
 /* ------------------------------------------------------------------------- */
-void cu_esp_at_rst(void){
+static void cu_esp_at_rst_inner(boole restore_115200){
 	cu_esp_un_f_reset();
 	esp_state.state &= ~ESP_DID_FIRST_TICK;
 	esp_state.wifi_timer = 1;
@@ -3383,9 +3522,22 @@ void cu_esp_at_rst(void){
 	cu_esp_lan_on_cwmode_change(&esp_state);
 	cu_esp_txp_ok();
 	cu_uzenet_esp_boot(CU_UN_BOOT_SW); /* esp_restart(): ESP_RST_SW */
+	if(esp_state.at_firmware_profile == CU_ESP_AT_FW_UZENET){
+		if(restore_115200){
+			/* AT+RESTORE runs the single following boot at 115200 while keeping
+			 * the saved default baud rate at 9600 for all subsequent boots. */
+			(void)cu_esp_set_baud_rate(115200u);
+		}else if(esp_state.uart_baud_rate_default && esp_state.baud_rate != esp_state.uart_baud_rate_default){
+			(void)cu_esp_set_baud_rate(esp_state.uart_baud_rate_default);
+		}
+	}
 	/* The module reboots: it prints its banner again, with echo back on. */
 	esp_state.state |= ESP_ECHO;
 	cu_esp_txp(start_up_string);
+}
+
+void cu_esp_at_rst(void){
+	cu_esp_at_rst_inner(FALSE);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -4150,6 +4302,7 @@ typedef enum{
 	CU_AT_ID_CMD,
 	CU_AT_ID_CWAPPROTO,
 	CU_AT_ID_CWAUTOCONN,
+	CU_AT_ID_CWCOUNTRY,
 	CU_AT_ID_CWDHCP,
 	CU_AT_ID_CWDHCPS,
 	CU_AT_ID_CWHOSTNAME,
@@ -4264,6 +4417,7 @@ static const cu_esp_at_dispatch_entry_t cu_esp_at_dispatch_table[] = {
 	CU_AT_ENTRY("CMD", CU_AT_ID_CMD),
 	CU_AT_ENTRY("CWAPPROTO", CU_AT_ID_CWAPPROTO),
 	CU_AT_ENTRY("CWAUTOCONN", CU_AT_ID_CWAUTOCONN),
+	CU_AT_ENTRY("CWCOUNTRY", CU_AT_ID_CWCOUNTRY),
 	CU_AT_ENTRY("CWDHCP", CU_AT_ID_CWDHCP),
 	CU_AT_ENTRY("CWDHCPS", CU_AT_ID_CWDHCPS),
 	CU_AT_ENTRY("CWHOSTNAME", CU_AT_ID_CWHOSTNAME),
@@ -4393,6 +4547,7 @@ static void cu_esp_at_dispatch_call(uint8 id, sint8 *cmd_buf)
 		case CU_AT_ID_CMD: cu_esp_at_cmd(cmd_buf); return;
 		case CU_AT_ID_CWAPPROTO: cu_esp_at_cwapproto(cmd_buf); return;
 		case CU_AT_ID_CWAUTOCONN: cu_esp_at_cwautoconn(cmd_buf); return;
+		case CU_AT_ID_CWCOUNTRY: cu_esp_at_cwcountry(cmd_buf); return;
 		case CU_AT_ID_CWDHCP: cu_esp_at_cwdhcp(cmd_buf); return;
 		case CU_AT_ID_CWDHCPS: cu_esp_at_cwdhcps(cmd_buf); return;
 		case CU_AT_ID_CWHOSTNAME: cu_esp_at_cwhostname(cmd_buf); return;
