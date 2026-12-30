@@ -659,6 +659,7 @@ static boole savestate_restore_impl(savestate_blob_t const *blob, boole preserve
 	    hardware.features==CU_HW_FEATURES&&hardware.phase<1024U)
 	  cu_avr_hardware_restore(hardware.phase,hardware.drive_mask,hardware.drive_value);
 	}
+	frame_setnew(); /* Nor go on with a frame halted in the old one. */
 	frame_capture_reset(); /* Never export pixels from a different machine state. */
 
 	return TRUE;

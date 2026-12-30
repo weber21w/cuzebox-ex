@@ -63,6 +63,8 @@
 #define GUICORE_GAMEONLY   0x0008U
 /* Runtime offscreen mode: keep CPU pixel buffers, create no host display. */
 #define GUICORE_HEADLESS   0x0010U
+/* Create the window hidden (unattended scripted runs: --gdb-nolimit) */
+#define GUICORE_HIDDEN     0x0020U
 
 
 

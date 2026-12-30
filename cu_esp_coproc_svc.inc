@@ -1191,6 +1191,8 @@ static uint32_t ucp_wall_ms(void) {
     return (uint32_t)(ucp_host_mono_us() / 1000u);
 }
 
+static void cu_boot6_log_append(const char *msg);
+
 static void ucp_link_test_job(const char *host, uint16_t port, coproc_sys_link_test_t *out) {
     uint32_t t0 = ucp_wall_ms();
     uint8_t *ca = NULL, *cert = NULL, *key = NULL;
@@ -1256,7 +1258,26 @@ finish:
         uint32_t dt = ucp_wall_ms() - t0;
         out->elapsed_ms = (uint16_t)(dt > 65535u ? 65535u : dt);
         out->min_heap = ucp_heap_free_now();
+        if (out->stage != COPROC_LINK_TEST_OK && cu_uzenet_has(CU_UN_FEAT_BOOT6)) {
+            char lmsg[64];
+            int16_t t = out->tls_err;
+            snprintf(lmsg, sizeof(lmsg), "LT fail st=%u t=%s%04X cf=%04X h=%luK",
+                     (unsigned)out->stage, t < 0 ? "-" : "", (unsigned)(uint16_t)(t < 0 ? -t : t),
+                     (unsigned)(uint16_t)out->cert_flags, (unsigned long)(out->min_heap / 1024u));
+            cu_boot6_log_append(lmsg);
+        }
     }
+}
+
+/* ucp_enroll_err: the reason goes to the caller as the name, and to /log. */
+static void ucp_enroll_err(uint8_t rsp[120], coproc_sys_enroll_rsp_t *hdr, uint8_t st, const char *msg) {
+    hdr->server_status = st;
+    size_t n = strlen(msg);
+    if (n == 0u) return;
+    if (n > 64u) n = 64u;
+    hdr->name_len = (uint8_t)n;
+    memcpy(rsp + sizeof(*hdr), msg, n);
+    if (cu_uzenet_has(CU_UN_FEAT_BOOT6)) cu_boot6_log_append(msg);
 }
 
 static uint16_t ucp_enroll_job(const char *host, const char *req, uint8_t flags, uint8_t rsp[120]) {
@@ -1269,20 +1290,36 @@ static uint16_t ucp_enroll_job(const char *host, const char *req, uint8_t flags,
     memset(&c, 0, sizeof(c));
     c.fd = UCP_INVALID_SOCK;
     bool open = false;
+    char diag[68];
+    int16_t te = 0, cf = 0;
+    uint16_t p0 = (flags & 1u) ? 34569u : 34568u;
     (void)ucp_pki_inspect(0u, NULL, 0, &ca, &ca_len);
-    if (!ca) { hdr.server_status = 0xFFu; goto done; }
+    if (!ca) { ucp_enroll_err(rsp, &hdr, 0xFFu, "CA missing in client_ca"); goto done; }
     {
-        uint16_t p0 = (flags & 1u) ? 34569u : 34568u;
-        open = ucp_tls_open(&c, host, p0, ca, ca_len, NULL, 0u, NULL, 0u, NULL, NULL);
-        if (!open && !(flags & 1u))
-            open = ucp_tls_open(&c, host, 34569u, ca, ca_len, NULL, 0u, NULL, 0u, NULL, NULL);
+        open = ucp_tls_open(&c, host, p0, ca, ca_len, NULL, 0u, NULL, 0u, &te, &cf);
+        if (!open && !(flags & 1u)) {
+            int16_t te2 = 0, cf2 = 0;
+            open = ucp_tls_open(&c, host, 34569u, ca, ca_len, NULL, 0u, NULL, 0u, &te2, &cf2);
+            if (!open && !te && te2) { te = te2; cf = cf2; }
+        }
     }
     free(ca);
-    if (!open) goto done;
+    if (!open) {
+        /* E is esp_tls's own code, which has no host equivalent: ESP_FAIL. */
+        snprintf(diag, sizeof(diag), "TLS :%u E=%04X T=%s%04X CF=%04X NTP=%u H=%luK",
+                 (unsigned)p0, 0xFFFFu, te < 0 ? "-" : "", (unsigned)(uint16_t)(te < 0 ? -te : te),
+                 (unsigned)(uint16_t)cf, ucp_ntp_utc ? 1u : 0u,
+                 (unsigned long)(ucp_heap_free_now() / 1024u));
+        ucp_enroll_err(rsp, &hdr, 0xFEu, diag);
+        goto done;
+    }
     {
         uint8_t nl = '\n';
         if (ucp_tls_io(&c, (uint8_t *)req, strlen(req), 1u) != 0 ||
-            ucp_tls_io(&c, &nl, 1u, 1u) != 0) goto done;
+            ucp_tls_io(&c, &nl, 1u, 1u) != 0) {
+            ucp_enroll_err(rsp, &hdr, 0xFEu, "Enroll request send failed");
+            goto done;
+        }
     }
     buf = (uint8_t *)malloc(4608u);
     if (!buf) goto done;
@@ -1303,7 +1340,11 @@ static uint16_t ucp_enroll_job(const char *host, const char *req, uint8_t flags,
         }
     }
     ucp_conn_close(&c);
-    if (!expected || got < expected) goto done;
+    if (!expected || got < expected) {
+        snprintf(diag, sizeof(diag), "Enroll reply %u/%u", (unsigned)got, (unsigned)expected);
+        ucp_enroll_err(rsp, &hdr, 0xFEu, diag);
+        goto done;
+    }
     {
         uint8_t st = buf[5], nlen = buf[6], reclen = buf[7];
         uint16_t clen = ucp_get16(buf + 8);
@@ -1314,17 +1355,28 @@ static uint16_t ucp_enroll_job(const char *host, const char *req, uint8_t flags,
             goto done;
         }
         const uint8_t *uzp = buf + 10u + nlen + reclen;
-        bool ok = false;
+        bool cert_ok = false, key_ok = false;
         if (clen >= 32u && memcmp(uzp, "UZP2", 4u) == 0) {
             uint16_t csz = ucp_get16(uzp + 4), ksz = ucp_get16(uzp + 6);
             if (csz && ksz && (uint32_t)8u + csz + ksz == clen) {
-                for (unsigned a = 0; a < 2u && !ok; a++) {
-                    ok = ucp_pki_flash_verify(1u, uzp + 8u, csz) &&
-                         ucp_pki_flash_verify(2u, uzp + 8u + csz, ksz);
+                for (unsigned a = 0; a < 2u && !(cert_ok && key_ok); a++) {
+                    cert_ok = ucp_pki_flash_verify(1u, uzp + 8u, csz);
+                    key_ok = cert_ok && ucp_pki_flash_verify(2u, uzp + 8u + csz, ksz);
                 }
+            } else {
+                snprintf(diag, sizeof(diag), "Bad UZP2 len=%u", (unsigned)clen);
+                ucp_enroll_err(rsp, &hdr, 0xFFu, diag);
+                goto done;
             }
+        } else {
+            snprintf(diag, sizeof(diag), "Bad UZP2 hdr=%u", (unsigned)clen);
+            ucp_enroll_err(rsp, &hdr, 0xFFu, diag);
+            goto done;
         }
-        if (!ok) { hdr.server_status = 0xFFu; goto done; }
+        if (!cert_ok || !key_ok) {
+            ucp_enroll_err(rsp, &hdr, 0xFFu, cert_ok ? "PKI flash/verify fail: key" : "PKI flash/verify fail: cert");
+            goto done;
+        }
         hdr.pki_verified = 1u;
         hdr.name_len = nlen > 24u ? 24u : nlen;
         hdr.recovery_len = reclen > 40u ? 40u : reclen;

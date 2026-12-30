@@ -52,3 +52,9 @@ cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 \
   "$ROOT/tests/sd_write/sd_image_regression.c" "$ROOT/filesys.c" "$ROOT/cu_vfat.c" "$ROOT/cu_spisd.c" \
   -o "$TMP/sd_image_regression"
 "$TMP/sd_image_regression"
+
+cc -std=gnu99 -Wall -Wextra -Werror -DHEADLESS=1 -DFLAG_NOCONSOLE=1 -DCU_VFAT2 \
+  -I"$TMP/include" -I"$ROOT" \
+  "$ROOT/tests/sd_write/sdhost_regression.c" "$ROOT/filesys.c" "$ROOT"/cu_vfat2*.c \
+  -o "$TMP/sdhost_regression"
+"$TMP/sdhost_regression"
