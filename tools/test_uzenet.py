@@ -35,7 +35,7 @@ def main():
         work = Path(tmp)
         sources = sorted((vendor / "src").glob("*.c"))
         common = [cc, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-DENABLE_UZENET=1",
-                  "-DENABLE_ESP=1", "-I"+str(ROOT), "-I"+str(vendor/"include")]
+                  "-DENABLE_ESP=1", "-DCOPROC_MODEL_CYCLES=1", "-I"+str(ROOT), "-I"+str(vendor/"include")]
         if args.sanitize:
             common += ['-g', '-O1', '-fsanitize=address,undefined',
                        '-fno-omit-frame-pointer', '-fno-pie', '-no-pie']

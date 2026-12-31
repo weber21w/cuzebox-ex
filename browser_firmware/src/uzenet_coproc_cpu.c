@@ -5,7 +5,68 @@
 #include "sdkconfig.h"
 #endif
 #include "uzenet_coproc.h"
+#include <stddef.h>
 #include <string.h>
+
+/* Portable C reference implementations remain intact below for cuzebox-ex,
+ * ESP32-C3, and host tests/sanitizers. On ESP8266 Xtensa LX106, dispatch hot
+ * 6502/Z80 ALU & shift routines to pure-leaf assembly in un_coproc_asm_xtensa.S
+ * (verified bit-exact against C by tools/check_xtensa_asm.py). */
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__) && !defined(UN_COPROC_C_REF)
+#  define UN_COPROC_CPU_XTENSA_ASM 1
+extern void    un_asm_p65_adc(coproc_6502_t *c, uint8_t m);
+extern void    un_asm_p65_sbc(coproc_6502_t *c, uint8_t m);
+extern void    un_asm_p65_cmp(coproc_6502_t *c, uint8_t reg, uint8_t m);
+extern void    un_asm_p65_bit(coproc_6502_t *c, uint8_t a, uint8_t v);
+extern void    un_asm_p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m);
+extern void    un_asm_p65_set_zn(coproc_6502_t *c, uint8_t v);
+extern uint8_t un_asm_p65_rmw(coproc_6502_t *c, uint8_t op, uint8_t v);
+extern uint32_t un_asm_p65_huc_cyc(uint8_t op, uint32_t cyc);
+extern void    un_asm_z80_alu(coproc_z80_t *c, uint8_t op, uint8_t v);
+extern uint8_t un_asm_z80_inc8(coproc_z80_t *c, uint8_t v);
+extern uint8_t un_asm_z80_dec8(coproc_z80_t *c, uint8_t v);
+extern uint8_t un_asm_z80_cb_shift(coproc_z80_t *c, uint8_t y, uint8_t v);
+extern uint8_t un_asm_z80_cc(const coproc_z80_t *c, uint8_t y);
+extern uint16_t un_asm_z80_rd_rp(const coproc_z80_t *c, uint8_t p);
+extern void    un_asm_z80_wr_rp(coproc_z80_t *c, uint8_t p, uint16_t v);
+extern void    un_asm_z80_daa(coproc_z80_t *c);
+extern void    un_asm_z80_set_szp(coproc_z80_t *c, uint8_t v);
+extern uint16_t un_asm_z80_add16(coproc_z80_t *c, uint16_t a, uint16_t b, uint32_t mode);
+extern void    un_asm_z80_rot_a(coproc_z80_t *c, uint8_t idx);
+extern uint16_t un_asm_z80_add_sp(coproc_z80_t *c, int8_t d);
+extern uint8_t un_asm_z80_rd_reg(const coproc_z80_t *c, uint8_t idx);
+extern void    un_asm_z80_wr_reg(coproc_z80_t *c, uint8_t idx, uint8_t v);
+extern void    un_asm_z80_bit(coproc_z80_t *c, uint8_t y, uint8_t v);
+extern uint8_t un_asm_z80_ed_rot(coproc_z80_t *c, uint8_t m, uint32_t is_rld);
+extern uint8_t un_asm_z80_cpi_flags(coproc_z80_t *c, uint8_t m, uint16_t bc);
+extern uint16_t un_asm_cp16_addsub(coproc_cp1610_t *c, uint16_t a, uint16_t b, uint32_t is_sub);
+extern int     un_asm_cp16_cond(uint8_t flags, uint8_t cc);
+extern uint32_t un_asm_cp16_shift(coproc_cp1610_t *c, uint32_t op);
+extern uint8_t un_asm_m09_add8(coproc_6809_t *c, uint8_t a, uint8_t b, uint8_t cin);
+extern uint8_t un_asm_m09_sub8(coproc_6809_t *c, uint8_t a, uint8_t b, uint8_t cin);
+extern uint16_t un_asm_m09_addsub16(coproc_6809_t *c, uint16_t a, uint16_t b, uint32_t is_sub);
+extern uint8_t un_asm_m09_unary(coproc_6809_t *c, uint8_t low, uint8_t v, int *write_back);
+extern int     un_asm_m09_cond(uint8_t cc, uint8_t code);
+extern void    un_asm_m09_daa(coproc_6809_t *c);
+extern uint16_t un_asm_m09_tfr_get(const coproc_6809_t *c, uint8_t code);
+extern void    un_asm_m09_tfr_set(coproc_6809_t *c, uint8_t code, uint16_t v);
+_Static_assert(offsetof(coproc_6809_t, a) == 0 && offsetof(coproc_6809_t, b) == 1 &&
+               offsetof(coproc_6809_t, dp) == 2 && offsetof(coproc_6809_t, cc) == 3 &&
+               offsetof(coproc_6809_t, x) == 4 && offsetof(coproc_6809_t, y) == 6 &&
+               offsetof(coproc_6809_t, u) == 8 && offsetof(coproc_6809_t, s) == 10 &&
+               offsetof(coproc_6809_t, pc) == 12 && offsetof(coproc_6809_t, nmi_armed) == 17,
+               "un_asm_m09_* expect packed coproc_6809_t layout");
+_Static_assert(offsetof(coproc_cp1610_t, r) == 0 && offsetof(coproc_cp1610_t, flags) == 16,
+               "un_asm_cp16_* expect r@0, flags@16");
+_Static_assert(offsetof(coproc_6502_t, a) == 0 && offsetof(coproc_6502_t, p) == 4,
+               "un_asm_p65_adc/sbc expect a@0, p@4");
+_Static_assert(offsetof(coproc_z80_t, a) == 0 && offsetof(coproc_z80_t, f) == 1 &&
+               offsetof(coproc_z80_t, b) == 2 && offsetof(coproc_z80_t, c) == 3 &&
+               offsetof(coproc_z80_t, d) == 4 && offsetof(coproc_z80_t, e) == 5 &&
+               offsetof(coproc_z80_t, h) == 6 && offsetof(coproc_z80_t, l) == 7 &&
+               offsetof(coproc_z80_t, sp) == 20 && offsetof(coproc_z80_t, sm83_mode) == 33,
+               "un_asm_z80_* expect a@0, f@1, b..l@2..7, sp@20, sm83_mode@33");
+#endif
 
 #ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
 
@@ -513,7 +574,58 @@ static void beam_flush_to_vm(coproc_beam_state_t *bm, coproc_cpu_ext_t *ext, uin
     }
 }
 
-static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
+static void bus_prepare_fast(coproc_cpu_bus_t *b) {
+    if (!b || !b->mem || b->mem_sz == 0u || b->beam != NULL ||
+        (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+        (b->ext && (b->ext->mem_map_enabled || b->ext->addr_map_count != 0u))) {
+        if (b) { b->fast_rd_lim = 0u; b->fast_wr_lim = 0u; }
+        return;
+    }
+    uint32_t rlim = b->mem_sz;
+    uint32_t wlim = b->mem_sz;
+    const coproc_mmio_t *m = b->mmio;
+    if (m) {
+        if (m->enabled) {
+            if (m->base < rlim) rlim = m->base;
+            if (m->base < wlim) wlim = m->base;
+        }
+        if (m->apu_write && !(m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO)) {
+            if (m->apu_mmio_lo < wlim) wlim = m->apu_mmio_lo;
+        }
+        if (m->log_enabled && m->log_buf && !(m->log_flags & COPROC_MMIO_LOG_Z80_IO)) {
+            if (m->log_lo < wlim) wlim = m->log_lo;
+            if ((m->log_flags & COPROC_MMIO_LOG_TRAP_READS) && m->log_lo < rlim)
+                rlim = m->log_lo;
+        }
+    }
+    const coproc_cpu_ext_t *ext = b->ext;
+    if (ext) {
+        if (ext->io_mode != COPROC_IO_HOOK_OFF && !(ext->io_flags & COPROC_IO_HOOK_FLAG_Z80_IO)) {
+            if (ext->io_lo < rlim) rlim = ext->io_lo;
+            if (ext->io_lo < wlim) wlim = ext->io_lo;
+        }
+        if (ext->watch_enabled && ext->watch_lo < wlim) {
+            wlim = ext->watch_lo;
+        }
+    }
+    b->fast_rd_lim = rlim;
+    b->fast_wr_lim = wlim;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CPU_NOINLINE __attribute__((noinline))
+#define CPU_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define CPU_NOINLINE
+#define CPU_LIKELY(x) (x)
+#endif
+
+static CPU_NOINLINE uint8_t mem_rd_slow(coproc_cpu_bus_t *b, uint32_t addr);
+static CPU_NOINLINE uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
+    if (CPU_LIKELY(addr < b->fast_rd_lim)) return b->mem[addr];
+    return mem_rd_slow(b, addr);
+}
+static CPU_NOINLINE uint8_t mem_rd_slow(coproc_cpu_bus_t *b, uint32_t addr) {
     addr = bus_canon_addr(b, addr);
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE)
@@ -553,7 +665,12 @@ static inline uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
     pager_apply_bank_rules(b->pager, (ext && ext->mem_map_enabled) ? 1 : 0, addr, v, 0);
     return v;
 }
-static inline void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
+static CPU_NOINLINE void mem_wr_slow(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v);
+static CPU_NOINLINE void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
+    if (CPU_LIKELY(addr < b->fast_wr_lim)) { b->mem[addr] = v; return; }
+    mem_wr_slow(b, addr, v);
+}
+static CPU_NOINLINE void mem_wr_slow(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
     addr = bus_canon_addr(b, addr);
     coproc_mmio_t *m = b->mmio;
     if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE) {
@@ -653,9 +770,13 @@ static inline int bus_has_vectors(const coproc_cpu_bus_t *b) {
 #define P65_V 0x40u
 #define P65_N 0x80u
 
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define p65_set_zn un_asm_p65_set_zn
+#else
 static inline void p65_set_zn(coproc_6502_t *c, uint8_t v) {
     c->p = (uint8_t)((c->p & ~(P65_Z | P65_N)) | (v == 0 ? P65_Z : 0u) | (v & 0x80u));
 }
+#endif
 static inline void p65_push(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t v) {
     mem_wr(b, c->zb + 0x0100u + c->sp, v);
     c->sp--;
@@ -682,6 +803,13 @@ static inline uint16_t p65_fetch16(coproc_6502_t *c, coproc_cpu_bus_t *b) {
     return (uint16_t)lo | (uint16_t)((uint16_t)hi << 8);
 }
 
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define p65_adc    un_asm_p65_adc
+#define p65_sbc    un_asm_p65_sbc
+#define p65_cmp    un_asm_p65_cmp
+#define p65_bit    un_asm_p65_bit
+#define p65_alu_rd un_asm_p65_alu_rd
+#else
 static void p65_adc(coproc_6502_t *c, uint8_t m) {
     uint16_t cin = (c->p & P65_C) ? 1u : 0u;
     if (c->p & P65_D) {
@@ -733,6 +861,24 @@ static void p65_cmp(coproc_6502_t *c, uint8_t reg, uint8_t m) {
     p65_set_zn(c, (uint8_t)(diff & 0xFFu));
 }
 
+static void p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m) {
+    switch (op) {
+        case 0: c->a |= m; p65_set_zn(c, c->a); break;
+        case 1: c->a &= m; p65_set_zn(c, c->a); break;
+        case 2: c->a ^= m; p65_set_zn(c, c->a); break;
+        case 3: p65_adc(c, m); break;
+        case 5: c->a = m; p65_set_zn(c, c->a); break;
+        case 6: p65_cmp(c, c->a, m); break;
+        case 7: p65_sbc(c, m); break;
+        default: break;
+    }
+}
+
+static void p65_bit(coproc_6502_t *c, uint8_t a, uint8_t v) {
+    c->p = (uint8_t)((c->p & ~(P65_Z | P65_V | P65_N)) | ((a & v) == 0 ? P65_Z : 0u) | (v & (P65_V | P65_N)));
+}
+#endif
+
 void coproc_6502_reset(coproc_6502_t *c, coproc_cpu_bus_t *bus,
                        uint16_t init_pc, uint16_t init_sp) {
     memset(c, 0, sizeof(*c));
@@ -751,27 +897,10 @@ static uint32_t p65_branch(coproc_6502_t *c, coproc_cpu_bus_t *b, int cond) {
     return ((old_pc & 0xFF00u) != (c->pc & 0xFF00u)) ? 4u : 3u;
 }
 
-static void p65_alu_rd(coproc_6502_t *c, uint8_t op, uint8_t m) {
-    switch (op) {
-        case 0: c->a |= m; p65_set_zn(c, c->a); break;
-        case 1: c->a &= m; p65_set_zn(c, c->a); break;
-        case 2: c->a ^= m; p65_set_zn(c, c->a); break;
-        case 3: p65_adc(c, m); break;
-        case 5: c->a = m; p65_set_zn(c, c->a); break;
-        case 6: p65_cmp(c, c->a, m); break;
-        case 7: p65_sbc(c, m); break;
-        default: break;
-    }
-}
-
 /* A pointer in the zero page at zb */
 static __attribute__((noinline)) uint16_t p65_ptr(coproc_cpu_bus_t *b, uint32_t zb, uint8_t zp) {
     uint8_t lo = mem_rd(b, zb + zp);
     return (uint16_t)(lo | (uint16_t)((uint16_t)mem_rd(b, zb + (uint8_t)(zp + 1u)) << 8));
-}
-
-static void p65_bit(coproc_6502_t *c, uint8_t a, uint8_t v) {
-    c->p = (uint8_t)((c->p & ~(P65_Z | P65_V | P65_N)) | ((a & v) == 0 ? P65_Z : 0u) | (v & (P65_V | P65_N)));
 }
 
 /* The address of modes 1, 3, 5, 7: zp, abs, zp+i, abs+i. Adds to *cyc what a read takes. */
@@ -801,7 +930,25 @@ static uint32_t p65_mem_op(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t op) {
         mem_wr(b, a, kind == 4u ? c->y : kind == 20u ? c->x : (uint8_t)(c->a & c->x));
         return cyc;
     }
-    uint8_t v = mem_rd(b, a), out;
+    uint8_t v = mem_rd(b, a);
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+    switch (kind) {
+        case 5: c->y = v; p65_set_zn(c, v); return cyc;
+        case 29: c->a = v; /* fall through */
+        case 21: c->x = v; p65_set_zn(c, v); return cyc;
+        case 6: if (!(op & 0x10u)) p65_cmp(c, c->y, v); return cyc;
+        case 7: if (!(op & 0x10u)) p65_cmp(c, c->x, v); return cyc;
+        case 1: if (!(op & 0x10u)) p65_bit(c, c->a, v); return cyc;
+        case 16: case 17: case 18: case 19:
+            v = un_asm_p65_rmw(c, (uint8_t)(kind - 16u), v); break;
+        case 22: v = un_asm_p65_rmw(c, 4u, v); break;
+        case 23: v = un_asm_p65_rmw(c, 5u, v); break;
+        case 30: v--; mem_wr(b, a, v); p65_cmp(c, c->a, v); return (op & 0x18u) == 0x18u ? 7u : cyc + 2u;
+        default: return cyc; /* the NOPs */
+    }
+    mem_wr(b, a, v);
+#else
+    uint8_t out;
     uint8_t ci = c->p & P65_C;
     switch (kind) {
         case 5: c->y = v; p65_set_zn(c, v); return cyc;
@@ -822,6 +969,7 @@ static uint32_t p65_mem_op(coproc_6502_t *c, coproc_cpu_bus_t *b, uint8_t op) {
         c->p = (uint8_t)((c->p & ~P65_C) | out);
         p65_set_zn(c, v);
     }
+#endif
     return (op & 0x18u) == 0x18u ? 7u : cyc + 2u;
 }
 
@@ -838,6 +986,9 @@ static uint8_t p65_huc_io(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v, uint32_
 }
 
 /* An instruction the 6502 has too: from its clocks to the HuC6280's */
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define p65_huc_cyc un_asm_p65_huc_cyc
+#else
 static uint32_t p65_huc_cyc(uint8_t op, uint32_t cyc) {
     uint8_t col = op & 0x0Fu;
     if (col == 1u) return 7u;
@@ -846,6 +997,7 @@ static uint32_t p65_huc_cyc(uint8_t op, uint32_t cyc) {
     if (col == 9u) return (op & 0x10u) ? 5u : 2u;
     return col >= 4u && col <= 6u && !(op & 0x10u) ? cyc + 1u : cyc;
 }
+#endif
 
 /* The instructions that change nothing but registers, a bit each */
 static const uint32_t k_huc_reads[8] = {
@@ -963,6 +1115,11 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
     uint32_t idle_pc = 0x10000u, idle_sig = 0u;
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled)) || c->halted) return 0;
+    bus_prepare_fast(b);
+    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP) ||
+                         (b->beam && b->beam->enabled);
+    coproc_6502_t snap = *c;
 
     while (used < budget && !c->halted && !bus_missed(b)) {
         if (ext) {
@@ -977,7 +1134,8 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
                 c->nmi_pending = 1u;
             }
         }
-        coproc_6502_t snap = *c;
+        uint16_t inst_pc = c->pc;
+        if (can_snap) snap = *c;
         uint16_t tape_snap = 0u;
         uint32_t cyc_snap = 0u;
         if (b->beam && b->beam->enabled) {
@@ -1020,7 +1178,7 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             c->p |= P65_I;
             if (zb) c->p &= (uint8_t)~P65_D;
             c->pc = mem_rd16(b, vec);
-            if (bus_missed(b)) { *c = snap; break; }
+            if (can_snap && bus_missed(b)) { *c = snap; break; }
             used += 7u;
             if (ext) ext->total_cycles += 7u;
             continue;
@@ -1043,7 +1201,7 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
         }
 
         uint8_t op = p65_fetch(c, b);
-        if (bus_missed(b)) { *c = snap; break; }
+        if (can_snap && bus_missed(b)) { *c = snap; break; }
         uint32_t cyc = 2u;
         if (zb) {
             cyc = p65_huc(c, b, op);
@@ -1142,10 +1300,15 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
             case 0xCA: c->x--; p65_set_zn(c, c->x); break;
             case 0xC8: c->y++; p65_set_zn(c, c->y); break;
             case 0x88: c->y--; p65_set_zn(c, c->y); break;
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            case 0x0A: case 0x2A: case 0x4A: case 0x6A:
+                c->a = un_asm_p65_rmw(c, (uint8_t)(op >> 5), c->a); break;
+#else
             case 0x0A: c->p = (uint8_t)((c->p & ~P65_C) | ((c->a & 0x80u) ? P65_C : 0u)); c->a <<= 1; p65_set_zn(c, c->a); break;
             case 0x4A: c->p = (uint8_t)((c->p & ~P65_C) | (c->a & 1u)); c->a >>= 1; p65_set_zn(c, c->a); break;
             case 0x2A: { uint8_t ci = (c->p & P65_C) ? 1u : 0u; c->p = (uint8_t)((c->p & ~P65_C) | ((c->a & 0x80u) ? P65_C : 0u)); c->a = (uint8_t)((c->a << 1) | ci); p65_set_zn(c, c->a); break; }
             case 0x6A: { uint8_t ci = (c->p & P65_C) ? 0x80u : 0u; c->p = (uint8_t)((c->p & ~P65_C) | (c->a & 1u)); c->a = (uint8_t)((c->a >> 1) | ci); p65_set_zn(c, c->a); break; }
+#endif
             case 0x20: { uint16_t tgt = p65_fetch16(c, b); p65_push16(c, b, (uint16_t)(c->pc - 1u)); c->pc = tgt; cyc = 6u; break; }
             case 0x60: c->pc = (uint16_t)(p65_pop16(c, b) + 1u); cyc = 6u; break;
             case 0x40: c->p = (uint8_t)((p65_pop(c, b) & ~P65_B) | P65_U); c->pc = p65_pop16(c, b); cyc = 6u; break;
@@ -1204,18 +1367,18 @@ finish_ins:
             /* A short loop that only reads, back with the same registers: it waits, for the
              * next event at the earliest. That is what music programs do most of the time. */
             if (!((k_huc_reads[op >> 5] >> (op & 31u)) & 1u)) idle_pc = 0x10000u;
-            else if ((uint16_t)(snap.pc - c->pc) < 16u) {
+            else if ((uint16_t)(inst_pc - c->pc) < 16u) {
                 uint32_t sig = c->a | ((uint32_t)c->x << 8) | ((uint32_t)c->y << 16) | ((uint32_t)c->p << 24);
-                if (idle_pc == snap.pc && idle_sig == sig && ext) {
+                if (idle_pc == inst_pc && idle_sig == sig && ext) {
                     uint32_t skip = budget - used, left = ext->io_next_event - ext->total_cycles;
                     if (ext->io_next_event && left < skip) skip = left;
                     if (cyc < skip) cyc = skip;
                 }
-                idle_pc = snap.pc;
+                idle_pc = inst_pc;
                 idle_sig = sig;
             }
         }
-        if (bus_missed(b) || (b->beam && (b->beam->sync_hit || b->beam->tape_full))) {
+        if (can_snap && (bus_missed(b) || (b->beam && (b->beam->sync_hit || b->beam->tape_full)))) {
             *c = snap;
             if (b->beam) {
                 b->beam->tape_count = tape_snap;
@@ -1295,10 +1458,12 @@ static inline uint8_t z80_pack_f(const coproc_z80_t *c, uint8_t r8, int z, int n
                      (pv ? Z80_P : 0u) | (n ? Z80_N : 0u) | (cy ? Z80_C : 0u));
 }
 
+#ifndef UN_COPROC_CPU_XTENSA_ASM
 static uint8_t z80_parity(uint8_t v) {
     v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
     return (v & 1u) ? 0u : Z80_P;
 }
+#endif
 static inline uint16_t z80_hl(const coproc_z80_t *c) { return (uint16_t)(((uint16_t)c->h << 8) | c->l); }
 static inline uint16_t z80_bc(const coproc_z80_t *c) { return (uint16_t)(((uint16_t)c->b << 8) | c->c); }
 static inline uint16_t z80_de(const coproc_z80_t *c) { return (uint16_t)(((uint16_t)c->d << 8) | c->e); }
@@ -1318,17 +1483,34 @@ static inline uint16_t z80_pop16(coproc_z80_t *c, coproc_cpu_bus_t *b) {
     return v;
 }
 static uint8_t z80_rd_r(const coproc_z80_t *c, coproc_cpu_bus_t *b, uint8_t idx) {
-    switch (idx & 7u) {
+    idx &= 7u;
+    if (idx == 6u) return mem_rd(b, z80_hl(c));
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+    return un_asm_z80_rd_reg(c, idx);
+#else
+    switch (idx) {
         case 0: return c->b; case 1: return c->c; case 2: return c->d; case 3: return c->e;
-        case 4: return c->h; case 5: return c->l; case 6: return mem_rd(b, z80_hl(c)); default: return c->a;
+        case 4: return c->h; case 5: return c->l; default: return c->a;
     }
+#endif
 }
 static void z80_wr_r(coproc_z80_t *c, coproc_cpu_bus_t *b, uint8_t idx, uint8_t v) {
-    switch (idx & 7u) {
+    idx &= 7u;
+    if (idx == 6u) { mem_wr(b, z80_hl(c), v); return; }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+    un_asm_z80_wr_reg(c, idx, v);
+#else
+    switch (idx) {
         case 0: c->b = v; break; case 1: c->c = v; break; case 2: c->d = v; break; case 3: c->e = v; break;
-        case 4: c->h = v; break; case 5: c->l = v; break; case 6: mem_wr(b, z80_hl(c), v); break; default: c->a = v; break;
+        case 4: c->h = v; break; case 5: c->l = v; break; default: c->a = v; break;
     }
+#endif
 }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define z80_rd_rp un_asm_z80_rd_rp
+#define z80_wr_rp un_asm_z80_wr_rp
+#define z80_cc    un_asm_z80_cc
+#else
 static uint16_t z80_rd_rp(const coproc_z80_t *c, uint8_t p) {
     switch (p & 3u) {
         case 0: return z80_bc(c); case 1: return z80_de(c); case 2: return z80_hl(c); default: return c->sp;
@@ -1358,6 +1540,13 @@ static uint8_t z80_cc(const coproc_z80_t *c, uint8_t y) {
         case 6: return !(c->f & Z80_S); default: return (c->f & Z80_S);
     }
 }
+#endif
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define z80_alu      un_asm_z80_alu
+#define z80_inc8     un_asm_z80_inc8
+#define z80_dec8     un_asm_z80_dec8
+#define z80_cb_shift un_asm_z80_cb_shift
+#else
 static void z80_alu(coproc_z80_t *c, uint8_t op, uint8_t v) {
     switch (op & 7u) {
         case 0: case 1: {
@@ -1410,6 +1599,7 @@ static uint8_t z80_cb_shift(coproc_z80_t *c, uint8_t y, uint8_t v) {
     c->f = z80_pack_f(c, v, v == 0, 0, 0, co != 0, z80_parity(v) != 0);
     return v;
 }
+#endif
 static uint32_t z80_exec_cb(coproc_z80_t *c, coproc_cpu_bus_t *b) {
     uint8_t op = z80_fetch(c, b);
     uint8_t x = (uint8_t)(op >> 6), y = (uint8_t)((op >> 3) & 7u), z = (uint8_t)(op & 7u);
@@ -1417,11 +1607,15 @@ static uint32_t z80_exec_cb(coproc_z80_t *c, coproc_cpu_bus_t *b) {
     if (x == 0u) {
         z80_wr_r(c, b, z, z80_cb_shift(c, y, v));
     } else if (x == 1u) {
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+        un_asm_z80_bit(c, y, v);
+#else
         if (c->sm83_mode) {
             c->f = (uint8_t)((c->f & SM83_C) | SM83_H | (((v & (uint8_t)(1u << y)) == 0u) ? SM83_Z : 0u));
         } else {
             c->f = (uint8_t)((c->f & Z80_C) | Z80_H | (((v & (uint8_t)(1u << y)) == 0u) ? Z80_Z : 0u));
         }
+#endif
     } else if (x == 2u) z80_wr_r(c, b, z, (uint8_t)(v & ~(1u << y)));
     else z80_wr_r(c, b, z, (uint8_t)(v | (1u << y)));
     return (z == 6u) ? ((x == 1u) ? 12u : 15u) : 8u;
@@ -1431,11 +1625,15 @@ static uint32_t z80_exec_idx(coproc_z80_t *c, coproc_cpu_bus_t *b, uint16_t *idx
     switch (sub) {
         case 0x09: case 0x19: case 0x29: case 0x39: {
             uint16_t rp = (sub == 0x29) ? *idx : z80_rd_rp(c, (uint8_t)(sub >> 4));
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            *idx = un_asm_z80_add16(c, *idx, rp, 1u);
+#else
             uint32_t sum = (uint32_t)*idx + rp;
             c->f = (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) |
                              (((((*idx) & 0x0FFFu) + (rp & 0x0FFFu)) > 0x0FFFu) ? Z80_H : 0u) |
                              (sum > 0xFFFFu ? Z80_C : 0u));
             *idx = (uint16_t)sum;
+#endif
             return 15u;
         }
         case 0x21: *idx = z80_fetch16(c, b); return 14u;
@@ -1468,7 +1666,11 @@ static uint32_t z80_exec_idx(coproc_z80_t *c, coproc_cpu_bus_t *b, uint16_t *idx
             uint8_t v = mem_rd(b, ea);
             if (x == 0u) { v = z80_cb_shift(c, y, v); mem_wr(b, ea, v); }
             else if (x == 1u) {
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                un_asm_z80_bit(c, y, v);
+#else
                 c->f = (uint8_t)((c->f & Z80_C) | Z80_H | (((v & (uint8_t)(1u << y)) == 0u) ? Z80_Z : 0u));
+#endif
                 return 20u;
             } else if (x == 2u) { v = (uint8_t)(v & ~(1u << y)); mem_wr(b, ea, v); }
             else { v = (uint8_t)(v | (1u << y)); mem_wr(b, ea, v); }
@@ -1550,9 +1752,13 @@ static uint8_t z80_io_in(coproc_cpu_bus_t *b, uint16_t port) {
     }
     return 0xFFu;
 }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define z80_set_szp un_asm_z80_set_szp
+#else
 static inline void z80_set_szp(coproc_z80_t *c, uint8_t v) {
     c->f = (uint8_t)((c->f & Z80_C) | (v & Z80_S) | (v == 0u ? Z80_Z : 0u) | z80_parity(v));
 }
+#endif
 static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
     uint8_t op = z80_fetch(c, b);
     switch (op) {
@@ -1565,25 +1771,22 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
             mem_wr16(b, z80_fetch16(c, b), z80_rd_rp(c, (uint8_t)((op >> 4) & 3u))); return 20u;
         case 0x41: case 0x49: case 0x51: case 0x59: case 0x61: case 0x69: case 0x79: {
             /* OUT (C), r */
-            uint8_t r = (uint8_t)((op >> 3) & 7u);
-            uint8_t v = (r == 0) ? c->b : (r == 1) ? c->c : (r == 2) ? c->d : (r == 3) ? c->e
-                      : (r == 4) ? c->h : (r == 5) ? c->l : c->a;
-            z80_io_out(b, z80_bc(c), v);
+            z80_io_out(b, z80_bc(c), z80_rd_r(c, b, (uint8_t)((op >> 3) & 7u)));
             return 12u;
         }
         case 0x40: case 0x48: case 0x50: case 0x58: case 0x60: case 0x68: case 0x78: {
             /* IN r, (C) */
             uint8_t v = z80_io_in(b, z80_bc(c));
-            uint8_t r = (uint8_t)((op >> 3) & 7u);
-            if (r == 0) c->b = v; else if (r == 1) c->c = v; else if (r == 2) c->d = v;
-            else if (r == 3) c->e = v; else if (r == 4) c->h = v; else if (r == 5) c->l = v;
-            else if (r == 7) c->a = v;
+            z80_wr_r(c, b, (uint8_t)((op >> 3) & 7u), v);
             z80_set_szp(c, v);
             return 12u;
         }
         case 0x42: case 0x52: case 0x62: case 0x72: {
             /* SBC HL, rr */
             uint16_t hl = z80_hl(c), rp = z80_rd_rp(c, (uint8_t)((op >> 4) & 3u));
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            uint16_t r16 = un_asm_z80_add16(c, hl, rp, 3u);
+#else
             uint32_t ci = z80_get_c(c);
             uint32_t diff = (uint32_t)hl - rp - ci;
             uint16_t r16 = (uint16_t)diff;
@@ -1592,11 +1795,15 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
             c->f = (uint8_t)(((r16 >> 8) & Z80_S) | (r16 == 0u ? Z80_Z : 0u) |
                              (hc ? Z80_H : 0u) | (ov ? Z80_P : 0u) | Z80_N |
                              (diff > 0xFFFFu ? Z80_C : 0u));
+#endif
             c->h = (uint8_t)(r16 >> 8); c->l = (uint8_t)r16; return 15u;
         }
         case 0x4A: case 0x5A: case 0x6A: case 0x7A: {
             /* ADC HL, rr */
             uint16_t hl = z80_hl(c), rp = z80_rd_rp(c, (uint8_t)((op >> 4) & 3u));
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            uint16_t r16 = un_asm_z80_add16(c, hl, rp, 2u);
+#else
             uint32_t ci = z80_get_c(c);
             uint32_t sum = (uint32_t)hl + rp + ci;
             uint16_t r16 = (uint16_t)sum;
@@ -1605,22 +1812,25 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
             c->f = (uint8_t)(((r16 >> 8) & Z80_S) | (r16 == 0u ? Z80_Z : 0u) |
                              (hc ? Z80_H : 0u) | (ov ? Z80_P : 0u) |
                              (sum > 0xFFFFu ? Z80_C : 0u));
+#endif
             c->h = (uint8_t)(r16 >> 8); c->l = (uint8_t)r16; return 15u;
         }
-        case 0x67: { /* RRD */
+        case 0x67: case 0x6F: { /* RRD / RLD */
             uint16_t hl = z80_hl(c);
-            uint8_t m = mem_rd(b, hl), a_lo = (uint8_t)(c->a & 0x0Fu);
-            c->a = (uint8_t)((c->a & 0xF0u) | (m & 0x0Fu));
-            mem_wr(b, hl, (uint8_t)((a_lo << 4) | (m >> 4)));
+            uint8_t m = mem_rd(b, hl);
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            mem_wr(b, hl, un_asm_z80_ed_rot(c, m, (op == 0x6Fu) ? 1u : 0u));
+#else
+            uint8_t a_lo = (uint8_t)(c->a & 0x0Fu);
+            if (op == 0x67u) {
+                c->a = (uint8_t)((c->a & 0xF0u) | (m & 0x0Fu));
+                mem_wr(b, hl, (uint8_t)((a_lo << 4) | (m >> 4)));
+            } else {
+                c->a = (uint8_t)((c->a & 0xF0u) | (m >> 4));
+                mem_wr(b, hl, (uint8_t)((m << 4) | a_lo));
+            }
             z80_set_szp(c, c->a);
-            return 18u;
-        }
-        case 0x6F: { /* RLD */
-            uint16_t hl = z80_hl(c);
-            uint8_t m = mem_rd(b, hl), a_lo = (uint8_t)(c->a & 0x0Fu);
-            c->a = (uint8_t)((c->a & 0xF0u) | (m >> 4));
-            mem_wr(b, hl, (uint8_t)((m << 4) | a_lo));
-            z80_set_szp(c, c->a);
+#endif
             return 18u;
         }
         case 0x4B: case 0x5B: case 0x6B: case 0x7B:
@@ -1640,13 +1850,18 @@ static uint32_t z80_exec_ed(coproc_z80_t *c, coproc_cpu_bus_t *b) {
         case 0xA1: case 0xB1: case 0xA9: case 0xB9: {
             int step = (op & 0x08u) ? -1 : 1;
             uint16_t hl = z80_hl(c), bc = z80_bc(c);
-            uint8_t m = mem_rd(b, hl), r = (uint8_t)(c->a - m);
+            uint8_t m = mem_rd(b, hl);
             hl = (uint16_t)(hl + step); bc--;
             c->h = (uint8_t)(hl >> 8); c->l = (uint8_t)hl;
             c->b = (uint8_t)(bc >> 8); c->c = (uint8_t)bc;
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            uint8_t r = un_asm_z80_cpi_flags(c, m, bc);
+#else
+            uint8_t r = (uint8_t)(c->a - m);
             c->f = (uint8_t)((c->f & Z80_C) | (r & Z80_S) | (r == 0u ? Z80_Z : 0u) |
                              (((c->a & 0x0Fu) < (m & 0x0Fu)) ? Z80_H : 0u) |
                              (bc ? Z80_P : 0u) | Z80_N);
+#endif
             if ((op & 0x10u) && bc && r != 0u) { c->pc = (uint16_t)(c->pc - 2u); return 21u; }
             return 16u;
         }
@@ -1686,6 +1901,10 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
     uint32_t used = 0;
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled))) return 0;
+    bus_prepare_fast(b);
+    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
+    coproc_z80_t snap = *c;
 
     while (used < budget && !bus_missed(b)) {
         if (ext) {
@@ -1705,11 +1924,11 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                 c->irq_pending = 1u;
             }
         }
-        coproc_z80_t snap = *c;
+        if (can_snap) snap = *c;
         if (c->nmi_pending) {
             c->nmi_pending = 0; c->halted = 0; c->iff2 = c->iff1; c->iff1 = 0;
             z80_push16(c, b, c->pc); c->pc = 0x0066u;
-            if (bus_missed(b)) { *c = snap; break; }
+            if (can_snap && bus_missed(b)) { *c = snap; break; }
             used += 11u;
             if (ext) ext->total_cycles += 11u;
             continue;
@@ -1720,7 +1939,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             if (c->sm83_mode) c->pc = c->irq_vec;
             else c->pc = (c->im == 2u) ? mem_rd16(b, (uint32_t)(((uint16_t)c->i << 8) | c->irq_vec))
                        : (c->im == 1u ? 0x0038u : (uint16_t)(c->irq_vec & 0x38u));
-            if (bus_missed(b)) { *c = snap; break; }
+            if (can_snap && bus_missed(b)) { *c = snap; break; }
             used += 13u;
             if (ext) ext->total_cycles += 13u;
             continue;
@@ -1739,7 +1958,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
         }
 
         uint8_t op = z80_fetch(c, b);
-        if (bus_missed(b)) { *c = snap; break; }
+        if (can_snap && bus_missed(b)) { *c = snap; break; }
         c->r = (uint8_t)((c->r & 0x80u) | ((c->r + 1u) & 0x7Fu));
         uint32_t cyc = 4u;
 
@@ -1792,6 +2011,10 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                 break;
             case 0x09: case 0x19: case 0x29: case 0x39: {
                 uint16_t hl = z80_hl(c), rp = z80_rd_rp(c, (uint8_t)(op >> 4));
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                uint16_t sum = un_asm_z80_add16(c, hl, rp, 0u);
+                cyc = c->sm83_mode ? 8u : 11u;
+#else
                 uint32_t sum = (uint32_t)hl + rp;
                 if (c->sm83_mode) {
                     c->f = (uint8_t)((c->f & SM83_Z) |
@@ -1802,6 +2025,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                     c->f = (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | (sum > 0xFFFFu ? Z80_C : 0u));
                     cyc = 11u;
                 }
+#endif
                 c->h = (uint8_t)(sum >> 8); c->l = (uint8_t)sum; break;
             }
             case 0x08:
@@ -1861,19 +2085,27 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             case 0xE8:
                 if (c->sm83_mode) {
                     int8_t d = (int8_t)z80_fetch(c, b);
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                    c->sp = un_asm_z80_add_sp(c, d); cyc = 16u;
+#else
                     uint8_t u = (uint8_t)d;
                     c->f = (uint8_t)((((c->sp & 0x0Fu) + (u & 0x0Fu)) > 0x0Fu ? SM83_H : 0u) |
                                      (((c->sp & 0xFFu) + u) > 0xFFu ? SM83_C : 0u));
                     c->sp = (uint16_t)(c->sp + d); cyc = 16u;
+#endif
                 } else if (z80_cc(c, 5u)) { c->pc = z80_pop16(c, b); cyc = 11u; } else cyc = 5u;
                 break;
             case 0xF8:
                 if (c->sm83_mode) {
                     int8_t d = (int8_t)z80_fetch(c, b);
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                    uint16_t res = un_asm_z80_add_sp(c, d);
+#else
                     uint8_t u = (uint8_t)d;
                     c->f = (uint8_t)((((c->sp & 0x0Fu) + (u & 0x0Fu)) > 0x0Fu ? SM83_H : 0u) |
                                      (((c->sp & 0xFFu) + u) > 0xFFu ? SM83_C : 0u));
                     uint16_t res = (uint16_t)(c->sp + d);
+#endif
                     c->h = (uint8_t)(res >> 8); c->l = (uint8_t)res; cyc = 12u;
                 } else if (z80_cc(c, 7u)) { c->pc = z80_pop16(c, b); cyc = 11u; } else cyc = 5u;
                 break;
@@ -1888,6 +2120,9 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                 z80_push16(c, b, c->pc); c->pc = (uint16_t)(op & 0x38u); cyc = 11u; break;
             case 0xF3: c->iff1 = c->iff2 = 0; break; case 0xFB: c->iff1 = c->iff2 = 1; break;
             case 0x27: { /* DAA (SM83 and Z80 exact flag rules) */
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                un_asm_z80_daa(c);
+#else
                 uint8_t a = c->a;
                 if (c->sm83_mode) {
                     uint8_t cy = (c->f & SM83_C) ? 1u : 0u;
@@ -1913,7 +2148,9 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                     c->f = (uint8_t)((c->f & Z80_N) | (a & Z80_S) | (a == 0u ? Z80_Z : 0u) |
                                      (nh ? Z80_H : 0u) | z80_parity(a) | (cy ? Z80_C : 0u));
                 }
-                c->a = a; cyc = 4u; break;
+                c->a = a;
+#endif
+                cyc = 4u; break;
             }
             case 0x2F: c->a = (uint8_t)~c->a; c->f |= c->sm83_mode ? (SM83_N | SM83_H) : (Z80_H | Z80_N); break;
             case 0x37:
@@ -1932,10 +2169,15 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
                 if (!c->sm83_mode) { c->a = z80_io_in(b, (uint16_t)(((uint16_t)c->a << 8) | z80_fetch(c, b))); cyc = 11u; }
                 else cyc = 4u;
                 break;
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            case 0x07: case 0x0F: case 0x17: case 0x1F:
+                un_asm_z80_rot_a(c, (uint8_t)(op >> 3)); break;
+#else
             case 0x07: { uint8_t co = (c->a >> 7) & 1u; c->a = (uint8_t)((c->a << 1) | co); c->f = c->sm83_mode ? (uint8_t)(co ? SM83_C : 0u) : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | co); break; }
             case 0x0F: { uint8_t co = c->a & 1u; c->a = (uint8_t)((c->a >> 1) | (co << 7)); c->f = c->sm83_mode ? (uint8_t)(co ? SM83_C : 0u) : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | co); break; }
             case 0x17: { uint8_t ci = z80_get_c(c), co = (c->a >> 7) & 1u; c->a = (uint8_t)((c->a << 1) | ci); c->f = c->sm83_mode ? (uint8_t)(co ? SM83_C : 0u) : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | co); break; }
             case 0x1F: { uint8_t ci = z80_get_c(c), co = c->a & 1u; c->a = (uint8_t)((c->a >> 1) | (ci << 7)); c->f = c->sm83_mode ? (uint8_t)(co ? SM83_C : 0u) : (uint8_t)((c->f & (Z80_S | Z80_Z | Z80_P)) | co); break; }
+#endif
             case 0xE3: if (!c->sm83_mode) { uint16_t t = mem_rd16(b, c->sp); mem_wr16(b, c->sp, z80_hl(c)); c->h = (uint8_t)(t >> 8); c->l = (uint8_t)t; cyc = 19u; } break;
             case 0xF9: c->sp = z80_hl(c); cyc = c->sm83_mode ? 8u : 6u; break;
             case 0xCB: cyc = z80_exec_cb(c, b); break;
@@ -1947,7 +2189,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             default: break;
         }
 z80_done:
-        if (bus_missed(b)) { *c = snap; break; }
+        if (can_snap && bus_missed(b)) { *c = snap; break; }
         used += cyc;
         if (ext) ext->total_cycles += cyc;
     }
@@ -2145,9 +2387,13 @@ void coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
 uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0;
     if (!b || !b->mem || !b->mem_sz || c->halted) return 0;
+    bus_prepare_fast(b);
+    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+                         (b->ext && b->ext->io_mode == COPROC_IO_HOOK_TRAP);
+    coproc_68k_t snap = *c;
 
     while (used < budget && !c->halted && !bus_missed(b)) {
-        coproc_68k_t snap = *c;
+        if (can_snap) snap = *c;
         uint8_t ipl = (uint8_t)((c->sr >> 8) & 7u);
         if (c->nmi_pending || (c->irq_pending && c->irq_level > ipl)) {
             uint8_t lvl = c->nmi_pending ? 7u : c->irq_level;
@@ -2157,12 +2403,12 @@ uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             m68_push32(c, b, c->pc);
             m68_push16(c, b, old_sr);
             c->pc = mem_rd32_be(b, (uint32_t)(24u + lvl) * 4u);
-            if (bus_missed(b)) { *c = snap; break; }
+            if (can_snap && bus_missed(b)) { *c = snap; break; }
             used += 44u; continue;
         }
 
         uint16_t op = m68_fetch16(c, b);
-        if (bus_missed(b)) { *c = snap; break; }
+        if (can_snap && bus_missed(b)) { *c = snap; break; }
         uint8_t grp = (uint8_t)(op >> 12);
         uint8_t rx = (uint8_t)((op >> 9) & 7u);
         uint8_t opm = (uint8_t)((op >> 6) & 7u);
@@ -2479,7 +2725,7 @@ uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
             }
             default: break;
         }
-        if (bus_missed(b)) { *c = snap; break; }
+        if (can_snap && bus_missed(b)) { *c = snap; break; }
         used += cyc;
     }
     return used;
@@ -2604,6 +2850,10 @@ static inline void cp16_set_sz(coproc_cp1610_t *c, uint16_t v) {
                          ((v == 0u) ? CP16_Z : 0u));
 }
 
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define cp16_add(c, a, b) un_asm_cp16_addsub((c), (a), (b), 0u)
+#define cp16_sub(c, a, b) un_asm_cp16_addsub((c), (a), (b), 1u)
+#else
 static inline uint16_t cp16_add(coproc_cp1610_t *c, uint16_t a, uint16_t b) {
     uint32_t r = (uint32_t)a + (uint32_t)b;
     uint16_t r16 = (uint16_t)r;
@@ -2627,6 +2877,7 @@ static inline uint16_t cp16_sub(coproc_cp1610_t *c, uint16_t a, uint16_t b) {
     c->flags = f;
     return r16;
 }
+#endif
 
 void coproc_cp1610_reset(coproc_cp1610_t *c, uint16_t init_pc, uint16_t init_sp) {
     memset(c, 0, sizeof(*c));
@@ -2740,6 +2991,9 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
         } else if (op < 0x0080u) {
             /* Shifts & Rotates on R0..R3 (non-interruptible) */
             c->non_int = 1u;
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+            cyc = un_asm_cp16_shift(c, op);
+#else
             uint8_t d = (uint8_t)(op & 3u);
             uint8_t m2 = (uint8_t)((op >> 2) & 1u); /* 0 => 1-bit, 1 => 2-bit */
             uint8_t sub = (uint8_t)((op >> 3) & 7u);
@@ -2846,6 +3100,7 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
                     break;
                 }
             }
+#endif
         } else if (op < 0x0200u) {
             /* Register-to-Register: MOVR, ADDR, SUBR, CMPR, ANDR, XORR */
             uint8_t grp = (uint8_t)((op >> 6) & 7u);
@@ -2875,6 +3130,9 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
             uint8_t cc = (uint8_t)(op & 0x0Fu);
             int taken = 0;
             if (!ext_b) {
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                taken = un_asm_cp16_cond(c->flags, cc);
+#else
                 uint8_t S = (c->flags & CP16_S) ? 1u : 0u;
                 uint8_t Z = (c->flags & CP16_Z) ? 1u : 0u;
                 uint8_t O = (c->flags & CP16_O) ? 1u : 0u;
@@ -2890,6 +3148,7 @@ uint32_t coproc_cp1610_step(coproc_cp1610_t *c, coproc_cpu_bus_t *b, uint32_t bu
                     case 7u: taken = (S != C); break;
                 }
                 if (cc & 8u) taken = !taken;
+#endif
             }
             if (taken) {
                 c->r[7] = back ? (uint16_t)(c->r[7] - 1u - disp) : (uint16_t)(c->r[7] + disp);
@@ -3048,6 +3307,13 @@ static inline void m09_nzv0_16(coproc_6809_t *c, uint16_t v) {
             | ((v & 0x8000u) ? M6809_CC_N : 0u)
             | (v == 0u ? M6809_CC_Z : 0u));
 }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define m09_add8 un_asm_m09_add8
+#define m09_sub8 un_asm_m09_sub8
+#define m09_add16(c_, a_, b_) un_asm_m09_addsub16((c_), (a_), (b_), 0u)
+#define m09_sub16(c_, a_, b_) un_asm_m09_addsub16((c_), (a_), (b_), 1u)
+#define m09_cond un_asm_m09_cond
+#else
 static inline uint8_t m09_add8(coproc_6809_t *c, uint8_t a, uint8_t b, uint8_t cin) {
     uint16_t r = (uint16_t)a + b + cin;
     uint8_t res = (uint8_t)r;
@@ -3117,6 +3383,7 @@ static inline int m09_cond(uint8_t cc, uint8_t code) {
         default:  return z || (n != v);
     }
 }
+#endif
 static uint16_t *m09_idx_reg(coproc_6809_t *c, uint8_t pb) {
     switch ((pb >> 5) & 3u) {
         case 0: return &c->x;
@@ -3159,6 +3426,10 @@ static uint16_t m09_ea_idx(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t *extr
     *extra_cyc = ec;
     return ea;
 }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define m09_tfr_get un_asm_m09_tfr_get
+#define m09_tfr_set un_asm_m09_tfr_set
+#else
 static uint16_t m09_tfr_get(const coproc_6809_t *c, uint8_t code) {
     switch (code & 0x0Fu) {
         case 0x0: return m09_get_d(c);
@@ -3189,6 +3460,7 @@ static void m09_tfr_set(coproc_6809_t *c, uint8_t code, uint16_t v) {
         default:  break;
     }
 }
+#endif
 static uint32_t m09_push_mask(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t *sp, uint8_t mask, int is_u) {
     uint32_t cyc = 5u;
     if (mask & 0x80u) { m09_push16(b, sp, c->pc); cyc += 2u; }
@@ -3217,6 +3489,9 @@ static uint32_t m09_pull_mask(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t *s
     if (mask & 0x80u) { c->pc = m09_pull16(b, sp); cyc += 2u; }
     return cyc;
 }
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+#define m09_unary un_asm_m09_unary
+#else
 static uint8_t m09_unary(coproc_6809_t *c, uint8_t low, uint8_t v, int *write_back) {
     *write_back = 1;
     switch (low) {
@@ -3306,6 +3581,7 @@ static uint8_t m09_unary(coproc_6809_t *c, uint8_t low, uint8_t v, int *write_ba
             return v;
     }
 }
+#endif
 static void m09_enter_int(coproc_6809_t *c, coproc_cpu_bus_t *b, uint16_t vec, int fast, uint8_t mask_set) {
     if (c->halted != 1u) {
         if (fast) {
@@ -3338,6 +3614,10 @@ void coproc_6809_reset(coproc_6809_t *c, coproc_cpu_bus_t *bus,
 uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget) {
     uint32_t used = 0u;
     coproc_cpu_ext_t *ext = b->ext;
+    bus_prepare_fast(b);
+    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
+                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
+    coproc_6809_t snap = *c;
     while (used < budget) {
         if (ext && ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&
             ext->total_cycles >= ext->io_next_event) {
@@ -3404,7 +3684,7 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
             }
         }
 
-        coproc_6809_t snap = *c;
+        if (can_snap) snap = *c;
         uint8_t op = m09_f8(c, b);
         uint32_t cyc = 2u;
 
@@ -3529,6 +3809,9 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
                 case 0x16u: { int16_t off = (int16_t)m09_f16(c, b); c->pc = (uint16_t)(c->pc + (uint16_t)off); cyc = 5u; break; } /* LBRA */
                 case 0x17u: { int16_t off = (int16_t)m09_f16(c, b); m09_push16(b, &c->s, c->pc); c->pc = (uint16_t)(c->pc + (uint16_t)off); cyc = 9u; break; } /* LBSR */
                 case 0x19u: { /* DAA */
+#ifdef UN_COPROC_CPU_XTENSA_ASM
+                    un_asm_m09_daa(c);
+#else
                     uint16_t t = c->a;
                     uint8_t msn = (uint8_t)(c->a & 0xF0u), lsn = (uint8_t)(c->a & 0x0Fu);
                     if ((c->cc & M6809_CC_H) || lsn > 9u) t += 0x06u;
@@ -3538,6 +3821,7 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
                             | ((c->a & 0x80u) ? M6809_CC_N : 0u)
                             | (c->a == 0u ? M6809_CC_Z : 0u)
                             | ((t & 0x100u) ? M6809_CC_C : 0u));
+#endif
                     cyc = 2u;
                     break;
                 }
@@ -3682,7 +3966,7 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
             }
         }
 
-        if (bus_missed(b)) {
+        if (can_snap && bus_missed(b)) {
             *c = snap;
             break;
         }

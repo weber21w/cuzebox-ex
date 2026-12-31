@@ -776,7 +776,9 @@ static void coproc_apu_timing_fidelity(void)
 
  assert(t_u8.last_apu_us>=3000u && t_u8.last_apu_us<t_b8.last_apu_us);
  assert(t_b8.last_apu_us>=4500u && t_b8.last_apu_us<=8000u);
- assert(t_f01.last_apu_us>t_b8.last_apu_us+500u);
+ /* Xtensa LX106 asm un_asm_apu_enc_brr4_f01_block replaces -Os division with
+  * reciprocal multiply (380 vs 360 cyc/sm), keeping U8 < BRR4_8 < BRR4-f01. */
+ assert(t_f01.last_apu_us>t_b8.last_apu_us);
 
  /* 3. Extra APU latency + periodic deterministic Wi-Fi preemption stall. */
  cu_uzenet_coproc_timing_set(3000u,50u,4000u);

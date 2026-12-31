@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "uzenet_coproc_timing.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -462,8 +463,27 @@ enum {
     COPROC_FB_PACK_CCC       = 0x06, /* 4x4 2-color, UzenetTube CCC row layout */
     COPROC_FB_PACK_SPAN_RLE  = 0x07, /* row-dirty bitmask + per-row [x0_byte, len, RLE] */
     COPROC_FB_PACK_RUN4      = 0x08, /* 16-color pixel runs, 1 B per run (see below) */
-    COPROC_FB_PACK_DIRTY_RUN4 = 0x09 /* row-dirty bitmask + RUN4 changed rows */
+    COPROC_FB_PACK_DIRTY_RUN4 = 0x09, /* row-dirty bitmask + RUN4 changed rows */
+    COPROC_FB_PACK_LZ4_8      = 0x0A, /* 256B-window 1B-offset LZ4 across lines (+READ_DELTA for XOR) */
+    COPROC_FB_PACK_DIRTY_LZ4_8 = 0x0B /* row-dirty bitmask + LZ4_8 across dirty rows (+READ_DELTA for XOR) */
 };
+
+/* LZ4-8 stream format (COPROC_FB_PACK_LZ4_8 / COPROC_FB_PACK_DIRTY_LZ4_8):
+ * Identical to standard LZ4 block format except match offset is 1 byte storing
+ * (dist - 1) for dist in 1..256, so an ATmega644 receiver only needs a 256-byte
+ * page-aligned ring buffer (single-cycle 8-bit wraparound; reading ring[r++]
+ * before writing ring[w++] handles dist=256 naturally!) while spanning 2 full
+ * 128B 8bpp rows (Bayer 2x2 y-2!) or 3+ 4bpp rows.
+ *   sequence: [token: lit_hi4 | (match-4)_lo4]
+ *             [optional lit_ext bytes (255..., <255) if lit_hi4 == 15]
+ *             [lit_len raw bytes]
+ *             (stop here if end of payload)
+ *             [offset_minus_1: 0..255 -> dist = offset_minus_1 + 1 (1..256)]
+ *             [optional match_ext bytes (255..., <255) if lo4 == 15]
+ * Copy match_len = lo4 + 4 (+ ext) bytes from (out - dist), overlap allowed.
+ * In DIRTY_LZ4_8, a row-dirty bitmask of (lines_done + 7) / 8 bytes precedes the
+ * LZ4-8 stream covering the concatenated dirty rows. When COPROC_FB_READ_DELTA is
+ * set in req.reserved, each encoded row is XOR'd against fb_prev (like DIRTY_XOR). */
 
 /* RUN4 line: one byte per run of equal 4-bit pixels, (color << 4) | n, left pixel first.
  *   n = 1..14  the next n pixels are color
@@ -1937,7 +1957,19 @@ enum {
     COPROC_VM_SYS_FLASH_READ  = 0x09, /* r1=flash_off, r2=dst_off(data_slot), r3=len -> r1=err */
     COPROC_VM_SYS_NET         = 0x0A, /* r1=op(COPROC_VM_NET_*), r2..r4=args -> r1=res/err (-38=ENOSYS) */
     COPROC_VM_SYS_RO_BASE     = 0x0B, /* r1=flash_off, r2=byte_len -> r1=err (maps loads >=0x8000 to Flash) */
-    COPROC_VM_SYS_DISPATCH    = 0x0C  /* r1=cmd_op, r2=in_off, r3=in_len, r4=out_off, r5=out_cap -> r1=len/-err, r2=rsp_op */
+    COPROC_VM_SYS_DISPATCH    = 0x0C, /* r1=cmd_op, r2=in_off, r3=in_len, r4=out_off, r5=out_cap -> r1=len/-err, r2=rsp_op */
+    COPROC_VM_SYS_FB_PRIM     = 0x0D  /* register-direct FB draw: r1=op|(color<<8)|(flags<<16), r2..r5=args -> r1=0/err */
+};
+
+enum {
+    COPROC_VM_PRIM_CLEAR      = 0, /* r1=0|(color<<8) */
+    COPROC_VM_PRIM_PIXEL      = 1, /* r2=x, r3=y */
+    COPROC_VM_PRIM_RECT       = 2, /* r2=x, r3=y, r4=w, r5=h */
+    COPROC_VM_PRIM_LINE       = 3, /* r2=x0, r3=y0, r4=x1, r5=y1 */
+    COPROC_VM_PRIM_CIRCLE     = 4, /* r2=cx, r3=cy, r4=radius; flags bit0=outline */
+    COPROC_VM_PRIM_TRI        = 5, /* r2=x0|(y0<<16), r3=x1|(y1<<16), r4=x2|(y2<<16), r5=depth (if flags&1) */
+    COPROC_VM_PRIM_CLIP       = 6, /* r2=x, r3=y, r4=w, r5=h */
+    COPROC_VM_PRIM_BLEND      = 7  /* color=mode, flags=blend_flags, r2=tint */
 };
 
 enum {
@@ -3284,6 +3316,8 @@ typedef struct {
     void                *plat_user;
     coproc_beam_state_t *beam;
     coproc_cpu_ext_t    *ext;
+    uint32_t             fast_rd_lim; /* internal: flat direct-read bound computed on step */
+    uint32_t             fast_wr_lim; /* internal: flat direct-write bound computed on step */
 } coproc_cpu_bus_t;
 
 enum {
@@ -3429,6 +3463,9 @@ typedef struct {
     uint32_t            perf_last_cpu_us;
     uint32_t            perf_last_apu_us;
     uint32_t            perf_max_cmd_us;
+#ifdef COPROC_MODEL_CYCLES
+    uint32_t            model_esp_cycles; /* accumulated 160 MHz ESP8266 cycles */
+#endif
 } coproc_ctx_t;
 
 /* =========================================================================
@@ -4337,6 +4374,12 @@ uint32_t coproc_ctx_capabilities(const coproc_ctx_t *ctx);
 uint8_t  coproc_ctx_ext_capabilities(const coproc_ctx_t *ctx);
 int      coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
                                      uint8_t *dst, uint32_t dst_cap);
+uint16_t coproc_lz4_8_encode_lines(const uint8_t *src, uint16_t stride,
+                                   uint16_t line_count,
+                                   uint8_t *dst, uint16_t cap,
+                                   uint16_t *out_lines_done);
+int      coproc_lz4_8_decode_block(const uint8_t *src, uint32_t src_len,
+                                   uint8_t *dst, uint32_t dst_cap);
 #ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
 /* Standalone UZFC upper-flash cache helpers (shared with Bootloader 6 host) */
 int      coproc_uzfc_find(const coproc_platform_t *plat, const uint8_t tag[8],
@@ -4362,6 +4405,12 @@ int      coproc_apu_umx_ingest(coproc_ctx_t *ctx, uint8_t stream_id,
                                const uint8_t *payload, uint16_t len);
 int      coproc_lz4_decompress_block(const uint8_t *src, uint32_t src_len,
                                      uint8_t *dst, uint32_t dst_cap);
+uint16_t coproc_lz4_8_encode_lines(const uint8_t *src, uint16_t stride,
+                                   uint16_t line_count,
+                                   uint8_t *dst, uint16_t cap,
+                                   uint16_t *out_lines_done);
+int      coproc_lz4_8_decode_block(const uint8_t *src, uint32_t src_len,
+                                   uint8_t *dst, uint32_t dst_cap);
 
 /* CPU backend helpers (uzenet_coproc_cpu.c) */
 void     coproc_pager_reset(coproc_pager_t *pg, uint8_t mode, uint8_t num_frames,
