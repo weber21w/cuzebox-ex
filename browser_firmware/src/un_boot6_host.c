@@ -6,6 +6,9 @@
  *   - cuzebox-ex emulator
  *   - Standalone PC UART hosts and unit tests
  */
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 #include "un_boot6_host.h"
 
 #include <stdarg.h>
@@ -13,9 +16,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__)
+#  define BL6_ALIGN4 __attribute__((aligned(4)))
+static inline uint8_t bl6_ro_u8(const uint8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (uint8_t)(w >> ((i & 3u) << 3));
+}
+#else
+#  define BL6_ALIGN4
+#  define bl6_ro_u8(p, i) ((p)[i])
+#endif
+
 /* Built-in RGB332 themes (UzeNet Blue + CUzeBox-EX presets: Bootloader, Chill, Rave, Snow,
  * D3thAdd3r, CRT Amber, Uzebox Classic, Neutral) quantized to Uzebox BBGGGRRR (slots 0..5). */
-static const uint8_t k_theme_pal_fg[9][6] = {
+static const uint8_t BL6_ALIGN4 k_theme_pal_fg[9][6] = {
     { 0xFFu, 0x3Fu, 0xF8u, 0x38u, 0xB6u, 0x07u }, /* 0: UzeNet Blue */
     { 0xBFu, 0xFFu, 0x3Fu, 0x3Eu, 0x76u, 0x07u }, /* 1: CUEX Bootloader */
     { 0xF6u, 0xFFu, 0xF8u, 0xB8u, 0xB5u, 0x07u }, /* 2: CUEX Chill */
@@ -27,7 +41,7 @@ static const uint8_t k_theme_pal_fg[9][6] = {
     { 0xDBu, 0xFFu, 0xFFu, 0x38u, 0x92u, 0x07u }  /* 8: CUEX Neutral */
 };
 
-static const uint8_t k_theme_pal_bg[9][6] = {
+static const uint8_t BL6_ALIGN4 k_theme_pal_bg[9][6] = {
     { 0x00u, 0x80u, 0x40u, 0x09u, 0x00u, 0x00u }, /* 0: UzeNet Blue */
     { 0x09u, 0x1Cu, 0x0Au, 0x09u, 0x09u, 0x09u }, /* 1: CUEX Bootloader */
     { 0x48u, 0x99u, 0x50u, 0x48u, 0x48u, 0x48u }, /* 2: CUEX Chill */
@@ -40,7 +54,7 @@ static const uint8_t k_theme_pal_bg[9][6] = {
 };
 
 /* Base 7-row 128-glyph font expanded to full 6x8 seamless RAM font by build_default_ram_font() */
-static const uint8_t k_bl6_font_128[7u * 128u] = {
+static const uint8_t BL6_ALIGN4 k_bl6_font_128[7u * 128u] = {
     0x00u, 0x20u, 0x50u, 0x50u, 0x70u, 0x90u, 0x20u, 0x20u, 0x18u, 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u,
     0x70u, 0x10u, 0x70u, 0x70u, 0x30u, 0xF8u, 0x70u, 0xF8u, 0x70u, 0x70u, 0x00u, 0x00u, 0x18u, 0x00u, 0xC0u, 0x70u,
     0x70u, 0x20u, 0xF0u, 0x70u, 0xF0u, 0xF8u, 0xF8u, 0x70u, 0x88u, 0x70u, 0xF8u, 0x98u, 0x80u, 0x88u, 0x88u, 0x70u,
@@ -101,11 +115,11 @@ static const uint8_t k_bl6_font_128[7u * 128u] = {
 
 /* Crisp 8x10 pointer arrow: 0=transparent, 1=black outline (0x00), 2=white fill (0xFF) */
 /* Packed 8x10 pointer arrow bitmasks (bit 7 = x=0): mask=opaque, fill=white (20 B vs 80 B) */
-static const uint8_t k_cur_mask[BL6_CUR_H] = {
-    0x80u, 0xC0u, 0xE0u, 0xF0u, 0xF8u, 0xFCu, 0xFEu, 0xFEu, 0xECu, 0xC6u
+static const uint8_t BL6_ALIGN4 k_cur_mask[12] = {
+    0x80u, 0xC0u, 0xE0u, 0xF0u, 0xF8u, 0xFCu, 0xFEu, 0xFEu, 0xECu, 0xC6u, 0u, 0u
 };
-static const uint8_t k_cur_fill[BL6_CUR_H] = {
-    0x00u, 0x00u, 0x40u, 0x60u, 0x70u, 0x78u, 0x7Cu, 0x60u, 0x44u, 0x00u
+static const uint8_t BL6_ALIGN4 k_cur_fill[12] = {
+    0x00u, 0x00u, 0x40u, 0x60u, 0x70u, 0x78u, 0x7Cu, 0x60u, 0x44u, 0x00u, 0u, 0u
 };
 
 static uint16_t rd_le16(const uint8_t *p)
@@ -664,7 +678,7 @@ static uint8_t ui_default_linecol_at(uint8_t y)
 static const struct {
     uint8_t glyph;
     uint8_t rows[8];
-} k_box6x8[] = {
+} BL6_ALIGN4 k_box6x8[] = {
     { BL6_GLYPH_BOX_H,      { 0x00, 0x00, 0x00, 0xFC, 0x00, 0x00, 0x00, 0x00 } },
     { BL6_GLYPH_BOX_V,      { 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20 } },
     { BL6_GLYPH_BOX_TL,     { 0x00, 0x00, 0x00, 0x3C, 0x20, 0x20, 0x20, 0x20 } },
@@ -688,13 +702,15 @@ static const struct {
 static uint8_t default_font_byte(uint8_t row, uint8_t glyph)
 {
     if (glyph >= BL6_GLYPH_BOX_H && glyph <= BL6_GLYPH_BLOCK_DN) {
+        const uint8_t *bp = (const uint8_t *)(const void *)k_box6x8;
         for (size_t i = 0; i < sizeof(k_box6x8) / sizeof(k_box6x8[0]); ++i) {
-            if (k_box6x8[i].glyph == glyph) {
-                return k_box6x8[i].rows[row];
+            uint32_t base = (uint32_t)(i * sizeof(k_box6x8[0]));
+            if (bl6_ro_u8(bp, base) == glyph) {
+                return bl6_ro_u8(bp, base + 1u + row);
             }
         }
     }
-    return (row < 7u) ? k_bl6_font_128[(size_t)row * 128u + glyph] : 0u;
+    return (row < 7u) ? bl6_ro_u8(k_bl6_font_128, (uint32_t)row * 128u + glyph) : 0u;
 }
 
 static inline const uint8_t *ui_custom_font_ptr(const UnBoot6Host *h)
@@ -1200,7 +1216,7 @@ static void refresh_sys_info(UnBoot6Host *h, bool check_pki)
     }
 }
 
-static const char k_wifi_osk_chars[] =
+static const char BL6_ALIGN4 k_wifi_osk_chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_- .!@#$%&*+/:?";
 
 static void sd_ensure_valid_sel(UnBoot6Host *h)
@@ -1307,10 +1323,12 @@ static void apply_theme(UnBoot6Host *h, uint8_t preset)
         if (p >= 9u) {
             p = 0u;
         }
-        memset(h->pal_fg, k_theme_pal_fg[p][0], 16u);
-        memset(h->pal_bg, k_theme_pal_bg[p][0], 16u);
-        memcpy(h->pal_fg, k_theme_pal_fg[p], 6u);
-        memcpy(h->pal_bg, k_theme_pal_bg[p], 6u);
+        for (uint32_t k = 0u; k < 6u; ++k) {
+            h->pal_fg[k] = bl6_ro_u8(&k_theme_pal_fg[0][0], (uint32_t)p * 6u + k);
+            h->pal_bg[k] = bl6_ro_u8(&k_theme_pal_bg[0][0], (uint32_t)p * 6u + k);
+        }
+        memset(h->pal_fg + 6u, h->pal_fg[0], 10u);
+        memset(h->pal_bg + 6u, h->pal_bg[0], 10u);
         for (uint16_t y = 0u; y < 192u; ++y) {
             h->linecol[y] = ui_default_linecol_at((uint8_t)y);
         }
@@ -1540,7 +1558,7 @@ static void ui_render(UnBoot6Host *h)
         for (int k = -4; k <= 4; ++k) {
             int ci = ((int)h->wifi_char_idx + k + (int)clen) % (int)clen;
             strip[(k + 4) * 2] = (k == 0) ? '[' : ' ';
-            strip[(k + 4) * 2 + 1] = k_wifi_osk_chars[ci];
+            strip[(k + 4) * 2 + 1] = (char)bl6_ro_u8((const uint8_t *)k_wifi_osk_chars, (uint32_t)ci);
         }
         strip[18] = ']';
         strip[19] = '\0';
@@ -2168,8 +2186,8 @@ static void ui_composite_cursor(UnBoot6Host *h, bool fast_motion)
             }
 
             /* Overlay pointer arrow at exact 1-pixel sub-tile offset (all 18 px arbitrary RGB332!) */
-            uint8_t mask = k_cur_mask[r];
-            uint8_t fill = k_cur_fill[r];
+            uint8_t mask = bl6_ro_u8(k_cur_mask, (uint32_t)r);
+            uint8_t fill = bl6_ro_u8(k_cur_fill, (uint32_t)r);
             int cw = (int)BL6_CUR_W;
             if (fast_motion) {
                 cw = 5;
@@ -2194,12 +2212,12 @@ static void ui_composite_cursor(UnBoot6Host *h, bool fast_motion)
         }
 
         /* Pack into exact AVR cur_strip read order */
-        static const uint8_t k_cur_ord[18] = {
-            0u, 1u, 2u, 3u, 4u, 5u, 17u, 6u, 12u, 7u, 13u, 8u, 14u, 9u, 15u, 10u, 16u, 11u
+        static const uint8_t BL6_ALIGN4 k_cur_ord[20] = {
+            0u, 1u, 2u, 3u, 4u, 5u, 17u, 6u, 12u, 7u, 13u, 8u, 14u, 9u, 15u, 10u, 16u, 11u, 0u, 0u
         };
         uint8_t *dst = &h->cur_buf[(size_t)r * 18u];
         for (uint8_t i = 0u; i < 18u; ++i) {
-            dst[i] = row_px[k_cur_ord[i]];
+            dst[i] = row_px[bl6_ro_u8(k_cur_ord, i)];
         }
     }
 
@@ -2218,12 +2236,14 @@ static void ui_composite_cursor(UnBoot6Host *h, bool fast_motion)
             if (y < (int)icon_y || y >= (int)icon_y + 16) {
                 continue;
             }
+            uint8_t cm = bl6_ro_u8(k_cur_mask, (uint32_t)r);
+            uint8_t cf2 = bl6_ro_u8(k_cur_fill, (uint32_t)r);
             for (int cx = 0; cx < (int)BL6_CUR_W; ++cx) {
                 uint8_t bit = (uint8_t)(0x80u >> cx);
                 int ix = mx + cx;
-                if ((k_cur_mask[r] & bit) && ix >= 0 && ix < 16) {
+                if ((cm & bit) && ix >= 0 && ix < 16) {
                     h->icon_u.icons.icon_buf[(y - (int)icon_y) * 16 + ix] =
-                        (k_cur_fill[r] & bit) ? 0xFFu : 0x00u;
+                        (cf2 & bit) ? 0xFFu : 0x00u;
                 }
             }
         }
@@ -5909,7 +5929,7 @@ static void handle_ui_input(UnBoot6Host *h)
             char *buf = (h->wifi_field == 0u) ? h->wifi_ssid : h->wifi_pass;
             size_t cur = strlen(buf);
             if ((pressed & BL6_BTN_RIGHT) && cur < 32u) {
-                buf[cur] = k_wifi_osk_chars[h->wifi_char_idx];
+                buf[cur] = (char)bl6_ro_u8((const uint8_t *)k_wifi_osk_chars, h->wifi_char_idx);
                 buf[cur + 1u] = '\0';
                 sfx_move(h);
                 dirty = true;

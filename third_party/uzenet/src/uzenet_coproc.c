@@ -125,6 +125,10 @@ extern int8_t   un_asm_apu_adpcm_fast16_step(uint8_t state, uint8_t code,
 extern int16_t  un_asm_apu_lfo_step(uint16_t *phase, uint8_t shape, uint8_t rate);
 extern void     un_asm_rot2_q14(int32_t *a, int32_t *b, int32_t c, int32_t s);
 extern void     un_asm_mesh_view(const int32_t m[12], const int16_t v[3], int32_t out[3]);
+extern int      un_asm_clip_tri_near(const int32_t in[9], int32_t near_z, int32_t out[12]);
+extern void     un_asm_mat3_rot5(int32_t m[15], const int32_t cs[10]);
+extern void     un_asm_mesh_proj_batch(const int32_t m[12], const void *verts, uint32_t nv_stride,
+                                       const int32_t proj[5], void *vt_out, int32_t zmm[2]);
 extern void     un_asm_fb_edge_init(void *e, const int16_t *a, const int16_t *b, int32_t y);
 extern void     un_asm_fb_rows_fast(uint8_t *const ptrs[3], void *e, uint32_t y_end,
                                     uint32_t clip_x, uint32_t stride_mode, uint32_t fill_cd);
@@ -1631,6 +1635,9 @@ static void rot2_q14(int32_t *a, int32_t *b, int32_t c, int32_t s) {
 
 typedef struct { int32_t x, y, z; } cp_v3_t;
 
+#ifdef UN_COPROC_XTENSA_ASM
+#define clip_tri_near(in_, nz_, out_) un_asm_clip_tri_near(&(in_)[0].x, (nz_), &(out_)[0].x)
+#else
 static int clip_tri_near(const cp_v3_t in[3], int32_t near_z, cp_v3_t out[4]) {
     int n_out = 0;
     for (int i = 0; i < 3; i++) {
@@ -1649,6 +1656,7 @@ static int clip_tri_near(const cp_v3_t in[3], int32_t near_z, cp_v3_t out[4]) {
     }
     return n_out;
 }
+#endif
 
 static void emit_proj_tri(const coproc_cmd_xform_project_t *cmd,
                           const cp_v3_t *v0, const cp_v3_t *v1, const cp_v3_t *v2,
@@ -4561,37 +4569,122 @@ static const uint8_t *raster_light(coproc_ctx_t *ctx, uint8_t flags, uint8_t lig
     return t + (uint32_t)i * 256u;
 }
 
-#ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
 /* =========================================================================
- * Lit, depth-sorted flat-shaded mesh straight into the FB (COPROC_FB_OP_MESH)
+ * Shared 3D Math Core (used by VM_SYS_XFORM on 1M & 2M, and MESH /
+ * HEIGHTFIELD / MESH_BATCH on 2M)
  * ========================================================================= */
-#define MESH_BUCKETS 128u
 /* Aligned views of coproc_vert3d_t / coproc_prim3d_t: arena slots start on 4 bytes. */
 typedef struct { int16_t x, y, z, w; } mesh_vert_t;
 typedef struct { uint16_t v[3]; uint8_t color, flags; } mesh_prim_t;
 typedef struct { int16_t sx, sy; int32_t z; } mesh_vtx_t; /* sx, sy: an fb_tri() vertex */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(mesh_vtx_t) == 8 && offsetof(mesh_vtx_t, sy) == 2 &&
+               offsetof(mesh_vtx_t, z) == 4,
+               "un_asm_mesh_proj_batch expects packed 8B mesh_vtx_t");
+_Static_assert(sizeof(cp_v3_t) == 12 && offsetof(cp_v3_t, y) == 4 &&
+               offsetof(cp_v3_t, z) == 8,
+               "un_asm_clip_tri_near/mat3_rot5 expect packed 12B cp_v3_t");
+_Static_assert(sizeof(coproc_fb_op_camera_3d_t) == 28 &&
+               sizeof(coproc_fb_op_heightfield_t) == 20 &&
+               sizeof(coproc_fb_op_mesh_batch_t) == 8 &&
+               sizeof(coproc_mesh_inst_t) == 18 &&
+               sizeof(coproc_vm_xform_mat_t) == 18 &&
+               sizeof(coproc_vm_xform_batch_t) == 20,
+               "Phase 11 3D wire structs must remain naturally aligned with zero padding");
+#else
+typedef char coproc_sa_3d_structs_[
+    (sizeof(mesh_vtx_t) == 8 && offsetof(mesh_vtx_t, sy) == 2 && offsetof(mesh_vtx_t, z) == 4 &&
+     sizeof(cp_v3_t) == 12 && offsetof(cp_v3_t, y) == 4 && offsetof(cp_v3_t, z) == 8 &&
+     sizeof(coproc_fb_op_camera_3d_t) == 28 && sizeof(coproc_fb_op_heightfield_t) == 20 &&
+     sizeof(coproc_fb_op_mesh_batch_t) == 8 && sizeof(coproc_mesh_inst_t) == 18 &&
+     sizeof(coproc_vm_xform_mat_t) == 18 && sizeof(coproc_vm_xform_batch_t) == 20) ? 1 : -1];
+#endif
 
 static int16_t mesh_proj(int32_t v, int32_t focal, int32_t z) {
     v = (int32_t)((uint32_t)v * (uint32_t)focal) / z;
     return (int16_t)(v < -8000 ? -8000 : v > 8000 ? 8000 : v);
 }
 
-static void mesh_point(const coproc_fb_op_mesh_t *o, int32_t focal_x, const cp_v3_t *p, mesh_vtx_t *out) {
+static COPROC_NOINLINE void mesh_point_p(const int32_t proj[5], const cp_v3_t *p, mesh_vtx_t *out) {
     out->z = p->z;
-    if (p->z < o->near_z) return;
-    out->sx = (int16_t)(o->half_w + mesh_proj(p->x, focal_x, p->z));
-    out->sy = (int16_t)(o->half_h - mesh_proj(p->y, o->focal, p->z));
+    if (p->z < proj[4]) return;
+    out->sx = (int16_t)(proj[2] + mesh_proj(p->x, proj[0], p->z));
+    out->sy = (int16_t)(proj[3] - mesh_proj(p->y, proj[1], p->z));
 }
 
 /* m[0..2] are the rotated model axes (Q14), m[3] the model origin in view space. */
 #ifdef UN_COPROC_XTENSA_ASM
-#define mesh_view(m_, v_, o_) un_asm_mesh_view(&(m_)[0].x, &(v_)->x, &(o_)->x)
+#define mesh_view(m_, v_, o_) un_asm_mesh_view(&(m_)[0].x, (const int16_t *)(v_), &(o_)->x)
 #else
-static void mesh_view(const cp_v3_t *m, const mesh_vert_t *v, cp_v3_t *out) {
-    int32_t x = v->x, y = v->y, z = v->z;
+static void mesh_view(const cp_v3_t *m, const void *vp, cp_v3_t *out) {
+    const int16_t *v = (const int16_t *)vp;
+    int32_t x = v[0], y = v[1], z = v[2];
     out->x = ((x * m[0].x + y * m[1].x + z * m[2].x) >> 14) + m[3].x;
     out->y = ((x * m[0].y + y * m[1].y + z * m[2].y) >> 14) + m[3].y;
     out->z = ((x * m[0].z + y * m[1].z + z * m[2].z) >> 14) + m[3].z;
+}
+#endif
+
+/* Five-pass Q14 rotation: roll(0), pitch(1), yaw(2) on m[0..2],
+ * then cam_yaw(3), cam_pitch(4) on m[0..4]. */
+#ifdef UN_COPROC_XTENSA_ASM
+#define mat3_rot5(m_, cs_) un_asm_mat3_rot5(&(m_)[0].x, (cs_))
+#else
+static void mat3_rot5(cp_v3_t m[5], const int32_t cs[10]) {
+    for (uint8_t i = 0; i < 5u; i++) {
+        int32_t c = cs[2u * i], s = cs[2u * i + 1u];
+        if (c == 16384 && s == 0) continue;
+        for (cp_v3_t *p = m; p < m + (i < 3u ? 3 : 5); p++)
+            rot2_q14((i == 1u || i == 4u) ? &p->y : &p->x, i == 0u ? &p->y : &p->z, c, s);
+    }
+}
+#endif
+
+static COPROC_NOINLINE void mat3_build(cp_v3_t m[5], int32_t *light_out,
+                       int32_t dx, int32_t dy, int32_t dz,
+                       const uint16_t ang[5], int8_t lx, int8_t ly, int8_t lz,
+                       uint16_t scale_q8) {
+    memset(m, 0, sizeof(cp_v3_t) * 5u);
+    m[0].x = m[1].y = m[2].z = 16384;
+    m[3].x = dx; m[3].y = dy; m[3].z = dz;
+    m[4].x = (int32_t)lx * 128; m[4].y = (int32_t)ly * 128; m[4].z = (int32_t)lz * 128;
+    int32_t cs[10];
+    for (uint8_t i = 0; i < 5u; i++) {
+        cs[2u * i]      = cos_q14(ang[i]);
+        cs[2u * i + 1u] = sin_q14(ang[i]);
+    }
+    mat3_rot5(m, cs);
+    if (light_out) {
+        for (uint8_t i = 0; i < 3u; i++)
+            light_out[i] = (m[i].x * m[4].x + m[i].y * m[4].y + m[i].z * m[4].z) >> 14;
+    }
+    if (scale_q8 && scale_q8 != 256u) {
+        for (uint8_t i = 0; i < 3u; i++) {
+            m[i].x = (m[i].x * (int32_t)scale_q8) >> 8;
+            m[i].y = (m[i].y * (int32_t)scale_q8) >> 8;
+            m[i].z = (m[i].z * (int32_t)scale_q8) >> 8;
+        }
+    }
+}
+
+#ifdef UN_COPROC_XTENSA_ASM
+#define mesh_proj_batch(m_, v_, nv_, st_, pr_, vt_, zm_) \
+    un_asm_mesh_proj_batch(&(m_)[0].x, (v_), ((uint32_t)(nv_) | ((uint32_t)(st_) << 16)), (pr_), (vt_), (zm_))
+#else
+static void mesh_proj_batch(const cp_v3_t m[4], const void *verts, uint16_t nv, uint8_t stride,
+                            const int32_t proj[5], mesh_vtx_t *vt, int32_t zmm[2]) {
+    const uint8_t *vp = (const uint8_t *)verts;
+    int32_t zmin = INT32_MAX, zmax = INT32_MIN;
+    for (uint16_t i = 0; i < nv; i++, vp += stride) {
+        cp_v3_t p;
+        mesh_view(m, vp, &p);
+        mesh_point_p(proj, &p, &vt[i]);
+        if (p.z < zmin) zmin = p.z;
+        if (p.z > zmax) zmax = p.z;
+    }
+    zmm[0] = zmin;
+    zmm[1] = zmax;
 }
 #endif
 
@@ -4601,22 +4694,54 @@ static inline int32_t mesh_area(const mesh_vtx_t *a, const mesh_vtx_t *b, const 
                      (uint32_t)(b->sy - a->sy) * (uint32_t)(c->sx - a->sx));
 }
 
-static void mesh_tri(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o, const mesh_vtx_t *a,
-                     const mesh_vtx_t *b, const mesh_vtx_t *c, uint8_t color) {
-    if ((o->flags & COPROC_MESH_FLAG_CULL) && mesh_area(a, b, c) <= 0) return;
-    fb_tri(ctx, &a->sx, &b->sx, &c->sx, color, -1);
+static COPROC_NOINLINE int mesh_tri_z(coproc_ctx_t *ctx, const mesh_vtx_t *a, const mesh_vtx_t *b,
+                      const mesh_vtx_t *c, uint8_t color, uint8_t cull, int depth) {
+    if (cull && mesh_area(a, b, c) <= 0) return 0;
+    fb_tri(ctx, &a->sx, &b->sx, &c->sx, color, depth);
+    return 1;
+}
+
+static COPROC_NOINLINE int clip_draw_tri3d(coproc_ctx_t *ctx, const cp_v3_t m[4],
+                           const void *v0, const void *v1, const void *v2,
+                           const int32_t proj[5], uint8_t color, uint8_t cull, int depth) {
+    cp_v3_t raw[3], cl[4];
+    mesh_vtx_t q[4];
+    mesh_view(m, v0, &raw[0]);
+    mesh_view(m, v1, &raw[1]);
+    mesh_view(m, v2, &raw[2]);
+    int nc = clip_tri_near(raw, proj[4], cl);
+    for (int k = 0; k < nc; k++) mesh_point_p(proj, &cl[k], &q[k]);
+    int drawn = 0;
+    for (int k = 2; k < nc; k++)
+        drawn += mesh_tri_z(ctx, &q[0], &q[k - 1], &q[k], color, cull, depth);
+    return drawn;
+}
+
+#ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
+/* =========================================================================
+ * Lit, depth-sorted flat-shaded mesh straight into the FB (COPROC_FB_OP_MESH),
+ * General Heightfield Terrain (COPROC_FB_OP_HEIGHTFIELD), and Instanced Mesh
+ * Batch (COPROC_FB_OP_MESH_BATCH)
+ * ========================================================================= */
+#define MESH_BUCKETS 128u
+
+static int mesh_z_to_depth(int32_t z, int8_t z_shift) {
+    if (z_shift < 0) return -1;
+    if (z <= 0) return 0;
+    int32_t d = z >> (uint8_t)z_shift;
+    return d > 254 ? 254 : (int)d;
 }
 
 /* Fills exactly what triangles 0-1-2 and 0-2-3 would, walking the outline once.
  * The caller has culled it. */
-static void mesh_quad(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o,
-                      const mesh_vtx_t *const *v, uint8_t color) {
+static COPROC_NOINLINE void mesh_quad(coproc_ctx_t *ctx, const mesh_vtx_t *const *v,
+                      uint8_t color, uint8_t cull, int depth) {
     int32_t s = mesh_area(v[0], v[1], v[2]), t = mesh_area(v[0], v[2], v[3]);
     int32_t p = mesh_area(v[0], v[1], v[3]), q = mesh_area(v[1], v[2], v[3]);
     if (!((s > 0 && t > 0 && p > 0 && q > 0) || (s < 0 && t < 0 && p < 0 && q < 0))) {
         /* Bent, folded or squashed to a line on screen. */
-        mesh_tri(ctx, o, v[0], v[1], v[2], color);
-        mesh_tri(ctx, o, v[0], v[2], v[3], color);
+        mesh_tri_z(ctx, v[0], v[1], v[2], color, cull, depth);
+        mesh_tri_z(ctx, v[0], v[2], v[3], color, cull, depth);
         return;
     }
     unsigned top = 0, bot = 0;
@@ -4646,7 +4771,7 @@ static void mesh_quad(coproc_ctx_t *ctx, const coproc_fb_op_mesh_t *o,
             }
             if (stop[i] < end) end = stop[i];
         }
-        fb_rows(ctx, e, y, end, color, -1);
+        fb_rows(ctx, e, y, end, color, depth);
         y = end;
     }
 }
@@ -4660,7 +4785,8 @@ static inline unsigned mesh_corners(const mesh_prim_t *t, uint16_t *v) {
     return 4;
 }
 
-static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
+static COPROC_NOINLINE uint8_t fb_mesh_ex(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o,
+                          uint8_t scale_q4, int8_t color_shift, int8_t z_shift) {
     uint16_t vsz = 0, psz = 0, nsz = 0;
     const mesh_vert_t *verts = (const mesh_vert_t *)slot_ptr(ctx, o->vert_slot, &vsz);
     const mesh_prim_t *prims = (const mesh_prim_t *)slot_ptr(ctx, o->prim_slot, &psz);
@@ -4674,40 +4800,28 @@ static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
                    (uint32_t)np * COPROC_CYC_FB_MESH_PER_FACE);
     if (o->near_z < 1) o->near_z = 1;
     int32_t focal_x = o->aspect ? o->focal * 16 / o->aspect : o->focal;
+    int32_t proj[5] = { focal_x, o->focal, o->half_w, o->half_h, o->near_z };
 
     /* Model axes, then origin and light, carried through roll/pitch/yaw and the camera. */
     cp_v3_t m[5];
-    memset(m, 0, sizeof(m));
-    m[0].x = m[1].y = m[2].z = 16384;
-    m[3].x = (int32_t)o->x - o->cam_x;
-    m[3].y = (int32_t)o->y - o->cam_y;
-    m[3].z = (int32_t)o->z - o->cam_z;
-    m[4].x = o->lx * 128; m[4].y = o->ly * 128; m[4].z = o->lz * 128;
-    uint16_t ang[5] = { o->roll, o->pitch, o->yaw, o->cam_yaw, o->cam_pitch };
-    for (uint8_t i = 0; i < 5u; i++) {
-        int32_t c = cos_q14(ang[i]), s = sin_q14(ang[i]);
-        for (cp_v3_t *p = m; p < m + (i < 3u ? 3 : 5); p++)
-            rot2_q14((i == 1u || i == 4u) ? &p->y : &p->x, i == 0u ? &p->y : &p->z, c, s);
-    }
     int32_t light[3];
-    for (uint8_t i = 0; i < 3u; i++)
-        light[i] = (m[i].x * m[4].x + m[i].y * m[4].y + m[i].z * m[4].z) >> 14;
+    uint16_t ang[5] = { o->roll, o->pitch, o->yaw, o->cam_yaw, o->cam_pitch };
+    uint16_t scale_q8 = (scale_q4 && scale_q4 != 16u) ? (uint16_t)((uint16_t)scale_q4 << 4) : 256u;
+    mat3_build(m, light, (int32_t)o->x - o->cam_x, (int32_t)o->y - o->cam_y,
+               (int32_t)o->z - o->cam_z, ang, o->lx, o->ly, o->lz, scale_q8);
 
     mesh_vtx_t *vt = (mesh_vtx_t *)cp_alloc(ctx, (size_t)nv * sizeof(*vt) +
                                             ((size_t)np + MESH_BUCKETS) * sizeof(uint16_t));
     if (!vt) return COPROC_ERR_ARENA_OOM;
     uint16_t *next = (uint16_t *)(vt + nv), *head = next + np;
     memset(head, 0xFF, MESH_BUCKETS * sizeof(uint16_t));
-    int32_t zmin = INT32_MAX, zmax = 0;
-    for (uint16_t i = 0; i < nv; i++) {
-        cp_v3_t p;
-        mesh_view(m, &verts[i], &p);
-        mesh_point(o, focal_x, &p, &vt[i]);
-        if (p.z < zmin) zmin = p.z;
-        if (p.z > zmax) zmax = p.z;
-    }
+    int32_t zmm[2];
+    mesh_proj_batch(m, verts, nv, (uint8_t)sizeof(*verts), proj, vt, zmm);
+    int32_t zmin = zmm[0], zmax = zmm[1] < 0 ? 0 : zmm[1];
     uint8_t sh = 0;
-    while (((12 * (zmax - zmin)) >> sh) >= (int32_t)MESH_BUCKETS) sh++;
+    while (zmax > zmin && ((12 * (zmax - zmin)) >> sh) >= (int32_t)MESH_BUCKETS) sh++;
+    uint8_t cull = (o->flags & COPROC_MESH_FLAG_CULL) ? 1u : 0u;
+    int8_t eff_z = (z_shift >= 0 && ctx->fb_zbuf) ? z_shift : -1;
     prims += o->prim_first;
     /* Backwards, so equal depths (or NO_SORT) keep the list order. */
     for (uint16_t i = np; i-- > 0u;) {
@@ -4716,14 +4830,17 @@ static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
         if (v[0] >= nv || v[1] >= nv || v[2] >= nv || (n == 4u && v[3] >= nv)) continue;
         const mesh_vtx_t *a = &vt[v[0]], *b = &vt[v[1]], *c = &vt[v[2]], *d = n == 4u ? &vt[v[3]] : c;
         /* Hidden faces go first; one that crosses the near plane is culled after clipping. */
-        if ((o->flags & COPROC_MESH_FLAG_CULL) && a->z >= o->near_z && b->z >= o->near_z &&
+        if (cull && a->z >= o->near_z && b->z >= o->near_z &&
             c->z >= o->near_z && d->z >= o->near_z && mesh_area(a, b, c) <= 0 &&
             (n == 3u || mesh_area(a, c, d) <= 0)) continue;
         uint16_t *h = head;
         if (!(o->flags & COPROC_MESH_FLAG_NO_SORT)) {   /* 12 x the mean depth */
             int32_t z = a->z + b->z + c->z;
             z = n == 3u ? 4 * z : 3 * (z + d->z);
-            h += (z - 12 * zmin) >> sh;
+            int32_t bi = (z - 12 * zmin) >> sh;
+            if (bi < 0) bi = 0;
+            if (bi >= (int32_t)MESH_BUCKETS) bi = (int32_t)MESH_BUCKETS - 1;
+            h += bi;
         }
         next[i] = *h;
         *h = i;
@@ -4731,7 +4848,7 @@ static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
     for (uint16_t *h = next + np + MESH_BUCKETS; h-- > head;) {
         for (uint16_t i = *h; i != 0xFFFFu; i = next[i]) {
             const mesh_prim_t *t = &prims[i];
-            uint8_t color = t->color;
+            uint8_t color = (uint8_t)(t->color + color_shift);
             uint32_t ni = ((uint32_t)o->prim_first + i) * 3u;
             if (norms && ni + 3u <= nsz) {
                 const int8_t *n = norms + ni;
@@ -4743,25 +4860,246 @@ static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
             uint16_t v[4];
             const mesh_vtx_t *c[4];
             unsigned n = mesh_corners(t, v), in = 0;
-            for (unsigned k = 0; k < n; k++) { c[k] = &vt[v[k]]; in += c[k]->z >= o->near_z; }
+            int32_t zsum = 0;
+            for (unsigned k = 0; k < n; k++) {
+                c[k] = &vt[v[k]];
+                in += c[k]->z >= o->near_z;
+                zsum += c[k]->z;
+            }
+            int depth = mesh_z_to_depth((n == 4u) ? (zsum >> 2) : (zsum / 3), eff_z);
             if (in == n) {
-                if (n == 3u) fb_tri(ctx, &c[0]->sx, &c[1]->sx, &c[2]->sx, color, -1);
-                else mesh_quad(ctx, o, c, color);
+                if (n == 3u) fb_tri(ctx, &c[0]->sx, &c[1]->sx, &c[2]->sx, color, depth);
+                else mesh_quad(ctx, c, color, cull, depth);
             } else if (in) {
-                for (unsigned j = 2; j < n; j++) {
-                    cp_v3_t raw[3], cl[4];
-                    mesh_vtx_t q[4];
-                    mesh_view(m, &verts[v[0]], &raw[0]);
-                    mesh_view(m, &verts[v[j - 1u]], &raw[1]);
-                    mesh_view(m, &verts[v[j]], &raw[2]);
-                    int nc = clip_tri_near(raw, o->near_z, cl);
-                    for (int k = 0; k < nc; k++) mesh_point(o, focal_x, &cl[k], &q[k]);
-                    for (int k = 2; k < nc; k++) mesh_tri(ctx, o, &q[0], &q[k - 1], &q[k], color);
-                }
+                for (unsigned j = 2; j < n; j++)
+                    clip_draw_tri3d(ctx, m, &verts[v[0]], &verts[v[j - 1u]], &verts[v[j]],
+                                    proj, color, cull, depth);
             }
         }
     }
     cp_free(ctx, vt);
+    return COPROC_ERR_NONE;
+}
+
+static uint8_t fb_mesh(coproc_ctx_t *ctx, coproc_fb_op_mesh_t *o) {
+    return fb_mesh_ex(ctx, o, 0u, 0, -1);
+}
+
+static inline int32_t hf_floor_shr(int32_t v, uint8_t sh) {
+    return v >= 0 ? (int32_t)((uint32_t)v >> sh) : -1 - (int32_t)((uint32_t)(~v) >> sh);
+}
+
+static COPROC_NOINLINE uint8_t fb_heightfield(coproc_ctx_t *ctx, const coproc_fb_op_heightfield_t *o) {
+    uint16_t hsz = 0, asz = 0;
+    const uint8_t *hmap = slot_ptr(ctx, o->height_slot, &hsz);
+    if (!hmap) return COPROC_ERR_BAD_SLOT;
+    const uint8_t *amap = NULL;
+    if ((o->flags & COPROC_HF_FLAG_ATTR_SLOT) && o->attr_slot != 0xFFu) {
+        amap = slot_ptr(ctx, o->attr_slot, &asz);
+        if (!amap) return COPROC_ERR_BAD_SLOT;
+    }
+    if (o->cell_shift < 2u || o->cell_shift > 10u) return COPROC_ERR_BAD_LENGTH;
+    int patch_mode = (o->flags & COPROC_HF_FLAG_PATCH_MODE) != 0u;
+    uint16_t side_x, side_z;
+    uint32_t map_w = 0, map_h = 0;
+    if (patch_mode) {
+        if (o->map_w_log2 >= 2u && o->map_w_log2 <= 25u) {
+            side_x = o->map_w_log2;
+            side_z = (o->map_h_log2 >= 2u && o->map_h_log2 <= 25u) ? o->map_h_log2 : side_x;
+        } else {
+            if (o->patch_radius < 1u || o->patch_radius > 12u) return COPROC_ERR_BAD_LENGTH;
+            side_x = side_z = (uint16_t)(2u * o->patch_radius + 1u);
+        }
+        if ((uint32_t)side_x * side_z > hsz) return COPROC_ERR_BAD_LENGTH;
+    } else {
+        if (o->map_w_log2 < 3u || o->map_w_log2 > 8u ||
+            o->map_h_log2 < 3u || o->map_h_log2 > 8u ||
+            o->patch_radius < 1u || o->patch_radius > 12u) return COPROC_ERR_BAD_LENGTH;
+        map_w = 1u << o->map_w_log2;
+        map_h = 1u << o->map_h_log2;
+        if (map_w * map_h > hsz) return COPROC_ERR_BAD_LENGTH;
+        side_x = side_z = (uint16_t)(2u * o->patch_radius + 1u);
+    }
+
+    if (o->horizon_y >= 0) {
+        if (o->sky_color != 0xFFu && o->horizon_y > 0)
+            fb_rect(ctx, 0, 0, ctx->fb_w, (uint16_t)o->horizon_y, o->sky_color);
+        if ((uint16_t)o->horizon_y < ctx->fb_h)
+            fb_rect(ctx, 0, o->horizon_y, ctx->fb_w, (uint16_t)(ctx->fb_h - (uint16_t)o->horizon_y), o->base_color);
+    }
+
+    const coproc_fb_op_camera_3d_t *cam = &ctx->cam3d;
+    int32_t near_z = cam->near_z < 1 ? 1 : cam->near_z;
+    int32_t focal  = cam->focal ? cam->focal : 80;
+    int32_t focal_x = cam->aspect ? focal * 16 / cam->aspect : focal;
+    int pitch_px = (o->flags & COPROC_HF_FLAG_PITCH_PX) != 0u;
+    int32_t half_h = (int32_t)cam->half_h + (pitch_px ? (int32_t)(int16_t)cam->cam_pitch : 0);
+    int32_t proj[5] = { focal_x, focal, cam->half_w, half_h, near_z };
+    uint16_t ang[5] = { 0u, 0u, 0u, cam->cam_yaw, pitch_px ? 0u : cam->cam_pitch };
+    cp_v3_t m[5];
+    mat3_build(m, NULL, 0, 0, 0, ang, 0, 0, 0, 256u);
+
+    uint16_t nv = (uint16_t)(side_x * side_z);
+    uint8_t *tmp = (uint8_t *)cp_alloc(ctx, (size_t)nv * (sizeof(mesh_vtx_t) + 6u + 1u));
+    if (!tmp) return COPROC_ERR_ARENA_OOM;
+    mesh_vtx_t *vt = (mesh_vtx_t *)tmp;
+    int16_t *raw = (int16_t *)(vt + nv);
+    uint8_t *hsamp = (uint8_t *)(raw + (size_t)nv * 3u);
+
+    int32_t step = 1 << o->cell_shift;
+    int32_t cam_ix = hf_floor_shr((int32_t)cam->cam_x - o->origin_x, o->cell_shift);
+    int32_t cam_iz = hf_floor_shr((int32_t)cam->cam_z - o->origin_z, o->cell_shift);
+    int32_t base_wx = patch_mode ? 0 : (cam_ix - (int32_t)o->patch_radius);
+    int32_t base_wz = patch_mode ? 0 : (cam_iz - (int32_t)o->patch_radius);
+    int32_t center_x = patch_mode ? (cam_ix < 0 ? 0 : cam_ix > (int32_t)side_x - 2 ? (int32_t)side_x - 2 : cam_ix) : (int32_t)o->patch_radius;
+    int32_t center_z = patch_mode ? (cam_iz < 0 ? 0 : cam_iz > (int32_t)side_z - 2 ? (int32_t)side_z - 2 : cam_iz) : (int32_t)o->patch_radius;
+
+    int wrap = (o->flags & COPROC_HF_FLAG_WRAP) != 0u;
+    uint32_t hscale = o->height_scale ? o->height_scale : 4u;
+    uint32_t idx = 0;
+    for (uint16_t gz = 0; gz < side_z; gz++) {
+        int32_t wz = base_wz + (int32_t)gz;
+        int32_t dz = (wz * step) + o->origin_z - cam->cam_z;
+        int32_t mz = wrap ? (int32_t)((uint32_t)wz & (map_h - 1u))
+                          : (wz < 0 ? 0 : wz >= (int32_t)map_h ? (int32_t)map_h - 1 : wz);
+        for (uint16_t gx = 0; gx < side_x; gx++, idx++) {
+            int32_t wx = base_wx + (int32_t)gx;
+            uint8_t h = patch_mode ? hmap[idx] :
+                hmap[(uint32_t)mz * map_w + (uint32_t)(wrap ? ((uint32_t)wx & (map_w - 1u))
+                     : (uint32_t)(wx < 0 ? 0 : wx >= (int32_t)map_w ? (int32_t)map_w - 1 : wx))];
+            hsamp[idx] = h;
+            raw[3u * idx + 0u] = (int16_t)((wx * step) + o->origin_x - cam->cam_x);
+            raw[3u * idx + 1u] = (int16_t)((int32_t)((h * hscale) >> 2) - cam->cam_y);
+            raw[3u * idx + 2u] = (int16_t)dz;
+        }
+    }
+
+    int32_t zmm[2];
+    mesh_proj_batch(m, raw, nv, 6u, proj, vt, zmm);
+    uint16_t cx_n = (uint16_t)(side_x - 1u), cz_n = (uint16_t)(side_z - 1u);
+    COPROC_ADD_CYC(ctx, (uint32_t)nv * COPROC_CYC_FB_HF_PER_VERT +
+                   (uint32_t)cx_n * cz_n * COPROC_CYC_FB_HF_PER_CELL);
+
+    uint8_t cull = (o->flags & COPROC_HF_FLAG_CULL_BACK) ? 1u : 0u;
+    uint8_t facet_alt = (o->flags & COPROC_HF_FLAG_FACET_ALT) ? 1u : 0u;
+    uint8_t quad_flat = ((o->flags & COPROC_HF_FLAG_QUAD_FLAT) && !facet_alt) ? 1u : 0u;
+    int8_t eff_z = ((o->flags & COPROC_HF_FLAG_ZBUFFER) && ctx->fb_zbuf)
+                   ? (int8_t)(cam->z_shift ? cam->z_shift : 3u) : -1;
+    int32_t far_z = cam->far_z > 0 ? cam->far_z : 0;
+
+    /* Exact topological far-to-near painter walk using 1-line index folding. */
+    for (uint16_t kx = 0; kx < cx_n; kx++) {
+        int32_t ix = (int32_t)kx < center_x ? (int32_t)kx : (int32_t)cx_n - 1 - ((int32_t)kx - center_x);
+        int32_t wx = base_wx + ix;
+        if (!patch_mode && !wrap && (wx < 0 || wx + 1 >= (int32_t)map_w)) continue;
+        for (uint16_t kz = 0; kz < cz_n; kz++) {
+            int32_t iz = (int32_t)kz < center_z ? (int32_t)kz : (int32_t)cz_n - 1 - ((int32_t)kz - center_z);
+            int32_t wz = base_wz + iz;
+            if (!patch_mode && !wrap && (wz < 0 || wz + 1 >= (int32_t)map_h)) continue;
+            uint16_t i0 = (uint16_t)((uint32_t)iz * side_x + (uint32_t)ix);
+            uint16_t ci[4] = { i0, (uint16_t)(i0 + 1u), (uint16_t)(i0 + side_x), (uint16_t)(i0 + side_x + 1u) };
+            const mesh_vtx_t *c[4];
+            unsigned in = 0, far_cnt = 0;
+            uint8_t out_mask = 0x0Fu;
+            int32_t zsum = 0;
+            for (unsigned k = 0; k < 4u; k++) {
+                c[k] = &vt[ci[k]];
+                zsum += c[k]->z;
+                if (c[k]->z >= near_z) in++;
+                if (far_z && c[k]->z > far_z) far_cnt++;
+                if (c[k]->sx >= ctx->clip_x0) out_mask &= ~1u;
+                if (c[k]->sx <  ctx->clip_x1) out_mask &= ~2u;
+                if (c[k]->sy >= ctx->clip_y0) out_mask &= ~4u;
+                if (c[k]->sy <  ctx->clip_y1) out_mask &= ~8u;
+            }
+            if (!in || far_cnt == 4u || (in == 4u && out_mask)) continue;
+            uint8_t col0;
+            if (amap) {
+                uint32_t aidx = patch_mode
+                    ? ((uint32_t)iz * cx_n + (uint32_t)ix)
+                    : (((uint32_t)wz & (map_h - 1u)) * map_w + ((uint32_t)wx & (map_w - 1u)));
+                col0 = (aidx < asz) ? amap[aidx] : o->base_color;
+            } else {
+                uint32_t sum = (uint32_t)hsamp[ci[0]] + hsamp[ci[1]] + hsamp[ci[2]] + hsamp[ci[3]];
+                uint32_t lv = (o->ramp_shift <= 10u) ? (sum >> o->ramp_shift) : 0u;
+                if (lv > o->ramp_levels) lv = o->ramp_levels;
+                col0 = (uint8_t)(o->base_color + lv);
+            }
+            uint8_t col1 = facet_alt ? (uint8_t)(col0 + 1u) : col0;
+            int depth = mesh_z_to_depth(zsum >> 2, eff_z);
+            if (in == 4u) {
+                if (quad_flat) {
+                    const mesh_vtx_t *qv[4] = { c[0], c[2], c[3], c[1] };
+                    if (!cull || mesh_area(c[0], c[2], c[1]) > 0 || mesh_area(c[1], c[2], c[3]) > 0)
+                        mesh_quad(ctx, qv, col0, cull, depth);
+                } else {
+                    mesh_tri_z(ctx, c[0], c[2], c[1], col0, cull, depth);
+                    mesh_tri_z(ctx, c[1], c[2], c[3], col1, cull, depth);
+                }
+            } else {
+                clip_draw_tri3d(ctx, m, &raw[3u * ci[0]], &raw[3u * ci[2]], &raw[3u * ci[1]],
+                                proj, col0, cull, depth);
+                clip_draw_tri3d(ctx, m, &raw[3u * ci[1]], &raw[3u * ci[2]], &raw[3u * ci[3]],
+                                proj, col1, cull, depth);
+            }
+        }
+    }
+    cp_free(ctx, tmp);
+    return COPROC_ERR_NONE;
+}
+
+static COPROC_NOINLINE uint8_t fb_mesh_batch(coproc_ctx_t *ctx, const coproc_fb_op_mesh_batch_t *b,
+                             const uint8_t *inst_bytes) {
+    uint8_t n = b->count;
+    if (!n || n > 64u) return COPROC_ERR_BAD_LENGTH;
+    const coproc_fb_op_camera_3d_t *cam = &ctx->cam3d;
+    int32_t cy = cos_q14(cam->cam_yaw), sy = sin_q14(cam->cam_yaw);
+    int32_t cp = cos_q14(cam->cam_pitch), sp = sin_q14(cam->cam_pitch);
+    int32_t cz[64];
+    uint8_t order[64];
+    uint8_t vis = 0;
+    int32_t far_z = cam->far_z > 0 ? cam->far_z : 0;
+    for (uint8_t i = 0; i < n; i++) {
+        coproc_mesh_inst_t inst;
+        memcpy(&inst, inst_bytes + (size_t)i * sizeof(inst), sizeof(inst));
+        int32_t dx = (int32_t)inst.x - cam->cam_x;
+        int32_t dy = (int32_t)inst.y - cam->cam_y;
+        int32_t dz = (int32_t)inst.z - cam->cam_z;
+        rot2_q14(&dx, &dz, cy, sy);
+        rot2_q14(&dy, &dz, cp, sp);
+        if (far_z && dz > far_z) continue;
+        cz[vis] = dz;
+        order[vis++] = i;
+    }
+    COPROC_ADD_CYC(ctx, (uint32_t)n * COPROC_CYC_FB_MESH_BATCH_INST);
+    if (!(b->flags & COPROC_MB_FLAG_NO_SORT)) {
+        for (uint8_t i = 1; i < vis; i++) {
+            int32_t kz = cz[i]; uint8_t ko = order[i];
+            int j = (int)i - 1;
+            while (j >= 0 && cz[j] < kz) { cz[j + 1] = cz[j]; order[j + 1] = order[j]; j--; }
+            cz[j + 1] = kz; order[j + 1] = ko;
+        }
+    }
+    int8_t z_shift = ((b->flags & COPROC_MB_FLAG_ZBUFFER) && ctx->fb_zbuf)
+                     ? (int8_t)(cam->z_shift ? cam->z_shift : 3u) : -1;
+    coproc_fb_op_mesh_t mo;
+    mo.op = COPROC_FB_OP_MESH;
+    memcpy(&mo.shades, &cam->shades, 5u);
+    memcpy(&mo.cam_x, &cam->cam_x, 18u);
+    if (!mo.focal) mo.focal = 80;
+    for (uint8_t k = 0; k < vis; k++) {
+        coproc_mesh_inst_t inst;
+        memcpy(&inst, inst_bytes + (size_t)order[k] * sizeof(inst), sizeof(inst));
+        memcpy(&mo.vert_slot, &inst.vert_slot, 4u);
+        memcpy(&mo.x, &inst.x, 6u);
+        mo.yaw        = (uint16_t)((uint16_t)inst.yaw << 8);
+        mo.pitch      = (uint16_t)((uint16_t)inst.pitch << 8);
+        mo.roll       = (uint16_t)((uint16_t)inst.roll << 8);
+        mo.prim_first = inst.prim_first;
+        mo.prim_count = inst.prim_count;
+        uint8_t err = fb_mesh_ex(ctx, &mo, inst.scale_q4, inst.color_shift, z_shift);
+        if (err) return err;
+    }
     return COPROC_ERR_NONE;
 }
 #endif /* !CONFIG_ESPTOOLPY_FLASHSIZE_1MB */
@@ -6097,6 +6435,42 @@ static uint8_t coproc_exec_fb_draw(coproc_ctx_t *ctx, const uint8_t *payload,
                 return err;
             }
             pos = (uint16_t)(pos + sizeof(mo));
+        } else if (op == COPROC_FB_OP_CAMERA_3D && pos + sizeof(coproc_fb_op_camera_3d_t) <= length) {
+            memcpy(&ctx->cam3d, payload + pos, sizeof(ctx->cam3d));
+            pos = (uint16_t)(pos + sizeof(ctx->cam3d));
+        } else if (op == COPROC_FB_OP_HEIGHTFIELD && pos + sizeof(coproc_fb_op_heightfield_t) <= length) {
+            coproc_fb_op_heightfield_t hf; memcpy(&hf, payload + pos, sizeof(hf));
+            uint8_t err = fb_heightfield(ctx, &hf);
+            if (err) {
+                if (out_err_pos) *out_err_pos = pos;
+                if (out_err_op) *out_err_op = op;
+                if (out_ops) *out_ops = ops;
+                return err;
+            }
+            pos = (uint16_t)(pos + sizeof(hf));
+        } else if (op == COPROC_FB_OP_MESH_BATCH && pos + sizeof(coproc_fb_op_mesh_batch_t) <= length) {
+            coproc_fb_op_mesh_batch_t mb; memcpy(&mb, payload + pos, sizeof(mb));
+            pos = (uint16_t)(pos + sizeof(mb));
+            const uint8_t *inst_bytes = NULL;
+            uint32_t need = (uint32_t)mb.count * sizeof(coproc_mesh_inst_t);
+            uint8_t err = COPROC_ERR_NONE;
+            if (mb.flags & COPROC_MB_FLAG_ARENA_SRC) {
+                uint16_t isz = 0;
+                const uint8_t *sp = slot_ptr(ctx, mb.inst_slot, &isz);
+                if (!sp) err = COPROC_ERR_BAD_SLOT;
+                else if (mb.inst_off > isz || (uint32_t)(isz - mb.inst_off) < need) err = COPROC_ERR_BAD_LENGTH;
+                else inst_bytes = sp + mb.inst_off;
+            } else {
+                if ((uint32_t)(length - pos) < need) err = COPROC_ERR_BAD_LENGTH;
+                else { inst_bytes = payload + pos; pos = (uint16_t)(pos + need); }
+            }
+            if (!err) err = fb_mesh_batch(ctx, &mb, inst_bytes);
+            if (err) {
+                if (out_err_pos) *out_err_pos = pos;
+                if (out_err_op) *out_err_op = op;
+                if (out_ops) *out_ops = ops;
+                return err;
+            }
 #endif
         } else {
             if (out_err_pos) *out_err_pos = pos;
@@ -6647,6 +7021,94 @@ static COPROC_NOINLINE uint8_t vm_exec_fb_prim(coproc_ctx_t *ctx, const coproc_v
     return 0u;
 }
 
+static COPROC_NOINLINE int vm_range_ok(uint32_t off, uint32_t len, uint16_t dsz) {
+    return off <= dsz && (uint32_t)(dsz - off) >= len;
+}
+
+static COPROC_NOINLINE int32_t vm_exec_xform(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
+                                             uint8_t *data, uint16_t dsz) {
+    uint32_t p1 = (uint32_t)vm->r[1];
+    uint8_t sub = (uint8_t)(p1 & 0xFFu);
+    COPROC_ADD_CYC(ctx, COPROC_CYC_VM_SYS_XFORM_BASE);
+    if (sub == COPROC_VM_XFORM_MAT) {
+        uint32_t moff = (uint32_t)vm->r[2], coff = (uint32_t)vm->r[3];
+        if (!vm_range_ok(moff, 48u, dsz) || !vm_range_ok(coff, sizeof(coproc_vm_xform_mat_t), dsz))
+            return -(int32_t)COPROC_ERR_BAD_LENGTH;
+        coproc_vm_xform_mat_t cfg;
+        memcpy(&cfg, data + coff, sizeof(cfg));
+        cp_v3_t m[5];
+        uint16_t ang[5] = { cfg.roll, cfg.pitch, cfg.yaw, cfg.cam_yaw, cfg.cam_pitch };
+        mat3_build(m, NULL, cfg.dx, cfg.dy, cfg.dz, ang, 0, 0, 0,
+                   cfg.scale_q8 ? cfg.scale_q8 : 256u);
+        memcpy(data + moff, m, 48u);
+        return 0;
+    }
+    if (sub != COPROC_VM_XFORM_BATCH && sub != COPROC_VM_XFORM_TRI3D)
+        return -(int32_t)COPROC_ERR_BAD_OPCODE;
+    uint32_t coff = (uint32_t)vm->r[2];
+    if (!vm_range_ok(coff, sizeof(coproc_vm_xform_batch_t), dsz))
+        return -(int32_t)COPROC_ERR_BAD_LENGTH;
+    coproc_vm_xform_batch_t cfg;
+    memcpy(&cfg, data + coff, sizeof(cfg));
+    uint8_t flg = (uint8_t)(p1 >> (sub == COPROC_VM_XFORM_BATCH ? 8 : 16));
+    uint8_t stride = (flg & (sub == COPROC_VM_XFORM_BATCH ? COPROC_VM_XF_STRIDE8 : COPROC_VM_XF_TRI_STRIDE8)) ? 8u : 6u;
+    if (!vm_range_ok(cfg.mat_off, 48u, dsz) ||
+        !vm_range_ok(cfg.src_off, (uint32_t)cfg.count * stride, dsz) ||
+        !vm_range_ok(cfg.dst_off, (uint32_t)cfg.count * sizeof(mesh_vtx_t), dsz))
+        return -(int32_t)COPROC_ERR_BAD_LENGTH;
+    cp_v3_t m[4];
+    memcpy(m, data + cfg.mat_off, 48u);
+    int32_t near_z = cfg.near_z < 1 ? 1 : cfg.near_z;
+    int32_t proj[5] = { cfg.focal_x, cfg.focal_y, cfg.half_w, cfg.half_h, near_z };
+    if (sub == COPROC_VM_XFORM_BATCH) {
+        COPROC_ADD_CYC(ctx, (uint32_t)cfg.count * COPROC_CYC_VM_SYS_XFORM_VERT);
+        int32_t zmm[2] = { INT32_MAX, INT32_MIN };
+        uint8_t *sp = data + cfg.src_off, *dp = data + cfg.dst_off;
+        if ((((uintptr_t)sp & 1u) | ((uintptr_t)dp & 3u)) == 0u) {
+            mesh_proj_batch(m, sp, cfg.count, stride, proj, (mesh_vtx_t *)(void *)dp, zmm);
+        } else {
+            for (uint16_t i = 0; i < cfg.count; i++, sp += stride, dp += sizeof(mesh_vtx_t)) {
+                int16_t v[3]; mesh_vtx_t out; int32_t zm1[2];
+                memcpy(v, sp, 6u);
+                mesh_proj_batch(m, v, 1u, 6u, proj, &out, zm1);
+                memcpy(dp, &out, sizeof(out));
+                if (zm1[0] < zmm[0]) zmm[0] = zm1[0];
+                if (zm1[1] > zmm[1]) zmm[1] = zm1[1];
+            }
+        }
+        vm->r[2] = zmm[0]; vm->r[3] = zmm[1];
+        return 0;
+    }
+    if (!ctx->fb_pixels) return -(int32_t)COPROC_ERR_ARENA_OOM;
+    uint8_t color = (uint8_t)((p1 >> 8) & 0xFFu);
+    uint8_t cull = (flg & COPROC_VM_XF_TRI_CULL) ? 1u : 0u;
+    int depth = (flg & COPROC_VM_XF_TRI_ZBUF) ? (int)(uint8_t)(vm->r[5] & 0xFF) : -1;
+    unsigned n = (flg & COPROC_VM_XF_TRI_QUAD) ? 4u : 3u;
+    uint16_t idx[4] = {
+        (uint16_t)((uint32_t)vm->r[3] & 0xFFFFu), (uint16_t)((uint32_t)vm->r[3] >> 16),
+        (uint16_t)((uint32_t)vm->r[4] & 0xFFFFu), (uint16_t)((uint32_t)vm->r[4] >> 16)
+    };
+    mesh_vtx_t c[4];
+    unsigned in = 0;
+    for (unsigned k = 0; k < n; k++) {
+        if (idx[k] >= cfg.count) return -(int32_t)COPROC_ERR_BAD_LENGTH;
+        memcpy(&c[k], data + cfg.dst_off + (uint32_t)idx[k] * sizeof(mesh_vtx_t), sizeof(c[k]));
+        in += (c[k].z >= near_z);
+    }
+    int drawn = 0;
+    if (in == n) {
+        for (unsigned j = 2; j < n; j++)
+            drawn += mesh_tri_z(ctx, &c[0], &c[j - 1u], &c[j], color, cull, depth);
+    } else if (in) {
+        int16_t rv[4][3];
+        for (unsigned k = 0; k < n; k++)
+            memcpy(rv[k], data + cfg.src_off + (uint32_t)idx[k] * stride, 6u);
+        for (unsigned j = 2; j < n; j++)
+            drawn += clip_draw_tri3d(ctx, m, rv[0], rv[j - 1u], rv[j], proj, color, cull, depth);
+    }
+    return drawn;
+}
+
 static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                            uint16_t fuel, uint16_t *out_steps, uint8_t *out_fault,
                            void *plat_u) {
@@ -6723,6 +7185,8 @@ static uint8_t vm_run_core(coproc_ctx_t *ctx, coproc_vm_state_t *vm,
                         else steps = (uint16_t)(steps + ops);
                     } else if (imm8 == COPROC_VM_SYS_FB_PRIM) {
                         vm->r[1] = vm_exec_fb_prim(ctx, vm);
+                    } else if (imm8 == COPROC_VM_SYS_XFORM) {
+                        vm->r[1] = vm_exec_xform(ctx, vm, data, dsz);
                     } else if (imm8 == COPROC_VM_SYS_APU_WRITE) {
                         uint32_t off = (uint32_t)vm->r[1];
                         uint32_t len = (uint32_t)vm->r[2];

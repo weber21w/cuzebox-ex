@@ -68,12 +68,17 @@
 #define COPROC_CYC_FB_PORTAL_BASE       2400u
 #define COPROC_CYC_FB_PORTAL_FLAT_STEP  82u   /* 81.59 cyc/px                      */
 #define COPROC_CYC_FB_PORTAL_SHADE_PX   35u   /* 35.27 cyc/px                      */
-#define COPROC_CYC_FB_MESH_PER_VERT     180u
-#define COPROC_CYC_FB_MESH_PER_FACE     320u
+#define COPROC_CYC_FB_MESH_PER_VERT     140u  /* Ph11 asm mat3 + batch xform+proj  */
+#define COPROC_CYC_FB_MESH_PER_FACE     300u
+#define COPROC_CYC_FB_HF_PER_VERT       130u  /* COPROC_FB_OP_HEIGHTFIELD vertex   */
+#define COPROC_CYC_FB_HF_PER_CELL       90u   /* COPROC_FB_OP_HEIGHTFIELD cell     */
+#define COPROC_CYC_FB_MESH_BATCH_INST   220u  /* per-instance sort + dispatch      */
 
 /* --- Bytecode VM (160 MHz silicon) --- */
 #define COPROC_CYC_VM_PER_INST          52u   /* 51.82 cyc/inst (~3.09 MIPS)       */
 #define COPROC_CYC_VM_SYS_FB_PRIM       95u   /* register-direct syscall dispatch  */
+#define COPROC_CYC_VM_SYS_XFORM_BASE    140u  /* COPROC_VM_SYS_XFORM dispatch      */
+#define COPROC_CYC_VM_SYS_XFORM_VERT    130u  /* per-vertex batch xform+proj       */
 
 /* --- Retro CPUs (160 MHz silicon + Ph10 2.4-3.2x fast-bus speedup) --- */
 #define COPROC_CYC_CPU_6502_FAST_GC     13u   /* 40.0 Ph9 / 3.05x Ph10 fast-bus    */

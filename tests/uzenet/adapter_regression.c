@@ -816,6 +816,132 @@ static void coproc_apu_timing_fidelity(void)
  cu_uzenet_reset();drain();output_n=0;
  puts("PASS: coprocessor APU_RENDER workload timing (U8 < BRR4_8 < BRR4-f01), RX FIFO wakeup delay, Wi-Fi stall & TX drop injection");
 }
+static void coproc_3d_pipeline_fidelity(void)
+{
+ static uint8_t f[COPROC_MAX_FRAME_BYTES];
+ uint8_t seqs[16];
+ coproc_cmd_ping_open_t op;memset(&op,0,sizeof op);op.arena_bytes=16384u;
+ memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
+ es.serial_route=CU_ESP_SERIAL_ESP_MODULE;es.emulation_model=1;es.reset_pin=1;
+ es.at_firmware_profile=CU_ESP_AT_FW_UZENET;es.baud_rate=275350;es.user_input_mode=ESP_USER_MODE_AT;
+ cu_uzenet_set_features(CU_UN_FEAT_FULL);
+ cu_uzenet_coproc_timing_set(0u,0u,0u);
+ cu_uzenet_coproc_drop_tx_bytes(0u);
+ cu_uzenet_reset();drain();output_n=0;replayed_n=0;
+
+ unsigned n=cp_ping(1,&op,f);cp_write(f,n);pump(5);
+ assert(ucp_active && ucp_ctx && cp_frames(seqs,8)==1);
+
+ /* 1. Init 64x48 8bpp framebuffer with Z-buffer. */
+ coproc_cmd_fb_config_t fbi;memset(&fbi,0,sizeof fbi);
+ fbi.width=64u;fbi.height=48u;fbi.out_fmt=COPROC_FMT_8BPP;fbi.flags=COPROC_FB_FLAG_ZBUFFER;
+ cp_cmd(COPROC_CMD_FB_CONFIG,2,&fbi,sizeof fbi);pump(5);assert(cp_frames(seqs,8)==1);
+
+ /* 2. Upload 8x8 heightfield (slot 0), quad mesh verts (slot 1), prims (slot 2). */
+ uint8_t hf_map[64];
+ for(unsigned i=0;i<64u;i++)hf_map[i]=(uint8_t)(((i&7u)+((i>>3)&7u))*3u);
+ uint8_t aload[6+64];memset(aload,0,sizeof aload);
+ aload[0]=0u;aload[1]=0x01u;aload[4]=64u;memcpy(aload+6,hf_map,64u);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,3,aload,sizeof aload);pump(5);assert(cp_frames(seqs,8)==1);
+
+ coproc_vert3d_t verts[4]={{-20,-20,0,0},{20,-20,0,0},{20,20,0,0},{-20,20,0,0}};
+ uint8_t vload[6+sizeof verts];memset(vload,0,sizeof vload);
+ vload[0]=1u;vload[1]=0x01u;vload[4]=(uint8_t)sizeof verts;memcpy(vload+6,verts,sizeof verts);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,4,vload,sizeof vload);pump(5);assert(cp_frames(seqs,8)==1);
+
+ coproc_prim3d_t prims[2]={{0u,1u,2u,0xE0u,0u},{0u,2u,3u,0xE0u,0u}};
+ uint8_t pload[6+sizeof prims];memset(pload,0,sizeof pload);
+ pload[0]=2u;pload[1]=0x01u;pload[4]=(uint8_t)sizeof prims;memcpy(pload+6,prims,sizeof prims);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,5,pload,sizeof pload);pump(5);assert(cp_frames(seqs,8)==1);
+
+ /* 3. Single FB_DRAW batch: CLEAR + CAMERA_3D + HEIGHTFIELD + MESH_BATCH. */
+ uint8_t dl[2+sizeof(coproc_fb_op_camera_3d_t)+sizeof(coproc_fb_op_heightfield_t)+
+            sizeof(coproc_fb_op_mesh_batch_t)+sizeof(coproc_mesh_inst_t)];
+ uint16_t dp=0u;
+ dl[dp++]=COPROC_FB_OP_CLEAR;dl[dp++]=0x03u;
+ coproc_fb_op_camera_3d_t cam;memset(&cam,0,sizeof cam);
+ cam.op=COPROC_FB_OP_CAMERA_3D;cam.shades=4u;cam.ly=127;cam.aspect=16u;
+ cam.cam_y=80;cam.cam_z=-64;cam.focal=48;cam.half_w=32;cam.half_h=24;
+ cam.near_z=4;cam.far_z=1024;cam.z_shift=3u;
+ memcpy(dl+dp,&cam,sizeof cam);dp=(uint16_t)(dp+sizeof cam);
+ coproc_fb_op_heightfield_t hf;memset(&hf,0,sizeof hf);
+ hf.op=COPROC_FB_OP_HEIGHTFIELD;hf.height_slot=0u;hf.attr_slot=0xFFu;
+ hf.flags=COPROC_HF_FLAG_WRAP|COPROC_HF_FLAG_ZBUFFER|COPROC_HF_FLAG_FACET_ALT;
+ hf.map_w_log2=3u;hf.map_h_log2=3u;hf.cell_shift=5u;hf.patch_radius=3u;
+ hf.base_color=0x20u;hf.ramp_levels=4u;hf.ramp_shift=4u;hf.height_scale=4u;hf.horizon_y=20;hf.sky_color=0xC0u;
+ memcpy(dl+dp,&hf,sizeof hf);dp=(uint16_t)(dp+sizeof hf);
+ coproc_fb_op_mesh_batch_t mb;memset(&mb,0,sizeof mb);
+ mb.op=COPROC_FB_OP_MESH_BATCH;mb.count=1u;mb.flags=COPROC_MB_FLAG_ZBUFFER;
+ memcpy(dl+dp,&mb,sizeof mb);dp=(uint16_t)(dp+sizeof mb);
+ coproc_mesh_inst_t inst;memset(&inst,0,sizeof inst);
+ inst.vert_slot=1u;inst.prim_slot=2u;inst.norm_slot=0xFFu;
+ inst.x=0;inst.y=80;inst.z=40;inst.scale_q4=24u;
+ memcpy(dl+dp,&inst,sizeof inst);dp=(uint16_t)(dp+sizeof inst);
+ cp_cmd(COPROC_CMD_FB_DRAW,6,dl,dp);
+ pump(10);assert(cp_frames(seqs,8)==1 && seqs[0]==6);
+ cu_uzenet_coproc_timing_t t3d;cu_uzenet_coproc_timing_get(&t3d);
+ assert(t3d.last_esp_cycles>5000u);
+ unsigned mesh_px=0u,terr_px=0u,z_wr=0u;
+ for(unsigned i=0;i<64u*48u;i++){
+  uint8_t px=ucp_ctx->fb_pixels[i];
+  if(px==0xE0u)mesh_px++;
+  else if(px>=0x20u && px<=0x28u)terr_px++;
+  if(ucp_ctx->fb_zbuf && ucp_ctx->fb_zbuf[i]<255u)z_wr++;
+ }
+ assert(mesh_px>40u && terr_px>100u && z_wr>150u);
+
+ /* 4. COPROC_VM_SYS_XFORM (MAT + BATCH + TRI3D) via VM_CONFIG + VM_STEP. */
+ uint8_t vbuf[256];memset(vbuf,0,sizeof vbuf);
+ coproc_vm_xform_mat_t xm;memset(&xm,0,sizeof xm);
+ xm.dz=64;xm.scale_q8=256u;
+ memcpy(vbuf+0,&xm,sizeof xm); /* mat_cfg at 0, mat[12] at 32 */
+ int16_t vm_v[3*3]={-16,-16,0, 16,-16,0, 0,16,0};
+ memcpy(vbuf+128,vm_v,sizeof vm_v);
+ coproc_vm_xform_batch_t xb;memset(&xb,0,sizeof xb);
+ xb.mat_off=32u;xb.src_off=128u;xb.dst_off=160u;xb.count=3u;
+ xb.focal_x=48;xb.focal_y=48;xb.half_w=32;xb.half_h=24;xb.near_z=4;
+ memcpy(vbuf+96,&xb,sizeof xb);
+ uint8_t vml[6+sizeof vbuf];memset(vml,0,sizeof vml);
+ vml[0]=3u;vml[1]=0x01u;vml[4]=0u;vml[5]=1u;memcpy(vml+6,vbuf,sizeof vbuf);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,7,vml,sizeof vml);pump(5);assert(cp_frames(seqs,8)==1);
+
+ uint16_t code[16];unsigned ci=0u;
+ /* XFORM_MAT(r1=0, r2=32, r3=0) */
+ code[ci++]=(uint16_t)((0x1u<<12)|(1u<<8)|COPROC_VM_XFORM_MAT);
+ code[ci++]=(uint16_t)((0x1u<<12)|(2u<<8)|32u);
+ code[ci++]=(uint16_t)((0x1u<<12)|(3u<<8)|0u);
+ code[ci++]=(uint16_t)COPROC_VM_SYS_XFORM;
+ /* XFORM_BATCH(r1=1, r2=96) */
+ code[ci++]=(uint16_t)((0x1u<<12)|(1u<<8)|COPROC_VM_XFORM_BATCH);
+ code[ci++]=(uint16_t)((0x1u<<12)|(2u<<8)|96u);
+ code[ci++]=(uint16_t)COPROC_VM_SYS_XFORM;
+ /* YIELD so test sets r1..r5 for TRI3D, then SYSCALL + HALT */
+ code[ci++]=(uint16_t)COPROC_VM_SYS_YIELD;
+ code[ci++]=(uint16_t)COPROC_VM_SYS_XFORM;
+ code[ci++]=(uint16_t)COPROC_VM_SYS_HALT;
+ uint8_t cload[6+sizeof code];memset(cload,0,sizeof cload);
+ cload[0]=4u;cload[1]=0x01u;cload[4]=(uint8_t)(ci*2u);memcpy(cload+6,code,ci*2u);
+ cp_cmd(COPROC_CMD_ARENA_LOAD,8,cload,(uint16_t)(6u+ci*2u));pump(5);assert(cp_frames(seqs,8)==1);
+
+ coproc_cmd_vm_config_t vc;memset(&vc,0,sizeof vc);
+ vc.code_slot=4u;vc.data_slot=3u;vc.entry_pc=0u;
+ cp_cmd(COPROC_CMD_VM_CONFIG,9,&vc,sizeof vc);pump(5);assert(cp_frames(seqs,8)==1);
+
+ coproc_cmd_vm_step_t vs;memset(&vs,0,sizeof vs);vs.fuel_limit=64u;
+ cp_cmd(COPROC_CMD_VM_STEP,10,&vs,sizeof vs);pump(5);assert(cp_frames(seqs,8)==1 && seqs[0]==10);
+ assert(ucp_ctx->vm.r[1]==0);
+ ucp_ctx->vm.r[1]=(int32_t)(COPROC_VM_XFORM_TRI3D|(0x99u<<8));
+ ucp_ctx->vm.r[2]=96;ucp_ctx->vm.r[3]=(int32_t)(0u|(1u<<16));ucp_ctx->vm.r[4]=2;ucp_ctx->vm.r[5]=0;
+ cp_cmd(COPROC_CMD_VM_STEP,11,&vs,sizeof vs);pump(5);assert(cp_frames(seqs,8)==1 && seqs[0]==11);
+ assert(ucp_ctx->vm.r[1]==1); /* 1 triangle drawn */
+ unsigned vm_px=0u;
+ for(unsigned i=0;i<64u*48u;i++)if(ucp_ctx->fb_pixels[i]==0x99u)vm_px++;
+ assert(vm_px>30u);
+
+ cu_uzenet_set_features(CU_UN_FEAT_DEFAULT);
+ cu_uzenet_reset();drain();output_n=0;
+ puts("PASS: Phase 11 3D pipeline (CAMERA_3D, HEIGHTFIELD, MESH_BATCH, VM_SYS_XFORM) & modeled ESP8266 cycles");
+}
 static void session_fixture(void)
 {
  cu_uzenet_reset();memset(&es,0,sizeof es);memset(&cpu,0,sizeof cpu);
@@ -1762,7 +1888,7 @@ int main(int argc,char **argv)
  assert(!cu_uzenet_uart_write(0x7e,cpu.cycle));
  assert(cu_uzenet_pina(0x5a,cpu.cycle)==0x5a);
  puts("Uzenet adapter GPIO/ACK/flow/framing/retry/profiles/EXIT: PASS");
- duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();esp_uart_fidelity();coproc_apu_timing_fidelity();
+ duplex_uart();cancel_fence();coproc_fidelity();voice_fidelity();coproc_transport();esp_uart_fidelity();coproc_apu_timing_fidelity();coproc_3d_pipeline_fidelity();
  echo_diagnostic();online_scores();lan_room();sys_ctl();coproc_services();
 #ifdef ENABLE_ESP_ROM
  coproc_pki();
