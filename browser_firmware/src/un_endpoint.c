@@ -1,8 +1,21 @@
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 #include "un_endpoint.h"
 #include "un_snapshot.h"
 #include "un_recovery.h"
 #include "un_scores.h"
 #include <string.h>
+#if defined(CONFIG_IDF_TARGET_ESP8266) && defined(__XTENSA__)
+#  define UE_ALIGN4 __attribute__((aligned(4)))
+static inline uint8_t ue_ro_u8(const uint8_t *p, uint32_t i) {
+    uint32_t w = ((const uint32_t *)(const void *)p)[i >> 2];
+    return (uint8_t)(w >> ((i & 3u) << 3));
+}
+#else
+#  define UE_ALIGN4
+#  define ue_ro_u8(p, i) ((p)[i])
+#endif
 __attribute__((weak)) uint8_t ue_start(const uint8_t config[19],uint32_t now){(void)config;(void)now;return UE_NOT_READY;}
 __attribute__((weak)) uint8_t ue_scores(const uint8_t *p,uint8_t n,uint32_t now,uint8_t out[22]){(void)p;(void)n;(void)now;(void)out;return 0;}
 __attribute__((weak)) uint8_t ue_voice_open_auto(UrClient *c,uint32_t now){(void)c;(void)now;return 0;}
@@ -821,7 +834,7 @@ static uint8_t status_push_service(UnEndpoint *e,UrClient *c){
  * Down-packed automatically for 1-bpp (8 B) and 2-bpp (16 B). Palette indices
  * correspond to UE_ICON_PALETTE_BBGGGRRR (0=transparent, 1=outline, 2=grey,
  * 3=white, 4/5=green, 6/7=gold/amber, 8/9=red, 10/11=cyan/teal, 12/13=blue). */
-static const uint8_t ue_icon_4bpp[][32]={
+static const uint8_t UE_ALIGN4 ue_icon_4bpp[][32]={
     /* 0: NONE (1 frame) */
     {0},
     /* 1..4: WAIT hourglass (4 frames: full top, dripping, mid, mostly bottom) */
@@ -874,8 +887,8 @@ static const uint8_t ue_icon_4bpp[][32]={
     {0x00,0x08,0x80,0x00, 0x00,0x88,0x88,0x00, 0x08,0x86,0x68,0x80, 0x08,0x86,0x68,0x80,
      0x88,0x88,0x88,0x88, 0x88,0x86,0x68,0x88, 0x99,0x99,0x99,0x99, 0x00,0x00,0x00,0x00}
 };
-static const struct { uint8_t base,count; } ue_icon_meta[8]={
-    {0,1}, {1,4}, {5,4}, {9,2}, {11,4}, {15,4}, {19,1}, {20,2}
+static const uint8_t UE_ALIGN4 ue_icon_meta[16]={
+    0,1, 1,4, 5,4, 9,2, 11,4, 15,4, 19,1, 20,2
 };
 static uint8_t ue_idx_to_2bpp(uint8_t idx){
     if(!idx)return 0;
@@ -884,8 +897,12 @@ static uint8_t ue_idx_to_2bpp(uint8_t idx){
     return 2;
 }
 static uint8_t ue_icon_render(uint8_t icon_id,uint8_t fmt,uint8_t frame,uint8_t out[32],uint8_t *count_out){
-    uint8_t base=ue_icon_meta[icon_id].base,count=ue_icon_meta[icon_id].count;
-    const uint8_t *src=ue_icon_4bpp[base+(frame%count)];
+    uint8_t base=ue_ro_u8(ue_icon_meta,(uint32_t)icon_id*2u);
+    uint8_t count=ue_ro_u8(ue_icon_meta,(uint32_t)icon_id*2u+1u);
+    uint32_t src_w[8];
+    const uint32_t *flash_w=(const uint32_t *)(const void *)ue_icon_4bpp[base+(frame%count)];
+    for(unsigned i=0;i<8u;i++)src_w[i]=flash_w[i];
+    const uint8_t *src=(const uint8_t *)src_w;
     *count_out=count;
     if(fmt==UE_ICON_4BPP){memcpy(out,src,32);return 32;}
     if(fmt==UE_ICON_2BPP){

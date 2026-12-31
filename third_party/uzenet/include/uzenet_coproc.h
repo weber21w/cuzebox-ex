@@ -1131,7 +1131,10 @@ enum {
     COPROC_FB_OP_BITMAP_SCALE   = 0x23, /* Nearest-neighbor/AA2X scaled 1/2/4bpp VRAM -> FB blit */
     COPROC_FB_OP_TILE_BLIT      = 0x24, /* Display-list wrapper for planar 1/2/4bpp tile+OAM blit */
     COPROC_FB_OP_SCANLINE_CTL   = 0x25, /* Bind per-scanline scroll/palette raster-split table */
-    COPROC_FB_OP_MESH           = 0x26  /* Transform, light, depth-sort and fill a 3D mesh of triangles and quads */
+    COPROC_FB_OP_MESH           = 0x26, /* Transform, light, depth-sort and fill a 3D mesh of triangles and quads */
+    COPROC_FB_OP_CAMERA_3D      = 0x27, /* Bind shared 3D camera, projection, and directional light state */
+    COPROC_FB_OP_HEIGHTFIELD    = 0x28, /* Render arena heightmap or local patch terrain using CAMERA_3D */
+    COPROC_FB_OP_MESH_BATCH     = 0x29  /* Render 1..64 instanced 3D meshes sorted far-to-near using CAMERA_3D */
 };
 
 #define COPROC_SCANLINE_OVERRIDE_X   (1u << 0) /* Replace scroll_x / src X offset on line y */
@@ -1434,6 +1437,80 @@ typedef struct {           /* naturally aligned, no padding */
     uint16_t prim_first;
     uint16_t prim_count;   /* 0 => all from prim_first */
 } coproc_fb_op_mesh_t;     /* 44 B */
+
+/* Shared 3D camera, projection, and light state used by COPROC_FB_OP_HEIGHTFIELD
+ * and COPROC_FB_OP_MESH_BATCH so per-frame draw lists avoid repeating camera bytes. */
+typedef struct {           /* naturally aligned, no padding */
+    uint8_t  op;           /* COPROC_FB_OP_CAMERA_3D (0x27) */
+    uint8_t  shades;       /* Light levels (0..shades-1) */
+    int8_t   lx, ly, lz;   /* World direction towards the light * 127 */
+    uint8_t  aspect;       /* Pixel width / height in 1/16ths; 0 = square pixels */
+    int16_t  cam_x, cam_y, cam_z;
+    uint16_t cam_yaw, cam_pitch; /* 0..65535 (or signed px pitch if HF_FLAG_PITCH_PX) */
+    int16_t  focal;        /* Focal length in rows */
+    int16_t  half_w, half_h; /* Screen centre */
+    int16_t  near_z;       /* Near plane (< 1 => 1) */
+    int16_t  far_z;        /* Far cull distance (0 => unlimited) */
+    uint8_t  z_shift;      /* Z-buffer right-shift: zb = clamp(z >> z_shift, 0, 254); 0 => 3 */
+    uint8_t  reserved;
+} coproc_fb_op_camera_3d_t; /* 28 B */
+
+#define COPROC_HF_FLAG_WRAP       (1u << 0) /* Wrap map X/Z modulo map W/H */
+#define COPROC_HF_FLAG_ZBUFFER    (1u << 1) /* Depth-test & write fb_zbuf (if active) */
+#define COPROC_HF_FLAG_ATTR_SLOT  (1u << 2) /* attr_slot holds per-cell u8 color */
+#define COPROC_HF_FLAG_FACET_ALT  (1u << 3) /* Second triangle of each cell uses color + 1 */
+#define COPROC_HF_FLAG_CULL_BACK  (1u << 4) /* Backface-cull terrain triangles */
+#define COPROC_HF_FLAG_PATCH_MODE (1u << 5) /* height_slot is local (2R+1)^2 patch at origin */
+#define COPROC_HF_FLAG_PITCH_PX   (1u << 6) /* Treat cam_pitch as signed screen-Y px offset */
+#define COPROC_HF_FLAG_QUAD_FLAT  (1u << 7) /* Draw un-alternated cells as single quads */
+
+typedef struct {           /* naturally aligned, no padding */
+    uint8_t  op;           /* COPROC_FB_OP_HEIGHTFIELD (0x28) */
+    uint8_t  height_slot;  /* Arena slot: u8 heightmap[W * H] (row-major: z*W + x) */
+    uint8_t  attr_slot;    /* Optional per-cell u8 color slot (0xFF = height ramp) */
+    uint8_t  flags;        /* COPROC_HF_FLAG_* */
+    uint8_t  map_w_log2;   /* Full map W = 1 << map_w_log2 (3..8 => 8..256) */
+    uint8_t  map_h_log2;   /* Full map H = 1 << map_h_log2 (3..8 => 8..256) */
+    uint8_t  cell_shift;   /* World cell spacing = 1 << cell_shift (2..10 => 4..1024) */
+    uint8_t  patch_radius; /* Half-grid radius (1..12 => side = 2*R+1, max 25x25 verts) */
+    uint8_t  base_color;   /* Base palette index (also ground fill when horizon_y >= 0) */
+    uint8_t  ramp_levels;  /* Max height ramp step (0..15) */
+    uint8_t  ramp_shift;   /* Right-shift on 4-corner height sum (0..10) */
+    uint8_t  height_scale; /* Height multiplier in Q2 (0 or 4 => 1.0x; (h*scale)>>2) */
+    int16_t  origin_x;     /* World X origin of heightmap[0,0] (or patch origin) */
+    int16_t  origin_z;     /* World Z origin of heightmap[0,0] (or patch origin) */
+    int16_t  horizon_y;    /* Optional sky/ground split Y (< 0 => off; >= 0 fills) */
+    uint8_t  sky_color;    /* Sky fill color when horizon_y >= 0 (0xFF => skip sky) */
+    uint8_t  reserved;
+} coproc_fb_op_heightfield_t; /* 20 B */
+
+#define COPROC_MB_FLAG_ARENA_SRC  (1u << 0) /* Read instances from inst_slot + inst_off */
+#define COPROC_MB_FLAG_NO_SORT    (1u << 1) /* Draw in list order instead of far-to-near */
+#define COPROC_MB_FLAG_ZBUFFER    (1u << 2) /* Pass per-face Z depth to fb_tri/mesh_quad */
+
+typedef struct {           /* naturally aligned, no padding */
+    uint8_t  op;           /* COPROC_FB_OP_MESH_BATCH (0x29) */
+    uint8_t  count;        /* Number of instances (1..64) */
+    uint8_t  flags;        /* COPROC_MB_FLAG_* */
+    uint8_t  inst_slot;    /* Arena slot when ARENA_SRC set */
+    uint16_t inst_off;     /* Byte offset in inst_slot when ARENA_SRC set */
+    uint16_t reserved;
+    /* Followed inline by coproc_mesh_inst_t[count] if !(flags & ARENA_SRC) */
+} coproc_fb_op_mesh_batch_t; /* 8 B */
+
+typedef struct {           /* naturally aligned, no padding */
+    uint8_t  vert_slot;
+    uint8_t  prim_slot;
+    uint8_t  norm_slot;    /* 0xFF = unlit */
+    uint8_t  flags;        /* COPROC_MESH_FLAG_* */
+    int16_t  x, y, z;      /* World position */
+    uint8_t  yaw, pitch, roll; /* 0..255 => angle << 8 */
+    uint8_t  scale_q4;     /* 0 or 16 => 1.0x; scales model axes by scale_q4 / 16 */
+    int8_t   color_shift;  /* Added to each face's base color */
+    uint8_t  prim_first;
+    uint8_t  prim_count;   /* 0 => all remaining primitives */
+    uint8_t  reserved;
+} coproc_mesh_inst_t;      /* 18 B */
 
 #define COPROC_POLY_FLAG_OUTLINE  (1u << 0) /* Stroke closed polygon outline only */
 
@@ -1958,8 +2035,41 @@ enum {
     COPROC_VM_SYS_NET         = 0x0A, /* r1=op(COPROC_VM_NET_*), r2..r4=args -> r1=res/err (-38=ENOSYS) */
     COPROC_VM_SYS_RO_BASE     = 0x0B, /* r1=flash_off, r2=byte_len -> r1=err (maps loads >=0x8000 to Flash) */
     COPROC_VM_SYS_DISPATCH    = 0x0C, /* r1=cmd_op, r2=in_off, r3=in_len, r4=out_off, r5=out_cap -> r1=len/-err, r2=rsp_op */
-    COPROC_VM_SYS_FB_PRIM     = 0x0D  /* register-direct FB draw: r1=op|(color<<8)|(flags<<16), r2..r5=args -> r1=0/err */
+    COPROC_VM_SYS_FB_PRIM     = 0x0D, /* register-direct FB draw: r1=op|(color<<8)|(flags<<16), r2..r5=args -> r1=0/err */
+    COPROC_VM_SYS_XFORM       = 0x0E  /* native 3D matrix/batch xform+proj/clipped tri3d: r1=subop|..., r2..r5=args */
 };
+
+enum {
+    COPROC_VM_XFORM_MAT       = 0, /* r2=mat_off(48B), r3=cfg_off(coproc_vm_xform_mat_t 18B) -> r1=0/err */
+    COPROC_VM_XFORM_BATCH     = 1, /* r1=1|(flags<<8), r2=cfg_off(coproc_vm_xform_batch_t 20B) -> r1=0/err, r2=zmin, r3=zmax */
+    COPROC_VM_XFORM_TRI3D     = 2  /* r1=2|(col<<8)|(flags<<16), r2=cfg_off, r3=v0|(v1<<16), r4=v2|(v3<<16), r5=depth -> r1=tris/-err */
+};
+
+#define COPROC_VM_XF_STRIDE8     (1u << 0) /* BATCH: src stride=8B (coproc_vert3d_t) vs 6B (int16_t[3]) */
+#define COPROC_VM_XF_TRI_CULL    (1u << 0) /* TRI3D: backface cull (mesh_area <= 0) */
+#define COPROC_VM_XF_TRI_ZBUF    (1u << 1) /* TRI3D: pass r5 & 0xFF as Z depth to fb_tri */
+#define COPROC_VM_XF_TRI_QUAD    (1u << 2) /* TRI3D: 4-corner quad (v0,v1,v2,v3) */
+#define COPROC_VM_XF_TRI_STRIDE8 (1u << 3) /* TRI3D: src vertex stride is 8B (else 6B) */
+
+typedef struct {           /* naturally aligned, no padding */
+    int16_t  dx, dy, dz;         /* model_pos - cam_pos */
+    uint16_t roll, pitch, yaw;   /* 0..65535 */
+    uint16_t cam_yaw, cam_pitch; /* 0..65535 */
+    uint16_t scale_q8;           /* 0 or 256 => 1.0x */
+} coproc_vm_xform_mat_t;         /* 18 B */
+
+typedef struct {           /* naturally aligned, no padding */
+    uint16_t mat_off;   /* 48 B int32_t m[12] in VM data RAM */
+    uint16_t src_off;   /* count * (6 or 8 B) int16_t[3] vertices */
+    uint16_t dst_off;   /* count * 8 B { int16_t sx, sy; int32_t z; } */
+    uint16_t count;     /* vertex count */
+    int16_t  focal_x;
+    int16_t  focal_y;
+    int16_t  half_w;
+    int16_t  half_h;
+    int16_t  near_z;    /* < 1 => 1 */
+    uint16_t reserved;
+} coproc_vm_xform_batch_t; /* 20 B */
 
 enum {
     COPROC_VM_PRIM_CLEAR      = 0, /* r1=0|(color<<8) */
@@ -3372,6 +3482,7 @@ typedef struct {
     uint8_t             ham_base[4];
     uint8_t             ham_r[4];
     uint8_t             ham_g[4];
+    coproc_fb_op_camera_3d_t cam3d; /* Shared 3D camera bound by COPROC_FB_OP_CAMERA_3D */
 
     /* Reusable scratch buffer (avoids multi-KB stack frames on ESP8266) */
     uint8_t            *tx_scratch;
