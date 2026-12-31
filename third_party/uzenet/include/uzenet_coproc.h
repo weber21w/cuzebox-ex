@@ -58,14 +58,14 @@ extern "C" {
 #endif
 
 #define COPROC_CAPS_CORE ( \
-    COPROC_CAP_2D_SPAN | COPROC_CAP_3D_XFORM | COPROC_CAP_TREE_WALK | \
-    COPROC_CAP_COLLIDE_RAY | COPROC_CAP_MATH_NOISE | COPROC_CAP_SPATIAL_SFX | \
-    COPROC_CAP_INTERNAL_FB | COPROC_CAP_BYTECODE_VM | COPROC_CAP_VM_FIBERS | \
+    COPROC_CAP_3D_XFORM | COPROC_CAP_TREE_WALK | \
+    COPROC_CAP_COLLIDE_RAY | COPROC_CAP_MATH_NOISE | \
+    COPROC_CAP_INTERNAL_FB | COPROC_CAP_BYTECODE_VM | \
     COPROC_CAP_FB_DELTA_RLE | COPROC_CAP_CPU_6502 | COPROC_CAP_CPU_Z80 | \
-    (COPROC_ENABLE_68K ? COPROC_CAP_CPU_68000 : 0UL) | COPROC_CAP_CPU_PAGING | COPROC_CAP_PA7_MUX | \
-    COPROC_CAP_INFLATE | COPROC_CAP_FB_BTC4 | COPROC_CAP_CPU_MMIO | \
+    (COPROC_ENABLE_68K ? COPROC_CAP_CPU_68000 : 0UL) | COPROC_CAP_PA7_MUX | \
+    COPROC_CAP_INFLATE | COPROC_CAP_FB_BTC4 | \
     COPROC_CAP_CPU_SM83 | COPROC_CAP_PLANAR_TILE | COPROC_CAP_BANK_MAPPER | \
-    COPROC_CAP_MMIO_LOG | COPROC_CAP_BITMAP_BLIT | \
+    COPROC_CAP_MMIO_LOG | \
     COPROC_CAP_PATHFIND | COPROC_CAP_HASH_TRNG | COPROC_CAP_DECOMPRESS )
 
 /* Extended capability bits advertised in coproc_rsp_pong_t.ext_caps (byte 3,
@@ -3302,44 +3302,14 @@ typedef struct {
     uint8_t  reserved;
 } coproc_6809_t;
 
+/* Bank-mapper rule table for COPROC_CMD_CPU_BANK_MAP (used with CPU_MEM_MAP) */
 typedef struct {
-    uint8_t   mode;         /* COPROC_PAGER_OFF / FLASH / HOST */
-    uint8_t   num_frames;   /* 1..COPROC_MAX_PAGE_CACHE */
-    uint16_t  page_count;   /* virtual page limit (0 => unwrapped within slot) */
-    uint16_t  ram_pages;    /* low pinned writable pages (not evicted) */
-    uint16_t  fault_page;   /* last missed vpage */
-    uint32_t  flash_base;
-    uint32_t  tick;
-    uint8_t   page_miss;    /* set on miss in HOST mode or flash read failure */
-    uint8_t   reserved[3];
-    uint16_t  frame_vpage[COPROC_MAX_PAGE_CACHE]; /* 0xFFFF = empty */
-    uint32_t  frame_age[COPROC_MAX_PAGE_CACHE];
-    uint8_t   frame_valid[COPROC_MAX_PAGE_CACHE];
-    uint8_t            frame_dirty[COPROC_MAX_PAGE_CACHE];
     uint8_t            bank_rule_count;
     uint8_t            bank_pad[3];
     coproc_bank_rule_t bank_rules[COPROC_MAX_BANK_RULES];
 } coproc_pager_t;
 
-/* Opt-in guest CPU <-> Uzebox MMIO mailbox (32 bytes at mmio_base):
- *   +0x00..0x03: pad0/pad1 (LE16, read-only)
- *   +0x04..0x07: frame_tick (LE32, read-only)
- *   +0x08:       sfx_push (write pushes byte into sfx_fifo[16])
- *   +0x0C:       fb_x, +0x0D: fb_y, +0x0E: fb_color, +0x0F: fb_radius
- *   +0x10:       fb_cmd (write 1=put_pixel, 2=circle_fill, 3=clear_fb) */
-#define COPROC_MMIO_SIZE     32u
-#define COPROC_MMIO_SFX_MAX  16u
-
 typedef struct {
-    uint8_t   enabled;
-    uint8_t   sfx_count;
-    uint8_t   sfx_fifo[COPROC_MMIO_SFX_MAX];
-    uint16_t  pad0, pad1;
-    uint32_t  base;
-    uint32_t  frame_tick;
-    uint8_t   fb_x, fb_y, fb_color, fb_radius;
-    void    (*fb_action)(void *ctx, uint8_t cmd, uint8_t x, uint8_t y, uint8_t col, uint8_t rad);
-    void     *fb_ctx;
     /* Optional MMIO write-trap ring log (lazily allocated buffer) */
     uint8_t                  log_enabled;
     uint8_t                  log_flags;
@@ -3514,14 +3484,13 @@ typedef struct {
     uint8_t             async_ready;
     uint8_t             async_pad;
 
-    /* Mutually exclusive CPU / Fiber execution engine union */
+    /* Mutually exclusive CPU execution engine union */
     uint8_t             engine_kind;
     uint8_t             cpu_mem_slot;
     uint16_t            cpu_reserved;
     coproc_pager_t      pager;
     coproc_mmio_t       mmio;
     union {
-        coproc_vm_fiber_t  *fibers; /* lazily allocated only in FIBERS mode */
         coproc_6502_t       cpu6502;
         coproc_z80_t        cpuz80;
         coproc_68k_t        cpu68k;
@@ -4524,10 +4493,6 @@ int      coproc_lz4_8_decode_block(const uint8_t *src, uint32_t src_len,
                                    uint8_t *dst, uint32_t dst_cap);
 
 /* CPU backend helpers (uzenet_coproc_cpu.c) */
-void     coproc_pager_reset(coproc_pager_t *pg, uint8_t mode, uint8_t num_frames,
-                            uint16_t page_count, uint16_t ram_pages, uint32_t flash_base);
-int      coproc_pager_map_for_load(coproc_pager_t *pg, uint8_t *mem, uint32_t mem_sz,
-                                   uint16_t vpage, uint32_t *out_frame_off);
 void     coproc_6502_reset(coproc_6502_t *c, coproc_cpu_bus_t *bus,
                            uint16_t init_pc, uint16_t init_sp);
 uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *bus, uint32_t budget);

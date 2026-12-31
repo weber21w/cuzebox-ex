@@ -382,7 +382,7 @@ static uint32_t ucp_estimate_apu_cycles(uint16_t sample_count, uint8_t out_fmt, 
         uint8_t src = ucp_apu.v_src[i];
         uint32_t vc;
         if (src == COPROC_APU_SRC_BRR4) vc = 140u;
-        else if (src >= COPROC_APU_SRC_ADPCM1_PREC && src <= COPROC_APU_SRC_ADPCM4_FAST16) vc = 115u;
+        else if (src == COPROC_APU_SRC_ADPCM4_FAST16) vc = 115u;
         else if (src == COPROC_APU_SRC_TRI_SAW) vc = 95u;
         else if (src == COPROC_APU_SRC_PCM8 || src == COPROC_APU_SRC_WAVE) vc = 70u;
         else vc = 55u;
@@ -457,7 +457,7 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
      * preserving APU extra-latency stress injection and telemetry. */
     if (ucp_ctx && ucp_ctx->model_esp_cycles > base) {
         uint32_t modeled = ucp_ctx->model_esp_cycles;
-        /* Reset to base so multi-packet FB_READ_STREAM replies each bill their own work. */
+        /* Reset to base so multi-packet replies each bill their own work. */
         ucp_ctx->model_esp_cycles = base;
         if (req->opcode == COPROC_CMD_APU_RENDER ||
             req->opcode == COPROC_CMD_FRAME_SYNC ||
@@ -477,7 +477,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
     uint32_t cyc = base;
     switch (req->opcode) {
         case COPROC_CMD_VM_STEP:
-        case COPROC_CMD_VM_FIBER_STEP:
             if (rsp_op == COPROC_RSP_VM_RESULT && rsp_len >= sizeof(coproc_rsp_vm_result_t)) {
                 coproc_rsp_vm_result_t vr; memcpy(&vr, rsp_data, sizeof(vr));
                 cyc += (uint32_t)vr.steps_run * COPROC_CYC_VM_PER_INST;
@@ -486,8 +485,7 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_CPU_STEP:
             if (rsp_op == COPROC_RSP_CPU_RESULT && rsp_len >= sizeof(coproc_rsp_cpu_result_t)) {
                 coproc_rsp_cpu_result_t cr; memcpy(&cr, rsp_data, sizeof(cr));
-                int slow = (ucp_ctx && (ucp_ctx->pager.mode != COPROC_PAGER_OFF ||
-                            ucp_ctx->beam != NULL ||
+                int slow = (ucp_ctx && (ucp_ctx->beam != NULL ||
                             (ucp_ctx->cpu_ext && ucp_ctx->cpu_ext->mem_map_enabled)));
                 uint32_t mult = (cr.cpu_kind == COPROC_CPU_6502)   ? (slow ? COPROC_CYC_CPU_6502_SLOW_GC : COPROC_CYC_CPU_6502_FAST_GC)
                               : (cr.cpu_kind == COPROC_CPU_Z80)    ? (slow ? COPROC_CYC_CPU_Z80_SLOW_GC  : COPROC_CYC_CPU_Z80_FAST_GC)
@@ -496,7 +494,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
                               : (cr.cpu_kind == COPROC_CPU_CP1610) ? COPROC_CYC_CPU_CP1610_GC
                               : COPROC_CYC_CPU_6502_FAST_GC;
                 cyc += cr.cycles_run * mult;
-                if (cr.status == COPROC_CPU_STATUS_PAGE_MISS) cyc += COPROC_CYC_CPU_PAGE_MISS;
             }
             break;
         case COPROC_CMD_CPU_BANK_MAP:
@@ -513,9 +510,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             break;
         case COPROC_CMD_CPU_IO_HOOK:
             cyc += 260u + (uint32_t)req->length * 8u;
-            break;
-        case COPROC_CMD_CPU_MMIO:
-            cyc += 180u + (uint32_t)rsp_len * 12u;
             break;
         case COPROC_CMD_CPU_MMIO_LOG:
             cyc += 220u + (uint32_t)rsp_len * 10u;
@@ -569,18 +563,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
             cyc += 600u + h * w * px_cost + h * spr_c * 12u;
             break;
         }
-        case COPROC_CMD_FB_BLIT_BITMAP: {
-            uint32_t w = ucp_ctx ? ucp_ctx->fb_w : 128u;
-            uint32_t h = ucp_ctx ? ucp_ctx->fb_h : 100u;
-            if (ucp_rx && req->length >= sizeof(coproc_cmd_fb_blit_bitmap_t)) {
-                coproc_cmd_fb_blit_bitmap_t bm;
-                memcpy(&bm, ucp_rx->buf + COPROC_HDR_SIZE, sizeof(bm));
-                if (bm.width) w = bm.width;
-                if (bm.height) h = bm.height;
-            }
-            cyc += 500u + w * h * 26u;
-            break;
-        }
         case COPROC_CMD_FB_READ_LINES:
             if (rsp_op == COPROC_RSP_FB_LINES && rsp_len >= sizeof(coproc_rsp_fb_lines_t)) {
                 coproc_rsp_fb_lines_t fr; memcpy(&fr, rsp_data, sizeof(fr));
@@ -593,10 +575,7 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
                 } else {
                     uint32_t px_cost = (fr.out_fmt == COPROC_FMT_HAM4) ? COPROC_CYC_HAM4_PER_PX : COPROC_CYC_FBR_RAW_PER_PX;
                     cyc += (uint32_t)fr.line_count * w * px_cost;
-                    if (fr.pack_mode == COPROC_FB_PACK_DIRTY_XOR)
-                        cyc += (uint32_t)fr.line_count * fr.raw_stride * COPROC_CYC_XOR_ROW_PER_BYTE +
-                               (uint32_t)rsp_len * COPROC_CYC_RLE_ENC_PER_OUT;
-                    else if (fr.pack_mode == COPROC_FB_PACK_RUN4 || fr.pack_mode == COPROC_FB_PACK_DIRTY_RUN4)
+                    if (fr.pack_mode == COPROC_FB_PACK_RUN4 || fr.pack_mode == COPROC_FB_PACK_DIRTY_RUN4)
                         cyc += (uint32_t)fr.line_count * w * COPROC_CYC_RUN4_ENC_PER_PX;
                     else if (fr.pack_mode != COPROC_FB_PACK_RAW)
                         cyc += (uint32_t)rsp_len * COPROC_CYC_RLE_ENC_PER_OUT;
@@ -613,9 +592,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_STATE_HASH:
             cyc += (uint32_t)ucp_ctx->arena_used * COPROC_CYC_FNV1A_PER_BYTE;
             break;
-        case COPROC_CMD_SPAN_WALLS:
-            cyc += (uint32_t)rsp_len * 120u + 800u;
-            break;
         case COPROC_CMD_FLOW_FIELD:
         case COPROC_CMD_PATHFIND:
             cyc += (uint32_t)rsp_len * 160u + 1200u;
@@ -623,11 +599,9 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_GRID_FOV:
             cyc += (uint32_t)rsp_len * 240u + 800u;
             break;
-        case COPROC_CMD_XFORM_PROJECT:
         case COPROC_CMD_RAY_BATCH:
         case COPROC_CMD_COLLIDE_BATCH:
         case COPROC_CMD_MATH_BATCH:
-        case COPROC_CMD_SPATIAL_SFX:
             cyc += (uint32_t)rsp_len * 28u + 400u;
             break;
         case COPROC_CMD_FLASH_LOAD:
@@ -671,7 +645,6 @@ static uint32_t ucp_estimate_esp_cycles(const coproc_hdr_t *req, uint8_t rsp_op,
         case COPROC_CMD_VOICE_DTMF:
         case COPROC_CMD_VOICE_STATUS:
         case COPROC_CMD_VOICE_CLIP:
-        case COPROC_CMD_VOICE_DIAL:
             cyc += 800u;
             break;
         default:
