@@ -41,7 +41,13 @@ uint8 cu_esp_mqtt_subscription_count(void){return mqtt_stub_sub_count;}
 sint32 cu_esp_mqtt_subscription_get(uint8 i,char*t,auint z,uint8*q){if(i>=mqtt_stub_sub_count)return -1;if(t&&z)snprintf(t,z,"%s",mqtt_stub_topic);if(q)*q=mqtt_stub_qos;return 0;}
 sint32 cu_esp_mqtt_take_event(uint8*k,char*t,auint ts,uint8*d,auint ds,uint32*dl){(void)k;(void)t;(void)ts;(void)d;(void)ds;(void)dl;return 0;}
 void cu_esp_mqtt_tick(void){}
-const uint8 *cu_esp_rom_read(uint32 offset,uint32 size){(void)offset;(void)size;return NULL;}
+/* No module flash unless a test installs one (UN_BUILD_ID lookup below). */
+#define FLASH_SIZE 0x200000u
+static uint8 *test_flash;
+const uint8 *cu_esp_rom_read(uint32 offset,uint32 size){
+    if(!test_flash || offset>FLASH_SIZE || size>FLASH_SIZE-offset)return NULL;
+    return test_flash+offset;
+}
 /* AT+F checks reach CWLAP and RST; neither scans nor reboots here. */
 void cu_esp_ap_scan_emit(cu_state_esp_t *s, const cu_esp_cwlap_query_t *q){(void)s;(void)q;}
 static unsigned close_socket_calls;
@@ -57,7 +63,56 @@ static int has(const char *s){ return strstr(out_text(),s)!=NULL; }
 static int no(const char *s){ return strstr(out_text(),s)==NULL; }
 #define CHECK(x,msg) do{ if(!(x)){ fprintf(stderr,"FAIL: %s\nOUT=[%s]\n",msg,out_text()); return __LINE__; } }while(0)
 
+static void flash_words(uint32 at,const uint32 *w,unsigned n){
+    for(unsigned i=0;i<n;i++)for(unsigned b=0;b<4;b++)test_flash[at+i*4u+b]=(uint8)(w[i]>>(8u*b));
+}
+/* Running-app UN_BUILD_ID, same rules as build_id() in UNTool's esp_extras.py. */
+#define APP_WORDS(at,...) do{ const uint32 w_[]={__VA_ARGS__}; flash_words((at),w_,sizeof(w_)/sizeof(w_[0])); }while(0)
+#define STK1 0x314b5453u
+static int build_id_regression(void){
+    static const uint32 sizes[]={0x800u,0xc00u,0x1000u};
+    static const uint32 not_dram[]={0u,0x3ffdffffu,0x40000000u,0xffffffffu};
+    static const uint32 no_id[]={0u,0xffffffffu};
+    const uint32 app=0x10000u,app2=0x110000u;
+    uint32 id=0;
+    CHECK(!cu_esp_at_build_id(&id),"no module flash has no build ID");
+    test_flash=malloc(FLASH_SIZE);
+    CHECK(test_flash,"test flash");
+#define BLANK() (memset(test_flash,0xff,FLASH_SIZE),id=0)
+    BLANK();
+    CHECK(!cu_esp_at_build_id(&id),"blank flash has no build ID");
+    for(unsigned i=0;i<3;i++){
+        BLANK(); APP_WORDS(app+0x15d0u,STK1,sizes[i],0x3ffea738u,0x78c42d05u,0x3ffea590u);
+        CHECK(cu_esp_at_build_id(&id) && id==0x78c42d05u,"stack size literal: build ID at +12");
+    }
+    /* Words of the released build 2026123004: 4096-byte stack, no size literal. */
+    BLANK(); APP_WORDS(app+0x15d0u,STK1,0x3ffea738u,0x2055e9bbu,0x3ffea590u);
+    CHECK(cu_esp_at_build_id(&id) && id==0x2055e9bbu,"no stack size literal: build ID at +8");
+    APP_WORDS(app+0x400u,STK1,0x12345678u,0x11111111u,0x22222222u);
+    CHECK(cu_esp_at_build_id(&id) && id==0x2055e9bbu,"an unrelated STK1 word is skipped");
+    APP_WORDS(app+0x2000u,STK1,0x800u,0x3ffea738u,0x78c42d05u);
+    CHECK(cu_esp_at_build_id(&id) && id==0x78c42d05u,"the size literal layout takes precedence");
+    for(unsigned i=0;i<4;i++){
+        BLANK(); APP_WORDS(app+0x15d0u,STK1,not_dram[i],0x2055e9bbu,0x3ffea590u);
+        CHECK(!cu_esp_at_build_id(&id),"STK1 without a DRAM pointer is not a marker");
+    }
+    for(unsigned i=0;i<2;i++){
+        BLANK(); APP_WORDS(app+0x15d0u,STK1,0x3ffea738u,no_id[i],0x3ffea590u);
+        CHECK(!cu_esp_at_build_id(&id),"an erased or zero build ID is rejected");
+    }
+    /* otadata sequence 2 selects the second OTA slot. */
+    BLANK(); APP_WORDS(app+0x15d0u,STK1,0x3ffea738u,0x11111111u,0x3ffea590u);
+    APP_WORDS(app2+0x15d0u,STK1,0x3ffea738u,0x2055e9bbu,0x3ffea590u);
+    APP_WORDS(0xa000u,2u);
+    APP_WORDS(0xa000u+28u,~cu_esp_at_crc(0,test_flash+0xa000u,4));
+    CHECK(cu_esp_at_build_id(&id) && id==0x2055e9bbu,"build ID comes from the selected OTA slot");
+#undef BLANK
+    free(test_flash);test_flash=NULL;
+    return 0;
+}
+
 int main(void){
+    { int line=build_id_regression(); if(line)return line>255?1:line; }
     out_clear(); { sint8 c[]="AT+CWLAPOPT=1,31\r\n"; cu_esp_at_cwlapopt(c); }
     CHECK(has("OK") && no("ERROR") && esp_state.cwlap_print_mask==31 && esp_state.cwlap_sort_rssi==1,"scan options accepted");
     memset(&esp_state,0,sizeof(esp_state));
