@@ -243,11 +243,11 @@ int main(void){
       CHECK(total==35u, "TX_GATE: whole 35 B DIAG reply delivered (no drop/dup)");
     }
     h_req(COPROC_CMD_EXIT,NULL,0,&rop,pl);
-    /* 16. voice DIAL / non-loopback open */
+    /* 16. voice DIAL (removed -> UNSUPPORTED) / non-loopback open */
     h_open(0,0,0,&rop,&len,pl);
     len=h_req(COPROC_CMD_VOICE_DIAL,NULL,0,&rop,pl);
-    CHECK(rop==COPROC_RSP_VOICE_DIAL && pl[0]==1 && len>=2, "VOICE_DIAL err 1");
-    printf("  dial: %02X %02X\n", pl[0], pl[1]);
+    CHECK(rop==COPROC_RSP_ERROR && pl[0]==COPROC_ERR_UNSUPPORTED && len>=1, "VOICE_DIAL UNSUPPORTED");
+    printf("  dial: op=%02X err=%02X\n", rop, pl[0]);
     { uint8_t vo[64]; memset(vo,0,sizeof vo); coproc_cmd_voice_open_t c; memset(&c,0,sizeof c); c.mode=UN_VOICE_MODE_LOOPBACK; c.local_port=4321; c.sample_div=4; memcpy(vo,&c,sizeof c);
       len=h_req(COPROC_CMD_VOICE_OPEN,vo,sizeof c,&rop,pl); coproc_rsp_voice_status_t st; memcpy(&st,pl,sizeof st); CHECK(st.err_code==0 && st.local_port==4321, "LOOPBACK local_port = cmd.local_port"); }
     h_req(COPROC_CMD_EXIT,NULL,0,&rop,pl);

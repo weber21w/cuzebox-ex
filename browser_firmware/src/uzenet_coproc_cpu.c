@@ -70,55 +70,6 @@ _Static_assert(offsetof(coproc_z80_t, a) == 0 && offsetof(coproc_z80_t, f) == 1 
 
 #ifndef CONFIG_ESPTOOLPY_FLASHSIZE_1MB
 
-/* =========================================================================
- * 4 KiB Banked / Demand-Paged Memory Layer (flat or FLASH / HOST backing)
- * ========================================================================= */
-void coproc_pager_reset(coproc_pager_t *pg, uint8_t mode, uint8_t num_frames,
-                        uint16_t page_count, uint16_t ram_pages, uint32_t flash_base) {
-    memset(pg, 0, sizeof(*pg));
-    pg->mode = mode;
-    pg->num_frames = (num_frames > COPROC_MAX_PAGE_CACHE) ? COPROC_MAX_PAGE_CACHE : num_frames;
-    pg->page_count = page_count;
-    pg->ram_pages = ram_pages;
-    pg->flash_base = flash_base;
-    for (uint8_t i = 0; i < COPROC_MAX_PAGE_CACHE; i++) pg->frame_vpage[i] = 0xFFFFu;
-}
-
-static int pager_pick_frame(coproc_pager_t *pg, uint16_t vpage) {
-    int best = -1;
-    uint32_t best_age = 0xFFFFFFFFu;
-    if (vpage < pg->ram_pages && vpage < pg->num_frames) return (int)vpage;
-    for (uint8_t i = 0; i < pg->num_frames; i++) {
-        if (pg->frame_valid[i] && pg->frame_vpage[i] < pg->ram_pages) continue;
-        if (!pg->frame_valid[i]) return (int)i;
-        if (pg->frame_age[i] < best_age) { best_age = pg->frame_age[i]; best = (int)i; }
-    }
-    return (best >= 0) ? best : 0;
-}
-
-int coproc_pager_map_for_load(coproc_pager_t *pg, uint8_t *mem, uint32_t mem_sz,
-                              uint16_t vpage, uint32_t *out_frame_off) {
-    if (!pg || pg->mode == COPROC_PAGER_OFF || pg->num_frames == 0) return -1;
-    if ((uint32_t)pg->num_frames * COPROC_PAGE_SIZE > mem_sz) return -1;
-    if (pg->page_count && vpage >= pg->page_count) return -1;
-    int f = -1;
-    for (uint8_t i = 0; i < pg->num_frames; i++) {
-        if (pg->frame_valid[i] && pg->frame_vpage[i] == vpage) { f = (int)i; break; }
-    }
-    if (f < 0) {
-        f = pager_pick_frame(pg, vpage);
-        memset(mem + (uint32_t)f * COPROC_PAGE_SIZE, 0, COPROC_PAGE_SIZE);
-    }
-    pg->tick++;
-    pg->frame_vpage[f] = vpage;
-    pg->frame_age[f] = pg->tick;
-    pg->frame_valid[f] = 1;
-    pg->frame_dirty[f] = 0;
-    if (pg->page_miss && pg->fault_page == vpage) pg->page_miss = 0;
-    if (out_frame_off) *out_frame_off = (uint32_t)f * COPROC_PAGE_SIZE;
-    return f;
-}
-
 static inline uint32_t bus_canon_addr(const coproc_cpu_bus_t *b, uint32_t addr) {
     const coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (ext && ext->addr_map_count) {
@@ -211,59 +162,9 @@ static uint8_t *bus_translate_ex(coproc_cpu_bus_t *bus, uint32_t addr, int is_wr
         return NULL;
     }
     if (!bus->mem || bus->mem_sz == 0) return NULL;
-    coproc_pager_t *pg = bus->pager;
-    if (!pg || pg->mode == COPROC_PAGER_OFF) {
-        uint32_t sz = bus->mem_sz;
-        uint32_t idx = ((sz & (sz - 1u)) == 0u) ? (addr & (sz - 1u)) : (addr % sz);
-        return &bus->mem[idx];
-    }
-    if (pg->page_miss) return NULL;
-    if (pg->num_frames == 0u || (uint32_t)pg->num_frames * COPROC_PAGE_SIZE > bus->mem_sz) return NULL;
-    uint16_t vpage = (uint16_t)(addr >> COPROC_PAGE_SHIFT);
-    uint16_t off = (uint16_t)(addr & (COPROC_PAGE_SIZE - 1u));
-    if (pg->bank_rule_count > 0u) {
-        for (uint8_t i = 0; i < pg->bank_rule_count && i < COPROC_MAX_BANK_RULES; i++) {
-            const coproc_bank_rule_t *r = &pg->bank_rules[i];
-            if (!(r->flags & COPROC_BANK_FLAG_ENABLE) || r->win_pages == 0u) continue;
-            uint16_t win_start = (uint16_t)(r->win_lo >> COPROC_PAGE_SHIFT);
-            if (vpage >= win_start && vpage < (uint16_t)(win_start + r->win_pages)) {
-                vpage = (uint16_t)(r->bank_base + r->cur_bank * r->win_pages + (vpage - win_start));
-                break;
-            }
-        }
-    }
-    if (pg->page_count && vpage >= pg->page_count) vpage = (uint16_t)(vpage % pg->page_count);
-    for (uint8_t i = 0; i < pg->num_frames; i++) {
-        if (pg->frame_valid[i] && pg->frame_vpage[i] == vpage) {
-            pg->tick++;
-            pg->frame_age[i] = pg->tick;
-            if (is_write) pg->frame_dirty[i] = 1;
-            return &bus->mem[(uint32_t)i * COPROC_PAGE_SIZE + off];
-        }
-    }
-    if (pg->mode == COPROC_PAGER_FLASH && bus->flash_read_fn) {
-        int f = pager_pick_frame(pg, vpage);
-        uint8_t *dst = &bus->mem[(uint32_t)f * COPROC_PAGE_SIZE];
-        if (vpage < pg->ram_pages) {
-            memset(dst, 0, COPROC_PAGE_SIZE);
-        } else {
-            uint32_t foff = pg->flash_base + (uint32_t)vpage * COPROC_PAGE_SIZE;
-            if (bus->flash_read_fn(bus->plat_user, foff, dst, COPROC_PAGE_SIZE) != 0) {
-                pg->page_miss = 1;
-                pg->fault_page = vpage;
-                return NULL;
-            }
-        }
-        pg->tick++;
-        pg->frame_vpage[f] = vpage;
-        pg->frame_age[f] = pg->tick;
-        pg->frame_valid[f] = 1;
-        pg->frame_dirty[f] = (uint8_t)(is_write ? 1u : 0u);
-        return &dst[off];
-    }
-    pg->page_miss = 1;
-    pg->fault_page = vpage;
-    return NULL;
+    uint32_t sz = bus->mem_sz;
+    uint32_t idx = ((sz & (sz - 1u)) == 0u) ? (addr & (sz - 1u)) : (addr % sz);
+    return &bus->mem[idx];
 }
 
 static uint16_t io_hook_run_vm16(coproc_cpu_ext_t *ext, uint32_t addr, uint16_t val, uint32_t op) {
@@ -336,41 +237,6 @@ void coproc_cpu_bus_write(coproc_cpu_bus_t *bus, uint32_t addr, uint8_t val, int
     }
 }
 
-static uint8_t mmio_rd(const coproc_mmio_t *m, uint32_t off) {
-    switch (off) {
-        case 0: return (uint8_t)(m->pad0 & 0xFFu);
-        case 1: return (uint8_t)(m->pad0 >> 8);
-        case 2: return (uint8_t)(m->pad1 & 0xFFu);
-        case 3: return (uint8_t)(m->pad1 >> 8);
-        case 4: return (uint8_t)(m->frame_tick & 0xFFu);
-        case 5: return (uint8_t)((m->frame_tick >> 8) & 0xFFu);
-        case 6: return (uint8_t)((m->frame_tick >> 16) & 0xFFu);
-        case 7: return (uint8_t)((m->frame_tick >> 24) & 0xFFu);
-        case 8: return m->sfx_count;
-        case 12: return m->fb_x;
-        case 13: return m->fb_y;
-        case 14: return m->fb_color;
-        case 15: return m->fb_radius;
-        default: return 0u;
-    }
-}
-
-static void mmio_wr(coproc_mmio_t *m, uint32_t off, uint8_t v) {
-    switch (off) {
-        case 8:
-            if (m->sfx_count < COPROC_MMIO_SFX_MAX) m->sfx_fifo[m->sfx_count++] = v;
-            break;
-        case 12: m->fb_x = v; break;
-        case 13: m->fb_y = v; break;
-        case 14: m->fb_color = v; break;
-        case 15: m->fb_radius = v; break;
-        case 16:
-            if (m->fb_action) m->fb_action(m->fb_ctx, v, m->fb_x, m->fb_y, m->fb_color, m->fb_radius);
-            break;
-        default: break;
-    }
-}
-
 static inline void mmio_log_push(coproc_mmio_t *m, uint16_t addr, uint8_t v) {
     if (m->log_count < COPROC_MMIO_LOG_CAP) {
         m->log_buf[m->log_count].addr = addr;
@@ -385,8 +251,7 @@ static inline void mmio_log_push(coproc_mmio_t *m, uint16_t addr, uint8_t v) {
 static inline int pager_apply_bank_rules(coproc_pager_t *pg, int allow_mem_map,
                                          uint32_t addr, uint8_t v, int is_write) {
     int swallow = 0;
-    if (!pg || pg->bank_rule_count == 0u) return 0;
-    if (pg->mode == COPROC_PAGER_OFF && !allow_mem_map) return 0;
+    if (!pg || pg->bank_rule_count == 0u || !allow_mem_map) return 0;
     for (uint8_t i = 0; i < pg->bank_rule_count && i < COPROC_MAX_BANK_RULES; i++) {
         coproc_bank_rule_t *r = &pg->bank_rules[i];
         if (!(r->flags & COPROC_BANK_FLAG_ENABLE)) continue;
@@ -576,7 +441,6 @@ static void beam_flush_to_vm(coproc_beam_state_t *bm, coproc_cpu_ext_t *ext, uin
 
 static void bus_prepare_fast(coproc_cpu_bus_t *b) {
     if (!b || !b->mem || b->mem_sz == 0u || b->beam != NULL ||
-        (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
         (b->ext && (b->ext->mem_map_enabled || b->ext->addr_map_count != 0u))) {
         if (b) { b->fast_rd_lim = 0u; b->fast_wr_lim = 0u; }
         return;
@@ -585,10 +449,6 @@ static void bus_prepare_fast(coproc_cpu_bus_t *b) {
     uint32_t wlim = b->mem_sz;
     const coproc_mmio_t *m = b->mmio;
     if (m) {
-        if (m->enabled) {
-            if (m->base < rlim) rlim = m->base;
-            if (m->base < wlim) wlim = m->base;
-        }
         if (m->apu_write && !(m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO)) {
             if (m->apu_mmio_lo < wlim) wlim = m->apu_mmio_lo;
         }
@@ -628,8 +488,6 @@ static CPU_NOINLINE uint8_t mem_rd(coproc_cpu_bus_t *b, uint32_t addr) {
 static CPU_NOINLINE uint8_t mem_rd_slow(coproc_cpu_bus_t *b, uint32_t addr) {
     addr = bus_canon_addr(b, addr);
     coproc_mmio_t *m = b->mmio;
-    if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE)
-        return mmio_rd(m, addr - m->base);
     if (b->beam) {
         uint8_t bv = 0u;
         int br = beam_mem_rd(b->beam, addr, &bv);
@@ -673,10 +531,6 @@ static CPU_NOINLINE void mem_wr(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
 static CPU_NOINLINE void mem_wr_slow(coproc_cpu_bus_t *b, uint32_t addr, uint8_t v) {
     addr = bus_canon_addr(b, addr);
     coproc_mmio_t *m = b->mmio;
-    if (m && m->enabled && addr >= m->base && addr < m->base + COPROC_MMIO_SIZE) {
-        mmio_wr(m, addr - m->base, v);
-        return;
-    }
     if (m && m->apu_write && !(m->apu_mmio_flags & COPROC_APU_MMIO_Z80_IO) &&
         addr >= m->apu_mmio_lo && addr <= m->apu_mmio_hi) {
         m->apu_write(m->apu_ctx, (uint16_t)addr, v);
@@ -749,12 +603,10 @@ static inline void mem_wr32_be(coproc_cpu_bus_t *b, uint32_t addr, uint32_t v) {
 }
 #endif
 static inline int bus_missed(const coproc_cpu_bus_t *b) {
-    return (b->pager && b->pager->page_miss) ||
-           (b->ext && b->ext->stop_reason == COPROC_CPU_STATUS_IO_READ);
+    return (b->ext && b->ext->stop_reason == COPROC_CPU_STATUS_IO_READ);
 }
 static inline int bus_has_vectors(const coproc_cpu_bus_t *b) {
     return b && ((b->mem && b->mem_sz >= 0xFFFEu) ||
-                 (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
                  (b->ext && b->ext->mem_map_enabled));
 }
 
@@ -1116,8 +968,7 @@ uint32_t coproc_6502_step(coproc_6502_t *c, coproc_cpu_bus_t *b, uint32_t budget
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled)) || c->halted) return 0;
     bus_prepare_fast(b);
-    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
-                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP) ||
+    const int can_snap = (ext && ext->io_mode == COPROC_IO_HOOK_TRAP) ||
                          (b->beam && b->beam->enabled);
     coproc_6502_t snap = *c;
 
@@ -1902,8 +1753,7 @@ uint32_t coproc_z80_step(coproc_z80_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
     coproc_cpu_ext_t *ext = b ? b->ext : NULL;
     if (!b || ((!b->mem || !b->mem_sz) && !(ext && ext->mem_map_enabled))) return 0;
     bus_prepare_fast(b);
-    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
-                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
+    const int can_snap = (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
     coproc_z80_t snap = *c;
 
     while (used < budget && !bus_missed(b)) {
@@ -2374,7 +2224,7 @@ void coproc_68k_reset(coproc_68k_t *c, coproc_cpu_bus_t *bus,
                       uint32_t init_pc, uint32_t init_sp) {
     memset(c, 0, sizeof(*c));
     c->sr = M68_S | 0x0700u;
-    if (init_pc == 0xFFFFu && bus && bus->mem && (bus->mem_sz >= 8u || (bus->pager && bus->pager->mode != COPROC_PAGER_OFF))) {
+    if (init_pc == 0xFFFFu && bus && bus->mem && (bus->mem_sz >= 8u || (bus->ext && bus->ext->mem_map_enabled))) {
         c->a[7] = mem_rd32_be(bus, 0u);
         c->pc   = mem_rd32_be(bus, 4u);
     } else {
@@ -2388,8 +2238,7 @@ uint32_t coproc_68k_step(coproc_68k_t *c, coproc_cpu_bus_t *b, uint32_t budget) 
     uint32_t used = 0;
     if (!b || !b->mem || !b->mem_sz || c->halted) return 0;
     bus_prepare_fast(b);
-    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
-                         (b->ext && b->ext->io_mode == COPROC_IO_HOOK_TRAP);
+    const int can_snap = (b->ext && b->ext->io_mode == COPROC_IO_HOOK_TRAP);
     coproc_68k_t snap = *c;
 
     while (used < budget && !c->halted && !bus_missed(b)) {
@@ -3615,8 +3464,7 @@ uint32_t coproc_6809_step(coproc_6809_t *c, coproc_cpu_bus_t *b, uint32_t budget
     uint32_t used = 0u;
     coproc_cpu_ext_t *ext = b->ext;
     bus_prepare_fast(b);
-    const int can_snap = (b->pager && b->pager->mode != COPROC_PAGER_OFF) ||
-                         (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
+    const int can_snap = (ext && ext->io_mode == COPROC_IO_HOOK_TRAP);
     coproc_6809_t snap = *c;
     while (used < budget) {
         if (ext && ext->io_mode == COPROC_IO_HOOK_VM && ext->io_next_event != 0u &&

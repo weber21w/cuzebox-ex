@@ -403,20 +403,14 @@ static uint8_t voice_open(uint8_t mode,uint16_t local_port,uint32_t room)
 static void voice_fidelity(void)
 {
  uint8_t rop=0,out[160];uint16_t olen=0;
- coproc_rsp_voice_status_t st;coproc_rsp_voice_dial_t dr;
+ coproc_rsp_voice_status_t st;
  cu_uzenet_set_features(CU_UN_FEAT_FULL);
  cu_uzenet_reset();drain();output_n=0;
- /* VOICE_DIAL is the firmware stub: fixed err 1 / ERROR, payload ignored. */
+ /* VOICE_DIAL stub was removed: voice bridge rejects it (-1) and coproc returns UNSUPPORTED. */
  coproc_cmd_voice_dial_t dc={COPROC_VOICE_DIAL_CALL,0,3,0};uint8_t dreq[sizeof dc+3];
  memcpy(dreq,&dc,sizeof dc);memcpy(dreq+sizeof dc,"911",3);
- for(unsigned k=0;k<2;k++){
-  memset(out,0xAA,sizeof out);
-  assert(voice_io(COPROC_CMD_VOICE_DIAL,dreq,k?0u:(uint16_t)sizeof dreq,&rop,out,&olen)==0);
-  memcpy(&dr,out,sizeof dr);
-  assert(rop==COPROC_RSP_VOICE_DIAL && olen==sizeof dr && dr.err_code==1 && dr.call_state==5 &&
-         !dr.trunk_kind && !dr.reason_code && !dr.remaining_sec && !dr.daily_limit);
- }
- assert(cu_uzenet_voice_bridge_io(COPROC_CMD_VOICE_DIAL,NULL,0,&rop,out,sizeof dr-1u,&olen)==-1);
+ assert(voice_io(COPROC_CMD_VOICE_DIAL,dreq,(uint16_t)sizeof dreq,&rop,out,&olen)==-1);
+ assert(cu_uzenet_voice_bridge_io(COPROC_CMD_VOICE_DIAL,NULL,0,&rop,out,sizeof out,&olen)==-1);
  /* LOOPBACK binds nothing and reports cmd.local_port; TICK always answers
   * RSP_VOICE_TICK, DIRECT_PCM included (no raw paced downlink). */
  assert(voice_open(UN_VOICE_MODE_LOOPBACK,4321,0)==0 && uv_h_ctx && uv_h_fd==ESP_INVALID_SOCKET);
