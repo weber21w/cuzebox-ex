@@ -30,9 +30,9 @@ void cu_esp_txl(const char *p,auint n)
 sint32 cu_esp_process_ipd(void){return 0;}
 void cu_esp_txp(const char *s){cu_esp_txl(s,(auint)strlen(s));}
 /* No held saved link in this harness: the deferred-link start reports none. */
-static unsigned stub_unlink_calls;
+static unsigned stub_unlink_calls,stub_unlink_fail;
 static uint32 stub_build_id = 0x12345678u;
-int cu_esp_unlink_start(void){stub_unlink_calls++;if(es.translink_state==1u){es.translink_state=2u;return 1;}return 0;}
+int cu_esp_unlink_start(void){stub_unlink_calls++;if(!stub_unlink_fail && es.translink_state==1u){es.translink_state=2u;return 1;}return 0;}
 int cu_esp_un_f_set(uint16 mask){if(mask&~0x3fffu)return 0;es.un_rx_mask=mask;return 1;}
 int cu_esp_at_build_id(uint32 *build){if(build)*build=stub_build_id;return 1;}
 auint cu_esp_set_baud_rate(auint baud){es.baud_rate=baud;return 0U;}
@@ -1140,7 +1140,20 @@ static void sys_ctl(void)
  ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);
  assert(st==COPROC_SYS_ST_OK && es.translink_state==UNSL_STARTING && !stub_unlink_calls);
  ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);assert(st==COPROC_SYS_ST_BUSY);
- step(2);assert(stub_unlink_calls==1 && es.translink_state==UNSL_STARTED);
+ /* at_trans_client_init prints the passthrough prompt once, before CONNECT. */
+ drain();output_n=0;step(2);assert(stub_unlink_calls==1 && es.translink_state==UNSL_STARTED);
+ assert(output_n==3 && !memcmp(output,"\r\n>",3));
+ step(20);assert(stub_unlink_calls==1 && output_n==3);
+ /* A start that fails returns the link to HELD and prints nothing. */
+ es.translink_state=UNSL_HELD;stub_unlink_fail=1;stub_unlink_calls=0;drain();output_n=0;
+ ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);
+ assert(st==COPROC_SYS_ST_OK && es.translink_state==UNSL_STARTING && !output_n);
+ step(20);assert(stub_unlink_calls==1 && es.translink_state==UNSL_HELD && !output_n);
+ /* An ESP reset before the start runs drops the request, also silently. */
+ stub_unlink_fail=0;stub_unlink_calls=0;
+ ucp_host_sys_ctl(NULL,&cmd,NULL,0,&st,buf,sizeof buf,&len);assert(st==COPROC_SYS_ST_OK);
+ un_net_host_reset();step(20);
+ assert(!stub_unlink_calls && es.translink_state==UNSL_HELD && !output_n);
  /* NET_BUF_CTL: query, profiles, clamps, bad profile, defaults after a restart. */
  coproc_sys_net_buf_t nb;uint8_t wnd[4]={0x10,0x27,0x88,0x13}; /* 10000 B, 5000 ms */
  cmd.op=COPROC_SYS_NET_BUF_CTL;cmd.flags=0xff;

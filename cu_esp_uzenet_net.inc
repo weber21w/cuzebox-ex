@@ -271,8 +271,11 @@ static void ucp_run_post_exit_action(void) {
         cu_state_esp_t *es=cu_esp_get_state();
         /* un_link_spawn(): a failed start returns the link to HELD. */
         if(es->translink_state==UNSL_STARTING)es->translink_state=UNSL_HELD;
-        if(cu_uzenet_has(CU_UN_FEAT_DEFERRED_LINK) && !cu_esp_unlink_start())
-            es->translink_state=es->uzenet_link_enabled?UNSL_HELD:UNSL_NONE;
+        if(cu_uzenet_has(CU_UN_FEAT_DEFERRED_LINK)){
+            /* un_link_go(): at_trans_client_init prints the prompt before connecting. */
+            if(cu_esp_unlink_start())cu_esp_txp("\r\n>");
+            else es->translink_state=es->uzenet_link_enabled?UNSL_HELD:UNSL_NONE;
+        }
     }
 }
 /* ESP reset (cu_uzenet_reset): firmware boots with empty score jobs and no

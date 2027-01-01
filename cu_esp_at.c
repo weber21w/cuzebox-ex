@@ -3572,13 +3572,20 @@ int cu_esp_at_build_id(uint32 *build){
 	if(seq && ((seq-1u)&1u) && cu_esp_rom_read(0x110000u,0xe0000u)!=NULL)slot=0x110000u;
 	const uint8 *app=cu_esp_rom_read(slot,0xe0000u);
 	if(app==NULL)return 0;
-	static const uint8 marker[8]={'S','T','K','1',0x00,0x08,0x00,0x00};
+	/* UN_BUILD_ID follows the runtime-trace constants in the literal pool, as in
+	 * build_id() of uzenet-main's UNTool/tools/esp_extras.py: "STK1", stack size,
+	 * DRAM pointer, ID. A 4096-byte stack is built in code instead of loaded, so
+	 * the size word is absent and the ID follows the pointer directly. */
+	uint32 at=0;
 	for(uint32 i=0;i+16u<=0xe0000u;i+=4u){
-		if(memcmp(app+i,marker,8))continue;
-		*build=cu_esp_at_le32(app+i+12);
-		return *build && *build!=0xffffffffu;
+		if(memcmp(app+i,"STK1",4))continue;
+		uint32 next=cu_esp_at_le32(app+i+4);
+		if(next==0x800u || next==0xc00u || next==0x1000u){at=i+12u;break;}
+		if(!at && next>=0x3ffe0000u && next<0x40000000u)at=i+8u;
 	}
-	return 0;
+	if(!at)return 0;
+	*build=cu_esp_at_le32(app+at);
+	return *build && *build!=0xffffffffu;
 }
 
 /* Separate UzeNet-only saved link (UzeNet firmware, UZENET_LINK.md):
