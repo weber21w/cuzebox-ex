@@ -194,6 +194,73 @@ int main(void)
 		fail(0xE9, flags, avail, 0);
 	}
 
+	/* 5b. Switch to 7867 Hz 2-bit BRR2 mode (5 B / 16 sm) and verify 440 Hz sine decode */
+	{
+		uzemic_brr_state_t bdec;
+		int8_t blk16[UZEMIC_BRR_BLOCK_SAMPLES];
+		int8_t bpeak = 0;
+		int8_t bprev = 0;
+		uint8_t bzcross = 0U;
+		uint8_t k;
+
+		ubus_start();
+		(void)ubus_xfer_p2(UZEMIC_CMD_CONFIG);
+		(void)ubus_xfer_p2(UZEMIC_CFG_RATE_7867 | UZEMIC_CFG_BRR2 | UZEMIC_CFG_RESET_BUF);
+		id = ubus_xfer_p2(0x00U);
+		ubus_idle();
+		if (id != UZEMIC_DEVICE_ID){
+			fail(0xEB, id, 0, 0);
+		}
+
+		_delay_ms(55);
+		ubus_start();
+		(void)ubus_xfer_p2(UZEMIC_CMD_READ);
+		flags = ubus_xfer_p2(0x00U);
+		avail = ubus_xfer_p2(0x00U);
+		if (((flags & (UZEMIC_FLAG_BRR2 | UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_PCM8)) !=
+		     (UZEMIC_FLAG_BRR2 | UZEMIC_FLAG_TX_RESET)) ||
+		    (avail < 30U) || (avail > UZEMIC_BRR2_MAX_BURST) || ((avail % UZEMIC_BRR2_BLOCK_BYTES) != 0U)){
+			fail(0xEC, flags, avail, 0);
+		}
+		for (i = 0U; i < avail; ++i){
+			buf[i] = ubus_xfer_p2(0x00U);
+		}
+		ubus_idle();
+
+		uzemic_brr_reset(&bdec);
+		for (i = 0U; i < avail; i = (uint8_t)(i + UZEMIC_BRR2_BLOCK_BYTES)){
+			uzemic_brr2_decode_block(&bdec, &buf[i], blk16);
+			for (k = 0U; k < UZEMIC_BRR_BLOCK_SAMPLES; ++k){
+				int8_t s = blk16[k];
+				int8_t mag = (s < 0) ? (int8_t)(-s) : s;
+				if (mag > bpeak){ bpeak = mag; }
+				if ((bprev < 0 && s >= 0) || (bprev >= 0 && s < 0)){
+					bzcross++;
+				}
+				bprev = s;
+			}
+		}
+		/* 440 Hz @ 7867 Hz over 70 B (14 blocks = 224 samples = 28.5 ms) -> ~25 zero crossings */
+		if ((bpeak < 45) || (bzcross < 12U) || (bzcross > 36U)){
+			fail(0xED, (uint8_t)bpeak, bzcross, avail);
+		}
+
+		/* Second quick BRR2 read: TX_RESET cleared, BRR2 flag retained, 5B-aligned */
+		_delay_ms(25);
+		ubus_start();
+		(void)ubus_xfer_p2(UZEMIC_CMD_READ);
+		flags = ubus_xfer_p2(0x00U);
+		avail = ubus_xfer_p2(0x00U);
+		for (i = 0U; i < avail; ++i){
+			buf[i] = ubus_xfer_p2(0x00U);
+		}
+		ubus_idle();
+		if (((flags & (UZEMIC_FLAG_BRR2 | UZEMIC_FLAG_TX_RESET)) != UZEMIC_FLAG_BRR2) ||
+		    ((avail % UZEMIC_BRR2_BLOCK_BYTES) != 0U)){
+			fail(0xEE, flags, avail, 0);
+		}
+	}
+
 	/* 6. Send unrelated Haptic opcode (0x42): UzeMic must ignore cleanly and recover */
 	ubus_start();
 	(void)ubus_xfer_p2(0x42U);

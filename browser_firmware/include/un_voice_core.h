@@ -7,7 +7,7 @@
  *  Features:
  *    - Multi-peer mixer (up to UN_VOICE_MAX_PEERS simultaneous talkers -> 1 mono stream)
  *    - Per-peer PCM jitter buffers with packet-loss concealment & clock-slip compensation
- *    - 4-bit IMA-ADPCM, 8-bit signed PCM, and G.711 u-law codecs (UART & UDP bridged)
+ *    - 4-bit IMA-ADPCM, 8-bit PCM, G.711 u-law, and BRR2/BRR3 block codecs (UART & UDP)
  *    - 2-frame UDP bundling (33.3 ms / ~30 pps) with self-contained ADPCM UDP packets
  *    - Optional echo ducking, TX/RX gain scaling, per-peer mute mask, 3-bit VU meter
  *    - Integer-only DTMF & call-progress tone generator (Dial, Ringback, Busy, Ring)
@@ -56,7 +56,10 @@ enum {
     UN_VOICE_CODEC_ADPCM4   = 1,  /* 4-bit IMA-ADPCM (compact: 33 B/frame @ 3933 Hz) */
     UN_VOICE_CODEC_PCM8     = 2,  /* 8-bit signed linear PCM (ready for SOUND_MIXER add) */
     UN_VOICE_CODEC_ULAW8    = 3,  /* 8-bit G.711 u-law (VoIP / SIP / WebRTC bridge) */
-    UN_VOICE_CODEC_PCM8_U8  = 4   /* 8-bit unsigned PCM (0..255, zero-XOR direct OCR2A) */
+    UN_VOICE_CODEC_PCM8_U8  = 4,  /* 8-bit unsigned PCM (0..255, zero-XOR direct OCR2A) */
+    UN_VOICE_CODEC_BRR2     = 5,  /* 2-bit BRR2 (5 B / 16 sm, 2.50 bps, 4f Q6 / f0..f1 UzeMic) */
+    UN_VOICE_CODEC_BRR3     = 6,  /* 3-bit BRR3 (7 B / 16 sm, 3.50 bps, 4f Q6, 2+1 bitplane) */
+    UN_VOICE_CODEC_BRR2_F01 = 7   /* 2-bit BRR2 zero-clamp f0/f1 (5 B / 16 sm, zero-LUT AVR) */
 };
 
 /* Pack asymmetric uplink/downlink UART codecs into 1 byte (high nibble 0 => ul == dl) */
@@ -225,6 +228,19 @@ typedef struct {
 
     /* Per-peer jitter buffers */
     un_voice_peer_t peers[UN_VOICE_MAX_PEERS];
+
+    /* BRR2 / BRR3 block-codec predictor & framing state (0 B idle: heap ctx) */
+    int8_t   ul_brr_s1;
+    int8_t   ul_brr_s2;
+    uint8_t  ul_brr_frag[7];
+    uint8_t  ul_brr_frag_len;
+    int8_t   dl_brr_s1;
+    int8_t   dl_brr_s2;
+    uint8_t  dl_brr_frac;      /* Sub-block sample accumulator for exact UN_VOICE_RX_AUTO rate */
+    int8_t   clip_brr_s1;
+    int8_t   clip_brr_s2;
+    uint8_t  clip_brr_pos;     /* Next sample index in clip_brr_pcm (16 => refill) */
+    int8_t   clip_brr_pcm[16];
 } un_voice_ctx_t;
 
 void    un_voice_init(un_voice_ctx_t *v, const un_voice_plat_t *plat);
@@ -257,6 +273,12 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
 int     un_voice_pull_sample(un_voice_ctx_t *v, uint8_t *out_byte, uint32_t now_ms);
 
 uint8_t un_voice_active_peer_count(const un_voice_ctx_t *v, uint32_t now_ms);
+
+/* Portable BRR2 / BRR2_F01 (5 B / 16 sm) & BRR3 (7 B / 16 sm) block codecs */
+void un_voice_brrx_enc_block(const int16_t blk16[16], int8_t *io_s1, int8_t *io_s2,
+                             uint8_t *dst, uint8_t codec);
+void un_voice_brrx_dec_block(const uint8_t *src, int8_t *io_s1, int8_t *io_s2,
+                             int16_t out16[16], uint8_t is_brr3);
 
 #ifdef __cplusplus
 }

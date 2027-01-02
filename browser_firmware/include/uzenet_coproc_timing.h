@@ -119,6 +119,10 @@
 /* --- Voice Core DSP (160 MHz silicon, 160-sm frames) --- */
 #define COPROC_CYC_UV_IMA4_ENC_SM       91u   /* 91.1 cyc/sm                       */
 #define COPROC_CYC_UV_IMA4_DEC_SM       98u   /* 98.2 cyc/sm                       */
+#define COPROC_CYC_UV_BRR2_ENC_SM       310u  /* ~310 cyc/sm (4f Q6 16-sm block)   */
+#define COPROC_CYC_UV_BRR2_DEC_SM       42u   /* ~42 cyc/sm  (4f Q6 16-sm block)   */
+#define COPROC_CYC_UV_BRR3_ENC_SM       410u  /* ~410 cyc/sm (4f Q6 16-sm block)   */
+#define COPROC_CYC_UV_BRR3_DEC_SM       48u   /* ~48 cyc/sm  (4f Q6 16-sm block)   */
 #define COPROC_CYC_UV_ULAW_ENC_SM       47u   /* 46.9 cyc/sm                       */
 #define COPROC_CYC_UV_ULAW_DEC_SM       33u   /* 32.9 cyc/sm                       */
 #define COPROC_CYC_UV_MIX_PEER_SM       28u   /* 27.5 cyc/sm                       */
