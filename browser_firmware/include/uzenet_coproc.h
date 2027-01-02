@@ -465,7 +465,8 @@ enum {
     COPROC_FB_PACK_RUN4      = 0x08, /* 16-color pixel runs, 1 B per run (see below) */
     COPROC_FB_PACK_DIRTY_RUN4 = 0x09, /* row-dirty bitmask + RUN4 changed rows */
     COPROC_FB_PACK_LZ4_8      = 0x0A, /* 256B-window 1B-offset LZ4 across lines (+READ_DELTA for XOR) */
-    COPROC_FB_PACK_DIRTY_LZ4_8 = 0x0B /* row-dirty bitmask + LZ4_8 across dirty rows (+READ_DELTA for XOR) */
+    COPROC_FB_PACK_DIRTY_LZ4_8 = 0x0B, /* row-dirty bitmask + LZ4_8 across dirty rows (+READ_DELTA for XOR) */
+    COPROC_FB_PACK_CCC_RUNS = 0x0C /* opt-in adaptive sparse/full/repeated CCC tiles */
 };
 
 /* LZ4-8 stream format (COPROC_FB_PACK_LZ4_8 / COPROC_FB_PACK_DIRTY_LZ4_8):
@@ -3546,6 +3547,10 @@ typedef struct {
 #ifdef COPROC_MODEL_CYCLES
     uint32_t            model_esp_cycles; /* accumulated 160 MHz ESP8266 cycles */
 #endif
+    /* Canonical CCC history; append to preserve existing assembly offsets. */
+    uint8_t *ccc_history;
+    uint32_t ccc_history_cap;
+    uint8_t ccc_history_rows[8];
 } coproc_ctx_t;
 
 /* =========================================================================

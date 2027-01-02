@@ -227,7 +227,7 @@ static uint8_t web_umx_rx_staging[256];
 #define WEB_COPROC_ONLINE_HEAP_LIMIT  28672u
 #define WEB_COPROC_ESP8266_HEAP_LIMIT 29696u
 #define WEB_COPROC_OFFLINE_HEAP_LIMIT 51200u
-#define WEB_COPROC_CTX_RX_ESP_BYTES   2816u
+#define WEB_COPROC_CTX_RX_ESP_BYTES   2874u  /* Xtensa ESP8266 default: sizeof(ctx)=808 + sizeof(rx)=2066 */
 static coproc_ctx_t *web_ucp_ctx;
 static coproc_rx_t  *web_ucp_rx;
 static uint8_t      *web_ucp_flash;
