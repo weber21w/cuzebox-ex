@@ -39,7 +39,7 @@ typedef int ucp_sock_t;
 #define CU_COPROC_ONLINE_HEAP_LIMIT  31744u /* Matches real ESP8266 Build #29 ~31 KiB free DRAM in PA7 online mode */
 #define CU_COPROC_ESP8266_HEAP_LIMIT 29696u /* Matches real ESP8266 ~29 KiB free DRAM in standalone binary PING */
 #define CU_COPROC_ESP8266_OFFLINE_HEAP_LIMIT 51200u /* Matches real ESP8266 ~50 KiB free DRAM with Wi-Fi stopped (mem_mode=2) */
-#define CU_COPROC_CTX_RX_ESP_BYTES   2816u  /* Approximate 32-bit ESP8266 sizeof(ctx)+sizeof(rx) overhead */
+#define CU_COPROC_CTX_RX_ESP_BYTES   2874u  /* Xtensa ESP8266 default: sizeof(ctx)=808 + sizeof(rx)=2066 */
 #define CU_COPROC_FLASH_BYTES        (1984u * 1024u) /* Matches 4 MiB ESP8266 [0x200000..0x3F0000) */
 #define CU_COPROC_ESP_MHZ            160u
 
