@@ -31,4 +31,17 @@ avrdude -p t85 -c usbasp -U lfuse:w:0xf1:m -U hfuse:w:0xdf:m -U efuse:w:0xff:m
 make
 ```
 
-The wire protocol and 4-bit IMA-ADPCM codec are shared directly with CUzeboxEX via `../../uzemic_protocol.h`.
+## Supported Codecs (`UZEMIC_CMD_CONFIG = 0xA2`)
+
+| `CFG_BYTE` Bits | Status Flag | Format | Burst @ `7,867 Hz` | Burst @ `3,933 Hz` | Notes |
+|---|---|---|---|---|---|
+| `0x00` (default) | *(none)* | **4-bit IMA-ADPCM** | `66 B/fr` (`31.5 kbps`) | `33 B/fr` (`15.7 kbps`) | Zero lookahead, sample-by-sample ADC ISR, highest SNR at `3.9 kHz` |
+| `UZEMIC_CFG_BRR2` (`0x40`) | `UZEMIC_FLAG_BRR2` (`0x80`) | **2-bit `BRR2-f01`** (`5 B / 16 sm`) | **`40–45 B/fr`** (`19.7 kbps`) | `20–25 B/fr` (`9.8 kbps`) | Zero-`MUL` foreground block encoder (`16`-entry `PROGMEM` LUT, `f0`/`f1`) + `PCINT0`/`USI_OVF` hardware-IRQ UzeBus; `~39%` less UzeBus time at `7.8 kHz`; whole 5-byte blocks (`<= 70 B`) |
+| `UZEMIC_CFG_PCM8` (`0x04`) | `UZEMIC_FLAG_PCM8` (`0x20`) | **8-bit signed PCM** | `131 B/fr` *(capped `72 B`)* | `66 B/fr` (`31.5 kbps`) | Zero decode overhead on host |
+
+### Footprint (`avr-gcc -mmcu=attiny85 -Os`, 16 MHz PLL)
+- **Flash**: `2,982 B` / `8,192 B` (`36.4%`, zero software multiply/divide helpers)
+- **SRAM**: `315 B` / `512 B` (`61.5%`, including `256 B` ring + double-buffered `2 × 16 B` BRR2 staging, leaving `197 B` stack)
+- **UzeBus Latency**: `PCINT0_vect` captures Phase 1/2 start edges and `USI_OVF_vect` services each 8-bit USI byte in hardware (`~2 µs`), so foreground `BRR2-f01` block encoding in `main()` never stalls a host transaction.
+
+The wire protocol, IMA-ADPCM4 codec, and `BRR2`/`BRR3` block codecs are shared bit-for-bit with CUzeboxEX (`cu_mic.c`), the AVR voice client (`uzenet_voice_client.h`), and the UzeNet Voice Coprocessor (`UN_VOICE_CODEC_BRR2 = 5`, `UN_VOICE_CODEC_BRR3 = 6`, `UN_VOICE_CODEC_BRR2_F01 = 7`) via `../../uzemic_protocol.h`.

@@ -269,7 +269,155 @@ static void uv_wr32(uint8_t *p, uint32_t v) {
 }
 
 static uint8_t uv_valid_codec(uint8_t c) {
-    return (c >= UN_VOICE_CODEC_ADPCM4 && c <= UN_VOICE_CODEC_PCM8_U8) ? c : UN_VOICE_CODEC_ADPCM4;
+    return (c >= UN_VOICE_CODEC_ADPCM4 && c <= UN_VOICE_CODEC_BRR2_F01) ? c : UN_VOICE_CODEC_ADPCM4;
+}
+
+static uint8_t uv_is_brr_codec(uint8_t c) {
+    return (c >= UN_VOICE_CODEC_BRR2 && c <= UN_VOICE_CODEC_BRR2_F01) ? 1u : 0u;
+}
+
+static uint8_t uv_brr_block_bytes(uint8_t c) {
+    return (c == UN_VOICE_CODEC_BRR3) ? 7u : 5u;
+}
+
+static const int8_t UV_ALIGN4 uv_brr_c1[4] = { 0, 60, 122, 115 };
+static const int8_t UV_ALIGN4 uv_brr_c2[4] = { 0,  0, -60, -52 };
+static const uint8_t UV_ALIGN4 uv_brr_steps[16] = {
+    0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u, 12u, 16u, 21u, 27u, 35u, 45u, 55u, 63u
+};
+
+static int16_t uv_brrx_pred(uint8_t filt, int8_t s1, int8_t s2) {
+    uint8_t f = filt & 3u;
+    int32_t num = (int32_t)uv_ro_i8(uv_brr_c1, f) * (int32_t)s1 +
+                  (int32_t)uv_ro_i8(uv_brr_c2, f) * (int32_t)s2 +
+                  ((f == 1u) ? 60 : 0);
+    return (int16_t)((int32_t)(((uint32_t)(num + 32768)) >> 6) - 512);
+}
+
+static void uv_brrx_deltas(uint8_t step, uint8_t is_brr3, int8_t dl[8]) {
+    uint8_t half = is_brr3 ? 4u : 2u;
+    for (uint8_t i = 0u; i < half; ++i) {
+        int m = (int)(2u * i + 1u);
+        int d = is_brr3 ? ((m * (int)step + 2) >> 2)
+                        : ((m * (int)step + 1) >> 1);
+        dl[half + i] = (int8_t)d;
+        dl[half - 1u - i] = (int8_t)(-d);
+    }
+}
+
+/* Unified BRR2 (5 B / 16 sm), BRR2_F01 (5 B / 16 sm, no-clamp f0/f1),
+ * and BRR3 (7 B / 16 sm, 2+1 bitplane) block encoder. */
+void un_voice_brrx_enc_block(const int16_t blk16[16], int8_t *io_s1, int8_t *io_s2,
+                             uint8_t *dst, uint8_t codec) {
+    const uint8_t is_brr3  = (codec == UN_VOICE_CODEC_BRR3) ? 1u : 0u;
+    const uint8_t no_clamp = (codec == UN_VOICE_CODEC_BRR2_F01) ? 1u : 0u;
+    const uint8_t max_f    = no_clamp ? 2u : 4u;
+    const uint8_t nlevels  = is_brr3 ? 8u : 4u;
+    int8_t t8[16];
+    int8_t s1_init = *io_s1, s2_init = *io_s2;
+    int8_t best_s1 = s1_init, best_s2 = s2_init;
+    uint32_t best_err = 0xFFFFFFFFu, best_lo = 0u;
+    uint16_t best_hi = 0u;
+    uint8_t best_hdr = 0u;
+
+    for (uint8_t k = 0u; k < 16u; ++k) {
+        int32_t v = ((int32_t)blk16[k] + 128) >> 8;
+        if (v > 127) v = 127;
+        else if (v < -128) v = -128;
+        t8[k] = (int8_t)v;
+    }
+
+    for (uint8_t f = 0u; f < max_f; ++f) {
+        for (uint8_t ci = 0u; ci < 16u; ++ci) {
+            uint8_t step = uv_ro_u8(uv_brr_steps, ci);
+            int8_t dl[8];
+            int8_t ts1 = s1_init, ts2 = s2_init;
+            uint32_t err = 0u, lo32 = 0u;
+            uint16_t hi16 = 0u;
+            uv_brrx_deltas(step, is_brr3, dl);
+
+            for (uint8_t k = 0u; k < 16u; ++k) {
+                int pr = (int)uv_brrx_pred(f, ts1, ts2);
+                int target = (int)t8[k];
+                uint32_t be = 0xFFFFFFFFu;
+                uint8_t bc = 0u;
+                int8_t bv = (int8_t)pr;
+
+                for (uint8_t c = 0u; c < nlevels; ++c) {
+                    int v = pr + (int)dl[c];
+                    if (no_clamp) {
+                        if (v < -128 || v > 127) continue;
+                    } else {
+                        if (v > 127) v = 127;
+                        else if (v < -128) v = -128;
+                    }
+                    int d = target - v;
+                    uint32_t e = (uint32_t)(d * d);
+                    if (e < be) {
+                        be = e;
+                        bc = c;
+                        bv = (int8_t)v;
+                    }
+                }
+                if (be == 0xFFFFFFFFu) { err = 0xFFFFFFFFu; break; }
+                err += be;
+                if (err >= best_err) break;
+                ts2 = ts1;
+                ts1 = bv;
+                lo32 |= (uint32_t)(bc & 3u) << (k << 1);
+                if (bc & 4u) hi16 |= (uint16_t)(1u << k);
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_hdr = (uint8_t)((step << 2) | f);
+                best_lo = lo32;
+                best_hi = hi16;
+                best_s1 = ts1;
+                best_s2 = ts2;
+                if (best_err == 0u) goto brrx_done;
+            }
+        }
+    }
+
+brrx_done:
+    *io_s1 = best_s1;
+    *io_s2 = best_s2;
+    dst[0] = best_hdr;
+    uv_wr32(dst + 1u, best_lo);
+    if (is_brr3) uv_wr16(dst + 5u, best_hi);
+}
+
+static void uv_brrx_dec8(const uint8_t *src, int8_t *io_s1, int8_t *io_s2,
+                         int8_t out8[16], uint8_t is_brr3) {
+    uint8_t hdr = src[0];
+    int8_t dl[8];
+    int8_t s1 = *io_s1, s2 = *io_s2;
+    uint32_t lo32 = uv_rd32(src + 1u);
+    uint16_t hi16 = is_brr3 ? uv_rd16(src + 5u) : 0u;
+    uv_brrx_deltas((uint8_t)(hdr >> 2), is_brr3, dl);
+
+    for (uint8_t k = 0u; k < 16u; ++k) {
+        uint8_t c = (uint8_t)((lo32 & 3u) | ((hi16 & 1u) << 2));
+        lo32 >>= 2;
+        hi16 >>= 1;
+        int v = (int)uv_brrx_pred(hdr, s1, s2) + (int)dl[c];
+        if (v > 127) v = 127;
+        else if (v < -128) v = -128;
+        s2 = s1;
+        s1 = (int8_t)v;
+        out8[k] = s1;
+    }
+    *io_s1 = s1;
+    *io_s2 = s2;
+}
+
+void un_voice_brrx_dec_block(const uint8_t *src, int8_t *io_s1, int8_t *io_s2,
+                             int16_t out16[16], uint8_t is_brr3) {
+    int8_t out8[16];
+    uv_brrx_dec8(src, io_s1, io_s2, out8, is_brr3);
+    for (uint8_t k = 0u; k < 16u; ++k) {
+        out16[k] = (int16_t)((uint16_t)(uint8_t)out8[k] << 8);
+    }
 }
 
 static uint16_t uv_preroll_samples(uint8_t sample_div) {
@@ -278,9 +426,10 @@ static uint16_t uv_preroll_samples(uint8_t sample_div) {
     return pr;
 }
 
-static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
+static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms, uint8_t flush_tail) {
     uint8_t pkt[UN_VOICE_UDP_MAX_PKT];
     uint16_t n = v->ul_pcm_count;
+    uint16_t consumed = n;
     uint8_t payload_len = 0u;
     un_voice_adpcm_t enc;
     uint8_t codec = v->net_codec ? v->net_codec : v->ul_codec;
@@ -288,11 +437,12 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
     if (n == 0u) return;
     if (n > UN_VOICE_TX_BUNDLE_MAX) n = UN_VOICE_TX_BUNDLE_MAX;
 
-    /* Encode self-contained UDP packet with step_index pre-seeded to current signal level */
+    /* Encode self-contained UDP packet with predictor pre-seeded to current signal level */
     uv_adpcm_reset(&enc);
     if (codec == UN_VOICE_CODEC_ADPCM4) {
         if (n & 1u) n--; /* Even sample count for clean nibble packing */
         if (n == 0u) return;
+        consumed = n;
         enc.pred = v->ul_pcm[0];
         enc.step_index = (v->ul_codec == UN_VOICE_CODEC_ADPCM4) ? v->ul_uart_dec.step_index : 24u;
         if (enc.step_index > 88u) enc.step_index = 88u;
@@ -305,8 +455,37 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
         }
         uv_wr16(pkt + 10u, (uint16_t)hdr_st.pred);
         pkt[12u] = hdr_st.step_index;
+    } else if (uv_is_brr_codec(codec)) {
+        uint8_t blk_b = uv_brr_block_bytes(codec);
+        uint16_t nblk = (uint16_t)((n + (flush_tail ? 15u : 0u)) >> 4);
+        int16_t tail_blk[16];
+        if (nblk == 0u) return;
+
+        int8_t init_s1 = (int8_t)((int16_t)v->ul_pcm[0] >> 8);
+        int8_t s1 = init_s1, s2 = init_s1;
+        consumed = 0u;
+        for (uint16_t b = 0u; b < nblk; ++b) {
+            const int16_t *src_blk = v->ul_pcm + consumed;
+            if ((uint16_t)(consumed + 16u) > n) {
+                uint16_t rem = (uint16_t)(n - consumed);
+                for (uint16_t k = 0u; k < 16u; ++k) {
+                    tail_blk[k] = (k < rem) ? v->ul_pcm[consumed + k] : v->ul_pcm[n - 1u];
+                }
+                src_blk = tail_blk;
+                consumed = n;
+            } else {
+                consumed = (uint16_t)(consumed + 16u);
+            }
+            un_voice_brrx_enc_block(src_blk, &s1, &s2,
+                                    pkt + UN_VOICE_UDP_HDR_SIZE + payload_len, codec);
+            payload_len = (uint8_t)(payload_len + blk_b);
+        }
+        pkt[10u] = (uint8_t)init_s1;
+        pkt[11u] = (uint8_t)init_s1;
+        pkt[12u] = 0u;
     } else if (codec == UN_VOICE_CODEC_ULAW8) {
         if (n > 255u) n = 255u;
+        consumed = n;
         for (uint16_t i = 0u; i < n; ++i) {
             pkt[UN_VOICE_UDP_HDR_SIZE + i] = uv_ulaw_enc(v->ul_pcm[i]);
         }
@@ -314,9 +493,11 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
         uv_wr16(pkt + 10u, 0u);
         pkt[12u] = 0u;
     } else {
+        uint8_t xm = (codec == UN_VOICE_CODEC_PCM8_U8) ? 0x80u : 0u;
         if (n > 255u) n = 255u;
+        consumed = n;
         for (uint16_t i = 0u; i < n; ++i) {
-            pkt[UN_VOICE_UDP_HDR_SIZE + i] = (uint8_t)((uint16_t)v->ul_pcm[i] >> 8);
+            pkt[UN_VOICE_UDP_HDR_SIZE + i] = (uint8_t)(((uint16_t)v->ul_pcm[i] >> 8) ^ xm);
         }
         payload_len = (uint8_t)n;
         uv_wr16(pkt + 10u, 0u);
@@ -332,7 +513,13 @@ static void uv_send_ul_bundle(un_voice_ctx_t *v, uint32_t now_ms) {
     pkt[13u] = payload_len;
 
     v->ul_talkspurt = 0u;
-    v->ul_pcm_count = 0u;
+    if (consumed < v->ul_pcm_count) {
+        uint16_t left = (uint16_t)(v->ul_pcm_count - consumed);
+        memmove(v->ul_pcm, v->ul_pcm + consumed, left * sizeof(int16_t));
+        v->ul_pcm_count = left;
+    } else {
+        v->ul_pcm_count = 0u;
+    }
 
     if (v->mode == UN_VOICE_MODE_LOOPBACK) {
         un_voice_rx_udp(v, pkt, (uint16_t)(UN_VOICE_UDP_HDR_SIZE + payload_len), now_ms);
@@ -362,6 +549,8 @@ static int uv_clip_read_byte(un_voice_ctx_t *v, uint8_t *out) {
                 v->clip_pos = 0u;
                 v->clip_nib_hi = 0u;
                 uv_adpcm_reset(&v->clip_adpcm);
+                v->clip_brr_s1 = 0;
+                v->clip_brr_s2 = 0;
                 rem = v->clip_len;
             } else {
                 v->clip_active = 0u;
@@ -399,6 +588,21 @@ static int16_t uv_next_clip_sample(un_voice_ctx_t *v, uint8_t *got) {
             s = uv_adpcm_dec(&v->clip_adpcm, (uint8_t)(v->clip_cur_byte >> 4));
             v->clip_nib_hi = 0u;
         }
+    } else if (uv_is_brr_codec(v->clip_codec)) {
+        if (v->clip_brr_pos >= 16u) {
+            uint8_t blk[7];
+            uint8_t blk_b = uv_brr_block_bytes(v->clip_codec);
+            for (uint8_t i = 0u; i < blk_b; ++i) {
+                if (!uv_clip_read_byte(v, &blk[i])) {
+                    if (got) *got = 0u;
+                    return 0;
+                }
+            }
+            uv_brrx_dec8(blk, &v->clip_brr_s1, &v->clip_brr_s2,
+                         v->clip_brr_pcm, (v->clip_codec == UN_VOICE_CODEC_BRR3) ? 1u : 0u);
+            v->clip_brr_pos = 0u;
+        }
+        s = (int16_t)((uint16_t)(uint8_t)v->clip_brr_pcm[v->clip_brr_pos++] << 8);
     } else {
         uint8_t b = 0u;
         if (!uv_clip_read_byte(v, &b)) {
@@ -406,8 +610,8 @@ static int16_t uv_next_clip_sample(un_voice_ctx_t *v, uint8_t *got) {
             return 0;
         }
         if (v->clip_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(b);
-        else if (v->clip_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((int8_t)(b ^ 0x80u) << 8);
-        else s = (int16_t)((int8_t)b << 8);
+        else if (v->clip_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((uint16_t)(uint8_t)(b ^ 0x80u) << 8);
+        else s = (int16_t)((uint16_t)b << 8);
     }
     if (got) *got = 1u;
     int32_t g = ((int32_t)s * (int32_t)v->clip_gain) >> 7;
@@ -501,7 +705,7 @@ void un_voice_open(un_voice_ctx_t *v, uint8_t mode, uint8_t uart_codec,
     v->dl_codec = dl_c;
     v->ul_codec = ul_c;
     v->uart_codec = (ul_c == dl_c) ? dl_c : UN_VOICE_UART_CODEC(ul_c, dl_c);
-    v->net_codec = (net_codec >= UN_VOICE_CODEC_ADPCM4 && net_codec <= UN_VOICE_CODEC_ULAW8)
+    v->net_codec = (net_codec >= UN_VOICE_CODEC_ADPCM4 && net_codec <= UN_VOICE_CODEC_BRR2_F01)
                        ? net_codec : UN_VOICE_CODEC_ADPCM4;
     v->sample_div = (sample_div == 1u || sample_div == 2u || sample_div == 4u) ? sample_div : 2u;
     v->cfg_flags = cfg_flags;
@@ -571,6 +775,9 @@ void un_voice_clip(un_voice_ctx_t *v, uint32_t flash_off, uint32_t byte_len,
     v->clip_nib_hi = 0u;
     v->clip_cur_byte = 0u;
     uv_adpcm_reset(&v->clip_adpcm);
+    v->clip_brr_s1 = 0;
+    v->clip_brr_s2 = 0;
+    v->clip_brr_pos = 16u;
     v->clip_active = 1u;
 }
 
@@ -684,13 +891,26 @@ void un_voice_rx_udp(un_voice_ctx_t *v, const uint8_t *pkt, uint16_t len, uint32
             uv_peer_push(p, s0);
             uv_peer_push(p, s1);
         }
+    } else if (uv_is_brr_codec(codec)) {
+        uint8_t is_brr3 = (codec == UN_VOICE_CODEC_BRR3) ? 1u : 0u;
+        uint8_t blk_b = uv_brr_block_bytes(codec);
+        int8_t s1 = (int8_t)pkt[10u];
+        int8_t s2 = (int8_t)pkt[11u];
+        int8_t out8[16];
+        for (uint8_t off = 0u; (uint16_t)off + (uint16_t)blk_b <= (uint16_t)plen; off = (uint8_t)(off + blk_b)) {
+            uv_brrx_dec8(pay + off, &s1, &s2, out8, is_brr3);
+            for (uint8_t k = 0u; k < 16u; ++k) {
+                uv_peer_push(p, (int16_t)((uint16_t)(uint8_t)out8[k] << 8));
+            }
+        }
     } else if (codec == UN_VOICE_CODEC_ULAW8) {
         for (uint8_t i = 0u; i < plen; ++i) {
             uv_peer_push(p, uv_ulaw_dec(pay[i]));
         }
     } else {
+        uint8_t xm = (codec == UN_VOICE_CODEC_PCM8_U8) ? 0x80u : 0u;
         for (uint8_t i = 0u; i < plen; ++i) {
-            uv_peer_push(p, (int16_t)((int8_t)pay[i] << 8));
+            uv_peer_push(p, (int16_t)((uint16_t)(uint8_t)(pay[i] ^ xm) << 8));
         }
     }
 }
@@ -716,15 +936,25 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
     status |= UN_VOICE_ST_NET_OK;
     if (tx_flags & UN_VOICE_RX_RESET_REQ) {
         uv_adpcm_reset(&v->dl_uart_enc);
+        v->dl_brr_s1 = 0;
+        v->dl_brr_s2 = 0;
+        v->dl_brr_frac = 0u;
         v->dl_was_active = 0u;
     }
 
     /* 1. Determine requested downlink sample count from rx_want */
     if (rx_want == UN_VOICE_RX_AUTO) {
         uint16_t fs = uv_frame_samples(v->sample_div);
-        rx_want = (v->dl_codec == UN_VOICE_CODEC_ADPCM4)
-                      ? (uint8_t)((fs + 1u) >> 1)
-                      : (uint8_t)((fs > UN_VOICE_MAX_UART_DATA) ? UN_VOICE_MAX_UART_DATA : fs);
+        if (v->dl_codec == UN_VOICE_CODEC_ADPCM4) {
+            rx_want = (uint8_t)((fs + 1u) >> 1);
+        } else if (uv_is_brr_codec(v->dl_codec)) {
+            uint16_t tot = (uint16_t)(fs + (uint16_t)v->dl_brr_frac);
+            uint8_t nblk = (uint8_t)(tot >> 4);
+            v->dl_brr_frac = (uint8_t)(tot & 15u);
+            rx_want = (uint8_t)(nblk * uv_brr_block_bytes(v->dl_codec));
+        } else {
+            rx_want = (uint8_t)((fs > UN_VOICE_MAX_UART_DATA) ? UN_VOICE_MAX_UART_DATA : fs);
+        }
     }
     if (v->cfg_flags & UN_VOICE_CFG_DIRECT_PCM) {
         /* Downlink is paced directly onto UART0 by un_voice_pull_sample() */
@@ -732,9 +962,16 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
     }
     if (rx_want > UN_VOICE_MAX_UART_DATA) rx_want = UN_VOICE_MAX_UART_DATA;
     if (rx_want > out_rx_cap) rx_want = out_rx_cap;
-    want_samples = (v->dl_codec == UN_VOICE_CODEC_ADPCM4)
-                       ? (uint16_t)((uint16_t)rx_want * 2u)
-                       : (uint16_t)rx_want;
+    if (v->dl_codec == UN_VOICE_CODEC_ADPCM4) {
+        want_samples = (uint16_t)((uint16_t)rx_want * 2u);
+    } else if (uv_is_brr_codec(v->dl_codec)) {
+        uint8_t blk_b = uv_brr_block_bytes(v->dl_codec);
+        uint16_t nblk = 0u;
+        for (uint8_t rem = rx_want; rem >= blk_b; rem = (uint8_t)(rem - blk_b)) nblk++;
+        want_samples = (uint16_t)(nblk << 4);
+    } else {
+        want_samples = (uint16_t)rx_want;
+    }
     if (want_samples > 288u) want_samples = 288u;
 
     /* 2. Mix active peers (with optional per-peer proximity gain) + FX + clips + tones */
@@ -897,6 +1134,8 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         if (any_underrun) status |= UN_VOICE_ST_UNDERRUN;
         if (!v->dl_was_active) {
             uv_adpcm_reset(&v->dl_uart_enc);
+            v->dl_brr_s1 = 0;
+            v->dl_brr_s2 = 0;
             v->dl_was_active = 1u;
             status |= UN_VOICE_ST_RX_RESET;
         }
@@ -906,6 +1145,13 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 uint8_t n0 = uv_adpcm_enc(&v->dl_uart_enc, mix[i]);
                 uint8_t n1 = uv_adpcm_enc(&v->dl_uart_enc, mix[i + 1u]);
                 out_rx[rx_bytes++] = (uint8_t)((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
+            }
+        } else if (uv_is_brr_codec(v->dl_codec)) {
+            uint8_t blk_b = uv_brr_block_bytes(v->dl_codec);
+            for (uint16_t i = 0u; i + 16u <= want_samples; i += 16u) {
+                un_voice_brrx_enc_block(mix + i, &v->dl_brr_s1, &v->dl_brr_s2,
+                                        out_rx + rx_bytes, v->dl_codec);
+                rx_bytes = (uint8_t)(rx_bytes + blk_b);
             }
         } else if (v->dl_codec == UN_VOICE_CODEC_ULAW8) {
             for (uint16_t i = 0u; i < want_samples; ++i) {
@@ -949,25 +1195,51 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         }
         if (tx_flags & UN_VOICE_TX_RESET) {
             uv_adpcm_reset(&v->ul_uart_dec);
+            v->ul_brr_s1 = 0;
+            v->ul_brr_s2 = 0;
+            v->ul_brr_frag_len = 0u;
             v->ul_talkspurt = 1u;
         }
         if ((tx_flags & UN_VOICE_TX_HAS_STATE) && tx_len >= 3u) {
-            v->ul_uart_dec.pred = (int16_t)uv_rd16(tx_data);
-            v->ul_uart_dec.step_index = tx_data[2u] <= 88u ? tx_data[2u] : 88u;
+            if (uv_is_brr_codec(v->ul_codec)) {
+                v->ul_brr_s1 = (int8_t)tx_data[0u];
+                v->ul_brr_s2 = (int8_t)tx_data[1u];
+                v->ul_brr_frag_len = 0u;
+            } else {
+                v->ul_uart_dec.pred = (int16_t)uv_rd16(tx_data);
+                v->ul_uart_dec.step_index = tx_data[2u] <= 88u ? tx_data[2u] : 88u;
+            }
             off = 3u;
         }
-        for (uint8_t i = off; i < tx_len; ++i) {
-            if (v->ul_codec == UN_VOICE_CODEC_ADPCM4) {
-                int16_t s0 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] & 0x0Fu));
-                int16_t s1 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] >> 4));
-                if (dec_n < 288u) dec_tmp[dec_n++] = s0;
-                if (dec_n < 288u) dec_tmp[dec_n++] = s1;
-            } else {
-                int16_t s;
-                if (v->ul_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(tx_data[i]);
-                else if (v->ul_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((int8_t)(tx_data[i] ^ 0x80u) << 8);
-                else s = (int16_t)((int8_t)tx_data[i] << 8);
-                if (dec_n < 288u) dec_tmp[dec_n++] = s;
+        if (uv_is_brr_codec(v->ul_codec)) {
+            uint8_t blk_b = uv_brr_block_bytes(v->ul_codec);
+            uint8_t is_brr3 = (v->ul_codec == UN_VOICE_CODEC_BRR3) ? 1u : 0u;
+            for (uint8_t i = off; i < tx_len; ++i) {
+                v->ul_brr_frag[v->ul_brr_frag_len++] = tx_data[i];
+                if (v->ul_brr_frag_len >= blk_b) {
+                    int8_t blk8[16];
+                    uv_brrx_dec8(v->ul_brr_frag, &v->ul_brr_s1, &v->ul_brr_s2,
+                                 blk8, is_brr3);
+                    v->ul_brr_frag_len = 0u;
+                    for (uint8_t k = 0u; k < 16u && dec_n < 288u; ++k) {
+                        dec_tmp[dec_n++] = (int16_t)((uint16_t)(uint8_t)blk8[k] << 8);
+                    }
+                }
+            }
+        } else {
+            for (uint8_t i = off; i < tx_len; ++i) {
+                if (v->ul_codec == UN_VOICE_CODEC_ADPCM4) {
+                    int16_t s0 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] & 0x0Fu));
+                    int16_t s1 = uv_adpcm_dec(&v->ul_uart_dec, (uint8_t)(tx_data[i] >> 4));
+                    if (dec_n < 288u) dec_tmp[dec_n++] = s0;
+                    if (dec_n < 288u) dec_tmp[dec_n++] = s1;
+                } else {
+                    int16_t s;
+                    if (v->ul_codec == UN_VOICE_CODEC_ULAW8) s = uv_ulaw_dec(tx_data[i]);
+                    else if (v->ul_codec == UN_VOICE_CODEC_PCM8_U8) s = (int16_t)((uint16_t)(uint8_t)(tx_data[i] ^ 0x80u) << 8);
+                    else s = (int16_t)((uint16_t)tx_data[i] << 8);
+                    if (dec_n < 288u) dec_tmp[dec_n++] = s;
+                }
             }
         }
         ul_peak = uv_gain_peak(dec_tmp, dec_n, eff_gain);
@@ -988,16 +1260,16 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
                 for (uint16_t k = 0u; k < dec_n; ++k) {
                     if (v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX) v->ul_pcm[v->ul_pcm_count++] = dec_tmp[k];
                     if (v->ul_pcm_count >= bundle_thresh) {
-                        uv_send_ul_bundle(v, now_ms);
+                        uv_send_ul_bundle(v, now_ms, 0u);
                     }
                 }
             } else if (v->ul_pcm_count > 0u) {
-                uv_send_ul_bundle(v, now_ms);
+                uv_send_ul_bundle(v, now_ms, 1u);
             }
         }
     } else if (v->ul_pcm_count > 0u) {
         /* Flush tail of talkspurt immediately when speaker stops */
-        uv_send_ul_bundle(v, now_ms);
+        uv_send_ul_bundle(v, now_ms, 1u);
     }
 
 #if !defined(__XTENSA__) || defined(CONFIG_UN_VOICE_PHONE)
@@ -1007,7 +1279,7 @@ uint8_t un_voice_tick(un_voice_ctx_t *v, uint8_t tx_flags, uint8_t rx_want,
         for (uint16_t i = 0u; i < n && v->ul_pcm_count < UN_VOICE_TX_BUNDLE_MAX; ++i) {
             v->ul_pcm[v->ul_pcm_count++] = uv_next_tone_sample(v);
         }
-        uv_send_ul_bundle(v, now_ms);
+        uv_send_ul_bundle(v, now_ms, 1u);
     }
 #endif
 

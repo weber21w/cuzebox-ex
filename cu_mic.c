@@ -50,6 +50,9 @@ typedef struct{
 	uint8                wr;
 	uint8                rd;
 	uzemic_adpcm_state_t adpcm;
+	uzemic_brr_state_t   brr;
+	int8_t               brr_in[UZEMIC_BRR_BLOCK_SAMPLES];
+	uint8                brr_pos;
 	uint8                cfg_byte;
 	uint8                decim_toggle;
 	uint8                nibble_half;
@@ -142,11 +145,14 @@ static void cu_mic_port_reset_audio(cu_mic_port_t* p)
 	p->decim_toggle = 0U;
 	p->nibble_half = 0U;
 	p->nibble_low = 0U;
+	p->brr_pos = 0U;
 	p->vad_hang = 0U;
 	p->was_streaming = FALSE;
 	uzemic_adpcm_reset(&p->adpcm);
+	uzemic_brr_reset(&p->brr);
 	p->flags = UZEMIC_FLAG_TX_RESET;
-	if ((p->cfg_byte & UZEMIC_CFG_PCM8) != 0U){ p->flags |= UZEMIC_FLAG_PCM8; }
+	if ((p->cfg_byte & UZEMIC_CFG_BRR2) != 0U){ p->flags |= UZEMIC_FLAG_BRR2; }
+	else if ((p->cfg_byte & UZEMIC_CFG_PCM8) != 0U){ p->flags |= UZEMIC_FLAG_PCM8; }
 	if ((p->cfg_byte & UZEMIC_CFG_RATE_MASK) == UZEMIC_CFG_RATE_3933){ p->flags |= UZEMIC_FLAG_RATE_HALF; }
 }
 
@@ -612,7 +618,8 @@ static void cu_mic_port_push_sample(cu_mic_port_t* p, int16_t sample16)
 	f = (uint8)(p->flags & (UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_OVERFLOW));
 	if (ptt_held){ f |= UZEMIC_FLAG_PTT_ACTIVE; }
 	if (vad_open){ f |= UZEMIC_FLAG_VAD_ACTIVE; }
-	if ((c & UZEMIC_CFG_PCM8) != 0U){ f |= UZEMIC_FLAG_PCM8; }
+	if ((c & UZEMIC_CFG_BRR2) != 0U){ f |= UZEMIC_FLAG_BRR2; }
+	else if ((c & UZEMIC_CFG_PCM8) != 0U){ f |= UZEMIC_FLAG_PCM8; }
 	if ((c & UZEMIC_CFG_RATE_MASK) == UZEMIC_CFG_RATE_3933){ f |= UZEMIC_FLAG_RATE_HALF; }
 	p->flags = f;
 
@@ -624,7 +631,9 @@ static void cu_mic_port_push_sample(cu_mic_port_t* p, int16_t sample16)
 		if (p->was_streaming){
 			p->was_streaming = FALSE;
 			p->nibble_half = 0U;
+			p->brr_pos = 0U;
 			uzemic_adpcm_reset(&p->adpcm);
+			uzemic_brr_reset(&p->brr);
 			p->flags |= UZEMIC_FLAG_TX_RESET;
 		}
 		return;
@@ -633,11 +642,30 @@ static void cu_mic_port_push_sample(cu_mic_port_t* p, int16_t sample16)
 	if (!p->was_streaming){
 		p->was_streaming = TRUE;
 		p->nibble_half = 0U;
+		p->brr_pos = 0U;
 		uzemic_adpcm_reset(&p->adpcm);
+		uzemic_brr_reset(&p->brr);
 		p->flags |= UZEMIC_FLAG_TX_RESET;
 	}
 
-	if ((c & UZEMIC_CFG_PCM8) != 0U){
+	if ((c & UZEMIC_CFG_BRR2) != 0U){
+		p->brr_in[p->brr_pos++] = (int8_t)((uint16)sample16 >> 8U);
+		if (p->brr_pos >= UZEMIC_BRR_BLOCK_SAMPLES){
+			uint8 out5[UZEMIC_BRR2_BLOCK_BYTES];
+			uint8 used = (uint8)(p->wr - p->rd);
+			uint8 free_b = (uint8)(255U - used);
+			uint8 k;
+			p->brr_pos = 0U;
+			uzemic_brr2_encode_block_f01(&p->brr, p->brr_in, out5);
+			if (free_b < UZEMIC_BRR2_BLOCK_BYTES){
+				p->rd = (uint8)(p->rd + UZEMIC_BRR2_BLOCK_BYTES);
+				p->flags |= UZEMIC_FLAG_OVERFLOW;
+			}
+			for (k = 0U; k < UZEMIC_BRR2_BLOCK_BYTES; ++k){
+				p->ring[p->wr++] = out5[k];
+			}
+		}
+	}else if ((c & UZEMIC_CFG_PCM8) != 0U){
 		uint8 next_wr = (uint8)(p->wr + 1U);
 		if (next_wr == p->rd){
 			p->rd++;
@@ -943,7 +971,12 @@ boole cu_mic_ubus_on_byte(auint port, uint8 rx_byte)
 				return FALSE;
 			}
 			avail = (uint8)(p->wr - p->rd);
-			if (avail > UZEMIC_MAX_BURST_BYTES){ avail = UZEMIC_MAX_BURST_BYTES; }
+			if ((p->cfg_byte & UZEMIC_CFG_BRR2) != 0U){
+				if (avail > UZEMIC_BRR2_MAX_BURST){ avail = UZEMIC_BRR2_MAX_BURST; }
+				avail = (uint8)((avail / UZEMIC_BRR2_BLOCK_BYTES) * UZEMIC_BRR2_BLOCK_BYTES);
+			}else if (avail > UZEMIC_MAX_BURST_BYTES){
+				avail = UZEMIC_MAX_BURST_BYTES;
+			}
 			p->bus_remaining = avail;
 			p->bus_tx_next = avail;
 			p->bus_state = (avail > 0U) ? CU_MIC_BUS_READ_DATA : CU_MIC_BUS_DONE;
@@ -974,8 +1007,9 @@ boole cu_mic_ubus_on_byte(auint port, uint8 rx_byte)
 			if ((rx_byte & UZEMIC_CFG_RESET_BUF) != 0U){
 				cu_mic_port_reset_audio(p);
 			}else{
-				p->flags &= (uint8)~(UZEMIC_FLAG_PCM8 | UZEMIC_FLAG_RATE_HALF);
-				if ((p->cfg_byte & UZEMIC_CFG_PCM8) != 0U){ p->flags |= UZEMIC_FLAG_PCM8; }
+				p->flags &= (uint8)~(UZEMIC_FLAG_PCM8 | UZEMIC_FLAG_BRR2 | UZEMIC_FLAG_RATE_HALF);
+				if ((p->cfg_byte & UZEMIC_CFG_BRR2) != 0U){ p->flags |= UZEMIC_FLAG_BRR2; }
+				else if ((p->cfg_byte & UZEMIC_CFG_PCM8) != 0U){ p->flags |= UZEMIC_FLAG_PCM8; }
 				if ((p->cfg_byte & UZEMIC_CFG_RATE_MASK) == UZEMIC_CFG_RATE_3933){ p->flags |= UZEMIC_FLAG_RATE_HALF; }
 			}
 			p->bus_tx_next = UZEMIC_DEVICE_ID;

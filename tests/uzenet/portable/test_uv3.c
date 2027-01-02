@@ -10,6 +10,8 @@
 #include "un_client.h"
 #include "un_room_core.h"
 #include "un_voice_core.h"
+#include "uzemic_protocol.h"
+#include "uzenet_voice_client.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -286,10 +288,364 @@ static void test_legacy_unr2_rejected(void) {
     assert(uc_receive(&c0, legacy, sizeof(legacy), 1000) == 0);
 }
 
+typedef struct {
+    uint8_t pkts[32][UN_VOICE_UDP_MAX_PKT];
+    uint16_t lens[32];
+    unsigned count;
+    const uint8_t *flash_data;
+    uint32_t flash_len;
+} BrrxVoiceHarness;
+
+static void brrx_send_udp(void *u, const uint8_t *pkt, uint16_t len) {
+    BrrxVoiceHarness *h = (BrrxVoiceHarness *)u;
+    assert(h->count < 32u && len <= UN_VOICE_UDP_MAX_PKT);
+    memcpy(h->pkts[h->count], pkt, len);
+    h->lens[h->count] = len;
+    h->count++;
+}
+
+static int brrx_flash_read(void *u, uint32_t off, uint8_t *dst, uint16_t len) {
+    BrrxVoiceHarness *h = (BrrxVoiceHarness *)u;
+    if (!h->flash_data || off + len > h->flash_len) return -1;
+    memcpy(dst, h->flash_data + off, len);
+    return 0;
+}
+
+static int32_t brrx_isin(uint32_t phase_q8) {
+    static const int16_t qsin[17] = {
+        0, 3212, 6393, 9512, 12539, 15446, 18204, 20787,
+        23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609, 32767
+    };
+    uint32_t idx = (phase_q8 >> 2) & 63u;
+    uint32_t q = idx >> 4;
+    uint32_t p = idx & 15u;
+    if (q == 0u) return qsin[p];
+    if (q == 1u) return qsin[16u - p];
+    if (q == 2u) return -qsin[p];
+    return -qsin[16u - p];
+}
+
+static void test_brrx_voice_codecs(void) {
+    /* 1. Bit-exact ATtiny85 uzemic_brr2_encode_block_f01 <-> un_voice_brrx_dec_block
+     *    and uzemic_brr2_decode_block across sine, square, impulse, silence, noise. */
+    uzemic_brr_state_t enc_st, dec_u;
+    int8_t dec_s1 = 0, dec_s2 = 0;
+    uint32_t prng = 0x13579BDFu;
+    uzemic_brr_reset(&enc_st);
+    uzemic_brr_reset(&dec_u);
+
+    for (unsigned blk = 0; blk < 24u; ++blk) {
+        int8_t in8[16];
+        uint8_t wire5[5];
+        int8_t out_u[16];
+        int16_t out_c[16];
+        for (unsigned k = 0; k < 16u; ++k) {
+            unsigned idx = blk * 16u + k;
+            if (blk < 6u) {
+                in8[k] = (int8_t)((brrx_isin((idx * 440u * 256u) / 7867u) * 100) >> 15);
+            } else if (blk < 10u) {
+                in8[k] = ((idx & 7u) < 4u) ? 120 : -120;
+            } else if (blk < 14u) {
+                in8[k] = (k == 0u) ? (int8_t)((blk & 1u) ? -128 : 127) : 0;
+            } else if (blk < 18u) {
+                in8[k] = 0;
+            } else {
+                prng ^= prng << 13; prng ^= prng >> 17; prng ^= prng << 5;
+                in8[k] = (int8_t)(prng & 0xFFu);
+            }
+        }
+        uzemic_brr2_encode_block_f01(&enc_st, in8, wire5);
+        assert((wire5[0] & 3u) <= 1u);
+        uzemic_brr2_decode_block(&dec_u, wire5, out_u);
+        un_voice_brrx_dec_block(wire5, &dec_s1, &dec_s2, out_c, 0u);
+        assert(dec_u.s1 == dec_s1 && dec_u.s2 == dec_s2);
+        assert(enc_st.s1 == dec_s1);
+        for (unsigned k = 0; k < 16u; ++k) {
+            assert(out_c[k] == (int16_t)((uint16_t)(uint8_t)out_u[k] << 8));
+        }
+    }
+
+    /* 2. UN_VOICE_CODEC_BRR2_F01 zero-overflow invariant + bit-exact fast decode */
+    int8_t e1 = 0, e2 = 0, d1 = 0, d2 = 0;
+    uzemic_brr_state_t f01_st;
+    uzemic_brr_reset(&f01_st);
+    for (unsigned blk = 0; blk < 20u; ++blk) {
+        int16_t in16[16];
+        uint8_t wire5[5];
+        int8_t out_fast[16];
+        int16_t out_ref[16];
+        for (unsigned k = 0; k < 16u; ++k) {
+            if (blk < 6u) in16[k] = ((k & 3u) < 2u) ? 32767 : -32768;
+            else if (blk < 12u) {
+                unsigned idx = blk * 16u + k;
+                in16[k] = (int16_t)((brrx_isin((idx * 520u * 256u) / 7867u) * 32000) >> 15);
+            } else {
+                prng ^= prng << 13; prng ^= prng >> 17; prng ^= prng << 5;
+                in16[k] = (int16_t)prng;
+            }
+        }
+        un_voice_brrx_enc_block(in16, &e1, &e2, wire5, UN_VOICE_CODEC_BRR2_F01);
+        assert((wire5[0] & 3u) <= 1u); /* Strictly f0 or f1 */
+        /* Verify zero-overflow invariant explicitly */
+        {
+            uint8_t step = (uint8_t)(wire5[0] >> 2);
+            uint8_t filt = (uint8_t)(wire5[0] & 1u);
+            int16_t dd1 = (int16_t)((step + 1u) >> 1);
+            int16_t dd3 = (int16_t)(step + dd1);
+            int16_t dl[4] = { (int16_t)(-dd3), (int16_t)(-dd1), dd1, dd3 };
+            int8_t cs1 = f01_st.s1;
+            for (unsigned k = 0; k < 16u; ++k) {
+                uint8_t c = (uint8_t)((wire5[1u + (k >> 2)] >> ((k & 3u) << 1)) & 3u);
+                int16_t pr = filt ? uzemic_brr_pred_f1(cs1) : 0;
+                int16_t v = pr + dl[c];
+                assert(v >= -128 && v <= 127);
+                cs1 = (int8_t)v;
+            }
+        }
+        uzemic_brr2_decode_block_f01(&f01_st, wire5, out_fast);
+        un_voice_brrx_dec_block(wire5, &d1, &d2, out_ref, 0u);
+        assert(f01_st.s1 == d1 && f01_st.s2 == d2);
+        for (unsigned k = 0; k < 16u; ++k) {
+            assert(out_ref[k] == (int16_t)((uint16_t)(uint8_t)out_fast[k] << 8));
+        }
+    }
+
+    /* 3. UN_VOICE_CODEC_BRR3 2+1 bitplane roundtrip + SNR verification (>= 24 dB) */
+    {
+        int8_t b3e1 = 0, b3e2 = 0, b3d1 = 0, b3d2 = 0;
+        uzemic_brr_state_t b3u;
+        uint64_t sig_p = 0u, err_p = 0u;
+        uzemic_brr_reset(&b3u);
+        for (unsigned blk = 0; blk < 40u; ++blk) {
+            int16_t in16[16], out_c[16];
+            int8_t out_u[16];
+            uint8_t wire7[7];
+            for (unsigned k = 0; k < 16u; ++k) {
+                unsigned idx = blk * 16u + k;
+                int32_t s = ((brrx_isin((idx * 220u * 256u) / 7867u) * 16000) >> 15) +
+                            ((brrx_isin((idx * 690u * 256u) / 7867u) * 8000) >> 15);
+                in16[k] = (int16_t)s;
+            }
+            un_voice_brrx_enc_block(in16, &b3e1, &b3e2, wire7, UN_VOICE_CODEC_BRR3);
+            uzemic_brr3_decode_block(&b3u, wire7, out_u);
+            un_voice_brrx_dec_block(wire7, &b3d1, &b3d2, out_c, 1u);
+            assert(b3u.s1 == b3d1 && b3u.s2 == b3d2);
+            for (unsigned k = 0; k < 16u; ++k) {
+                assert(out_c[k] == (int16_t)((uint16_t)(uint8_t)out_u[k] << 8));
+                int64_t ref = (int64_t)in16[k];
+                int64_t d = ref - (int64_t)out_c[k];
+                sig_p += (uint64_t)(ref * ref);
+                err_p += (uint64_t)(d * d);
+            }
+        }
+        assert(sig_p > 250ULL * (err_p + 1ULL)); /* > 24.0 dB SNR */
+    }
+
+    /* 4. Full 2-peer un_voice_tick + UV3 pack/unpack across asymmetric codec pairs
+     *    + non-aligned uplink fragment buffering + uvc_rx_byte_brr client decode */
+    {
+        const struct { uint8_t ul, net, dl; } modes[3] = {
+            { UN_VOICE_CODEC_ADPCM4, UN_VOICE_CODEC_BRR2, UN_VOICE_CODEC_PCM8 },
+            { UN_VOICE_CODEC_BRR2,   UN_VOICE_CODEC_BRR2, UN_VOICE_CODEC_BRR2_F01 },
+            { UN_VOICE_CODEC_BRR2,   UN_VOICE_CODEC_BRR3, UN_VOICE_CODEC_BRR3 }
+        };
+        for (unsigned m = 0; m < 3u; ++m) {
+            un_voice_ctx_t tx_v, rx_v;
+            BrrxVoiceHarness h_tx = {0}, h_rx = {0};
+            un_voice_plat_t p_tx = { &h_tx, brrx_send_udp, NULL };
+            un_voice_plat_t p_rx = { &h_rx, brrx_send_udp, NULL };
+            uzemic_adpcm_state_t mic_ima;
+            uzemic_brr_state_t mic_brr;
+            uvc_state_t uvc;
+            uvc_brr_rx_t uvc_brr;
+            uint8_t ul_pending[64];
+            unsigned ul_pend_n = 0u;
+            int max_dl_peak = 0;
+            unsigned total_rx_samples = 0u;
+
+            un_voice_init(&tx_v, &p_tx);
+            un_voice_init(&rx_v, &p_rx);
+            un_voice_open(&tx_v, UN_VOICE_MODE_ROOM_UDP,
+                          UN_VOICE_UART_CODEC(modes[m].ul, modes[m].dl),
+                          modes[m].net, 2u, UN_VOICE_CFG_FULL_DUPLEX | UN_VOICE_CFG_MIX_MULTI,
+                          0x11223344u, 0u, 4000u, 4001u);
+            un_voice_open(&rx_v, UN_VOICE_MODE_ROOM_UDP,
+                          UN_VOICE_UART_CODEC(modes[m].ul, modes[m].dl),
+                          modes[m].net, 2u, UN_VOICE_CFG_FULL_DUPLEX | UN_VOICE_CFG_MIX_MULTI,
+                          0x11223344u, 1u, 4001u, 4000u);
+            uzemic_adpcm_reset(&mic_ima);
+            uzemic_brr_reset(&mic_brr);
+            uvc_init(&uvc);
+            uvc_brr_rx_init(&uvc_brr, modes[m].dl);
+
+            for (unsigned fr = 0; fr < 24u; ++fr) {
+                uint32_t now_ms = 1000u + fr * 17u;
+                uint8_t tx_buf[128];
+                uint8_t tx_n = 0u;
+                uint8_t st = 0u, talk = 0u, rx_buf[144];
+
+                /* Produce ~131 samples/frame encoded as UL codec */
+                if (modes[m].ul == UN_VOICE_CODEC_ADPCM4) {
+                    for (unsigned k = 0; k < 132u; k += 2u) {
+                        unsigned i0 = fr * 132u + k;
+                        int16_t s0 = (int16_t)((brrx_isin((i0 * 440u * 256u) / 7867u) * 24000) >> 15);
+                        int16_t s1 = (int16_t)((brrx_isin(((i0 + 1u) * 440u * 256u) / 7867u) * 24000) >> 15);
+                        uint8_t n0 = uzemic_adpcm_encode_nibble(&mic_ima, s0);
+                        uint8_t n1 = uzemic_adpcm_encode_nibble(&mic_ima, s1);
+                        tx_buf[tx_n++] = (uint8_t)((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
+                    }
+                } else {
+                    /* Encode 8 BRR2 blocks (40 B) and intentionally split across non-5B boundary */
+                    uint8_t blk_bytes[40];
+                    for (unsigned b = 0; b < 8u; ++b) {
+                        int8_t s8[16];
+                        for (unsigned k = 0; k < 16u; ++k) {
+                            unsigned idx = fr * 128u + b * 16u + k;
+                            s8[k] = (int8_t)((brrx_isin((idx * 440u * 256u) / 7867u) * 95) >> 15);
+                        }
+                        uzemic_brr2_encode_block_f01(&mic_brr, s8, blk_bytes + b * 5u);
+                    }
+                    memcpy(tx_buf, ul_pending, ul_pend_n);
+                    tx_n = (uint8_t)ul_pend_n;
+                    memcpy(tx_buf + tx_n, blk_bytes, 37u); /* Split 3 bytes early! */
+                    tx_n = (uint8_t)(tx_n + 37u);
+                    memcpy(ul_pending, blk_bytes + 37u, 3u);
+                    ul_pend_n = 3u;
+                }
+
+                (void)un_voice_tick(&tx_v, (fr == 0u) ? UN_VOICE_TX_RESET : 0u,
+                                    0u, tx_buf, tx_n, &st, &talk, NULL, 0u, now_ms);
+
+                /* Relay every emitted UDP packet through UV3 pack/unpack into rx_v */
+                for (unsigned p = 0; p < h_tx.count; ++p) {
+                    uint8_t uv3_rec[UV3_VOICE_MAX_REC];
+                    uint8_t uv_back[UN_VOICE_UDP_MAX_PKT];
+                    assert((h_tx.pkts[p][7] & 0x07u) == modes[m].net);
+                    uint8_t rn = uv3_pack_voice_from_uv(h_tx.pkts[p], h_tx.lens[p], uv3_rec);
+                    assert(rn > UV3_VOICE_HDR_SIZE);
+                    uint16_t un = uv3_unpack_voice_to_uv(uv3_rec, rn, 0x11223344u, uv_back, sizeof(uv_back));
+                    assert(un == h_tx.lens[p] && memcmp(uv_back, h_tx.pkts[p], un) == 0);
+                    un_voice_rx_udp(&rx_v, uv_back, un, now_ms);
+                }
+                h_tx.count = 0u;
+
+                /* Tick receiver with UN_VOICE_RX_AUTO */
+                uint8_t rx_n = un_voice_tick(&rx_v, 0u, UN_VOICE_RX_AUTO,
+                                             NULL, 0u, &st, &talk, rx_buf, sizeof(rx_buf), now_ms);
+                if (rx_n > 0u) {
+                    assert((st & UN_VOICE_ST_RX_ACTIVE) != 0u);
+                    if (modes[m].dl == UN_VOICE_CODEC_PCM8) {
+                        for (unsigned i = 0; i < rx_n; ++i) {
+                            int v = (int)(int8_t)rx_buf[i];
+                            if (v < 0) v = -v;
+                            if (v > max_dl_peak) max_dl_peak = v;
+                            total_rx_samples++;
+                        }
+                    } else {
+                        uint8_t blk_b = (modes[m].dl == UN_VOICE_CODEC_BRR3) ? 7u : 5u;
+                        assert((rx_n % blk_b) == 0u);
+                        /* Feed through real 0xA6 short-frame parser uvc_rx_byte_brr() */
+                        uint8_t hdr[5] = { COPROC_SYNC_SHORT, COPROC_RSP_VOICE_TICK,
+                                           (uint8_t)(rx_n + 2u), st, talk };
+                        for (unsigned i = 0; i < 5u; ++i) assert(uvc_rx_byte_brr(&uvc, &uvc_brr, hdr[i]) == 1u);
+                        for (unsigned i = 0; i < rx_n; ++i) {
+                            assert(uvc_rx_byte_brr(&uvc, &uvc_brr, rx_buf[i]) == 1u);
+                            while (uvc_ring_used(&uvc) > 0u) {
+                                int v = (int)uvc_step_sample(&uvc);
+                                if (v < 0) v = -v;
+                                if (v > max_dl_peak) max_dl_peak = v;
+                                total_rx_samples++;
+                            }
+                        }
+                    }
+                }
+            }
+            assert(max_dl_peak >= 55);
+            assert(total_rx_samples >= 1500u);
+        }
+    }
+
+    /* 5. UN_VOICE_RX_AUTO 60-frame exact fractional cadence check (zero drift) */
+    {
+        un_voice_ctx_t v;
+        uint8_t st, talk, out[144];
+        unsigned total_blks = 0u;
+        un_voice_init(&v, NULL);
+        un_voice_open(&v, UN_VOICE_MODE_LOOPBACK,
+                      UN_VOICE_UART_CODEC(UN_VOICE_CODEC_BRR2, UN_VOICE_CODEC_BRR2),
+                      UN_VOICE_CODEC_BRR2, 2u, UN_VOICE_CFG_FULL_DUPLEX, 1u, 0u, 0u, 0u);
+        /* Seed continuous loopback clip via flash mock so RX is active every frame */
+        uint8_t clip_brr[5u * 8u];
+        int8_t cs1 = 0, cs2 = 0;
+        for (unsigned b = 0; b < 8u; ++b) {
+            int16_t pcm[16];
+            for (unsigned k = 0; k < 16u; ++k) {
+                unsigned idx = b * 16u + k;
+                pcm[k] = (int16_t)((brrx_isin((idx * 500u * 256u) / 7867u) * 20000) >> 15);
+            }
+            un_voice_brrx_enc_block(pcm, &cs1, &cs2, clip_brr + b * 5u, UN_VOICE_CODEC_BRR2);
+        }
+        BrrxVoiceHarness fh = { .flash_data = clip_brr, .flash_len = sizeof(clip_brr) };
+        v.plat.user = &fh;
+        v.plat.flash_read = brrx_flash_read;
+        un_voice_clip(&v, 0u, sizeof(clip_brr), UN_VOICE_CODEC_BRR2, 128u, UN_VOICE_CLIP_LOOP);
+
+        for (unsigned fr = 0; fr < 60u; ++fr) {
+            uint8_t n = un_voice_tick(&v, 0u, UN_VOICE_RX_AUTO, NULL, 0u, &st, &talk, out, sizeof(out), 2000u + fr * 17u);
+            assert(n == 40u || n == 45u); /* 8 or 9 BRR2 blocks (128 or 144 sm) for 131 sm/fr */
+            total_blks += (unsigned)(n / 5u);
+        }
+        /* 60 * 131 = 7860 samples -> 491 full blocks (7856 samples, frac=4) */
+        assert(total_blks == 491u);
+        assert(v.dl_brr_frac == 4u);
+    }
+
+    /* 6. UN_VOICE_TX_HAS_STATE + BRR3 flash clip loop verification */
+    {
+        un_voice_ctx_t v;
+        uint8_t clip_brr3[7u * 4u];
+        int8_t cs1 = 0, cs2 = 0;
+        for (unsigned b = 0; b < 4u; ++b) {
+            int16_t pcm[16];
+            for (unsigned k = 0; k < 16u; ++k) pcm[k] = (int16_t)(((k & 3u) < 2u) ? 18000 : -18000);
+            un_voice_brrx_enc_block(pcm, &cs1, &cs2, clip_brr3 + b * 7u, UN_VOICE_CODEC_BRR3);
+        }
+        BrrxVoiceHarness fh = { .flash_data = clip_brr3, .flash_len = sizeof(clip_brr3) };
+        un_voice_plat_t plat = { &fh, brrx_send_udp, brrx_flash_read };
+        un_voice_init(&v, &plat);
+        un_voice_open(&v, UN_VOICE_MODE_ROOM_UDP,
+                      UN_VOICE_UART_CODEC(UN_VOICE_CODEC_BRR2, UN_VOICE_CODEC_PCM8),
+                      UN_VOICE_CODEC_BRR3, 2u, UN_VOICE_CFG_FULL_DUPLEX, 7u, 0u, 0u, 1u);
+        un_voice_clip(&v, 0u, sizeof(clip_brr3), UN_VOICE_CODEC_BRR3, 128u, UN_VOICE_CLIP_LOOP);
+
+        /* Send 3-byte BRR state header + 1 BRR2 block with TX_HAS_STATE */
+        uint8_t tx_with_st[8];
+        tx_with_st[0] = (uint8_t)(int8_t)40;
+        tx_with_st[1] = (uint8_t)(int8_t)35;
+        tx_with_st[2] = 0u;
+        tx_with_st[3] = 0x01u; /* step=0, f1 decay from s1=40 */
+        memset(tx_with_st + 4, 0, 4);
+        uint8_t st, talk, out[144];
+        uint8_t rx_n = un_voice_tick(&v, UN_VOICE_TX_HAS_STATE, 128u,
+                                     tx_with_st, sizeof(tx_with_st), &st, &talk, out, sizeof(out), 3000u);
+        assert(rx_n == 128u && (st & UN_VOICE_ST_RX_ACTIVE));
+        /* f1 decay from 40 for 16 steps stays positive (> 0), proving TX_HAS_STATE seeded s1 */
+        assert(v.ul_brr_s1 > 0 && v.ul_brr_s1 < 40);
+        int clip_peak = 0;
+        for (unsigned i = 0; i < rx_n; ++i) {
+            int val = (int)(int8_t)out[i];
+            if (val < 0) val = -val;
+            if (val > clip_peak) clip_peak = val;
+        }
+        assert(clip_peak >= 40);
+    }
+}
+
 int main(void) {
     test_sizes_and_roundtrip();
     test_room_v3_and_piggybacked_voice();
     test_legacy_unr2_rejected();
-    puts("PASS: UV3 compact sizes, tamper/replay rejection, piggybacked [INPUT]+[VOICE], direct P2P voice, standalone voice, and legacy UNR2 rejection");
+    test_brrx_voice_codecs();
+    puts("PASS: UV3 compact sizes, tamper/replay rejection, piggybacked [INPUT]+[VOICE], direct P2P voice, standalone voice, legacy UNR2 rejection, and BRR2/BRR2_F01/BRR3 voice codecs");
     return 0;
 }

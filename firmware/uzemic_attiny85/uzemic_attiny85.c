@@ -41,13 +41,19 @@
 #define VAD_THRESHOLD   260     /* ~1.6% of full-scale 16-bit signed audio */
 #define VAD_HANG_TICKS  1200U   /* ~150 ms hold at 7874 Hz so speech tails stay intact */
 
-/* 256-byte power-of-2 ring buffer (~65 ms of 4-bit IMA-ADPCM @ 7874 Hz) */
+/* 256-byte power-of-2 ring buffer (~65 ms of IMA4 or ~104 ms of BRR2 @ 7874 Hz) */
 static volatile uint8_t  ring_buf[256];
 static volatile uint8_t  ring_wr = 0U;
 static volatile uint8_t  ring_rd = 0U;
 
-/* Encoder, DC-blocker, and VAD state (owned by ADC ISR) */
+/* Encoder, DC-blocker, and VAD state */
 static uzemic_adpcm_state_t adpcm_st;
+static uzemic_brr_state_t   brr_st;
+static int8_t               brr_in[UZEMIC_BRR_BLOCK_SAMPLES];
+static int8_t               brr_work[UZEMIC_BRR_BLOCK_SAMPLES];
+static uint8_t              brr_pos = 0U;
+static volatile uint8_t     brr_ready = 0U;
+static volatile uint8_t     brr_reset_pending = 0U;
 static int32_t  dc_accum = 512L << 8; /* Running DC midpoint (Q8 fixed point) */
 static uint8_t  cfg_byte = UZEMIC_CFG_RATE_7867; /* Default: 7874 Hz, 4-bit ADPCM, open-mic */
 static uint8_t  decim_toggle = 0U;
@@ -71,15 +77,19 @@ typedef enum{
 	BUS_DONE
 } bus_state_t;
 
-static bus_state_t bus_state = BUS_IDLE;
-static uint8_t     bus_remaining = 0U;
+static volatile uint8_t bus_state = BUS_IDLE;
+static volatile uint8_t bus_remaining = 0U;
+static volatile uint8_t bus_activity = 0U;
 
 static inline void bus_release_do(void)
 {
 	DDRB &= (uint8_t)~PIN_DATA_MASK;   /* Hi-Z: never fight P1 pad or other UzeBus devices */
 	PORTB &= (uint8_t)~PIN_DATA_MASK;
 	USICR = 0U;
+	USISR = (1U << USIOIF);
 	bus_state = BUS_IDLE;
+	GIFR  = (1U << PCIF);
+	GIMSK |= (1U << PCIE);             /* Re-arm hardware start-edge capture */
 }
 
 static inline void bus_arm_usi_byte(uint8_t tx_byte, uint8_t drive_do)
@@ -91,13 +101,36 @@ static inline void bus_arm_usi_byte(uint8_t tx_byte, uint8_t drive_do)
 	}
 	USIDR = tx_byte;
 	USISR = (1U << USIOIF); /* Clear overflow flag and zero 4-bit counter (16 edges = 8 bits) */
-	/* 3-wire slave, external negative-edge clock (samples DI on falling edge, shifts DO on rising) */
-	USICR = (1U << USIWM0) | (1U << USICS1) | (1U << USICS0);
+	/* 3-wire slave, external negative-edge clock + hardware overflow IRQ so USI
+	 * responds in < 3 us even while main() is encoding a BRR2 block. */
+	USICR = (1U << USIOIE) | (1U << USIWM0) | (1U << USICS1) | (1U << USICS0);
 }
 
 static inline uint8_t ring_used(void)
 {
 	return (uint8_t)(ring_wr - ring_rd);
+}
+
+/* Capture UzeBus start (Phase 1: CLK=0,LATCH=1 -> Phase 2: CLK=1,LATCH=0) in hardware
+ * so main-loop BRR2 block encoding never misses a 2 us host start pulse. */
+ISR(PCINT0_vect)
+{
+	uint8_t lines = PINB & (PIN_CLK_MASK | PIN_LATCH_MASK);
+	if (bus_state == BUS_IDLE){
+		if (lines == PIN_LATCH_MASK){
+			bus_state = BUS_START_SEEN;
+			bus_activity = 1U;
+		}
+	}else if (bus_state == BUS_START_SEEN){
+		if (lines == PIN_CLK_MASK){
+			bus_state = BUS_WAIT_CMD;
+			bus_activity = 1U;
+			GIMSK &= (uint8_t)~(1U << PCIE); /* Stay quiet during USI data bits */
+			bus_arm_usi_byte(0xFFU, 0U);
+		}else if ((lines != PIN_LATCH_MASK) && (lines != 0U)){
+			bus_state = BUS_IDLE;
+		}
+	}
 }
 
 /* Hardware-timed ADC ISR @ 7,874 Hz (auto-triggered by Timer0 Compare Match A) */
@@ -120,6 +153,9 @@ ISR(ADC_vect)
 		ring_wr = 0U;
 		ring_rd = 0U;
 		nibble_half = 0U;
+		brr_pos = 0U;
+		brr_ready = 0U;
+		brr_reset_pending = 1U;
 		decim_toggle = 0U;
 		was_streaming = 0U;
 		uzemic_adpcm_reset(&adpcm_st);
@@ -154,7 +190,8 @@ ISR(ADC_vect)
 		uint8_t f = status_flags & (uint8_t)(UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_OVERFLOW);
 		if (ptt_held){ f |= UZEMIC_FLAG_PTT_ACTIVE; }
 		if (vad_open){ f |= UZEMIC_FLAG_VAD_ACTIVE; }
-		if (c & UZEMIC_CFG_PCM8){ f |= UZEMIC_FLAG_PCM8; }
+		if (c & UZEMIC_CFG_BRR2){ f |= UZEMIC_FLAG_BRR2; }
+		else if (c & UZEMIC_CFG_PCM8){ f |= UZEMIC_FLAG_PCM8; }
 		if ((c & UZEMIC_CFG_RATE_MASK) == UZEMIC_CFG_RATE_3933){ f |= UZEMIC_FLAG_RATE_HALF; }
 		status_flags = f;
 	}
@@ -168,6 +205,9 @@ ISR(ADC_vect)
 		if (was_streaming){
 			was_streaming = 0U;
 			nibble_half = 0U;
+			brr_pos = 0U;
+			brr_ready = 0U;
+			brr_reset_pending = 1U;
 			uzemic_adpcm_reset(&adpcm_st);
 			status_flags |= UZEMIC_FLAG_TX_RESET;
 		}
@@ -177,12 +217,29 @@ ISR(ADC_vect)
 	if (!was_streaming){
 		was_streaming = 1U;
 		nibble_half = 0U;
+		brr_pos = 0U;
+		brr_ready = 0U;
+		brr_reset_pending = 1U;
 		uzemic_adpcm_reset(&adpcm_st);
 		status_flags |= UZEMIC_FLAG_TX_RESET;
 	}
 
-	/* Encode sample and push into 256-byte ring buffer */
-	if (c & UZEMIC_CFG_PCM8){
+	/* Encode sample (or stage 16-sample BRR2 block for main-loop encode) */
+	if (c & UZEMIC_CFG_BRR2){
+		brr_in[brr_pos++] = (int8_t)((uint16_t)sample16 >> 8);
+		if (brr_pos >= UZEMIC_BRR_BLOCK_SAMPLES){
+			brr_pos = 0U;
+			if (!brr_ready){
+				uint8_t k;
+				for (k = 0U; k < UZEMIC_BRR_BLOCK_SAMPLES; ++k){
+					brr_work[k] = brr_in[k];
+				}
+				brr_ready = 1U;
+			}else{
+				status_flags |= UZEMIC_FLAG_OVERFLOW;
+			}
+		}
+	}else if (c & UZEMIC_CFG_PCM8){
 		uint8_t next_wr = (uint8_t)(ring_wr + 1U);
 		if (next_wr == ring_rd){
 			ring_rd++;
@@ -234,9 +291,17 @@ static void hw_init(void)
 	         (1U << ADPS2) | (1U << ADPS1) | (1U << ADPS0);
 
 	uzemic_adpcm_reset(&adpcm_st);
+	uzemic_brr_reset(&brr_st);
+
+	/* Arm Pin Change Interrupt on PB0 (LATCH) and PB2 (CLK) for UzeBus start capture */
+	PCMSK = (1U << PCINT0) | (1U << PCINT2);
+	GIFR  = (1U << PCIF);
+	GIMSK = (1U << PCIE);
+
 	sei();
 }
 
+/* Runs inside ISR(USI_OVF_vect) with interrupts already disabled. */
 static void handle_bus_byte(uint8_t rx)
 {
 	switch (bus_state){
@@ -252,11 +317,8 @@ static void handle_bus_byte(uint8_t rx)
 					bus_arm_usi_byte(UZEMIC_DEVICE_ID, 1U);
 					break;
 				case UZEMIC_CMD_READ: {
-					uint8_t f;
-					cli();
-					f = status_flags;
+					uint8_t f = status_flags;
 					status_flags &= (uint8_t)~(UZEMIC_FLAG_TX_RESET | UZEMIC_FLAG_OVERFLOW);
-					sei();
 					bus_state = BUS_READ_LEN;
 					bus_arm_usi_byte(f, 1U);
 					break;
@@ -278,12 +340,19 @@ static void handle_bus_byte(uint8_t rx)
 			break;
 
 		case BUS_READ_LEN: {
-			uint8_t avail;
+			uint8_t avail = ring_used();
 			if (rx == UZEMIC_CMD_END){ bus_release_do(); return; }
-			cli();
-			avail = ring_used();
-			sei();
-			if (avail > UZEMIC_MAX_BURST_BYTES){ avail = UZEMIC_MAX_BURST_BYTES; }
+			if (cfg_byte & UZEMIC_CFG_BRR2){
+				uint8_t aligned = 0U;
+				if (avail > UZEMIC_BRR2_MAX_BURST){ avail = UZEMIC_BRR2_MAX_BURST; }
+				while (avail >= UZEMIC_BRR2_BLOCK_BYTES){
+					avail = (uint8_t)(avail - UZEMIC_BRR2_BLOCK_BYTES);
+					aligned = (uint8_t)(aligned + UZEMIC_BRR2_BLOCK_BYTES);
+				}
+				avail = aligned;
+			}else if (avail > UZEMIC_MAX_BURST_BYTES){
+				avail = UZEMIC_MAX_BURST_BYTES;
+			}
 			bus_remaining = avail;
 			bus_state = (avail > 0U) ? BUS_READ_DATA : BUS_DONE;
 			bus_arm_usi_byte(avail, 1U);
@@ -296,13 +365,11 @@ static void handle_bus_byte(uint8_t rx)
 				bus_release_do();
 				return;
 			}
-			cli();
 			if (ring_wr != ring_rd){
 				b = ring_buf[ring_rd++];
 			}else{
 				b = 0U;
 			}
-			sei();
 			bus_remaining--;
 			if (bus_remaining == 0U){
 				bus_state = BUS_DONE;
@@ -312,12 +379,10 @@ static void handle_bus_byte(uint8_t rx)
 		}
 
 		case BUS_CFG_RECV:
-			cli();
 			cfg_byte = rx & (uint8_t)~UZEMIC_CFG_RESET_BUF;
 			if (rx & UZEMIC_CFG_RESET_BUF){
 				req_reset_buf = 1U;
 			}
-			sei();
 			bus_state = BUS_DONE;
 			bus_arm_usi_byte(UZEMIC_DEVICE_ID, 1U);
 			break;
@@ -329,45 +394,81 @@ static void handle_bus_byte(uint8_t rx)
 	}
 }
 
+/* Hardware USI 8-bit transfer complete IRQ: services UzeBus within ~2 us
+ * even if main() is currently encoding a 16-sample BRR2 block. */
+ISR(USI_OVF_vect)
+{
+	uint8_t rx = USIDR;
+	bus_activity = 1U;
+	handle_bus_byte(rx);
+}
+
 int main(void)
 {
-	uint8_t prev_lines = 0U;
 	uint16_t idle_guard = 0U;
 
 	hw_init();
 
 	for (;;){
-		uint8_t lines = PINB & (PIN_CLK_MASK | PIN_LATCH_MASK);
+		/* Encode staged 16-sample BRR2 block in foreground; PCINT0/USI_OVF/ADC
+		 * preempt cleanly so UzeBus transactions never stall during encode. */
+		if (brr_ready){
+			int8_t local_blk[UZEMIC_BRR_BLOCK_SAMPLES];
+			uint8_t out5[UZEMIC_BRR2_BLOCK_BYTES];
+			uint8_t k, do_rst;
 
-		if (bus_state == BUS_IDLE){
-			/* Detect UzeBus start phase 1: CLK=0, LATCH=1 */
-			if ((lines == PIN_LATCH_MASK) && (prev_lines != PIN_LATCH_MASK)){
-				bus_state = BUS_START_SEEN;
-				idle_guard = 0U;
+			cli();
+			do_rst = brr_reset_pending;
+			brr_reset_pending = 0U;
+			for (k = 0U; k < UZEMIC_BRR_BLOCK_SAMPLES; ++k){
+				local_blk[k] = brr_work[k];
 			}
-		}else if (bus_state == BUS_START_SEEN){
-			/* Detect UzeBus start phase 2: CLK=1, LATCH=0 */
-			if (lines == PIN_CLK_MASK){
-				bus_state = BUS_WAIT_CMD;
-				idle_guard = 0U;
-				bus_arm_usi_byte(0xFFU, 0U); /* Hi-Z while receiving command byte 0 */
-			}else if ((lines != PIN_LATCH_MASK) && (lines != 0U)){
-				bus_state = BUS_IDLE;
+			brr_ready = 0U;
+			sei();
+
+			if (do_rst){
+				uzemic_brr_reset(&brr_st);
 			}
-		}else{
-			/* Active UzeBus transfer: service USI byte completion */
-			if (USISR & (1U << USIOIF)){
-				uint8_t rx = USIDR;
-				idle_guard = 0U;
-				handle_bus_byte(rx);
-			}else{
-				/* Watchdog timeout (~few ms of inactivity) guarantees DO never gets stuck */
-				if (++idle_guard > 40000U){
-					bus_release_do();
+			uzemic_brr2_encode_block_f01(&brr_st, local_blk, out5);
+
+			cli();
+			/* Only commit if still in BRR2 mode and no buffer reset occurred mid-encode */
+			if ((cfg_byte & UZEMIC_CFG_BRR2) && !req_reset_buf && !brr_reset_pending){
+				uint8_t free_b = (uint8_t)(255U - ring_used());
+				if (free_b < UZEMIC_BRR2_BLOCK_BYTES){
+					status_flags |= UZEMIC_FLAG_OVERFLOW;
+					if (bus_state == BUS_IDLE){
+						/* Drop oldest whole 5-byte block to keep alignment */
+						ring_rd = (uint8_t)(ring_rd + UZEMIC_BRR2_BLOCK_BYTES);
+						for (k = 0U; k < UZEMIC_BRR2_BLOCK_BYTES; ++k){
+							ring_buf[ring_wr++] = out5[k];
+						}
+					}
+				}else{
+					for (k = 0U; k < UZEMIC_BRR2_BLOCK_BYTES; ++k){
+						ring_buf[ring_wr++] = out5[k];
+					}
 				}
 			}
+			sei();
 		}
 
-		prev_lines = lines;
+		/* Watchdog guarantees DO never stays driven if host aborts mid-transaction */
+		if (bus_state == BUS_IDLE){
+			idle_guard = 0U;
+		}else if (bus_activity){
+			bus_activity = 0U;
+			idle_guard = 0U;
+		}else{
+			uint16_t lim = (bus_state == BUS_START_SEEN) ? 2000U : 40000U;
+			if (++idle_guard > lim){
+				cli();
+				if (!bus_activity && bus_state != BUS_IDLE){
+					bus_release_do();
+				}
+				sei();
+				idle_guard = 0U;
+			}
+		}
 	}
 }

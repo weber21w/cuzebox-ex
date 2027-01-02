@@ -3073,8 +3073,8 @@ typedef struct COPROC_PACKED {
 
 typedef struct COPROC_PACKED {
     uint8_t  mode;        /* 0=P2P_UDP, 1=ROOM_UDP, 2=SIP_GW, 3=LOOPBACK */
-    uint8_t  uart_codec;  /* 1=ADPCM4, 2=PCM8, 3=ULAW8 */
-    uint8_t  net_codec;   /* 0=match uart_codec, else 1..3 */
+    uint8_t  uart_codec;  /* UN_VOICE_UART_CODEC(ul,dl): 1=IMA4,2=PCM8,3=ULAW8,4=PCM8_U8,5=BRR2,6=BRR3,7=BRR2_F01 */
+    uint8_t  net_codec;   /* 0=ADPCM4 default, else 1..7 (5=BRR2, 6=BRR3, 7=BRR2_F01) */
     uint8_t  sample_div;  /* 2=7867 Hz, 4=3933 Hz, 1=15734 Hz */
     uint8_t  cfg_flags;   /* UN_VOICE_CFG_* */
     uint8_t  peer_id;     /* Local slot 0..7 or 0xFF */
@@ -3107,7 +3107,7 @@ typedef struct COPROC_PACKED {
 typedef struct COPROC_PACKED {
     uint32_t flash_off;      /* Offset in ESP 4 MiB flash */
     uint32_t byte_len;       /* Length in bytes (0 = stop clip) */
-    uint8_t  codec;          /* UN_VOICE_CODEC_ADPCM4 / PCM8 / PCM8_U8 / ULAW8 */
+    uint8_t  codec;          /* UN_VOICE_CODEC_ADPCM4 / PCM8 / PCM8_U8 / ULAW8 / BRR2 / BRR3 / BRR2_F01 */
     uint8_t  gain;           /* 0..255 (0 or 128 = 1.0x unity) */
     uint8_t  flags;          /* UN_VOICE_CLIP_* */
     uint8_t  reserved;
