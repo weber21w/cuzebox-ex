@@ -358,6 +358,10 @@ endif
 #
 ifeq ($(TSYS),emscripten)
 # Browser-native SDL2/MicroUI build. Native servers and OS backends stay absent.
+# Prefer the existing switch dispatcher in WebAssembly; keep an explicit opt-out.
+ifeq ($(origin FLAG_NATIVE),file)
+FLAG_NATIVE:=1
+endif
 # Browser UART/GPIO is supplied by its separate web overlay. Keep its existing
 # AVR feature combination unless the browser builder explicitly selects one.
 # A netplay build (FLAG_WEB_NETPLAY=1) plays desktop builds, so it must emulate
