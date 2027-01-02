@@ -414,7 +414,7 @@ $(OBD)/cu_ufile.o: cu_ufile.c $(DEPS)
 $(OBD)/cu_hfile.o: cu_hfile.c $(DEPS)
 	$(CC) -c $< -o $@ $(CFSIZ)
 
-$(OBD)/cu_avr.o: cu_avr.c $(DEPS)
+$(OBD)/cu_avr.o: cu_avr.c $(DEPS) $(if $(filter emscripten,$(TSYS)),$(wildcard browser_firmware/include/*.h))
 	$(CC) -c $< -o $@ $(CFSPD)
 
 $(OBD)/cu_avrc.o: cu_avrc.c $(DEPS)
