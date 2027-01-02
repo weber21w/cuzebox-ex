@@ -486,6 +486,8 @@ void coproc_ctx_free(coproc_ctx_t *ctx) {
     if (ctx->owns_arena) cp_free(ctx, ctx->arena);
     cp_free(ctx, ctx->fb_pixels);
     cp_free(ctx, ctx->fb_prev);
+    cp_free(ctx,ctx->ccc_history);ctx->ccc_history=NULL;ctx->ccc_history_cap=0;
+    memset(ctx->ccc_history_rows,0,sizeof(ctx->ccc_history_rows));
     cp_free(ctx, ctx->fb_zbuf);
     cp_free(ctx, ctx->col_clip);
     ctx->col_clip = NULL;
@@ -1326,6 +1328,79 @@ static void btc4_encode_block(const uint8_t *fb, uint16_t w, uint16_t h,
     out[3] = (uint8_t)(mask >> 8);
 }
 #endif
+
+static uint16_t ccc_encode_runs(const uint8_t tile[64][4],const uint8_t changed[64],
+                                uint16_t bw,uint8_t *out,uint16_t limit)
+{
+ uint16_t x=0,n=1;out[0]=0xFE;
+ while(x<bw) {
+  uint16_t k=1;
+  if(!changed[x]) {
+   while(x+k<bw && !changed[x+k])k++;
+   if(n+1>=limit)return limit;
+   out[n++]=(uint8_t)(k-1);
+  } else {
+   while(x+k<bw && changed[x+k] && !memcmp(tile[x],tile[x+k],4))k++;
+   if(k>=2) {
+    if(n+5>=limit)return limit;
+    out[n++]=(uint8_t)(0x40|(k-1));memcpy(out+n,tile[x],4);n+=4;
+   } else {
+    while(x+k<bw && changed[x+k] &&
+      (x+k+1==bw || memcmp(tile[x+k],tile[x+k+1],4)))k++;
+    if(n+1+4*k>=limit)return limit;
+    out[n++]=(uint8_t)(0x80|(k-1));
+    for(uint16_t j=0;j<k;j++){memcpy(out+n,tile[x+j],4);n+=4;}
+   }
+  }
+  x+=k;
+ }
+ return n;
+}
+static inline void btc4_encode_ccc(const coproc_ctx_t *ctx,const uint8_t *fb,
+                                    uint16_t x,uint16_t y,uint8_t out[4]) {
+    btc4_encode_block(fb,ctx->fb_w,ctx->fb_h,x,y,out);
+}
+
+/* Compact CCC history stores the canonical encoder result, not source pixels.
+ * It is committed only after a complete row fits the returned packet. */
+static uint8_t *ccc_history_row(coproc_ctx_t *ctx,uint16_t y,uint16_t bw) {
+ uint16_t row=y>>2;uint32_t end=(uint32_t)(row+1u)*bw*4u;
+ if(!ctx->ccc_history || row>=64u || end>ctx->ccc_history_cap)return NULL;
+ return ctx->ccc_history+(uint32_t)row*bw*4u;
+}
+static int ccc_history_valid(coproc_ctx_t *ctx,uint16_t y,uint16_t bw) {
+ return ccc_history_row(ctx,y,bw) && (ctx->ccc_history_rows[(y>>2)>>3]&(1u<<((y>>2)&7u)));
+}
+static void ccc_history_ensure(coproc_ctx_t *ctx,uint16_t bw) {
+ uint16_t rows=(uint16_t)((ctx->fb_h+3u)/4u);if(rows>64u)rows=64u;
+ uint32_t need=(uint32_t)bw*rows*4u;
+ if(!ctx->ccc_history || ctx->ccc_history_cap<need) {
+  cp_free(ctx,ctx->ccc_history);ctx->ccc_history=(uint8_t*)cp_alloc(ctx,need);
+  ctx->ccc_history_cap=ctx->ccc_history?need:0;
+  memset(ctx->ccc_history_rows,0,sizeof(ctx->ccc_history_rows));
+ }
+}
+static void ccc_history_mark(coproc_ctx_t *ctx,uint16_t y) {
+ uint16_t row=y>>2;if(row<64u)ctx->ccc_history_rows[row>>3]|=(uint8_t)(1u<<(row&7u));
+}
+static void ccc_wire_block(uint8_t *dst,uint8_t fg,uint8_t bg,uint8_t hi,uint8_t lo) {
+ uint16_t m=(uint16_t)(((uint16_t)hi<<8)|lo);
+ m=(uint16_t)(((m>>1)&0x5555u)|((m&0x5555u)<<1));
+ m=(uint16_t)(((m>>2)&0x3333u)|((m&0x3333u)<<2));
+ m=(uint16_t)(((m>>4)&0x0f0fu)|((m&0x0f0fu)<<4));
+ m=(uint16_t)((m>>8)|(m<<8));
+ dst[0]=bg;dst[1]=fg;dst[2]=(uint8_t)m;dst[3]=(uint8_t)(m>>8);
+}
+static void ccc_history_raw(coproc_ctx_t *ctx,uint16_t y,uint16_t bw,const uint8_t *wire) {
+ uint8_t *dst=ccc_history_row(ctx,y,bw);if(!dst)return;
+ for(uint16_t x=0;x<bw;x++)ccc_wire_block(dst+x*4u,wire[2*x],wire[2*x+1],wire[2*bw+x],wire[3*bw+x]);
+ ccc_history_mark(ctx,y);
+}
+static void ccc_history_pixels(coproc_ctx_t *ctx,uint16_t y,uint16_t bw) {
+ uint8_t *dst=ccc_history_row(ctx,y,bw);if(!dst)return;
+ for(uint16_t x=0;x<bw;x++)btc4_encode_ccc(ctx,ctx->fb_pixels,x*4u,y,dst+x*4u);
+ ccc_history_mark(ctx,y);
+}
 
 /* PackBits byte-RLE decoder:
  *   0x00..0x7F: copy (n+1) literal bytes
@@ -7843,6 +7918,8 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
             ctx->fb_prev = NULL;
             ctx->fb_prev_cap = 0;
             memset(ctx->fb_prev_rows, 0, sizeof(ctx->fb_prev_rows));
+            cp_free(ctx,ctx->ccc_history);ctx->ccc_history=NULL;ctx->ccc_history_cap=0;
+            memset(ctx->ccc_history_rows,0,sizeof(ctx->ccc_history_rows));
             if (cfg.flags & COPROC_FB_FLAG_KEEP_PREV) {
                 uint32_t need = (uint32_t)fb_stride(cfg.width, fmt) * cfg.height;
                 ctx->fb_prev = (uint8_t *)cp_alloc(ctx, need);
@@ -7970,6 +8047,77 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
             uint16_t written = 0, lines_done = 0;
             uint8_t mode = req.pack_mode;
 
+            if (mode == COPROC_FB_PACK_CCC_RUNS) {
+                if ((req.start_line & 3u) || fb_is_2bpp(ctx) || fb_is_4bpp(ctx) ||
+                    ctx->fb_w>256u || !(rflags&COPROC_FB_READ_DELTA)) {
+                    send_err_hdr(send_fn,u,hdr,COPROC_ERR_UNSUPPORTED,mode);return;
+                }
+                uint16_t bw=(uint16_t)((ctx->fb_w+3u)/4u),row_bytes=bw*4u;
+                ccc_history_ensure(ctx,bw);
+                for(uint16_t y=req.start_line;lines_done<req.line_count && y<ctx->fb_h;y+=4u) {
+                    uint16_t brow=y>>2,cnt=0;
+                    int cached=ccc_history_valid(ctx,y,bw);
+                    const uint8_t *history=cached?ccc_history_row(ctx,y,bw):NULL;
+                    int valid=cached || (ctx->fb_prev && brow<64u &&
+                      (ctx->fb_prev_rows[brow>>3]&(1u<<(brow&7))));
+                    uint8_t tiles[64][4],changed[64],encoded[257];
+                    for(uint16_t bx=0;bx<bw;bx++) {
+                        uint8_t blk[4],prev[4];
+                        btc4_encode_ccc(ctx,ctx->fb_pixels,bx*4u,y,blk);
+                        changed[bx]=1;
+                        if(valid) {
+                            if(cached)memcpy(prev,history+bx*4u,4);
+                            else btc4_encode_ccc(ctx,ctx->fb_prev,bx*4u,y,prev);
+                            changed[bx]=memcmp(blk,prev,4)!=0;}
+                        cnt+=changed[bx];
+                        /* CCC scanout pattern is reversed within each nibble. */
+                        uint16_t rev=(uint16_t)(blk[2]|((uint16_t)blk[3]<<8));
+                        rev=(uint16_t)(((rev>>1)&0x5555u)|((rev&0x5555u)<<1));
+                        rev=(uint16_t)(((rev>>2)&0x3333u)|((rev&0x3333u)<<2));
+                        rev=(uint16_t)(((rev>>4)&0x0f0fu)|((rev&0x0f0fu)<<4));
+                        rev=(uint16_t)((rev>>8)|(rev<<8));
+                        tiles[bx][0]=blk[1];tiles[bx][1]=blk[0];
+                        tiles[bx][2]=rev>>8;tiles[bx][3]=rev;
+                    }
+                    uint16_t legacy=cnt*5u<row_bytes?(uint16_t)(1+cnt*5u):(uint16_t)(1+row_bytes);
+                    uint16_t n=ccc_encode_runs(tiles,changed,bw,encoded,legacy);
+                    if(n>=legacy) {
+                        n=0;
+                        if(cnt*5u>=row_bytes) {
+                            encoded[n++]=255;
+                            for(uint16_t bx=0;bx<bw;bx++) {
+                                encoded[n+2*bx]=tiles[bx][0];encoded[n+2*bx+1]=tiles[bx][1];
+                                encoded[n+2*bw+bx]=tiles[bx][2];encoded[n+3*bw+bx]=tiles[bx][3];
+                            }
+                            n+=row_bytes;
+                        } else {
+                            encoded[n++]=(uint8_t)cnt;
+                            for(uint16_t bx=0;bx<bw;bx++)if(changed[bx]) {
+                                encoded[n++]=(uint8_t)bx;memcpy(encoded+n,tiles[bx],4);n+=4;
+                            }
+                        }
+                    }
+                    if(written+n>avail)break;
+                    memcpy(dst+written,encoded,n);written+=n;
+                    uint8_t *save=ccc_history_row(ctx,y,bw);
+                    if(save) {
+                        for(uint16_t bx=0;bx<bw;bx++)ccc_wire_block(save+bx*4u,tiles[bx][0],tiles[bx][1],tiles[bx][2],tiles[bx][3]);
+                        ccc_history_mark(ctx,y);
+                    }
+                    if(ctx->fb_prev) {
+                        uint16_t ch=ctx->fb_h-y<4?ctx->fb_h-y:4;
+                        memcpy(ctx->fb_prev+(uint32_t)y*ctx->fb_w,
+                               ctx->fb_pixels+(uint32_t)y*ctx->fb_w,(size_t)ch*ctx->fb_w);
+                        if(brow<64u)ctx->fb_prev_rows[brow>>3]|=(uint8_t)(1u<<(brow&7));
+                    }
+                    lines_done+=4;
+                }
+                if(lines_done>req.line_count)lines_done=req.line_count;
+                coproc_rsp_fb_lines_t rsp={req.start_line,lines_done,bw,ctx->fb_fmt,mode};
+                memcpy(out,&rsp,sizeof(rsp));
+                send_fn(u,COPROC_RSP_FB_LINES,seq,out,(uint16_t)(sizeof(rsp)+written));break;
+            }
+
             if (mode == COPROC_FB_PACK_CCC) {
                 /* BTC4 blocks laid out as the UzenetTube CCC kernel reads them.
                  * When COPROC_FB_READ_DELTA is set in req.reserved, each 4-line
@@ -7984,7 +8132,7 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                 uint16_t bw = (uint16_t)((ctx->fb_w + 3u) / 4u);
                 uint16_t row_bytes = (uint16_t)(bw * 4u);
                 int delta = (rflags & COPROC_FB_READ_DELTA) != 0;
-                if (delta) {
+                if (delta && !ctx->ccc_history) {
                     uint32_t need = (uint32_t)ctx->fb_w * ctx->fb_h;
                     if (!ctx->fb_prev || ctx->fb_prev_cap < need) {
                         cp_free(ctx, ctx->fb_prev);
@@ -8007,7 +8155,7 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                         uint8_t *row = dst + written;
                         for (uint16_t bx = 0; bx < bw; bx++) {
                             uint8_t blk[4];
-                            btc4_encode_block(ctx->fb_pixels, ctx->fb_w, ctx->fb_h, (uint16_t)(bx * 4u), y, blk);
+                            btc4_encode_ccc(ctx, ctx->fb_pixels, (uint16_t)(bx * 4u), y, blk);
                             uint16_t m = (uint16_t)(blk[2] | ((uint16_t)blk[3] << 8));
                             uint8_t nib[4];
                             for (uint8_t r = 0; r < 4u; r++) {
@@ -8021,6 +8169,7 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                             row[3u * bw + bx] = (uint8_t)((nib[2] << 4) | nib[3]);
                         }
                         written = (uint16_t)(written + row_bytes);
+                        ccc_history_raw(ctx,y,bw,row);
                         if (ctx->fb_prev && ctx->fb_prev_cap >= (uint32_t)ctx->fb_w * ctx->fb_h) {
                             uint16_t brow = (uint16_t)(y >> 2);
                             uint16_t copy_h = (uint16_t)((y + 4u <= ctx->fb_h) ? 4u : (uint16_t)(ctx->fb_h - y));
@@ -8031,16 +8180,19 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                         }
                     } else {
                         uint16_t brow = (uint16_t)(y >> 2);
-                        int prev_valid = (brow < 64u) &&
-                                         ((ctx->fb_prev_rows[brow >> 3] & (uint8_t)(1u << (brow & 7u))) != 0u);
+                        int cached=ccc_history_valid(ctx,y,bw);
+                        const uint8_t *history=cached?ccc_history_row(ctx,y,bw):NULL;
+                        int prev_valid=cached || (ctx->fb_prev && (brow < 64u) &&
+                                         ((ctx->fb_prev_rows[brow >> 3] & (uint8_t)(1u << (brow & 7u))) != 0u));
                         uint8_t ch_bx[64], ch_fg[64], ch_bg[64], ch_hi[64], ch_lo[64];
                         uint16_t cnt = 0;
                         int force_full = (!prev_valid || bw > 64u);
                         if (!force_full) {
                             for (uint16_t bx = 0; bx < bw; bx++) {
                                 uint8_t blk[4], pblk[4];
-                                btc4_encode_block(ctx->fb_pixels, ctx->fb_w, ctx->fb_h, (uint16_t)(bx * 4u), y, blk);
-                                btc4_encode_block(ctx->fb_prev, ctx->fb_w, ctx->fb_h, (uint16_t)(bx * 4u), y, pblk);
+                                btc4_encode_ccc(ctx, ctx->fb_pixels, (uint16_t)(bx * 4u), y, blk);
+                                if(cached)memcpy(pblk,history+bx*4u,4);
+                                else btc4_encode_ccc(ctx, ctx->fb_prev, (uint16_t)(bx * 4u), y, pblk);
                                 if (memcmp(blk, pblk, 4) == 0) continue;
                                 if ((uint16_t)(cnt * 5u) + 5u >= row_bytes || cnt >= 64u) {
                                     force_full = 1;
@@ -8067,7 +8219,7 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                             uint8_t *row = dst + written;
                             for (uint16_t bx = 0; bx < bw; bx++) {
                                 uint8_t blk[4];
-                                btc4_encode_block(ctx->fb_pixels, ctx->fb_w, ctx->fb_h, (uint16_t)(bx * 4u), y, blk);
+                                btc4_encode_ccc(ctx, ctx->fb_pixels, (uint16_t)(bx * 4u), y, blk);
                                 uint16_t m = (uint16_t)(blk[2] | ((uint16_t)blk[3] << 8));
                                 uint8_t nib[4];
                                 for (uint8_t r = 0; r < 4u; r++) {
@@ -8096,6 +8248,7 @@ static void coproc_handle_packet_inner(coproc_ctx_t *ctx, const coproc_hdr_t *hd
                                 dst[written++] = ch_lo[k];
                             }
                         }
+                        ccc_history_pixels(ctx,y,bw);
                         if ((force_full || cnt > 0u) && ctx->fb_prev &&
                             ctx->fb_prev_cap >= (uint32_t)ctx->fb_w * ctx->fb_h) {
                             uint16_t copy_h = (uint16_t)((y + 4u <= ctx->fb_h) ? 4u : (uint16_t)(ctx->fb_h - y));
